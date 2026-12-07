@@ -1424,6 +1424,7 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_array_relayout: bool = false,
+    row_slice_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ExprId)) = .empty,
     request_profiles: RequestProfiles = .{},
     schema_inputs: RequestSchemaInputs = .{},
 
@@ -1472,6 +1473,9 @@ pub const TableBuilder = struct {
             self.gpa.destroy(row.*);
         }
         self.representation_facts.deinit(self.gpa);
+        var row_slices = self.row_slice_uses.valueIterator();
+        while (row_slices.next()) |sites| sites.deinit(self.gpa);
+        self.row_slice_uses.deinit(self.gpa);
         if (self.representation_graph) |*graph| graph.deinit();
         self.request_profiles.deinit(self.gpa);
         self.schema_inputs.deinit(self.gpa);
@@ -1804,6 +1808,7 @@ const ArrayResultFlow = struct {
         calls: std.ArrayList(usize) = .empty,
     };
     const Argument = struct { ordinal: u32, fact: Fact };
+    const RowSlice = struct { site: Value, array: Fact };
     const Call = struct {
         site: Value,
         arguments: []const Argument,
@@ -1828,6 +1833,7 @@ const ArrayResultFlow = struct {
     calls: std.ArrayList(Call) = .empty,
     by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
     ready_calls: std.ArrayList(usize) = .empty,
+    row_slices: std.ArrayList(RowSlice) = .empty,
 
     fn add(self: *ArrayResultFlow) !Fact {
         const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
@@ -1942,7 +1948,30 @@ const ArrayResultFlow = struct {
                     }
                 },
                 .array_literal => self.seed(fact, .ordinary),
-                .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
+                .field => {
+                    const projection = self.typing.placeProjection(item.expr) orelse {
+                        self.seed(fact, .unresolved);
+                        continue;
+                    };
+                    const member = projection.field orelse {
+                        self.seed(fact, .unresolved);
+                        continue;
+                    };
+                    const storage = if (projection.column)
+                        types_mod.ArrayStorage.ordinary
+                    else
+                        self.typing.fieldStorage(projection.receiver, member.index()).array;
+                    self.seed(fact, if (storage == .columnar) .columnar else .ordinary);
+                },
+                .index => {
+                    const receiver = self.typing.observedReceiver(self.typing.exprType(self.ast.binary(item.expr).lhs)).receiver;
+                    const shape = self.typing.get(receiver);
+                    const builtin_element = shape == .array and shape.array.element == self.typing.exprType(item.expr) and
+                        self.typing.call_index.projectionOf(self.typing, item.expr) == null and
+                        self.typing.call_index.rangePlaceOf(self.typing, item.expr) == null;
+                    self.seed(fact, if (builtin_element) .ordinary else .unresolved);
+                },
+                .borrow, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
@@ -2053,6 +2082,15 @@ const ArrayResultFlow = struct {
             if (execution.bodyFor(body_key)) |body|
                 try self.recordBody(execution, body, instance_id, result);
             try self.recordCalls(pool, instance_id, scope);
+            if (self.table.row_slice_uses.get(instance_id)) |sites| {
+                for (sites.items) |site| {
+                    const slice = self.typing.call_index.callOf(self.typing, site).?;
+                    try self.row_slices.append(self.scratch, .{
+                        .site = .{ .instance = instance_id, .expr = site },
+                        .array = try self.value(instance_id, slice.args[0]),
+                    });
+                }
+            }
         }
         try self.finishSources();
         for (first_fact..self.nodes.items.len) |ordinal| {
@@ -2244,6 +2282,16 @@ fn settleArrayResults(
     const live = try flow.scratch.alloc(bool, flow.results.items.len);
     @memset(live, false);
     for (reached) |id| live[id.index()] = true;
+    var refused_slices: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+    for (flow.row_slices.items) |row_slice| {
+        if (!live[row_slice.site.instance.index()]) continue;
+        const fact = flow.nodes.items[row_slice.array.index()];
+        if (fact.ready and fact.modes == @intFromEnum(ArrayResultFlow.Mode.ordinary)) continue;
+        const expression = row_slice.site.expr;
+        if ((try refused_slices.getOrPut(flow.scratch, expression)).found_existing) continue;
+        const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
+        try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice", typecheck.columnar_row_slice_help);
+    }
     for (flow.calls.items) |call| {
         if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
         const expression = call.site.expr;
@@ -3057,7 +3105,18 @@ const Discovery = struct {
         }
 
         const named = switch (normal.target) {
-            .closure_recovery, .array_view, .array_length => return,
+            .closure_recovery, .array_length => return,
+            .array_view => {
+                const receiver = try self.through(normal.receiver_adjustments[0].?.receiver);
+                if (ArrayResultFlow.canCarryColumnar(self.pool, receiver) and
+                    self.pool.get(self.pool.get(receiver).array.element).struct_.ownership_policy == .copyable)
+                {
+                    const entry = try self.table.row_slice_uses.getOrPut(self.gpa, self.owner);
+                    if (!entry.found_existing) entry.value_ptr.* = .empty;
+                    try entry.value_ptr.append(self.gpa, id);
+                }
+                return;
+            },
             .declared => |decl| decl,
             .closure => return self.closureReached(self.typing.exprType(call_node.callee), id),
             // A callable typed by a generic parameter reaches the closure body

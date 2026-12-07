@@ -1,4 +1,7 @@
 const std = @import("std");
+
+pub const columnar_row_slice_message = "a columnar array cannot supply a contiguous row slice";
+pub const columnar_row_slice_help = "slice a column or convert the array with `mem.to_aos`";
 const slow_tests = @import("../support/slow_tests.zig");
 const module_route = @import("../support/module_route.zig");
 const builtin = @import("builtin");
@@ -25572,7 +25575,7 @@ const Checker = struct {
         if (invocation_marked)
             return try self.report(.s_mutation, id, "an array view reads its receiver", .{}, "remove `&` from this call");
         if (self.isKnownColumnarValue(receiver))
-            return try self.report(.t_soa_layout, id, "a columnar array cannot supply a contiguous row slice", .{}, "slice a column or convert the array with `mem.to_aos`");
+            return try self.report(.t_soa_layout, id, columnar_row_slice_message, .{}, columnar_row_slice_help);
         const array = self.builder.get(adjustment.receiver).array;
         const declaration = self.raw_accesses.slice;
         const result_type = try self.builder.instantiate(self.type_of_decl.get(declaration), declaration, &.{array.element});

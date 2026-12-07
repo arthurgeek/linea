@@ -22571,3 +22571,35 @@ test "columnar array relayout rejects exposing a row slice" {
     }
     try testing.expect(rejected);
 }
+
+test "columnar array specialization refuses a contiguous row slice inside an ordinary helper" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable)
+        \\struct Particle { id: UInt8 }
+        \\fn read_id[let n: UInt64](particles: [Particle; n]) -> UInt8 {
+        \\    particles.as_slice()[0].id
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let first = read_id([Particle { id = 7 }])
+        \\    let particles = mem.to_soa([Particle { id = 7 }])
+        \\    if read_id(particles) == first { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqualStrings("this array relayout has no verified physical lowering", sink.items()[0].message);
+
+    var discovery = Sink.init(gpa);
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &discovery, .program);
+    defer instances.deinit();
+    try testing.expectEqual(@as(usize, 1), discovery.items().len);
+    try testing.expectEqual(.t_soa_layout, discovery.items()[0].code);
+    try testing.expectEqualStrings("a columnar array cannot supply a contiguous row slice", discovery.items()[0].message);
+}
