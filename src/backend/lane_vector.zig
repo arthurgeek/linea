@@ -1108,14 +1108,23 @@ fn fullWidthFailure(operations: *Operations, tag: mir.Inst.Tag, value: Value, op
     // for each lane. The packet still decides whether any failure was active.
     const lhs = try operations.promote(operands[0].?, value.role);
     const rhs = try operations.promote(operands[1].?, value.role);
+    const signed = value.ty.integerInfo().?.signed;
+    var value_buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&value_buffer, value);
+    if (tag == .add and !signed and value.role == .varying) {
+        // LLVM's AArch64 lowering can disagree between the store guard and
+        // the replay cursor when both reduce a vector overflow-intrinsic
+        // result. The independent unsigned comparison tests the carry
+        // exactly, with wrapping addition available only for packet commit.
+        try operations.w.print("    {s} = arith.addi {s}, {s} : {s}\n", .{ value.text(), lhs.text(), rhs.text(), ty });
+        return integerCompare(operations, "ult", value, lhs);
+    }
     const flag = operations.fresh(.bool_, value.role);
     const aggregate = operations.fresh(value.ty, value.role);
-    var value_buffer: [40]u8 = undefined;
     var mask_buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&value_buffer, value);
     const mask = operations.valueType(&mask_buffer, flag);
     try operations.w.print("    {s} = \"llvm.intr.{s}{s}.with.overflow\"({s}, {s}) : ({s}, {s}) -> !llvm.struct<({s}, {s})>\n", .{
-        aggregate.text(), if (value.ty.integerInfo().?.signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
+        aggregate.text(), if (signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
     });
     try operations.w.print("    {s} = llvm.extractvalue {s}[0] : !llvm.struct<({s}, {s})>\n", .{ value.text(), aggregate.text(), ty, mask });
     try operations.w.print("    {s} = llvm.extractvalue {s}[1] : !llvm.struct<({s}, {s})>\n", .{ flag.text(), aggregate.text(), ty, mask });

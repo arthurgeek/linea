@@ -2428,6 +2428,15 @@ const Lowerer = struct {
         var place = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(place) == .copy_)
             place = self.ast.withoutGroups(self.ast.unaryOperand(place));
+        const lane = try self.typeAt(place);
+        if (!lane.isFloat() and lane.integerInfo() == null and lane != .bool_) return null;
+        // A scalar field of an indexed record inherits the request on the
+        // array even when its address lowers through a contiguous column.
+        while (self.ast.exprTag(place) == .field) {
+            const projection = self.typing.placeProjection(place) orelse return null;
+            if (projection.column or projection.observations != 0) return null;
+            place = self.ast.withoutGroups(projection.base);
+        }
         if (self.ast.exprTag(place) != .index) return null;
         const receiver = self.ast.withoutGroups(self.ast.binary(place).lhs);
         if (!self.representationMode(receiver)) return null;
@@ -2437,7 +2446,7 @@ const Lowerer = struct {
         };
         const count = self.types().arrayCount(shape.length) orelse return null;
         if (count == 0) return null;
-        return if (shape.element == .bool_ or shape.element.isFloat() or shape.element.integerInfo() != null) shape.element else null;
+        return lane;
     }
 
     /// Retain intent at the indexed access, before dependence or vector
@@ -5480,6 +5489,7 @@ const Lowerer = struct {
     }
 
     fn selectedAddress(self: *Lowerer, id: ExprId, span: Span) !InstId {
+        try self.requestLoopForElement(id);
         if (self.typing.swizzleOf(id)) |swizzle| {
             if (swizzle.count != 1) {
                 const ty = try self.typeAt(id);

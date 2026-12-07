@@ -2753,9 +2753,8 @@ certifies the standard declaration and its generic representation; a same-named
 user type has no built-in arithmetic
 ([ADR 0314](adr/0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md)).
 
-`@simd [T; lanes]` requests SIMD lowering for an ordinary fixed array. It is
-not another type: qualified and unqualified arrays with the same element type
-and length have the same logical identity, storage layout and scalar alignment.
+`@simd [T; lanes]` requests SIMD lowering for a fixed array. It preserves the
+logical type, physical storage layout and scalar alignment of the array.
 Construction uses ordinary array literals, copies and generic functions. There
 is no separate vector wrapper, constructor, conversion or compatibility API.
 
@@ -2791,8 +2790,12 @@ column with that element representation can supply its own slice.
 layout. Relayout preserves observable field bits and allocates no heap
 storage. A conversion to the current layout can forward the value.
 Storage qualification is independent of SIMD intent. An existing SIMD
-operation can run on a contiguous column. A combined `@soa` and `@simd`
-request on a record array is outside this slice
+operation can run on a contiguous column. The qualifiers may be combined
+in either order. An indexed scalar field of a requested record array
+carries that execution request into the enclosing loop. The initial
+record admission proves affine accesses through a fixed array lent
+`inout`, including checked arithmetic with ordered replay. A loop whose
+accesses or effects cannot be proved is subject to [T-SimdExecution]
 ([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector

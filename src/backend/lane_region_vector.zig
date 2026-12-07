@@ -657,6 +657,21 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                 } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
                 continue;
             }
+            if (access.record_field) {
+                const field = regions.fixedRecordField(module, f, access.address) orelse return .{ .row = row, .reason = .access };
+                if (access.storage != field.storage or access.stride != field.stride or
+                    access.record_column != field.column or
+                    access.origin != .mutable_parameter or access.indexed != null or
+                    access.bytes != module.layoutOf(f.typeOf(access.instruction)).size or
+                    access.extent != module.layoutOfStorage(f.slotStorageOf(access.storage)).size or
+                    access.offset < 0 or access.offset > access.extent or
+                    @rem(access.offset - field.start, field.stride) != 0)
+                    return .{ .row = row, .reason = .access };
+                if (access.writes) {
+                    if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
+                } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+                continue;
+            }
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
             const uniform = access.uniformRead(f);
@@ -739,11 +754,26 @@ fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: S
     var buffer: [40]u8 = undefined;
     const ty = try accessType(&buffer, width, stored.value, access.bytes);
     const alignment = if (access.borrowed != null) 1 else access.bytes;
+    if (access.record_field and access.stride != access.bytes) {
+        const id = access.instruction.index();
+        const mask = try stridedMask(w, header, id, stored.mask, mask_type);
+        try w.print("    \"llvm.intr.masked.scatter\"({s}, %l{d}_pointers{d}, {s}) {{alignment = {d} : i32}} : ({s}, vector<{d}x!llvm.ptr>, {s}) -> ()\n", .{
+            stored.value.text(), header, id, mask.text(), alignment, ty, width, mask_type,
+        });
+        return;
+    }
     if (stored.mask) |mask| {
         try w.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), mask.text(), alignment, ty, mask_type });
     } else {
         try w.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), alignment, ty });
     }
+}
+
+fn stridedMask(w: *std.Io.Writer, header: u32, id: usize, mask: ?vector.Value, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
+    if (mask) |active| return active;
+    const all = vector.Value.named("%l{d}_strided_live{d}", .{ header, id }, .bool_, .varying);
+    try w.print("    {s} = arith.constant dense<true> : {s}\n", .{ all.text(), mask_type });
+    return all;
 }
 
 fn selectStored(operations: *vector.Operations, mask: vector.Value, written: vector.Value, prior: vector.Value, storage_type: []const u8, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
@@ -852,7 +882,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
     var interval = runtime;
     var all_fit: ?vector.Value = null;
     var borrowed_writes = false;
-    for (accesses) |access| borrowed_writes = borrowed_writes or access.origin == .mutable_parameter;
+    for (accesses) |access| borrowed_writes = borrowed_writes or (access.origin == .mutable_parameter and access.borrowed != null);
     const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) accesses.len else 0);
     defer gpa.free(ranges);
     @memset(ranges, null);
@@ -952,7 +982,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
         }
     }
     if (borrowed_writes) for (accesses, ranges) |writer, range| {
-        if (writer.origin != .mutable_parameter) continue;
+        if (writer.origin != .mutable_parameter or writer.borrowed == null) continue;
         for (accesses, ranges, descriptors) |other, other_range, descriptor| {
             if (descriptor) |metadata| {
                 const disjoint = try guardDisjoint(operations, range.?, metadata);
@@ -1006,7 +1036,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
     defer gpa.free(loaded_slots);
     @memset(loaded_slots, false);
-    for (region.accesses) |access| if (access.origin == .readonly_parameter and access.borrowed == null and !loaded_slots[access.storage.index()]) {
+    for (region.accesses) |access| if ((access.origin == .readonly_parameter or access.record_field) and access.borrowed == null and !loaded_slots[access.storage.index()]) {
         loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
@@ -1061,8 +1091,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     defer gpa.free(masks);
     @memset(masks, null);
     var mask_buffer: [40]u8 = undefined;
+    const mask_shape: Value = .{ .len = 0, .ty = .bool_, .role = .varying };
+    const mask_type = operations.valueType(&mask_buffer, mask_shape);
     const all = if (region.conditional) operations.fresh(.bool_, .varying) else null;
-    const mask_type = if (all) |mask| operations.valueType(&mask_buffer, mask) else "";
     if (all) |mask| {
         try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), mask_type });
         masks[region.header.index()] = mask;
@@ -1109,12 +1140,21 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
                     if (access.borrowed != null) {
                         try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
-                    } else if (access.origin == .readonly_parameter) {
+                    } else if (access.origin == .readonly_parameter or access.record_field) {
                         try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
                     } else {
                         try context.writeValue(f.fieldAddrOf(access.address).base);
                     }
                     try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
+                    if (access.record_field and access.stride != access.bytes) {
+                        try writer.print("    %l{d}_deltas{d} = arith.constant dense<[", .{ n, id.index() });
+                        for (0..width) |lane| {
+                            if (lane != 0) try writer.writeAll(", ");
+                            try writer.print("{d}", .{@as(i128, @intCast(lane)) * access.stride});
+                        }
+                        try writer.print("]> : vector<{d}xi64>\n", .{width});
+                        try writer.print("    %l{d}_pointers{d} = llvm.getelementptr %l{d}_pointer{d}[%l{d}_deltas{d}] : (!llvm.ptr, vector<{d}xi64>) -> vector<{d}x!llvm.ptr>, i8\n", .{ n, id.index(), n, id.index(), n, id.index(), width, width });
+                    }
                 }
                 const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
                 const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
@@ -1156,7 +1196,14 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
                         const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
-                        if (memory_mask) |guard| {
+                        if (access.record_field and access.stride != access.bytes) {
+                            const guard = try stridedMask(writer, n, id.index(), memory_mask, mask_type);
+                            const passthrough = operations.fresh(result.ty, .varying);
+                            try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
+                            try writer.print("    {s} = llvm.intr.masked.gather %l{d}_pointers{d}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
+                                source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, width, mask_type, storage_type, storage_type,
+                            });
+                        } else if (memory_mask) |guard| {
                             const passthrough = operations.fresh(result.ty, .varying);
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
                             try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });

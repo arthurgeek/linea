@@ -48,8 +48,10 @@ layout. A same-layout conversion preserves the representation directly.
 Relayout preserves field bits and requires no heap allocation.
 
 Storage qualification is independent of execution intent. An existing SIMD
-operation can consume an ordinary contiguous column. This decision adds no
-SIMD lowering over record projections.
+operation can consume an ordinary contiguous column. A combined qualification
+keeps both requests. SIMD admission for indexed scalar fields uses the
+verified address of either the record field or the column element and retains
+ordered replay for checked operations.
 
 ## Consequences
 

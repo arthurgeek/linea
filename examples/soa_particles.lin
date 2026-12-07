@@ -230,3 +230,97 @@ bench "position SoA" -> Result[bench.Measurement, mem.Oom] {
         },
     )
 }
+
+struct SimdOrdinaryBenchmark {
+    particles: @simd [Particle; benchmark_count],
+}
+
+struct SimdColumnarBenchmark {
+    particles: @simd @soa [Particle; benchmark_count],
+}
+
+struct SimdOrdinaryThermalBenchmark {
+    particles: @simd [ThermalParticle; thermal_count],
+}
+
+struct SimdColumnarThermalBenchmark {
+    particles: @simd @soa [ThermalParticle; thermal_count],
+}
+
+bench "particles SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryBenchmark { particles = benchmark_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "particles SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarBenchmark { particles = mem.to_soa(benchmark_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "position SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryThermalBenchmark { particles = thermal_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "position SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "temperature SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryThermalBenchmark { particles = thermal_input() }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "temperature SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}

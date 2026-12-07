@@ -4449,8 +4449,6 @@ const Parser = struct {
                     .soa => try self.reportAt(.s_type, qualified_at, "SoA qualification requires an array type", "write `@soa [T; N]`"),
                 }
                 qualifiers = .initEmpty();
-            } else if (qualifiers.count() > 1) {
-                try self.reportAt(.s_type, qualified_at, "this array cannot combine SoA and SIMD qualifiers", "request SIMD on a scalar column");
             }
         }
         var base = if (self.cursor.at(.l_bracket))
@@ -12905,6 +12903,8 @@ test "soa qualified array parses at each fixed-array type use" {
         "fn arrange() -> @soa [Particle; 2] { [] }",
         "fn prepare() { let values: @soa [Particle; 2] = [] }",
         "struct Holder { particles: @soa [Particle; 2] }",
+        "struct Holder { particles: @simd @soa [Particle; 2] }",
+        "fn advance(inout values: @soa @simd [Particle; 2]) {}",
     };
     for (cases) |source| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -12914,11 +12914,10 @@ test "soa qualified array parses at each fixed-array type use" {
     }
 }
 
-test "soa qualified array diagnoses nonarrays and unsupported combinations" {
+test "soa qualified array diagnoses nonarrays and repeated qualifiers" {
     const cases = [_][]const u8{
         "fn advance(inout values: @soa Particle) {}",
-        "fn advance(inout values: @soa @simd [Particle; 2]) {}",
-        "fn advance(inout values: @simd @soa [Particle; 2]) {}",
+        "fn advance(inout values: @simd @soa @simd [Particle; 2]) {}",
         "fn advance(inout values: @soa @soa [Particle; 2]) {}",
     };
     for (cases) |source| {
