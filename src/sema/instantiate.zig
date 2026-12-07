@@ -1811,24 +1811,42 @@ fn instantiateWithReceipts(
 /// Fields keep their written layout through substitution. Validate the concrete
 /// row and intern the column types before any physical storage is lowered.
 fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, pool: *Typing.Builder) !void {
+    var arena = std.heap.ArenaAllocator.init(pool.gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     var prepared: std.AutoHashMapUnmanaged(TypeId, bool) = .empty;
-    defer prepared.deinit(pool.gpa);
+    var qualified: std.AutoHashMapUnmanaged(DeclId, []const u32) = .empty;
+    const ast = &program.ast;
     const count = pool.view().pool.len;
     for (0..count) |index| {
         const owner: TypeId = @enumFromInt(@as(u32, @intCast(index)));
-        const record = switch (pool.get(owner)) {
-            .struct_ => |record| record,
-            else => continue,
-        };
-        const decl = pool.view().declOfType(owner) orelse continue;
-        for (0..record.field_count) |ordinal| {
-            const field = pool.view().fieldStorage(owner, @intCast(ordinal));
-            if (field.array != .columnar or field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
-            const entry = try prepared.getOrPut(pool.gpa, field.ty);
-            if (!entry.found_existing) entry.value_ptr.* = try pool.prepareColumnarArray(field.ty);
-            if (!entry.value_ptr.*) {
-                const at = program.ast.declFields(decl)[ordinal].name;
-                try sink.addError(.t_soa_layout, program.ast.fileOf(at), program.ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
+        if (pool.get(owner) != .struct_) continue;
+        const decl = pool.declOfType(owner) orelse continue;
+        if (ast.declTag(decl) != .struct_) continue;
+        const fields = ast.declFields(decl);
+        const entry = try qualified.getOrPut(scratch, decl);
+        if (!entry.found_existing) {
+            const declared = pool.typeOfDecl(decl) orelse unreachable;
+            var ordinals: std.ArrayList(u32) = .empty;
+            for (0..fields.len) |ordinal| {
+                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array == .columnar)
+                    try ordinals.append(scratch, @intCast(ordinal));
+            }
+            entry.value_ptr.* = ordinals.items;
+        }
+        if (entry.value_ptr.*.len == 0) continue;
+
+        // Unrelated nominal instances may be kept for a type-level fact.
+        // Only owners with qualified fields need their concrete parts here.
+        try pool.ensureFilled(owner);
+        for (entry.value_ptr.*) |ordinal| {
+            const field = pool.view().fieldStorage(owner, ordinal);
+            if (field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
+            const result = try prepared.getOrPut(scratch, field.ty);
+            if (!result.found_existing) result.value_ptr.* = try pool.prepareColumnarArray(field.ty);
+            if (!result.value_ptr.*) {
+                const at = fields[ordinal].name;
+                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
             }
         }
     }
@@ -13567,4 +13585,46 @@ test "request projection incident append allocation follows actual endpoint pair
         }
         try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
     }
+}
+
+test "columnar field preparation leaves unrelated generic parts unwritten" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: @import("../support/source.zig").Source = .{ .path = "qualified_fields.lin", .text =
+        \\pub struct Deferred[T] { item: T }
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: Float64 }
+        \\pub struct Batch { particles: @soa [Particle; 2] }
+        \\fn main() -> UInt8 { 0 }
+    };
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var checked = Sink.init(gpa);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(gpa, &source, .from(0), &checked, &names);
+    var ast = try @import("../parser/parser.zig").parse(gpa, &source, .from(0), tokens, &checked);
+    var resolved = try @import("resolve.zig").resolveTree(gpa, &ast, &checked);
+    defer resolved.deinit(gpa);
+    var typing = try typecheck.typecheckTree(gpa, &resolved, &checked);
+    defer typing.deinit(gpa);
+    for (checked.items()) |report|
+        try testing.expectEqualStrings("this SoA array has no verified physical lowering", report.message);
+    const tree = &resolved.expanded.ast;
+    var lazy_decl: DeclId = .none;
+    for (0..tree.declCount()) |ordinal| {
+        const decl = DeclId.at(@intCast(ordinal));
+        if (std.mem.eql(u8, tree.tokenText(tree.declName(decl)), "Deferred")) lazy_decl = decl;
+    }
+    try testing.expect(lazy_decl != .none);
+
+    var pool = try Typing.Builder.reopen(gpa, &typing);
+    defer pool.deinit();
+    const template = pool.typeOfDecl(lazy_decl) orelse return error.MissingDeferredTemplate;
+    const parameter = pool.view().fieldType(template, 0);
+    const deferred = try pool.instantiate(template, lazy_decl, &.{parameter});
+    try testing.expect(pool.isShell(deferred));
+
+    var prepared = Sink.init(gpa);
+    try prepareQualifiedFieldColumns(&prepared, &resolved.expanded, &pool);
+    try testing.expect(!prepared.hasErrors());
+    try testing.expect(pool.isShell(deferred));
 }
