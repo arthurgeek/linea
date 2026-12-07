@@ -20,9 +20,30 @@ pub const Selection = struct {
     stages: ?Stages = null,
     interleave_divergent: bool = false,
     scalar_affine: bool = false,
+    packet_interleave: u32 = 1,
     exact_count: ?ExactCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
+
+fn packetUnrollCount(selection: *const Selection, packets: u64) u32 {
+    const region = selection.report.outcome.accepted;
+    if (selection.packet_interleave < 2 or packets < 2 or region.runtime_bound != null or
+        region.conditional or region.requiresReplay() or selection.stages != null or
+        region.calls.len != 0 or region.accesses.len != 2) return 1;
+
+    // Limit forced unrolling to a contiguous load/store pair. More streams,
+    // indexed addressing and guarded slices need their own cost estimates.
+    const load, const store = if (region.accesses[0].writes)
+        .{ region.accesses[1], region.accesses[0] }
+    else
+        .{ region.accesses[0], region.accesses[1] };
+    if (load.writes or !store.writes) return 1;
+    for ([_]regions.Access{ load, store }) |access| {
+        if (access.stride != access.bytes or access.borrowed != null or
+            access.indexed != null or access.guarded) return 1;
+    }
+    return @intCast(@min(packets, selection.packet_interleave, std.math.maxInt(i32)));
+}
 
 pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
     if (!supportsInterleaving(module, selection)) return false;
@@ -1406,7 +1427,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume#0, %l{0d}_width : i64\n", .{n});
         try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
     } else {
-        try writer.writeAll("      scf.yield\n    }\n");
+        try writer.writeAll("      scf.yield\n    }");
+        const unroll = packetUnrollCount(selection, packets);
+        if (unroll > 1) try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
+        try writer.writeByte('\n');
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (dynamic_count != null) {
             try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});

@@ -285,6 +285,12 @@ In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
 
+For a fixed, unconditional packet loop with one contiguous load and one
+contiguous store, the emitter passes the target's interleave limit to LLVM
+as an unroll count, bounded by the number of full packets. LLVM duplicates
+the verified packet body. The scalar cleanup still starts after the last
+full packet. Loops with checked replay use their existing commit boundary.
+
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
 has one divergent loop. Other numerical helpers are non-iterating, and

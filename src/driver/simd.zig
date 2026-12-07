@@ -367,6 +367,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     for (plan.candidates) |candidate| {
                         if (candidate.vf == plan.vf) {
                             selection.scalar_affine = candidate.scalar_affine;
+                            selection.packet_interleave = candidate.max_interleave;
                             break;
                         }
                     }

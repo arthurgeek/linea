@@ -23,6 +23,25 @@ products flow only into additions and need no NaN bit repair.
   $ grep -Ec 'arith[.]cmpf uno.* : vector<[0-9]+xf32>' position.mlir
   6
 
+The contiguous temperature loop can use the target's packet interleave.
+The strided record loop and checked replay keep their original packet loops.
+
+  $ LINEA_REAL_TARGET_PLAN=$(command -v linea-target-plan); export LINEA_REAL_TARGET_PLAN
+  $ mkdir packet-planner
+  $ cat > packet-planner/linea-target-plan <<'SH'
+  > #!/bin/sh
+  > "$LINEA_REAL_TARGET_PLAN" | sed -E "s/\"max_interleave\":[0-9]+/\"max_interleave\":$LINEA_TEST_INTERLEAVE/g"
+  > SH
+  $ chmod +x packet-planner/linea-target-plan
+  $ LINEA_TEST_INTERLEAVE=1 PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > single-packet.mlir
+  $ ! grep -q 'loop_annotation.*unroll' single-packet.mlir
+  $ LINEA_TEST_INTERLEAVE=2; export LINEA_TEST_INTERLEAVE
+  $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > temperature.mlir
+  $ grep -c 'loop_annotation = #llvm.loop_annotation<unroll = <count = 2 : i32>>' temperature.mlir
+  1
+  $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --function=advance "$source" > checked.mlir
+  $ ! grep -q 'loop_annotation.*unroll' checked.mlir
+
 Both requests work independently of the automatic LLVM vectorizers.
 
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
@@ -31,6 +50,13 @@ Both requests work independently of the automatic LLVM vectorizers.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O1 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -Oz "$source"
+
+The unrolled traversal preserves the packet remainder and the scalar tail.
+
+  $ tail_source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/contiguous_packet_tail.lin"
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea dump-mlir --function=scale "$tail_source" > tail.mlir
+  $ grep -q 'loop_annotation.*unroll.*count = 2' tail.mlir
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$tail_source"
 
 A checked failure in either layout reports the scalar update's overflow.
 
