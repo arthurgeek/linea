@@ -18,9 +18,10 @@ record borrow.
 
 `@soa [T; N]` requests columnar storage at a fixed-array use. The first release
 requires owned, copyable record elements. Every top-level field occupies a
-column in declaration order. Nested fields keep their ordinary layout inside
-the column. The target layout rules supply field alignment, stride, and
-aggregate extent. Qualified fields in an enclosing record contribute their
+column in declaration order. Fields keep their declared layout inside the
+column. A column of qualified array fields stores each complete qualified
+array at its field stride. The target layout rules supply field alignment,
+stride, and aggregate extent. Qualified fields in an enclosing record contribute their
 actual layout to that record.
 
 AoS and SoA arrays share logical type identity. Physical compatibility
@@ -55,8 +56,9 @@ SIMD lowering over record projections.
 Ordinary row-indexed functions can serve both layouts. A callable that
 depends on the layout may have multiple reachable native instances. The
 compiler must verify physical compatibility even when two arrays have the
-same extent. Contiguous-row APIs require an explicit AoS conversion when
-their input is columnar.
+same extent. Contiguous-row APIs require a compatible ordinary element
+representation. A fixed array of columnar records can obtain it through
+explicit AoS conversion.
 
 ## Alternatives considered
 
