@@ -683,6 +683,7 @@ pub const ColumnarArrayLayout = struct {
     pub const Column = struct {
         offset: u32,
         stride: u32,
+        element: StorageType,
     };
 };
 
@@ -808,6 +809,20 @@ const Arrangement = struct {
     }
 
     fn columnarArrayLayout(self: Arrangement, ty: TypeId, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        const array = switch (self.pool[ty.index()]) {
+            .array => |array| array,
+            else => return null,
+        };
+        if (self.pool[array.element.index()] == .array) {
+            // A column of qualified fields holds their complete layouts one
+            // after another. The outer array has an element stride, not a
+            // separate set of transposed fields.
+            const count = arrayCountIn(self.pool, array.length) orelse return null;
+            const element = self.columnarArrayLayout(array.element, null) orelse return null;
+            const stride = Layout.alignUp(element.size, element.alignment);
+            const storage = Layout.recorded(stride *| count, element.alignment, true);
+            return if (storage.too_wide) null else storage;
+        }
         return self.placeColumns(self.columnarShape(ty) orelse return null, columns);
     }
 
@@ -823,7 +838,11 @@ const Arrangement = struct {
             const start = Layout.alignUp(offset, field.alignment);
             const end = start +| (stride *| shape.count);
             if (stride > Layout.max_size or end > Layout.max_size) return null;
-            if (columns) |out| out[i] = .{ .offset = @intCast(start), .stride = @intCast(stride) };
+            if (columns) |out| out[i] = .{
+                .offset = @intCast(start),
+                .stride = @intCast(stride),
+                .element = self.fieldStorage(shape.record.first_field + i),
+            };
             offset = end;
             alignment = @max(alignment, field.alignment);
         }
@@ -10021,9 +10040,13 @@ pub const Typing = struct {
             .array => |array| array,
             else => return null,
         };
-        if (self.get(array.element) != .struct_) return null;
+        const field_count = switch (self.get(array.element)) {
+            .struct_ => self.fieldCount(array.element),
+            .array => 0,
+            else => return null,
+        };
 
-        const columns = try allocator.alloc(ColumnarArrayLayout.Column, self.fieldCount(array.element));
+        const columns = try allocator.alloc(ColumnarArrayLayout.Column, field_count);
         const storage = self.arrangement().columnarArrayLayout(array_type, columns) orelse {
             allocator.free(columns);
             return null;
@@ -17721,6 +17744,37 @@ test "columnar layout inside a record determines the following field offset" {
     var cloned = try Typing.Builder.reopen(gpa, &typing);
     defer cloned.deinit();
     try testing.expectEqual(@as(u32, 40), cloned.view().fieldOffset(columnar, 2));
+}
+
+test "columnar storage retains the stride of an already qualified field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "tag", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const batch = try builder.addStruct("Batch", .copyable, &.{
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "epoch", .ty = .u64 },
+    });
+    const batches = try builder.arrayOf(batch, 3);
+    const column = try builder.arrayOf(pair, 3);
+    const typing = builder.view();
+    const geometry = (try typing.columnarArrayLayout(gpa, batches)).?;
+    const particles = geometry.columns[0];
+    try testing.expectEqual(StorageType{ .ty = pair, .array = .columnar }, particles.element);
+    try testing.expectEqual(@as(u32, 32), particles.stride);
+    try testing.expectEqual(@as(u32, 96), geometry.columns[1].offset);
+
+    const sequence = (try typing.columnarArrayLayout(gpa, column)).?;
+    try testing.expectEqual(@as(usize, 0), sequence.columns.len);
+    try testing.expectEqual(@as(u32, 96), sequence.storage.size);
+    try testing.expectEqual(@as(u32, 8), sequence.storage.alignment);
+    try testing.expectEqual(@as(u32, 144), typing.layoutOf(column).size);
 }
 
 test "nested columnar fields memoize each reachable field once" {

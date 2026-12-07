@@ -169,6 +169,33 @@ Its numerical loops use ordinary arrays, and worker tasks fill disjoint
 mutable views of the framebuffer. The same window can switch to ordinary
 CPU or Vulkan execution while keeping its viewport.
 
+## Columnar arrays
+
+A fixed array normally keeps each complete record together in memory. With
+`@soa`, each top-level field forms a contiguous column. The same ordinary
+function can update either layout through indexed fields.
+
+<!-- guide: excerpt examples/soa_particles.lin -->
+
+```linea
+fn advance(inout particles: [Particle; 2], dt: Float32) {
+    for i in UInt64(0)..2 {
+        particles[i].x = particles[i].x + dt * particles[i].velocity
+        particles[i].age = particles[i].age + 1
+    }
+}
+```
+
+On explicitly qualified storage, `particles.x` is the contiguous array of
+positions. You can borrow a field or column. For a whole row, use an owned
+value such as `copy(particles[0])`. A whole-row borrow requires contiguous
+row storage. Use `mem.to_soa` or `mem.to_aos` to convert an owned fixed array.
+An existing SIMD computation can use a column array independently of the
+record array's storage layout.
+
+See the [particle example](../../examples/soa_particles.lin) for a complete
+comparison of the two layouts.
+
 ## Fixed matrices
 
 `num.matrix` constructs a fixed-size matrix from nested rows. The array types

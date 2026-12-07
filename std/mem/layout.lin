@@ -9,4 +9,5 @@ pub fn to_aos[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where c
 }
 
 extern fn array_to_columns[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)
+
 extern fn array_to_rows[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)

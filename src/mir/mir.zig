@@ -735,8 +735,12 @@ pub const ColumnLayouts = struct {
         while (referent.index() < typing.pool.len) {
             const ty = typing.get(referent);
             if (ty != .borrow) {
-                _ = try self.getOrNote(gpa, typing, referent);
-                return;
+                while (true) {
+                    _ = try self.getOrNote(gpa, typing, referent);
+                    const element = typing.get(referent).array.element;
+                    if (typing.get(element) != .array) return;
+                    referent = element;
+                }
             }
             // A checked observation type is interned after its referent.
             // Also bound the walk when validating malformed MIR.

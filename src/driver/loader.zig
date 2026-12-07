@@ -22512,11 +22512,7 @@ test "columnar array relayout resolves the public memory functions" {
         \\}
     );
     defer semantics.deinit(gpa);
-    for (sink.items()) |said| {
-        errdefer std.debug.print("array relayout: {s}\n", .{said.message});
-        try testing.expectEqualStrings("this array relayout has no verified physical lowering", said.message);
-    }
-    try testing.expectEqual(@as(usize, 4), sink.items().len);
+    try testing.expect(!sink.hasErrors());
 
     var lowering = Sink.init(gpa);
     var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &lowering, .program);
@@ -22542,9 +22538,7 @@ test "columnar array relayout resolves the public memory functions" {
     try testing.expectEqual(@as(usize, 4), variant_count);
     try testing.expectEqual(@as(usize, 2), transpositions);
 
-    try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &lowering));
-    for (lowering.items()) |said|
-        try testing.expectStringEndsWith(said.message, "columnar storage has no verified lowering");
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &lowering));
 }
 
 test "columnar array relayout rejects exposing a row slice" {
@@ -22593,8 +22587,7 @@ test "columnar array specialization refuses a contiguous row slice inside an ord
         \\}
     );
     defer semantics.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), sink.items().len);
-    try testing.expectEqualStrings("this array relayout has no verified physical lowering", sink.items()[0].message);
+    try testing.expect(!sink.hasErrors());
 
     var discovery = Sink.init(gpa);
     var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &discovery, .program);

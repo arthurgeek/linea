@@ -224,9 +224,6 @@ pub fn verify(
             std.mem.indexOfScalar(types_mod.ArrayStorage, f.insts.items(.array_storage), .columnar) != null;
         if (!try v.verify(columnar)) {
             ok = false;
-        } else if (columnar) {
-            try v.reportFunction("columnar storage has no verified lowering", .{});
-            ok = false;
         }
     }
     if (!ok) return false;
@@ -626,6 +623,12 @@ const Members = struct {
         const types = &self.module.types;
         const array = types.get(storage.ty).array;
         const count = types.concreteCount(array.length);
+        if (types.get(array.element) == .array) {
+            const element: types_mod.StorageType = .{ .ty = array.element, .array = .columnar };
+            const inner = self.module.column_layouts.entries.get(element.ty) orelse return false;
+            const stride = Layout.alignUp(inner.storage.size, inner.storage.alignment);
+            return self.arrayHolds(element, count, stride, off, width);
+        }
 
         // Columns are placed at non-decreasing offsets. Only the last column
         // starting at or before the access can contain nonempty bytes.
@@ -641,7 +644,7 @@ const Members = struct {
             const within = off - column.offset;
             const extent = @as(u64, column.stride) * count;
             if (within == 0 and width == extent) return true;
-            if (try self.arrayHolds(types.fieldType(array.element, @intCast(lo)), count, column.stride, within, width))
+            if (try self.arrayHolds(column.element, count, column.stride, within, width))
                 return true;
             if (within != 0) break;
         }
@@ -706,7 +709,7 @@ const Members = struct {
             // the object and nothing further, and the sharpness is bought back
             // only by marking the access in MIR, which is the same trade the
             // three exemptions above are held to.
-            .array => |a| try self.arrayHolds(a.element, types.concreteCount(a.length), types.strideOf(a.element), off, width),
+            .array => |a| try self.arrayHolds(.{ .ty = a.element, .array = .ordinary }, types.concreteCount(a.length), types.strideOf(a.element), off, width),
             .enum_ => blk: {
                 // The tag occupies a full word at the front, and every variant
                 // is overlaid behind it.
@@ -743,11 +746,11 @@ const Members = struct {
         };
     }
 
-    fn arrayHolds(self: Members, element: TypeId, count: u32, stride: u64, off: u32, width: u32) std.mem.Allocator.Error!bool {
+    fn arrayHolds(self: Members, element: types_mod.StorageType, count: u32, stride: u64, off: u32, width: u32) std.mem.Allocator.Error!bool {
         if (stride == 0 or count == 0) return false;
         const which = off / stride;
         if (which >= count) return false;
-        if (try self.partHolds(element, @intCast(which * stride), off, width)) return true;
+        if (try self.partHoldsStorage(element, @intCast(which * stride), off, width)) return true;
         return off % stride == 0 and width % stride == 0 and @as(u64, off) + width <= count * stride;
     }
 
@@ -1828,30 +1831,40 @@ const Function = struct {
     fn columnProjection(self: *Function, id: InstId, bounds: *const ColumnBounds) std.mem.Allocator.Error!bool {
         const mir = self.mir;
         const field = mir.fieldAddrOf(id);
-        if (mir.storageOf(field.base).array == .columnar) return self.columnAddress(id, field);
-
-        // A direct projection from a column uses that column's ordinary
-        // array stride. Compare its named element independently of the
-        // byte offset so an in-bounds address for another element is refused.
-        if (mir.tagOf(field.base) != .field_addr) return true;
-        const column = mir.fieldAddrOf(field.base);
-        if (!self.instInRange(column.base) or mir.storageOf(column.base).array != .columnar) return true;
         const types = &self.module.types;
         const of = mir.typeOf(field.base);
         if (!self.covers(of)) return false;
-        const array = switch (types.get(of)) {
+        const mode = mir.storageOf(field.base).array;
+        const source = types.get(of);
+        if (mode == .columnar) {
+            if (source != .array or !self.covers(source.array.element)) return false;
+            if (types.get(source.array.element) != .array) return self.columnAddress(id, field);
+        } else {
+            // A projection directly from an ordinary column is still held
+            // to that column's named element or checked index, not just its extent.
+            if (mir.tagOf(field.base) != .field_addr) return true;
+            const column = mir.fieldAddrOf(field.base);
+            if (!self.instInRange(column.base) or mir.storageOf(column.base).array != .columnar) return true;
+        }
+        const array = switch (source) {
             .array => |a| a,
             else => return true, // The column's own verifier diagnoses this base.
         };
         const count = types.arrayCount(array.length);
         if (field.variant != .none or mir.typeOf(id) != array.element or
-            mir.storageOf(id).array != .ordinary or count == null or
+            mir.storageOf(id).array != mode or count == null or
             (field.part != .none and @intFromEnum(field.part) >= count.?))
         {
             try self.reportInstruction(id, "%{d} has no verified column element selection", .{id.index()});
             return false;
         }
-        const stride = types.strideOf(array.element);
+        const stride = switch (mode) {
+            .ordinary => types.strideOf(array.element),
+            .columnar => blk: {
+                const element = self.module.column_layouts.entries.get(array.element) orelse return false;
+                break :blk Layout.alignUp(element.storage.size, element.storage.alignment);
+            },
+        };
         if (field.part != .none) {
             const ordinal = @intFromEnum(field.part);
             if (mir.tagOf(field.offset) == .constant and mir.typeOf(field.offset) == .u64 and
@@ -1881,7 +1894,7 @@ const Function = struct {
         if (!self.covers(of) or !self.covers(column_ty)) return false;
         const wanted = @intFromEnum(field.part);
         const checked = checked: {
-            if (field.part == .none or field.variant != .none or mir.storageOf(id).array != .ordinary) break :checked null;
+            if (field.part == .none or field.variant != .none) break :checked null;
             const array = switch (types.get(of)) {
                 .array => |a| a,
                 else => break :checked null,
@@ -1893,9 +1906,10 @@ const Function = struct {
             if (!self.covers(array.element) or wanted >= types.fieldCount(array.element) or array.length != result.length)
                 break :checked null;
             const storage = types.fieldStorage(array.element, wanted);
-            if (storage.ty != result.element or storage.array != .ordinary) break :checked null;
+            if (storage.ty != result.element or storage.array != mir.storageOf(id).array) break :checked null;
 
             const layout = self.module.column_layouts.entries.get(of) orelse break :checked null;
+            if (wanted >= layout.columns.len) break :checked null;
             break :checked layout.columns[wanted];
         };
         const geometry = checked orelse {
@@ -2268,6 +2282,8 @@ const Function = struct {
         const mir = self.mir;
         const types = &self.module.types;
         const field = mir.fieldAddrOf(id);
+        // Column projections have their own offset and element-stride proof.
+        if (mir.storageOf(field.base).array == .columnar) return true;
         const base = mir.typeOf(field.base);
         const result = mir.storageOf(id);
         const ordinal = @intFromEnum(field.part);
@@ -6198,8 +6214,7 @@ test "columnar projections reject a relocated column or a wrong element stride" 
     var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
     defer h.deinit();
     const baseline = try h.run();
-    try testing.expect(!baseline.ok);
-    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+    try testing.expect(baseline.ok);
 
     const data = h.module.functions[0].insts.items(.data);
     data[column_offset.index()].constant = 8;
@@ -6237,8 +6252,7 @@ test "columnar projections reject a mutated dynamic stride or bounds check" {
     var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
     defer h.deinit();
     const baseline = try h.run();
-    try testing.expect(!baseline.ok);
-    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+    try testing.expect(baseline.ok);
 
     const data = h.module.functions[0].insts.items(.data);
     data[stride.index()].constant = 4;
@@ -6291,8 +6305,7 @@ test "columnar projections require both from-end index bounds" {
     var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
     defer h.deinit();
     const baseline = try h.run();
-    try testing.expect(!baseline.ok);
-    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+    try testing.expect(baseline.ok);
 
     const data = h.module.functions[0].insts.items(.data);
     data[one.index()].constant = 0;
@@ -6333,8 +6346,7 @@ test "zero-byte columnar projections still require a field and an in-bounds row"
     var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
     defer h.deinit();
     const baseline = try h.run();
-    try testing.expect(!baseline.ok);
-    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+    try testing.expect(baseline.ok);
 
     const data = h.module.functions[0].insts.items(.data);
     data[column.index()].field.part = .at(2);

@@ -1,0 +1,2 @@
+trap
+linea: index out of bounds at tests/arrays/columnar/row_assignment_checks_source_first_columnar.lin:8:32

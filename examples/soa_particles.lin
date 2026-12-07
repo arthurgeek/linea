@@ -1,0 +1,67 @@
+@(copyable)
+struct Particle {
+    x: Float32,
+    velocity: Float32,
+    id: UInt8,
+    age: UInt64,
+}
+
+fn advance(inout particles: [Particle; 2], dt: Float32) {
+    for i in UInt64(0)..2 {
+        particles[i].x = particles[i].x + dt * particles[i].velocity
+        particles[i].age = particles[i].age + 1
+    }
+}
+
+struct Simulation {
+    particles: @soa [Particle; 2],
+    elapsed: Float64,
+}
+
+fn main() -> UInt8 {
+    var ordinary: [Particle; 2] = [
+        .{ x = 1.0, velocity = 4.0, id = 7, age = 9 },
+        .{ x = 10.0, velocity = -2.0, id = 8, age = 19 },
+    ]
+    var columnar = Simulation {
+        particles = [
+            .{ x = 1.0, velocity = 4.0, id = 7, age = 9 },
+            .{ x = 10.0, velocity = -2.0, id = 8, age = 19 },
+        ],
+        elapsed = 0.5,
+    }
+
+    advance(&ordinary, 0.5)
+    advance(&columnar.particles, 0.5)
+
+    for i in UInt64(0)..2 {
+        if ordinary[i].x != columnar.particles[i].x {
+            return 1
+        }
+        if ordinary[i].velocity != columnar.particles[i].velocity {
+            return 2
+        }
+        if ordinary[i].id != columnar.particles[i].id {
+            return 3
+        }
+        if ordinary[i].age != columnar.particles[i].age {
+            return 4
+        }
+    }
+    if ordinary[0].x != 3.0 {
+        return 5
+    }
+    if ordinary[1].x != 9.0 {
+        return 6
+    }
+    if ordinary[0].age != 10 {
+        return 7
+    }
+    if ordinary[1].age != 20 {
+        return 8
+    }
+    if columnar.elapsed != 0.5 {
+        return 9
+    }
+    0
+}

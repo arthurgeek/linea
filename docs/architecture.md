@@ -462,6 +462,28 @@ consume the ordinary concrete type. Shape inference adds O(d) work for d
 nested array dimensions, with no table sized by the program or repeated walk
 of sibling elements.
 
+## Fixed-array storage qualification
+
+The array TypeId continues to record its element and length. A storage use
+also carries an ordinary or columnar layout. Typing records written
+qualifications, column selections, and declared record field layouts.
+The ownership pass compares a column projection and an indexed row field
+through their common logical place, including named fields of zero size.
+
+Instance discovery propagates storage through the checked ownership flow.
+It settles calls, control-flow joins, and results before publishing
+reachable function instances. Each parameter can specialize independently,
+including operands selected through a comparison trait. Ordinary pointer
+storage keeps its width when the pointer observes a columnar array.
+
+MIR records storage layouts on locals, values, and returns. Its shared
+column descriptor derives offsets and strides from the target type layout.
+The verifier checks those addresses and holds transfers to the declared
+layouts even where their byte widths are equal. MLIR emission consumes
+the verified placement and extent. Storage qualification and SIMD
+execution requests remain independent
+([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
+
 ## Literals settled by use
 
 An integer literal checked with no expected type gets an `open_integer` pool

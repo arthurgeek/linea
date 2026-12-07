@@ -1899,14 +1899,6 @@ fn typecheckInternal(
     // so each stops at `handed_over`; the walk helps written after it read
     // the finished typing, and a failure there releases it whole.
     z_obligations.end();
-    // Keep the checked call for ownership and staged MIR qualification. Public
-    // admission still depends on verification of the complete physical ABI.
-    for (c.calls.items) |call| {
-        if (call.target != .declared) continue;
-        const target = call.target.declared;
-        if (target != c.raw_accesses.to_soa and target != c.raw_accesses.to_aos) continue;
-        try sink.addError(.t_soa_layout, c.ast.fileOfExpr(call.at), c.ast.exprSpan(call.at), "this array relayout has no verified physical lowering", "columnar emission is not yet admitted");
-    }
     const calls = try c.calls.toOwnedSlice(gpa);
     errdefer if (!handed_over) {
         for (calls) |call| call.deinit(gpa);
@@ -8991,18 +8983,22 @@ const Checker = struct {
             self.builder.view().storageLayout(.{ .ty = array, .array = .columnar })
         else
             null;
-        if (!self.refusedBefore(ref.at)) {
-            try self.noteRefused(ref.at);
-            if (!candidate) {
-                try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
-            } else {
-                try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical lowering", "columnar emission is not yet admitted", null);
+        if (!candidate or site == .other or (site == .local and layout == null)) {
+            if (!self.refusedBefore(ref.at)) {
+                try self.noteRefused(ref.at);
+                if (!candidate) {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
+                } else if (site == .other) {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "this type use cannot establish columnar storage", "qualify a local binding, record field, or known function parameter or result", null);
+                } else {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "this local array has no representable column layout", "use a fixed size and a concrete owned, copyable record", null);
+                }
             }
+            return .poison;
         }
-        // A field fixes the owner's layout. Its concrete geometry is checked
-        // after recursive field resolution and generic substitution.
-        if (site == .field or site == .signature) return if (candidate) array else .poison;
-        if (layout == null) return .poison;
+        // Fields and signatures settle their concrete geometry after
+        // substituting generic parameters.
+        if (site != .local) return array;
         try self.builder.prepareColumnArrayTypes(array);
         return array;
     }
@@ -18403,12 +18399,24 @@ const Checker = struct {
     }
 
     fn isColumnarArrayPlace(self: *const Checker, value: ExprId) bool {
-        const owner = self.ast.withoutGroups(value);
+        var owner = self.ast.withoutGroups(value);
+        while (self.ast.exprTag(owner) == .index) {
+            // The element of a column of qualified fields keeps the
+            // field's layout. Indexing a transposed record has no such place.
+            const base = self.ast.withoutGroups(self.ast.binary(owner).lhs);
+            const receiver = self.builder.view().observedReceiver(self.builder.exprType(base)).receiver;
+            const array = self.builder.get(receiver);
+            const selected = self.builder.exprType(owner);
+            const element = self.builder.get(selected);
+            if (array != .array or array.array.element != selected or element != .array or
+                self.builder.get(element.array.element) != .struct_) return false;
+            owner = base;
+        }
         if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.contains(self.res.targetOf(owner));
         const projection = self.place_projections.get(owner) orelse return false;
-        if (projection.column) return false;
         const member = projection.field orelse return false;
-        return self.builder.view().fieldStorage(projection.receiver, member.index()).array == .columnar;
+        const receiver = if (projection.column) self.builder.get(projection.receiver).array.element else projection.receiver;
+        return self.builder.view().fieldStorage(receiver, member.index()).array == .columnar;
     }
 
     /// A relayout's result establishes storage just as a named columnar
@@ -18432,7 +18440,7 @@ const Checker = struct {
         const array = self.ast.binary(row).lhs;
         if (!self.isColumnarArrayPlace(array)) return false;
         return switch (self.builder.get(self.builder.exprType(array))) {
-            .array => |shape| shape.element == self.builder.exprType(row),
+            .array => |shape| self.builder.get(shape.element) == .struct_ and shape.element == self.builder.exprType(row),
             else => false,
         };
     }
@@ -46535,20 +46543,16 @@ test "a columnar row can be gathered but cannot supply a contiguous observation"
         const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n}}\n", .{ declarations, case.body });
         var sink = Sink.init(gpa);
         _ = try checkSourceInto(gpa, text, &sink);
-        var gate = false;
         var observed = false;
         for (sink.items()) |report| {
             if (report.severity != .err) continue;
-            if (report.code == .t_soa_layout and std.mem.eql(u8, report.message, "this SoA array has no verified physical lowering")) {
-                gate = true;
-            } else if (report.code == .t_soa_layout and case.wants != null and std.mem.eql(u8, report.message, case.wants.?)) {
+            if (report.code == .t_soa_layout and case.wants != null and std.mem.eql(u8, report.message, case.wants.?)) {
                 observed = true;
             } else {
                 std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.body, report.message });
                 return error.TestUnexpectedResult;
             }
         }
-        try testing.expect(gate);
         if (observed != (case.wants != null)) std.debug.print("missing columnar observation diagnostic in {s}\n", .{case.body});
         try testing.expectEqual(case.wants != null, observed);
     }

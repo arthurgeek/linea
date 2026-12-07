@@ -2759,14 +2759,41 @@ and length have the same logical identity, storage layout and scalar alignment.
 Construction uses ordinary array literals, copies and generic functions. There
 is no separate vector wrapper, constructor, conversion or compatibility API.
 
-**[T-SoaLayout]** A written SoA array requires an owned, copyable struct as
-its element type and a verified columnar storage layout. A request for which
-the compiler cannot establish those facts is refused at the qualifying type use.
-A columnar row can supply an owned record value. An observation of a whole row
+**[T-SoaLayout]** `@soa [T; N]` requests columnar storage for a fixed
+array of owned, copyable records. Each top-level field occupies a contiguous
+column in declaration order. Each column starts at its field's alignment and
+uses the stride of the field's declared storage. Final storage is rounded
+to the aggregate alignment. The compiler refuses an unsupported row or a
+layout it cannot represent. A qualified record field contributes its actual
+layout to its owner. A column of qualified array fields holds each field
+as a complete columnar array at that stride.
+
+Columnar and ordinary fixed arrays share a logical type. An unqualified
+local annotation checks that type and preserves the initializer's layout.
+Fresh unqualified construction uses ordinary rows. An explicitly qualified
+binding, field, parameter, or result requires columnar storage. A local
+assignment keeps the destination's layout, and incoming values at a join
+or return must agree. Known Linea calls specialize for actual argument
+layouts. A callable boundary with a fixed physical convention requires the
+matching layout. A runtime observation preserves the layout of its referent.
+
+An explicit SoA request visible on the base's type or binding permits its
+named column projection. A column and its corresponding indexed row field
+name the same underlying places. A columnar row can supply an owned record
+value under the ordinary move and copy rules. An observation of a whole row
 or a whole-row lending walk requires a contiguous address and is refused.
-Individual fields and whole columns can be observed. An array's `as_slice()`
-requires contiguous rows. A column can supply its own slice, and
-`mem.to_aos` explicitly produces contiguous row storage.
+Individual fields and whole columns can be observed. A row assignment obtains
+the complete source value before writing destination fields. An array's
+`as_slice()` requires the ordinary contiguous element representation. A
+column with that element representation can supply its own slice.
+
+`mem.to_soa` and `mem.to_aos` consume a fixed array and produce the requested
+layout. Relayout preserves observable field bits and allocates no heap
+storage. A conversion to the current layout can forward the value.
+Storage qualification is independent of SIMD intent. An existing SIMD
+operation can run on a contiguous column. A combined `@soa` and `@simd`
+request on a record array is outside this slice
+([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
