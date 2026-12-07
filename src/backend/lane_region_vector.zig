@@ -1316,6 +1316,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };
                         },
                     };
+                    operations.observe_float_bits = context.canonicalizesArithmetic(id);
                     if (try vector.computation(&operations, f, id, result, operands, arithmetic_failures.getPtr(id))) |failure| {
                         std.debug.assert(region.checked[next_check] == id);
                         try vector.recordFailure(&operations, &failed, active, failure);

@@ -3307,7 +3307,7 @@ const FunctionEmitter = struct {
         if (canonicalize) try self.canonicalNan(id, float.?, self.mir.spanOf(id));
     }
 
-    fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
+    pub fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
         if (!self.mir.typeOf(id).isFloat()) return true;
         const observations = self.float_observations orelse return true;
         return observations[id.index()] == .all;

@@ -11,6 +11,13 @@ emits contiguous vector loads and stores. Both keep checked packet replay.
   $ grep -c 'scf.while' advance.mlir
   2
 
+The position packets canonicalize each stored sum. The intermediate
+products flow only into additions and need no NaN bit repair.
+
+  $ linea dump-mlir --benchmarks --function=integrate_position "$LINEA_ROOT/examples/soa_particles.lin" > position.mlir
+  $ grep -Ec 'arith[.]cmpf uno.* : vector<[0-9]+xf32>' position.mlir
+  6
+
 Both requests work independently of the automatic LLVM vectorizers.
 
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
