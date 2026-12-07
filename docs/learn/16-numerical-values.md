@@ -178,8 +178,8 @@ function can update either layout through indexed fields.
 <!-- guide: excerpt examples/soa_particles.lin -->
 
 ```linea
-fn advance(inout particles: [Particle; 2], dt: Float32) {
-    for i in UInt64(0)..2 {
+fn advance[let count: UInt64](inout particles: [Particle; count], dt: Float32) {
+    for i in UInt64(0)..count {
         particles[i].x = particles[i].x + dt * particles[i].velocity
         particles[i].age = particles[i].age + 1
     }
