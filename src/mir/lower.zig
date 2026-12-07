@@ -1718,7 +1718,6 @@ const Lowerer = struct {
     fn knownValueStorage(self: *Lowerer, expression: ExprId, ty: TypeId) std.mem.Allocator.Error!types_mod.ArrayStorage {
         if (instantiate_mod.columnarRowType(self.types(), ty) == null) return .ordinary;
         var at = self.ast.withoutGroups(expression);
-        var selected_element = false;
         while (true) {
             const tag = self.ast.exprTag(at);
             switch (tag) {
@@ -1746,14 +1745,17 @@ const Lowerer = struct {
                         return self.typing.fieldStorage(receiver, field.index()).array;
                     }
                 },
-                .index => if (!selected_element and self.calls.projectionOf(self.typing, at) == null and
+                .index => if (self.calls.projectionOf(self.typing, at) == null and
                     self.calls.rangePlaceOf(self.typing, at) == null)
                 {
-                    const item_type = try self.typeAt(at);
-                    const item = self.types().get(item_type);
-                    if (item == .array and self.types().get(item.array.element) == .struct_) {
-                        selected_element = true;
-                        at = self.ast.withoutGroups(self.ast.binary(at).lhs);
+                    const base = self.ast.binary(at).lhs;
+                    const receiver = self.types().observedReceiver(try self.typeAt(base)).receiver;
+                    const shape = self.types().get(receiver);
+                    const element = try self.typeAt(at);
+                    // Each fixed nested element preserves the layout of the
+                    // array value through which the element was projected.
+                    if (shape == .array and shape.array.element == element) {
+                        at = self.ast.withoutGroups(base);
                         continue;
                     }
                 },
