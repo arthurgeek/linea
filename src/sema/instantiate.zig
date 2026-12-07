@@ -1067,11 +1067,15 @@ fn keyedBody(externs: *const ExternSymbols, body: BodyOrigin) BodyOrigin {
     };
 }
 
+const ColumnarExpressions = std.AutoHashMapUnmanaged(ExprId, void);
+
 /// One discovered instance: its identity, and the symbol derived from it.
 pub const Instance = struct {
     key: InstanceKey,
     name: []const u8,
     array_result: types_mod.ArrayStorage = .ordinary,
+    /// Physical facts shared by the SIMD variants of this logical instance.
+    columnar_values: ?*const ColumnarExpressions = null,
 };
 
 /// A position in the instance set, in first-discovery order.
@@ -1210,6 +1214,11 @@ pub const InstanceTable = struct {
 
     pub fn factsFor(self: *const InstanceTable, id: InstanceId) ?*const RepresentationFacts.Facts {
         return self.representation_facts.get(id);
+    }
+
+    pub fn isColumnarValue(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
+        const values = self.instances[instance.index()].columnar_values orelse return false;
+        return values.contains(expression);
     }
 
     pub fn modeFor(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
@@ -1420,6 +1429,7 @@ pub const TableBuilder = struct {
     gpa: std.mem.Allocator,
     /// Pass-local symbol context, cleared before returning the instance set.
     request_owner_names: ?*TypeRequestOwnerNames = null,
+    columnar_value_arena: std.heap.ArenaAllocator,
     instances: std.ArrayList(Instance) = .empty,
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
@@ -1454,7 +1464,7 @@ pub const TableBuilder = struct {
     layouts: ?LayoutDecls = null,
 
     pub fn init(gpa: std.mem.Allocator) TableBuilder {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .columnar_value_arena = .init(gpa) };
     }
 
     pub fn deinit(self: *TableBuilder) void {
@@ -1486,6 +1496,7 @@ pub const TableBuilder = struct {
         while (contiguous_uses.next()) |sites| sites.deinit(self.gpa);
         self.contiguous_array_uses.deinit(self.gpa);
         self.fixed_generic_calls.deinit(self.gpa);
+        self.columnar_value_arena.deinit();
         if (self.representation_graph) |*graph| graph.deinit();
         self.request_profiles.deinit(self.gpa);
         self.schema_inputs.deinit(self.gpa);
@@ -1846,6 +1857,8 @@ const ArrayResultFlow = struct {
     };
     const Argument = struct { ordinal: u32, fact: Fact, columnar_required: bool };
     const ContiguousUse = struct { instance: InstanceId, use: ContiguousArrayUse, array: Fact };
+    const QualifiedBinding = struct { source: Value, array: Fact };
+    const Assignment = struct { source: Value, from: Fact, to: Fact };
     const Call = struct {
         site: Value,
         arguments: []const Argument,
@@ -1872,6 +1885,8 @@ const ArrayResultFlow = struct {
     by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
     ready_calls: std.ArrayList(usize) = .empty,
     contiguous_uses: std.ArrayList(ContiguousUse) = .empty,
+    qualified_bindings: std.ArrayList(QualifiedBinding) = .empty,
+    assignments: std.ArrayList(Assignment) = .empty,
 
     fn add(self: *ArrayResultFlow) !Fact {
         const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
@@ -1928,7 +1943,15 @@ const ArrayResultFlow = struct {
         };
     }
 
-    fn recordBody(self: *ArrayResultFlow, flow: *const @import("../ownership/cfg.zig").ValueFlow, body: @import("../ownership/cfg.zig").ValueFlow.Body, instance: InstanceId, result: ?Fact) !void {
+    fn recordBody(
+        self: *ArrayResultFlow,
+        flow: *const @import("../ownership/cfg.zig").ValueFlow,
+        body: @import("../ownership/cfg.zig").ValueFlow.Body,
+        instance: InstanceId,
+        result: ?Fact,
+        pool: *Typing.Builder,
+        scope: types_mod.Instantiation,
+    ) !void {
         const operations = flow.operations.slice();
         for (body.blocks.start..body.blocks.end) |ordinal| {
             if (flow.dominators[ordinal] == .none) continue;
@@ -1940,6 +1963,7 @@ const ArrayResultFlow = struct {
                     .array, .parameter => {},
                     else => continue,
                 }
+                if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
                 try self.connectValue(instance, event.source, try self.value(instance, event.expression));
             }
             for (block.operations.start..block.operations.end) |index| {
@@ -1954,15 +1978,35 @@ const ArrayResultFlow = struct {
                         }
                     },
                     .init => {
-                        if (operations.items(.replaces)[index] or operations.items(.projection)[index] != .whole) continue;
+                        if (operations.items(.replaces)[index]) {
+                            const target = operations.items(.expression)[index];
+                            const target_type = self.typing.exprType(target);
+                            if (!canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
+                            try self.assignments.append(self.scratch, .{
+                                .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
+                                .from = try self.value(instance, source),
+                                .to = try self.value(instance, target),
+                            });
+                            continue;
+                        }
+                        if (operations.items(.projection)[index] != .whole) continue;
                         const binding = operations.items(.place)[index].root;
-                        if (binding == .none or self.modeOfBinding(instance, binding) != null) continue;
-                        switch (self.typing.get(self.typing.bindingType(binding))) {
+                        if (binding == .none) continue;
+                        const ty = self.typing.bindingType(binding);
+                        switch (self.typing.get(ty)) {
                             .array, .parameter => {},
                             else => continue,
                         }
+                        if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
                         const input = try self.value(instance, source);
-                        try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
+                        if (self.modeOfBinding(instance, binding)) |mode| {
+                            if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
+                                .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
+                                .array = input,
+                            });
+                        } else {
+                            try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
+                        }
                     },
                     else => {},
                 }
@@ -1985,7 +2029,7 @@ const ArrayResultFlow = struct {
                         self.seed(fact, .unresolved);
                     }
                 },
-                .array_literal => self.seed(fact, if (self.typing.columnar_result_storage.contains(item.expr)) .columnar else .ordinary),
+                .array_literal => self.seed(fact, if (self.typing.columnar_constructions.contains(item.expr)) .columnar else .ordinary),
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
                         self.seed(fact, .unresolved);
@@ -2128,7 +2172,7 @@ const ArrayResultFlow = struct {
                 else => unreachable,
             };
             if (execution.bodyFor(body_key)) |body|
-                try self.recordBody(execution, body, instance_id, result);
+                try self.recordBody(execution, body, instance_id, result, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
             if (self.table.contiguous_array_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
@@ -2189,6 +2233,60 @@ const ArrayResultFlow = struct {
             try self.ready.append(self.scratch, @enumFromInt(ordinal));
         }
         return self.settled != before;
+    }
+
+    fn publishLocalLayouts(self: *ArrayResultFlow, live: []const bool, sink: *Sink, refused: *std.AutoHashMapUnmanaged(ExprId, void)) !void {
+        const kept = self.table.columnar_value_arena.allocator();
+        var values_by_instance: std.AutoHashMapUnmanaged(InstanceId, *ColumnarExpressions) = .empty;
+        for (self.pending.items) |site| {
+            if (!live[site.instance.index()]) continue;
+            const fact = self.nodes.items[self.values.get(site).?.index()];
+            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) {
+                const row = try values_by_instance.getOrPut(self.scratch, site.instance);
+                if (!row.found_existing) {
+                    row.value_ptr.* = try kept.create(ColumnarExpressions);
+                    row.value_ptr.*.* = .empty;
+                    self.table.instances.items[site.instance.index()].columnar_values = row.value_ptr.*;
+                }
+                try row.value_ptr.*.put(kept, site.expr, {});
+            } else switch (self.ast.exprTag(site.expr)) {
+                .conditional, .match_, .match_read, .loop_ => {
+                    if (fact.ready and fact.modes == @intFromEnum(Mode.ordinary)) continue;
+                    if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
+                    const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
+                    const message = if (fact.modes & mixed == mixed)
+                        "this control-flow join has incompatible array layouts"
+                    else
+                        "cannot establish a physical array layout for this control-flow join";
+                    try sink.addError(.t_soa_layout, self.ast.fileOfExpr(site.expr), self.ast.exprSpan(site.expr), message, "produce the same layout on every incoming path with explicit relayout where needed");
+                },
+                else => {},
+            }
+        }
+        for (self.assignments.items) |assignment| {
+            if (!live[assignment.source.instance.index()]) continue;
+            const from = self.nodes.items[assignment.from.index()];
+            const to = self.nodes.items[assignment.to.index()];
+            const settled = from.ready and to.ready and
+                (from.modes == @intFromEnum(Mode.ordinary) or from.modes == @intFromEnum(Mode.columnar)) and
+                (to.modes == @intFromEnum(Mode.ordinary) or to.modes == @intFromEnum(Mode.columnar));
+            if (settled and from.modes == to.modes) continue;
+            const expression = assignment.source.expr;
+            if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
+            const message = if (settled)
+                "this assignment changes the array's established layout"
+            else
+                "cannot establish compatible array layouts for this assignment";
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), message, "assign an array with the destination's layout or use an explicit relayout");
+        }
+        for (self.qualified_bindings.items) |binding| {
+            if (!live[binding.source.instance.index()]) continue;
+            const fact = self.nodes.items[binding.array.index()];
+            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) continue;
+            const expression = binding.source.expr;
+            if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`");
+        }
     }
 
     fn spreadCycleModes(self: *ArrayResultFlow, scratch: std.mem.Allocator, blocked: []const bool, work: *std.ArrayList(Fact)) !void {
@@ -2336,6 +2434,7 @@ fn settleArrayResults(
     @memset(live, false);
     for (reached) |id| live[id.index()] = true;
     var refused_uses: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+    try flow.publishLocalLayouts(live, sink, &refused_uses);
     for (flow.contiguous_uses.items) |tracked| {
         if (!live[tracked.instance.index()]) continue;
         const fact = flow.nodes.items[tracked.array.index()];
@@ -5477,7 +5576,9 @@ const RequestSummaries = struct {
                 if (target_key.input_profiles.len != 0) try profiles.noteBirth(target.id, owner, call_index);
                 if (target.fresh) {
                     builder.request_contexts_created += 1;
-                    builder.instances.items[target.id.index()].array_result = builder.instances.items[call.logical.index()].array_result;
+                    const logical_target = builder.instances.items[call.logical.index()];
+                    builder.instances.items[target.id.index()].array_result = logical_target.array_result;
+                    builder.instances.items[target.id.index()].columnar_values = logical_target.columnar_values;
                     try flow.logical_origins.put(self.gpa, target.id, call.logical);
                 }
                 if (call.site == .generated) {

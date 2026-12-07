@@ -774,7 +774,7 @@ fn typecheckInternal(
     defer c.selected_places.deinit(gpa);
     defer c.place_projections.deinit(gpa);
     defer c.columnar_bindings.deinit(gpa);
-    defer c.columnar_result_storage.deinit(gpa);
+    defer c.columnar_constructions.deinit(gpa);
     defer c.swizzles.deinit(gpa);
     defer c.implicit_test_successes.deinit(gpa);
     defer c.try_conversions.deinit(gpa);
@@ -2093,8 +2093,8 @@ fn typecheckInternal(
     c.place_projections = .empty;
     typing.columnar_bindings = c.columnar_bindings;
     c.columnar_bindings = .empty;
-    typing.columnar_result_storage = c.columnar_result_storage;
-    c.columnar_result_storage = .empty;
+    typing.columnar_constructions = c.columnar_constructions;
+    c.columnar_constructions = .empty;
     typing.swizzles = c.swizzles;
     c.swizzles = .empty;
     typing.field_names = c.field_names;
@@ -6515,7 +6515,7 @@ const Checker = struct {
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, types_mod.PlaceProjection) = .empty,
     columnar_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
-    columnar_result_storage: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, types_mod.Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
@@ -6993,7 +6993,7 @@ const Checker = struct {
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
         try self.type_application_arguments.appendSlice(gpa, saved.type_application_arguments);
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
-        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_bindings", "columnar_result_storage", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
+        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_bindings", "columnar_constructions", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
         }
         var callable_sources = saved.callable_bound_sources.iterator();
@@ -19394,17 +19394,18 @@ const Checker = struct {
     fn checkInner(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
         const checked = try self.checkExpression(id, expected);
         if (checked == .poison and self.mismatched != id) try self.refused.put(self.gpa, id, {});
-        // Only fresh result storage inherits the written qualifier. A name
-        // or call reaching established storage keeps its own layout.
-        if (expected) |want| if (want.reason == .return_type and self.builder.get(checked) == .array) {
-            if (want.source) |source| if (source == .written and qualifiedResult(self.ast, source.written.within) and
-                self.ast.declReturnRef(source.written.within).at == source.written.reference.at)
-            {
-                switch (self.ast.exprTag(id)) {
-                    .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_result_storage.put(self.gpa, id, {}),
+        // A written storage context reaches fresh constructions and join
+        // slots. An established value still supplies its own layout.
+        if (self.builder.get(checked) == .array) if (expected) |want| if (want.source) |source| {
+            if (source == .written and self.ast.withoutTypeGroups(source.written.reference).soa) {
+                const qualified_context = want.reason == .annotation or (want.reason == .return_type and
+                    qualifiedResult(self.ast, source.written.within) and
+                    self.ast.declReturnRef(source.written.within).at == source.written.reference.at);
+                if (qualified_context) switch (self.ast.exprTag(id)) {
+                    .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, {}),
                     else => {},
-                }
-            };
+                };
+            }
         };
         return checked;
     }

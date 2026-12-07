@@ -1715,7 +1715,8 @@ const Lowerer = struct {
     fn knownValueStorage(self: *const Lowerer, expression: ExprId) types_mod.ArrayStorage {
         var at = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(at) == .copy_) at = self.ast.withoutGroups(self.ast.unaryOperand(at));
-        if (self.typing.columnar_result_storage.contains(at)) return .columnar;
+        if (self.instance_id != .none and self.mono.instances.isColumnarValue(self.instance_id, at)) return .columnar;
+        if (self.typing.columnar_constructions.contains(at)) return .columnar;
         switch (self.ast.exprTag(at)) {
             .call => if (self.instance_id != .none) {
                 if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
@@ -3224,7 +3225,7 @@ const Lowerer = struct {
             return self.poison(span);
         }
 
-        const wants_columns = self.typing.columnar_result_storage.contains(id);
+        const wants_columns = self.typing.columnar_constructions.contains(id);
         const base = if (wants_columns and (dest == null or self.b.insts.items(.array_storage)[dest.?.at.index()] != .columnar))
             try self.emit(.addr_of, ty, span, .{ .local = try self.b.addStorageLocal(.{ .ty = ty, .array = .columnar }, .value) })
         else
@@ -10305,4 +10306,99 @@ test "columnar callable MIR rejects an equal-width address or indirect argument 
     for (incorrect_argument.items()) |said|
         refused_argument = refused_argument or std.mem.endsWith(u8, said.message, "managed argument 0 does not have ordinary callable layout");
     try testing.expect(refused_argument);
+}
+
+test "columnar local join preserves an agreed layout across conditional and loop storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose() -> Bool { true }
+        \\fn forward(sink rows: [Particle; 2]) -> [Particle; 2] { rows }
+        \\fn main() -> UInt8 {
+        \\    let left: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let right: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    var joined: [Particle; 2] = if choose() { forward(left) } else { forward(right) }
+        \\    let before = joined[0].id
+        \\    let replacement: @soa [Particle; 2] =
+        \\        if choose() { [.{ id = 9, kind = 10 }, .{ id = 11, kind = 12 }] }
+        \\        else { [.{ id = 13, kind = 14 }, .{ id = 15, kind = 16 }] }
+        \\    joined = replacement
+        \\    let carried = loop { break joined }
+        \\    before + carried[1].kind
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var slots: usize = 0;
+    for (entry.locals, entry.slot_arrays) |ty, mode| {
+        if (module.types.get(ty) != .array) continue;
+        const row = module.types.get(ty).array.element;
+        if (module.types.get(row) != .struct_) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, mode);
+        slots += 1;
+    }
+    try testing.expect(slots >= 6);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}
+
+test "columnar local join rejects incompatible layouts before lowering" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose() -> Bool { true }
+        \\fn main() -> UInt8 {
+        \\    let left: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let right: [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    let joined = if choose() { left } else { right }
+        \\    joined[1].kind
+        \\}
+    , .gated_soa);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("this control-flow join has incompatible array layouts", result.reports[0].message);
+}
+
+test "columnar assignment refuses a layout change for an established local or field" {
+    const cases = [_][]const u8{
+        \\fn main() -> UInt8 {
+        \\    var rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+        \\    let before = rows[0].id
+        \\    let ordinary = [Particle { id = 3, kind = 4 }]
+        \\    rows = ordinary
+        \\    before + rows[0].kind
+        \\}
+        ,
+        \\struct Batch { rows: @soa [Particle; 1] }
+        \\fn main() -> UInt8 {
+        \\    var batch = Batch { rows = [.{ id = 1, kind = 2 }] }
+        \\    let before = batch.rows[0].id
+        \\    let ordinary = [Particle { id = 3, kind = 4 }]
+        \\    batch.rows = ordinary
+        \\    before + batch.rows[0].kind
+        \\}
+        ,
+    };
+    for (cases) |body| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .gated_soa);
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings("this assignment changes the array's established layout", result.reports[0].message);
+    }
 }

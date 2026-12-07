@@ -7532,8 +7532,8 @@ pub const Typing = struct {
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
     columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
-    /// Fresh storage supplied by a written columnar result expectation.
-    columnar_result_storage: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    /// Fresh storage supplied by a written columnar binding or result.
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here
@@ -8103,7 +8103,7 @@ pub const Typing = struct {
         self.selected_places.deinit(gpa);
         self.place_projections.deinit(gpa);
         self.columnar_bindings.deinit(gpa);
-        self.columnar_result_storage.deinit(gpa);
+        self.columnar_constructions.deinit(gpa);
         self.swizzles.deinit(gpa);
         self.implicit_test_successes.deinit(gpa);
         self.try_conversions.deinit(gpa);
