@@ -46479,7 +46479,7 @@ test "places under one root overlap by prefix, not by root" {
     ));
 }
 
-test "column place source diagnostics distinguish aliasing from disjoint rows and fields" {
+test "columnar place source diagnostics distinguish aliasing from disjoint rows and fields" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -46512,21 +46512,16 @@ test "column place source diagnostics distinguish aliasing from disjoint rows an
         var sink = Sink.init(gpa);
         const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n    particles[0].x\n}}\n", .{ decls, case.call });
         _ = try checkSourceInto(gpa, text, &sink);
-        var alias_found = false;
-        var gate_found = false;
+        var alias_count: usize = 0;
         for (sink.items()) |diagnostic| {
             if (diagnostic.severity != .err) continue;
-            switch (diagnostic.code orelse return error.TestUnexpectedResult) {
-                .n_aliased => alias_found = true,
-                .t_soa_layout => gate_found = true,
-                else => {
-                    std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.call, diagnostic.message });
-                    return error.TestUnexpectedResult;
-                },
+            if (diagnostic.code != .n_aliased) {
+                std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.call, diagnostic.message });
+                return error.TestUnexpectedResult;
             }
+            alias_count += 1;
         }
-        try testing.expect(gate_found);
-        try testing.expectEqual(case.aliases, alias_found);
+        try testing.expectEqual(@as(usize, @intFromBool(case.aliases)), alias_count);
     }
 }
 
