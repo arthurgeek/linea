@@ -181,6 +181,8 @@ pub fn verify(
     defer z_fns.end();
     var enum_parts: Members.EnumParts = .{ .gpa = gpa };
     defer enum_parts.deinit();
+    var qualified_records: std.DynamicBitSetUnmanaged = .{};
+    defer qualified_records.deinit(gpa);
     // Body-local verifier data must not accumulate in an arena-backed caller.
     // The enum index above owns its persistent parts through its own allocator;
     // diagnostics own their text and labels in sink.arena.
@@ -201,11 +203,25 @@ pub fn verify(
             .mir = f,
             .id = FunctionId.at(@intCast(i)),
             .enum_parts = &enum_parts,
+            .qualified_records = &qualified_records,
         };
         if (!try v.describes()) ok = false;
     }
     if (!ok or !try verifyColumnLayouts(gpa, module, sink)) return false;
     if (!try verifyStatics(module, sink)) return false;
+    // Index the authored storage contracts once per module. Removing a
+    // projection's ordinal must not turn it into an ordinary byte offset
+    // into a record whose fields can have distinct physical layouts.
+    const field_layouts = module.types.fields.items(.layout);
+    if (std.mem.indexOfScalar(types_mod.ArrayStorage, field_layouts, .columnar) != null) {
+        qualified_records = try .initEmpty(gpa, type_count);
+        for (module.types.pool, 0..) |ty, index| {
+            if (ty != .struct_) continue;
+            const first_field = ty.struct_.first_field;
+            if (std.mem.indexOfScalar(types_mod.ArrayStorage, field_layouts[first_field..][0..ty.struct_.field_count], .columnar) != null)
+                qualified_records.set(index);
+        }
+    }
     for (module.functions, 0..) |*f, i| {
         // Failed retention only loses preheating; reset still releases all
         // temporary values, including on a refused body or allocation failure.
@@ -217,6 +233,7 @@ pub fn verify(
             .mir = f,
             .id = FunctionId.at(@intCast(i)),
             .enum_parts = &enum_parts,
+            .qualified_records = &qualified_records,
         };
         const columnar = f.return_array == .columnar or
             std.mem.indexOfScalar(types_mod.ArrayStorage, f.slot_arrays, .columnar) != null or
@@ -931,6 +948,7 @@ const Function = struct {
     /// The variant parts of each enum an access reached, indexed once for
     /// the whole module.
     enum_parts: *Members.EnumParts,
+    qualified_records: *const std.DynamicBitSetUnmanaged,
 
     const Location = @import("index_loops.zig").Position;
 
@@ -2294,15 +2312,13 @@ const Function = struct {
         const base = mir.typeOf(field.base);
         const result = mir.storageOf(id);
         const ordinal = @intFromEnum(field.part);
-        if (types.get(base) == .struct_ and field.part != .none and
-            field.variant == .none and ordinal < types.fieldCount(base))
-        {
+        const qualified = base.index() < self.qualified_records.capacity() and self.qualified_records.isSet(base.index());
+        if (qualified and field.variant == .none and ordinal < types.fieldCount(base)) {
             const wanted = types.fieldStorage(base, ordinal);
-            if (wanted.array == .ordinary and result.array == .ordinary) return true;
-            if (wanted.array == .columnar and result.compatible(wanted) and
+            if (result.compatible(wanted) and
                 mir.tagOf(field.offset) == .constant and mir.typeOf(field.offset) == .u64 and
                 mir.constantOf(field.offset) == types.fieldOffset(base, ordinal)) return true;
-        } else if (result.array == .ordinary) return true;
+        } else if (!qualified and result.array == .ordinary) return true;
 
         try self.reportInstruction(id, "%{d} projection does not match its qualified record field", .{id.index()});
         return false;

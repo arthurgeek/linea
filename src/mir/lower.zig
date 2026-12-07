@@ -10026,6 +10026,14 @@ test "columnar record field uses its physical extent and projected layout" {
     var wrong_mode = Sink.init(gpa);
     try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_mode));
     try testing.expectStringEndsWith(wrong_mode.items()[0].message, "does not match its qualified record field");
+
+    const projection_data = &f.insts.items(.data)[first_projection.index()].field;
+    const named_part = projection_data.part;
+    projection_data.part = .none;
+    var unnamed = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &unnamed));
+    try testing.expectStringEndsWith(unnamed.items()[0].message, "does not match its qualified record field");
+    projection_data.part = named_part;
     modes[first_projection.index()] = .columnar;
 
     const offset = f.fieldAddrOf(first_projection).offset;
