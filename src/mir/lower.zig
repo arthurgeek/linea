@@ -10801,13 +10801,20 @@ test "columnar comparison specializes both logical operands independently" {
         \\fn main() -> UInt8 {
         \\    let ordinary: [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
         \\    let columns: @soa [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
-        \\    if ordinary == columns && columns == ordinary && ordinary >= columns && columns <= ordinary { 0 } else { 1 }
+        \\    var scheduled = false
+        \\    {
+        \\        defer {
+        \\            scheduled = ordinary == columns
+        \\        }
+        \\    }
+        \\    if scheduled && ordinary == columns && columns == ordinary && ordinary >= columns && columns <= ordinary { 0 } else { 1 }
         \\}
     , .own_prelude);
     defer module.deinit(gpa);
 
     const entry = &module.functions[module.entry.index()];
     const layouts = [_][2]types_mod.ArrayStorage{
+        .{ .ordinary, .columnar }, // deferred ordinary == columns
         .{ .ordinary, .columnar }, // ordinary == columns
         .{ .columnar, .ordinary }, // columns == ordinary
         .{ .columnar, .ordinary }, // less for ordinary >= columns

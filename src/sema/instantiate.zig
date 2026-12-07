@@ -1249,17 +1249,20 @@ pub const InstanceTable = struct {
     pub fn protocolAt(self: *const InstanceTable, instance: InstanceId, head: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, role: ProtocolRole) ?InstanceId {
         const facts = self.factsFor(instance) orelse return null;
         std.debug.assert(facts.state == .sealed);
-        const selected = facts.protocol_calls.get(.{ .expression = head, .placement = placement, .role = role }) orelse return null;
+        const site = if (self.representation_graph == null) null else placement;
+        const selected = facts.protocol_calls.get(.{ .expression = head, .placement = site, .role = role }) orelse return null;
         return selected.callee;
     }
 
     pub fn callAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) ?InstanceId {
         const facts = self.factsFor(instance) orelse return null;
         std.debug.assert(facts.state == .sealed);
-        return if (placement) |site|
-            facts.placed_calls.get(.{ .expression = expression, .placement = site })
-        else
-            facts.calls.get(expression);
+        // Physical discovery selects one layout for the source call. Only
+        // the execution-request graph publishes targets per cleanup placement.
+        if (self.representation_graph != null) {
+            if (placement) |site| return facts.placed_calls.get(.{ .expression = expression, .placement = site });
+        }
+        return facts.calls.get(expression);
     }
 
     /// Reads the concrete choice retained by checking or discovery. An absent row is a
