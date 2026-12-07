@@ -1876,6 +1876,12 @@ const Function = struct {
             else => return true, // The column's own verifier diagnoses this base.
         };
         const count = types.arrayCount(array.length);
+        const result = types.get(mir.typeOf(id));
+        if (mode == .ordinary and count != null and mir.typeOf(id) != array.element and result == .array) {
+            if (self.checkedColumnRange(id, array.element, count.?)) return true;
+            try self.reportInstruction(id, "%{d} does not select an aligned, in-bounds range of its column", .{id.index()});
+            return false;
+        }
         if (field.variant != .none or mir.typeOf(id) != array.element or
             mir.storageOf(id).array != mode or count == null or
             (field.part != .none and @intFromEnum(field.part) >= count.?))
@@ -1909,6 +1915,25 @@ const Function = struct {
         }
         try self.reportInstruction(id, "%{d} uses a different column element stride from its layout", .{id.index()});
         return false;
+    }
+
+    /// Fixed ranges lower to an unnamed displacement and an array result
+    /// whose element count certifies the extent of the selected place.
+    fn checkedColumnRange(self: *const Function, id: InstId, element: TypeId, count: u32) bool {
+        const mir = self.mir;
+        const field = mir.fieldAddrOf(id);
+        if (field.part != .none or field.variant != .none or mir.storageOf(id).array != .ordinary or
+            mir.tagOf(field.offset) != .constant or mir.typeOf(field.offset) != .u64) return false;
+
+        const types = &self.module.types;
+        const result = types.get(mir.typeOf(id)).array;
+        const length = types.arrayCount(result.length) orelse return false;
+        if (result.element != element or length == 0 or length > count) return false;
+
+        const offset = std.math.cast(u64, mir.constantOf(field.offset)) orelse return false;
+        const stride = types.strideOf(element);
+        if (stride == 0) return offset == 0;
+        return offset % stride == 0 and offset / stride <= count - length;
     }
 
     fn columnAddress(self: *Function, id: InstId, field: mir_mod.Inst.FieldAddr) std.mem.Allocator.Error!bool {
@@ -3288,6 +3313,8 @@ pub const Harness = struct {
     const tokens_array: TypeId = @enumFromInt(TypeId.builtins.len + 31);
     const particle: TypeId = @enumFromInt(TypeId.builtins.len + 32);
     const particles: TypeId = @enumFromInt(TypeId.builtins.len + 33);
+    const one: TypeId = @enumFromInt(TypeId.builtins.len + 34);
+    const word_range: TypeId = @enumFromInt(TypeId.builtins.len + 35);
 
     /// What a synthesised signature says beyond what its slots imply: each
     /// parameter's convention, where the slot role's guess is not the one a
@@ -3313,7 +3340,7 @@ pub const Harness = struct {
                 missing_params += function.param_count;
             }
 
-            const fixed_type_count = TypeId.builtins.len + 34;
+            const fixed_type_count = TypeId.builtins.len + 36;
             const pool = try gpa.alloc(types_mod.Type, fixed_type_count + missing_signatures);
             errdefer gpa.free(pool);
             @memcpy(pool[0..TypeId.builtins.len], &TypeId.builtins);
@@ -3339,6 +3366,8 @@ pub const Harness = struct {
             pool[@intFromEnum(two)] = .{ .length = .{ .value = 2, .name = "2" } };
             pool[@intFromEnum(plain_array)] = .{ .array = .{ .name = "[Plain; 2]", .element = plain, .length = two } };
             pool[@intFromEnum(word_array)] = .{ .array = .{ .name = "[UInt64; 2]", .element = .u64, .length = two } };
+            pool[@intFromEnum(one)] = .{ .length = .{ .value = 1, .name = "1" } };
+            pool[@intFromEnum(word_range)] = .{ .array = .{ .name = "[UInt64; 1]", .element = .u64, .length = one } };
             pool[@intFromEnum(tokens_array)] = .{ .array = .{ .name = "[Tokens; 2]", .element = tokens, .length = two } };
             pool[@intFromEnum(particle)] = .{ .struct_ = .{ .name = "Particle", .first_field = all_fields.len - 3, .field_count = 3, .ownership_policy = .copyable } };
             pool[@intFromEnum(particles)] = .{ .array = .{ .name = "[Particle; 2]", .element = particle, .length = two } };
@@ -6219,7 +6248,7 @@ test "columnar local slots use their physical extent" {
     try expectSaid(altered.said, "does not carry the checked layouts of its columnar storage");
 }
 
-test "columnar projections reject a relocated column or a wrong element stride" {
+test "columnar projections reject wrong column offsets, element strides and ranges" {
     const gpa = testing.allocator;
     var b = Builder.init(gpa);
     defer b.deinit();
@@ -6231,6 +6260,8 @@ test "columnar projections reject a relocated column or a wrong element stride" 
     const column = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.word_array, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = column_offset, .part = .at(0) } } });
     const row_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
     _ = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = row_offset, .part = .at(1) } } });
+    const range_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    _ = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.word_range, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = range_offset } } });
     const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
     _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
 
@@ -6250,6 +6281,14 @@ test "columnar projections reject a relocated column or a wrong element stride" 
     const wrong_stride = try h.run();
     try testing.expect(!wrong_stride.ok);
     try expectSaid(wrong_stride.said, "uses a different column element stride");
+
+    data[row_offset.index()].constant = 8;
+    for ([_]i128{ 1, 16 }) |offset| {
+        data[range_offset.index()].constant = offset;
+        const wrong_range = try h.run();
+        try testing.expect(!wrong_range.ok);
+        try expectSaid(wrong_range.said, "does not select an aligned, in-bounds range of its column");
+    }
 }
 
 test "columnar projections reject a mutated dynamic stride or bounds check" {
