@@ -1415,7 +1415,7 @@ const ArrayStorageUse = struct {
     at: ExprId,
     array: ExprId,
     required: types_mod.ArrayStorage = .ordinary,
-    kind: enum { row_slice, row_observation, row_walk, callable_abi, field, element, variant_payload, capture },
+    kind: enum { row_slice, row_observation, row_walk, callable_abi, field, element, variant_payload, newtype_base, capture },
 };
 
 /// Observed pass-owned work, not a promise of a zero-cost ordinary path.
@@ -2077,21 +2077,29 @@ const ArrayResultFlow = struct {
                         const concrete = try scope.through(pool, ty);
                         if (!canCarryColumnar(pool, concrete)) continue;
                         const declared = self.modeOfBinding(instance, binding);
-                        const input = switch (step) {
+                        const fixed = switch (step) {
+                            .field, .element_component, .payload => true,
+                            .whole => if (projection == .part)
+                                (self.typing.partSelection(projection.part) orelse continue) == .base
+                            else newtype: {
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                const receiver = pool.view().observedReceiver(carrier).receiver;
+                                break :newtype pool.get(receiver) == .newtype;
+                            },
+                            else => false,
+                        };
+                        // Fields, variant payloads and newtype bases have
+                        // the storage fixed by their declarations.
+                        const input = if (fixed) value: {
+                            const fact = try self.add();
+                            self.seed(fact, declared orelse .ordinary);
+                            break :value fact;
+                        } else switch (step) {
                             .whole => if (projection == .whole) try self.value(instance, source) else continue,
                             .element => element: {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
                                 if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
                                 break :element try self.value(instance, source);
-                            },
-                            // A projected part has the storage fixed by
-                            // its declaration. An explicitly qualified record
-                            // field is the one projected part with a columnar
-                            // binding here.
-                            .field, .element_component, .payload => fixed: {
-                                const fact = try self.add();
-                                self.seed(fact, declared orelse .ordinary);
-                                break :fixed fact;
                             },
                             else => continue,
                         };
@@ -2582,9 +2590,10 @@ fn settleArrayResults(
             .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
-            .field => "this field initializer does not match its declared array layout",
+            .field => typecheck.array_field_layout_message,
             .element => "an array element must match its declared array layout",
             .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
+            .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
             .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
         };
         const help = switch (tracked.use.kind) {
@@ -2592,7 +2601,7 @@ fn settleArrayResults(
             .row_observation => typecheck.columnar_row_observation_help,
             .row_walk => typecheck.columnar_row_walk_help,
             .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
-            .field, .element, .variant_payload, .capture => switch (required) {
+            .field, .element, .variant_payload, .newtype_base, .capture => switch (required) {
                 .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
                 .unresolved => unreachable,
@@ -3522,6 +3531,12 @@ const Discovery = struct {
         const call_node = self.ast.call(id);
         const normal = self.calls.callOf(self.typing, id) orelse {
             for (call_node.args) |arg| try self.expr(arg);
+            if (@import("resolve.zig").constructionOf(self.ast, self.resolution, id) != null and call_node.args.len == 1) {
+                const operand = call_node.args[0];
+                const ty = try self.through(self.typing.exprType(operand));
+                try self.requireArrayStorage(operand, .{ .ty = ty, .array = .ordinary }, .newtype_base);
+                return;
+            }
             const variant = types_mod.variantOrdinalOf(&self.resolution.variant_ordinals, &self.typing.variant_uses, self.ast.withoutGroups(call_node.callee)) orelse return;
             const carrier = try self.through(self.typing.exprType(id));
             if (self.pool.get(carrier) != .enum_) return;

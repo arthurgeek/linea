@@ -32,6 +32,8 @@ struct Unopened {
 
 let unopened: Unopened = .{ rows = [.{ id = 25, mass = 27, tag = 29 }], code = 31 }
 
+let second: Batch = batch
+
 fn code(value: Unopened) -> UInt8 {
     value.code
 }
@@ -45,6 +47,9 @@ fn main() -> UInt8 {
     }
     if code(unopened) != 31 {
         return 3
+    }
+    if second.narrow[1].id != 7 || second.wide[1].mass != 19 || second.epoch != 23 {
+        return 4
     }
     0
 }

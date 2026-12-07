@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const array_field_layout_message = "this field initializer does not match its declared array layout";
 pub const columnar_row_slice_message = "a columnar array cannot supply a contiguous row slice";
 pub const columnar_row_slice_help = "slice a column or convert the array with `mem.to_aos`";
 pub const columnar_row_observation_message = "a columnar row has no contiguous address";
@@ -32618,6 +32619,22 @@ const Checker = struct {
             });
             if (v == .poison) poisoned = true;
             if (v == .never) diverges = true;
+            // Module constants are materialized directly into static storage
+            // and do not enter the function's layout flow. Their fields still
+            // receive only compatible arrays, including fresh literals.
+            if (self.generic != .none and self.ast.declTag(self.generic) == .constant and self.builder.get(v) == .array) {
+                const value = self.ast.withoutGroups(c.args[i + 1]);
+                const columnar = self.columnar_constructions.contains(value) or self.isKnownColumnarValue(value);
+                const required = self.builder.view().fieldStorage(want, at).array;
+                if (columnar != (required == .columnar)) {
+                    const help = switch (required) {
+                        .ordinary => "supply a fresh array literal or an existing ordinary array",
+                        .columnar => "supply a fresh array literal",
+                    };
+                    _ = try self.report(.t_soa_layout, value, array_field_layout_message, .{}, help);
+                    poisoned = true;
+                }
+            }
         }
 
         // The base is written last and checked last, against the literal's
