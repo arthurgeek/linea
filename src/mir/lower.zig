@@ -5422,7 +5422,7 @@ const Lowerer = struct {
             if (rhs_type == .never) return rhs;
             // Evaluating the destination can reinitialize storage the source
             // just moved from. Move the bytes before computing that address.
-            const value = if (self.isAggregate(rhs_type))
+            const value = if (self.isAggregate(rhs_type) and self.assignmentNeedsSnapshot(lhs, a.rhs))
                 try self.snapshotAggregate(rhs, rhs_type, self.blitOf(a.rhs), self.ast.exprSpan(a.rhs))
             else
                 rhs;
@@ -5466,6 +5466,26 @@ const Lowerer = struct {
 
         try self.storeLocal(self.local_of_binding[target.index()], ty, span, value);
         return self.nothing(.unit, span);
+    }
+
+    fn assignmentNeedsSnapshot(self: *const Lowerer, lhs: ExprId, rhs: ExprId) bool {
+        // These expressions already construct a private value when lowered
+        // without an offered destination.
+        const source = self.ast.withoutGroups(rhs);
+        switch (self.ast.exprTag(source)) {
+            .copy_, .struct_literal, .array_literal, .tuple_literal, .conditional => return false,
+            .call => if (self.variantOrdinal(self.ast.withoutGroups(self.ast.call(source).callee)) != null) return false,
+            else => {},
+        }
+
+        // Named field paths only compute addresses. Evaluated projections
+        // may change the source before transfer, and a swizzle may overwrite
+        // lanes still needed by its own later stores.
+        var steps = self.ast.placeSteps(lhs);
+        while (steps.next()) |step| {
+            if (self.ast.exprTag(step) != .field or self.typing.swizzleOf(step) != null) return true;
+        }
+        return self.ast.exprTag(steps.at) != .name_ref;
     }
 
     /// The address a path names.
