@@ -475,7 +475,13 @@ const Store = struct {
         var remaining = path_id;
         while (remaining != .root) {
             const step = self.path(remaining);
-            if (step.head == observed or (stop_at_element and (isElement(step.head) or step.head == opaque_projection))) break;
+            if (step.head == observed or (stop_at_element and step.head == opaque_projection)) break;
+            if (stop_at_element and isElement(step.head)) {
+                // An indexed record field and the same element of its column
+                // have one path. Keep the row selector when the next step
+                // names that field, so a sibling-field write stays disjoint.
+                if (step.tail == .root or self.path(step.tail).head > std.math.maxInt(u32)) break;
+            }
             try heads.append(self.gpa, step.head);
             remaining = step.tail;
         }
@@ -1391,8 +1397,8 @@ const Analysis = struct {
             return self.projectedOrigins(origins, cut.prefix);
         };
         if (root == .none) return .empty;
-        // An indexed observation depends on its containing storage; an unknown
-        // element cannot establish disjointness from a later update.
+        // A bare indexed observation depends on its containing storage.
+        // A named record field retains the row or range it selects.
         return self.store.intern(&.{.{ .origin = .{ .place = .{ .root = root, .path = cut.prefix } } }});
     }
 
