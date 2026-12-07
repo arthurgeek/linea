@@ -126,6 +126,14 @@ pub const Inst = struct {
     span: Span,
     data: Data,
 
+    /// Provenance for aggregate transfers that lowering introduces or expands.
+    pub const TransferReason = enum(u8) {
+        unspecified,
+        explicit_copy,
+        swizzle_snapshot,
+        assignment_snapshot,
+    };
+
     pub const Tag = enum(u8) {
         // Values.
         constant,
@@ -416,7 +424,11 @@ pub const Inst = struct {
         local: LocalId,
         store: struct { local: LocalId, value: InstId },
         unary: InstId,
-        binary: struct { lhs: InstId, rhs: InstId },
+        binary: struct {
+            lhs: InstId,
+            rhs: InstId,
+            transfer_reason: TransferReason = .unspecified,
+        },
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1571,6 +1583,13 @@ pub const Mir = struct {
         self.expectPayload(i, .binary);
         const d = self.insts.items(.data)[i.index()].binary;
         return .{ .lhs = d.lhs, .rhs = d.rhs };
+    }
+
+    pub fn transferReasonOf(self: *const Mir, i: InstId) Inst.TransferReason {
+        return switch (self.tagOf(i)) {
+            .copy_value, .move_value => self.insts.items(.data)[i.index()].binary.transfer_reason,
+            else => .unspecified,
+        };
     }
 
     pub fn fieldAddrOf(self: *const Mir, i: InstId) Inst.FieldAddr {

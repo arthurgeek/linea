@@ -2686,14 +2686,14 @@ const Lowerer = struct {
         if (try self.typeAt(operand) == .never) return value;
         if (!self.isAggregate(ty)) return value;
 
-        return self.snapshotAggregate(value, ty, .copy_value, span);
+        return self.snapshotAggregate(value, ty, .copy_value, span, .explicit_copy);
     }
 
-    fn snapshotAggregate(self: *Lowerer, value: InstId, ty: TypeId, transfer: Inst.Tag, span: Span) !InstId {
+    fn snapshotAggregate(self: *Lowerer, value: InstId, ty: TypeId, transfer: Inst.Tag, span: Span, reason: Inst.TransferReason) !InstId {
         const storage: types_mod.StorageType = .{ .ty = ty, .array = self.b.insts.items(.array_storage)[value.index()] };
         const slot = try self.b.addStorageLocal(storage, .value);
         const dst = try self.emit(.addr_of, ty, span, .{ .local = slot });
-        _ = try self.emit(transfer, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
+        _ = try self.emit(transfer, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value, .transfer_reason = reason } });
         return self.loadLocal(slot, ty, span);
     }
 
@@ -3193,7 +3193,7 @@ const Lowerer = struct {
 
     fn snapshotSwizzleOperand(self: *Lowerer, value: InstId, ty: TypeId, span: Span) !InstId {
         if (self.types().get(ty) != .array) return value;
-        return self.snapshotAggregate(value, ty, .copy_value, span);
+        return self.snapshotAggregate(value, ty, .copy_value, span, .swizzle_snapshot);
     }
 
     fn writeSwizzle(self: *Lowerer, swizzle: types_mod.Swizzle, base: InstId, value: InstId, ty: TypeId, span: Span) !void {
@@ -5423,7 +5423,7 @@ const Lowerer = struct {
             // Evaluating the destination can reinitialize storage the source
             // just moved from. Move the bytes before computing that address.
             const value = if (self.isAggregate(rhs_type) and self.assignmentNeedsSnapshot(lhs, a.rhs))
-                try self.snapshotAggregate(rhs, rhs_type, self.blitOf(a.rhs), self.ast.exprSpan(a.rhs))
+                try self.snapshotAggregate(rhs, rhs_type, self.blitOf(a.rhs), self.ast.exprSpan(a.rhs), if (self.typing.swizzleOf(lhs) != null) .swizzle_snapshot else .assignment_snapshot)
             else
                 rhs;
             if (ty != .never) if (try self.columnarRow(lhs)) |subscript| {
