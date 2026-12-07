@@ -2686,13 +2686,15 @@ const Lowerer = struct {
         if (try self.typeAt(operand) == .never) return value;
         if (!self.isAggregate(ty)) return value;
 
-        // The one blit that leaves its source owned: `copy_value` rather than
-        // the `move_value` every other transfer of an aggregate is.
+        return self.snapshotAggregate(value, ty, .copy_value, span);
+    }
+
+    fn snapshotAggregate(self: *Lowerer, value: InstId, ty: TypeId, transfer: Inst.Tag, span: Span) !InstId {
         const storage: types_mod.StorageType = .{ .ty = ty, .array = self.b.insts.items(.array_storage)[value.index()] };
         const slot = try self.b.addStorageLocal(storage, .value);
         const dst = try self.emit(.addr_of, ty, span, .{ .local = slot });
-        _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
-        return self.loadLocal(slot, ty, span);
+        _ = try self.emit(transfer, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
+        return dst;
     }
 
     /// The value of a slot.
@@ -3191,10 +3193,7 @@ const Lowerer = struct {
 
     fn snapshotSwizzleOperand(self: *Lowerer, value: InstId, ty: TypeId, span: Span) !InstId {
         if (self.types().get(ty) != .array) return value;
-        const result = try self.baseFor(ty, span, null);
-        if (self.carriesBytes(ty))
-            _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = result, .rhs = value } });
-        return result;
+        return self.snapshotAggregate(value, ty, .copy_value, span);
     }
 
     fn writeSwizzle(self: *Lowerer, swizzle: types_mod.Swizzle, base: InstId, value: InstId, ty: TypeId, span: Span) !void {
@@ -5418,16 +5417,22 @@ const Lowerer = struct {
         // a step: `xs[0] = 9` writes where `xs[0]` reads.
         if (self.ast.isSelection(lhs)) {
             const ty = try self.typeAt(lhs);
-            const value = try self.expr(a.rhs);
-            if (try self.typeAt(a.rhs) == .never) return value;
+            const rhs = try self.expr(a.rhs);
+            const rhs_type = try self.typeAt(a.rhs);
+            if (rhs_type == .never) return rhs;
+            // Evaluating the destination can reinitialize storage the source
+            // just moved from. Move the bytes before computing that address.
+            const value = if (self.isAggregate(rhs_type))
+                try self.snapshotAggregate(rhs, rhs_type, self.blitOf(a.rhs), self.ast.exprSpan(a.rhs))
+            else
+                rhs;
             if (ty != .never) if (try self.columnarRow(lhs)) |subscript| {
                 try self.transferColumnarRow(subscript, value, .scatter, span);
                 return self.nothing(.unit, span);
             };
             if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
-                const snapshot = try self.snapshotSwizzleOperand(value, ty, span);
                 const base = try self.swizzleBase(swizzle, span);
-                try self.writeSwizzle(swizzle, base, snapshot, ty, span);
+                try self.writeSwizzle(swizzle, base, value, ty, span);
                 return self.nothing(.unit, span);
             };
             const at = try self.placeAddress(lhs, span);
