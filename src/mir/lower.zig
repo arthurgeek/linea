@@ -10154,3 +10154,155 @@ test "columnar result constructs directly and rejects an ordinary returned local
     try testing.expectEqual(.t_soa_layout, refused.reports[0].code);
     try testing.expectEqualStrings("this result requires a columnar array on every returning path", refused.reports[0].message);
 }
+
+test "columnar callable argument cannot cross an ordinary indirect ABI through a helper" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn first(particles: [Particle; 2]) -> UInt8 { particles[0].id }
+        \\fn apply(callback: fn(read particles: [Particle; 2]) -> UInt8, particles: [Particle; 2]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    apply(first, particles)
+        \\}
+    , .gated_soa);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar array cannot cross this callable ABI", result.reports[0].message);
+}
+
+test "columnar callable signature cannot be erased into an ordinary function value" {
+    const cases = [_][]const u8{
+        \\fn first(particles: @soa [Particle; 2]) -> UInt8 { particles[0].id }
+        \\fn main() -> UInt8 {
+        \\    let callback = first
+        \\    callback([Particle { id = 1, kind = 2 }, .{ id = 3, kind = 4 }])
+        \\}
+        ,
+        \\fn make() -> [Particle; 2] {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    particles
+        \\}
+        \\fn choose() -> fn() -> [Particle; 2] { make }
+        \\fn main() -> UInt8 {
+        \\    let callback = choose()
+        \\    callback()[0].id
+        \\}
+        ,
+    };
+    for (cases) |body| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .gated_soa);
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings("this function value requires a columnar callable ABI", result.reports[0].message);
+    }
+}
+
+test "columnar callable specialization preserves an ordinary captureless lambda" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn apply[F: fn(read particles: [Particle; 2]) -> UInt8](callback: F, particles: [Particle; 2]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    apply(|particles: [Particle; 2]| particles[0].id, particles)
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    var specialized: usize = 0;
+    for (module.functions) |function| {
+        if (function.param_count != 1 or function.slotStorageOf(.at(0)).array != .columnar) continue;
+        try testing.expectEqual(@as(usize, 0), countTag(&function, .call_indirect));
+        specialized += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), specialized);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}
+
+test "columnar callable MIR rejects an equal-width address or indirect argument with a changed layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSource(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn first(particles: [Particle; 1]) -> UInt8 { particles[0].id }
+        \\fn apply(callback: fn(read particles: [Particle; 1]) -> UInt8, particles: [Particle; 1]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles = [Particle { id = 5, kind = 6 }]
+        \\    apply(first, particles)
+        \\}
+    );
+    defer module.deinit(gpa);
+    const verify = @import("verify.zig").verify;
+    var baseline = Sink.init(gpa);
+    try testing.expect(try verify(gpa, &module, &baseline));
+
+    var address_target: ?FunctionId = null;
+    var indirect_owner: ?FunctionId = null;
+    var indirect_argument: InstId = .none;
+    for (module.functions, 0..) |*function, ordinal| {
+        for (function.insts.items(.tag), 0..) |tag, i| {
+            const id: InstId = .at(@intCast(i));
+            switch (tag) {
+                .function_addr => address_target = function.functionOf(id),
+                .call_indirect => {
+                    indirect_owner = .at(@intCast(ordinal));
+                    indirect_argument = function.indirectCallOf(id).args[0];
+                },
+                else => {},
+            }
+        }
+    }
+
+    const addressed = &module.functions[(address_target orelse return error.MissingFunctionAddress).index()];
+    const owner = &module.functions[(indirect_owner orelse return error.MissingIndirectCall).index()];
+    const array = addressed.locals[0];
+    try testing.expectEqual(module.types.storageLayout(.{ .ty = array, .array = .ordinary }), module.types.storageLayout(.{ .ty = array, .array = .columnar }));
+
+    @constCast(addressed.slot_arrays)[0] = .columnar;
+    module.column_layouts.deinit(gpa);
+    module.column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions);
+    var incorrect_address = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &incorrect_address));
+    var refused_address = false;
+    for (incorrect_address.items()) |said|
+        refused_address = refused_address or std.mem.endsWith(u8, said.message, "code pointer cannot erase a columnar function ABI");
+    try testing.expect(refused_address);
+    @constCast(addressed.slot_arrays)[0] = .ordinary;
+
+    const slot = owner.localOf(indirect_argument);
+    @constCast(owner.slot_arrays)[slot.index()] = .columnar;
+    owner.insts.items(.array_storage)[indirect_argument.index()] = .columnar;
+    module.column_layouts.deinit(gpa);
+    module.column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions);
+    var incorrect_argument = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &incorrect_argument));
+    var refused_argument = false;
+    for (incorrect_argument.items()) |said|
+        refused_argument = refused_argument or std.mem.endsWith(u8, said.message, "managed argument 0 does not have ordinary callable layout");
+    try testing.expect(refused_argument);
+}

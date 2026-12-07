@@ -1450,7 +1450,14 @@ const Function = struct {
                     try self.reportInstruction(id, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
                     return false;
                 }
-                const target = self.module.functionOf(function).signature;
+                const body = self.module.functionOf(function);
+                if (body.return_array != .ordinary or
+                    std.mem.indexOfScalar(types_mod.ArrayStorage, body.slot_arrays[0..body.param_count], .columnar) != null)
+                {
+                    try self.reportInstruction(id, "%{d} code pointer cannot erase a columnar function ABI", .{id.index()});
+                    return false;
+                }
+                const target = body.signature;
                 const fits = self.module.types.callableConverts(target, mir.typeOf(id)) or
                     (mir.tagOf(id) == .foreign_function_addr and sameForeignEntry(&self.module.types, target, mir.typeOf(id)));
                 if (!fits) {
@@ -3063,6 +3070,8 @@ const Function = struct {
             const loss = if (wants_address) null else self.pointerTransportLoss(param.ty, self.mir.typeOf(arg));
             if (wants_address and self.mir.typeOf(arg) != self.module.types.erased(param.ty)) {
                 try self.reportInstruction(id, "%{d} managed argument {d} has the wrong type", .{ id.index(), i });
+            } else if (wants_address and self.mir.storageOf(arg).array != .ordinary) {
+                try self.reportInstruction(id, "%{d} managed argument {d} does not have ordinary callable layout", .{ id.index(), i });
             } else if (loss) |lost| {
                 try self.reportInstruction(id, "%{d} passes {s} argument {d} with a different {s}", .{
                     id.index(), lost.pointer, i, lost.identity,
@@ -3088,6 +3097,8 @@ const Function = struct {
                 try self.reportInstruction(id, "%{d} indirect call result does not follow its signature", .{id.index()});
             } else if (self.mir.typeOf(id) != result_type) {
                 try self.reportInstruction(id, "%{d} indirect call result has the wrong representation", .{id.index()});
+            } else if (self.mir.storageOf(id).array != .ordinary) {
+                try self.reportInstruction(id, "%{d} indirect result does not have ordinary callable layout", .{id.index()});
             }
         }
     }

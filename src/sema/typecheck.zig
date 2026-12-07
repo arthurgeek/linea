@@ -5368,6 +5368,15 @@ pub fn qualifiedResult(ast: *const Ast, d: DeclId) bool {
     return written.kind == .array and written.soa;
 }
 
+pub fn hasQualifiedArraySignature(ast: *const Ast, d: DeclId) bool {
+    if (qualifiedResult(ast, d)) return true;
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    for (0..ast.declParams(d).len) |ordinal| {
+        if (qualifiedParameter(ast, d, ordinal)) return true;
+    }
+    return false;
+}
+
 fn reportOversized(sink: *Sink, file: FileId, span: Span, name: []const u8) !void {
     try sink.addErrorFmt(
         .l_size,

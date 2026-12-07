@@ -1381,6 +1381,14 @@ pub const InstanceTable = struct {
 /// downstream sees the `InstanceTable` view, so growth ends where this ends.
 const InstanceReferences = struct { start: u32, end: u32 };
 
+const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
+
+const ContiguousArrayUse = struct {
+    at: ExprId,
+    array: ExprId,
+    kind: enum { row_slice, callable_abi },
+};
+
 /// Observed pass-owned work, not a promise of a zero-cost ordinary path.
 /// The counts include scratch values/patterns before final publication.
 const RequestWork = if (@import("builtin").is_test) struct {
@@ -1424,7 +1432,8 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_physical_result: bool = false,
-    row_slice_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ExprId)) = .empty,
+    contiguous_array_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ContiguousArrayUse)) = .empty,
+    fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
     schema_inputs: RequestSchemaInputs = .{},
 
@@ -1473,9 +1482,10 @@ pub const TableBuilder = struct {
             self.gpa.destroy(row.*);
         }
         self.representation_facts.deinit(self.gpa);
-        var row_slices = self.row_slice_uses.valueIterator();
-        while (row_slices.next()) |sites| sites.deinit(self.gpa);
-        self.row_slice_uses.deinit(self.gpa);
+        var contiguous_uses = self.contiguous_array_uses.valueIterator();
+        while (contiguous_uses.next()) |sites| sites.deinit(self.gpa);
+        self.contiguous_array_uses.deinit(self.gpa);
+        self.fixed_generic_calls.deinit(self.gpa);
         if (self.representation_graph) |*graph| graph.deinit();
         self.request_profiles.deinit(self.gpa);
         self.schema_inputs.deinit(self.gpa);
@@ -1823,7 +1833,7 @@ const ArrayResultFlow = struct {
         }
     };
     const Mode = enum(u3) { ordinary = 1, columnar = 2, unresolved = 4 };
-    const Value = struct { instance: InstanceId, expr: ExprId };
+    const Value = InstanceExpression;
     const Binding = struct { instance: InstanceId, binding: BindingId };
     const Node = struct {
         modes: u3 = 0,
@@ -1835,7 +1845,7 @@ const ArrayResultFlow = struct {
         calls: std.ArrayList(usize) = .empty,
     };
     const Argument = struct { ordinal: u32, fact: Fact, columnar_required: bool };
-    const RowSlice = struct { site: Value, array: Fact };
+    const ContiguousUse = struct { instance: InstanceId, use: ContiguousArrayUse, array: Fact };
     const Call = struct {
         site: Value,
         arguments: []const Argument,
@@ -1861,7 +1871,7 @@ const ArrayResultFlow = struct {
     calls: std.ArrayList(Call) = .empty,
     by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
     ready_calls: std.ArrayList(usize) = .empty,
-    row_slices: std.ArrayList(RowSlice) = .empty,
+    contiguous_uses: std.ArrayList(ContiguousUse) = .empty,
 
     fn add(self: *ArrayResultFlow) !Fact {
         const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
@@ -2035,7 +2045,13 @@ const ArrayResultFlow = struct {
     fn followCall(self: *ArrayResultFlow, site: Value, destination: Fact) !void {
         const targets = self.table.representation_facts.get(site.instance).?;
         const callee = targets.calls.get(site.expr) orelse {
-            self.seed(destination, .unresolved);
+            const normal = self.typing.call_index.callOf(self.typing, site.expr);
+            const ordinary = if (normal) |call| switch (call.target) {
+                .indirect, .erased => true,
+                .generic_callable => self.table.fixed_generic_calls.contains(site),
+                else => false,
+            } else false;
+            self.seed(destination, if (ordinary) .ordinary else .unresolved);
             return;
         };
         if (self.results.items[callee.index()]) |result| {
@@ -2052,7 +2068,7 @@ const ArrayResultFlow = struct {
         var calls = targets.calls.iterator();
         while (calls.next()) |entry| {
             const target = self.table.instances.items[entry.value_ptr.index()].key.body;
-            if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration))) continue;
+            if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) continue;
             const expr = entry.key_ptr.*;
             const normal = self.typing.call_index.callOf(self.typing, expr) orelse continue;
             var arguments: std.ArrayList(Argument) = .empty;
@@ -2114,12 +2130,12 @@ const ArrayResultFlow = struct {
             if (execution.bodyFor(body_key)) |body|
                 try self.recordBody(execution, body, instance_id, result);
             try self.recordCalls(pool, instance_id, scope);
-            if (self.table.row_slice_uses.get(instance_id)) |sites| {
+            if (self.table.contiguous_array_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
-                    const slice = self.typing.call_index.callOf(self.typing, site).?;
-                    try self.row_slices.append(self.scratch, .{
-                        .site = .{ .instance = instance_id, .expr = site },
-                        .array = try self.value(instance_id, slice.args[0]),
+                    try self.contiguous_uses.append(self.scratch, .{
+                        .instance = instance_id,
+                        .use = site,
+                        .array = try self.value(instance_id, site.array),
                     });
                 }
             }
@@ -2319,15 +2335,23 @@ fn settleArrayResults(
     const live = try flow.scratch.alloc(bool, flow.results.items.len);
     @memset(live, false);
     for (reached) |id| live[id.index()] = true;
-    var refused_slices: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
-    for (flow.row_slices.items) |row_slice| {
-        if (!live[row_slice.site.instance.index()]) continue;
-        const fact = flow.nodes.items[row_slice.array.index()];
+    var refused_uses: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+    for (flow.contiguous_uses.items) |tracked| {
+        if (!live[tracked.instance.index()]) continue;
+        const fact = flow.nodes.items[tracked.array.index()];
         if (fact.ready and fact.modes == @intFromEnum(ArrayResultFlow.Mode.ordinary)) continue;
-        const expression = row_slice.site.expr;
-        if ((try refused_slices.getOrPut(flow.scratch, expression)).found_existing) continue;
+        const expression = tracked.use.at;
+        if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
-        try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice", typecheck.columnar_row_slice_help);
+        const message = switch (tracked.use.kind) {
+            .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
+            .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+        };
+        const help = switch (tracked.use.kind) {
+            .row_slice => typecheck.columnar_row_slice_help,
+            .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
+        };
+        try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
     }
     for (flow.calls.items) |call| {
         if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
@@ -2371,6 +2395,24 @@ fn settleArrayResults(
                     "all returning paths must produce compatible layouts",
                 );
             },
+        }
+    }
+
+    // Materialized code addresses use the structural callable ABI. Check
+    // concrete result facts as well as written qualifiers so an ordinary
+    // signature cannot erase a columnar result inferred from its body.
+    for (reached) |id| {
+        const facts = out.builder.representation_facts.get(id).?;
+        var calls = facts.calls.iterator();
+        while (calls.next()) |entry| {
+            const expression = entry.key_ptr.*;
+            if (typing.call_index.functionValueOf(typing, expression) == null) continue;
+            const target = out.builder.instances.items[entry.value_ptr.index()];
+            const body = target.key.body;
+            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, body.declaration);
+            if (!written and target.key.columnar_parameters.len == 0 and target.array_result == .ordinary) continue;
+            if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
+            try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
         }
     }
 }
@@ -2845,7 +2887,7 @@ const Discovery = struct {
         var columns: std.ArrayList(u32) = .empty;
         defer columns.deinit(self.gpa);
         if (self.typing.columnar_bindings.count() != 0 and
-            (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration))))
+            (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration) and !self.ast.declIsExport(key.body.declaration))))
         {
             if (self.calls.callOf(self.typing, expression)) |normal| {
                 for (normal.args, 0..) |argument, ordinal| {
@@ -3159,6 +3201,23 @@ const Discovery = struct {
         }
     }
 
+    fn retainContiguousUse(self: *Discovery, use: ContiguousArrayUse) !void {
+        const entry = try self.table.contiguous_array_uses.getOrPut(self.gpa, self.owner);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(self.gpa, use);
+    }
+
+    fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
+        for (call_row.args) |argument| {
+            if (argument == .none) continue;
+            const held = try self.through(self.typing.exprType(argument));
+            const receiver = self.pool.view().observedReceiver(held).receiver;
+            if (!ArrayResultFlow.canCarryColumnar(self.pool, receiver)) continue;
+            if (self.pool.get(self.pool.get(receiver).array.element).struct_.ownership_policy != .copyable) continue;
+            try self.retainContiguousUse(.{ .at = argument, .array = argument, .kind = .callable_abi });
+        }
+    }
+
     fn call(self: *Discovery, id: ExprId) std.mem.Allocator.Error!void {
         const call_node = self.ast.call(id);
         const normal = self.calls.callOf(self.typing, id) orelse {
@@ -3177,9 +3236,7 @@ const Discovery = struct {
                 if (ArrayResultFlow.canCarryColumnar(self.pool, receiver) and
                     self.pool.get(self.pool.get(receiver).array.element).struct_.ownership_policy == .copyable)
                 {
-                    const entry = try self.table.row_slice_uses.getOrPut(self.gpa, self.owner);
-                    if (!entry.found_existing) entry.value_ptr.* = .empty;
-                    try entry.value_ptr.append(self.gpa, id);
+                    try self.retainContiguousUse(.{ .at = id, .array = normal.args[0], .kind = .row_slice });
                 }
                 return;
             },
@@ -3188,8 +3245,22 @@ const Discovery = struct {
             // A callable typed by a generic parameter reaches the closure body
             // that parameter settles to; any other callable is called
             // indirectly and names no body.
-            .generic_callable => |parameter| return self.closureReached(parameter, id),
-            .indirect, .erased => return,
+            .generic_callable => |parameter| {
+                const concrete = try self.through(parameter);
+                switch (self.pool.get(concrete)) {
+                    .closure => return self.closureReached(parameter, id),
+                    .callable => {
+                        try self.table.fixed_generic_calls.put(self.gpa, .{ .instance = self.owner, .expr = id }, {});
+                        try self.recordFixedABIArguments(normal);
+                    },
+                    else => {},
+                }
+                return;
+            },
+            .indirect, .erased => {
+                try self.recordFixedABIArguments(normal);
+                return;
+            },
         };
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
@@ -3245,6 +3316,7 @@ const Discovery = struct {
             return;
         }
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
+        if (self.ast.declIsExtern(decl) or self.ast.declIsExport(decl)) try self.recordFixedABIArguments(normal);
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
         const recorded = normal.selection.own_args;
         const args = try self.gpa.alloc(TypeId, recorded.len);
