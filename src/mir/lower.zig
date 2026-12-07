@@ -1639,6 +1639,11 @@ const Lowerer = struct {
             .address_bits,
             .borrow,
             .load_raw,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,
@@ -1884,6 +1889,14 @@ const Lowerer = struct {
                 break :blk self.emit(.cmp_eq, .bool_, span, .{ .binary = .{ .lhs = v, .rhs = off } });
             },
 
+            .bit_not => blk: {
+                const operand = self.ast.unaryOperand(id);
+                const value = try self.expr(operand);
+                if (try self.typeAt(operand) == .never) break :blk value;
+                if (self.types().get(ty) == .array)
+                    break :blk self.arrayArithmetic(.bit_not, self.opSpan(id), ty, span, value, .none, self.representationMode(id));
+                break :blk self.bitNot(value, ty, span);
+            },
             .negate => blk: {
                 const operand = self.ast.unaryOperand(id);
                 // The checker records one value for a negated integer literal,
@@ -1905,7 +1918,7 @@ const Lowerer = struct {
             // result is one of two values and cannot leave them.
             .eq, .ne, .lt, .le, .gt, .ge => self.comparison(id, ty, span),
 
-            .add, .sub, .mul, .div, .rem => blk: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => blk: {
                 const pair = self.ast.binary(id);
                 const lhs = try self.expr(pair.lhs);
                 if (try self.typeAt(pair.lhs) == .never) break :blk lhs;
@@ -4781,13 +4794,18 @@ const Lowerer = struct {
             .mul => .mul,
             .div => .div,
             .rem => .rem,
+            .bit_and => .bit_and,
+            .bit_xor => .bit_xor,
+            .bit_or => .bit_or,
+            .shift_left => .shift_left,
+            .shift_right => .shift_right,
             else => unreachable,
         };
         // Some failures, such as signed MIN/-1, must be guarded before the
         // backend executes the operation. Retain the same operator location
         // there as on its explicit MIR checks.
         const r = try self.emit(tag, ty, checked_at, .{ .binary = .{ .lhs = lhs, .rhs = rhs } });
-        if (ty.isFloat()) return r;
+        if (ty.isFloat() or tag.isBitwise()) return r;
         return self.check(r, ty, checked_at, .overflow);
     }
 
@@ -4795,6 +4813,11 @@ const Lowerer = struct {
         if (self.types().numericArrayInfo(ty) != null and self.representationMode(id))
             return self.arrayArithmetic(op, at, ty, span, lhs, rhs, true);
         return self.arithmetic(op, at, ty, span, lhs, rhs);
+    }
+
+    fn bitNot(self: *Lowerer, value: InstId, ty: TypeId, span: Span) std.mem.Allocator.Error!InstId {
+        const mask = try self.emit(.constant, ty, span, .{ .constant = ty.bounds().?.max });
+        return self.emit(.bit_xor, ty, span, .{ .binary = .{ .lhs = value, .rhs = mask } });
     }
 
     fn negateValue(self: *Lowerer, value: InstId, ty: TypeId, checked_at: Span, span: Span) !InstId {
@@ -5062,11 +5085,13 @@ const Lowerer = struct {
         offset: InstId,
     ) std.mem.Allocator.Error!void {
         const left = try self.arrayArithmeticOperand(lhs, element, offset, span);
-        const result = if (op == .negate)
-            try self.negateValue(left, element, checked_at, span)
-        else blk: {
-            const right = try self.arrayArithmeticOperand(rhs, element, offset, span);
-            break :blk try self.arithmetic(op, checked_at, element, span, left, right);
+        const result = switch (op) {
+            .negate => try self.negateValue(left, element, checked_at, span),
+            .bit_not => try self.bitNot(left, element, span),
+            else => blk: {
+                const right = try self.arrayArithmeticOperand(rhs, element, offset, span);
+                break :blk try self.arithmetic(op, checked_at, element, span, left, right);
+            },
         };
         const destination = try self.emit(.field_addr, element, span, .{ .field = .{ .base = base, .offset = offset } });
         try self.writeThrough(destination, element, result, span);

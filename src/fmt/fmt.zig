@@ -2963,6 +2963,11 @@ const Printer = struct {
             .le => "<=",
             .gt => ">",
             .ge => ">=",
+            .bit_and => "&",
+            .bit_or => "|",
+            .bit_xor => "^",
+            .shift_left => "<<",
+            .shift_right => ">>",
             .logical_and => "&&",
             .logical_or => "||",
             else => null,
@@ -3108,7 +3113,7 @@ const Printer = struct {
             return;
         }
         switch (tag) {
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => unreachable,
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => unreachable,
             .logical_and, .logical_or => unreachable,
 
             // Printed back as it was written: the pieces are alternating text and
@@ -3401,8 +3406,8 @@ const Printer = struct {
                 try self.writeBlock(u.body);
             },
 
-            .not => {
-                try self.write("!");
+            .not, .bit_not => {
+                try self.write(if (tag == .not) "!" else "~");
                 try self.writeExpr(self.ast.unaryOperand(e));
             },
 

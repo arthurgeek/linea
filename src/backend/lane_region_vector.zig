@@ -359,7 +359,7 @@ const InitializerEffect = union(enum) {
                 proof = .{ .counted = .at(0) };
             }
             for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-                .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
+                .constant, .load, .store, .addr_of, .field_addr, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
                 .load_indirect => if (address_bounds.privateProjectedValueSlot(f, f.unaryOf(id)) == null) return null,
                 .store_indirect => if (address_bounds.privateProjectedValueSlot(f, f.binaryOf(id).lhs) == null) return null,
                 else => return null,
@@ -681,6 +681,13 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (access.writes) {
                 if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
             } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+        }
+        if (region.reduction) |fold| {
+            if (fold.local.index() >= f.locals.len or fold.contribution.index() >= f.insts.len or
+                f.slotRoleOf(fold.local) != .value or !f.locals[fold.local.index()].isUnsignedInteger() or
+                f.typeOf(fold.contribution) != f.locals[fold.local.index()] or region.roles[fold.contribution.index()] == null or
+                region.conditional or region.requiresReplay() or selection.stages != null or selection.interleave_divergent)
+                return .{ .row = row, .reason = .shape };
         }
         if (selection.report.functions) |*functions| {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
@@ -1029,6 +1036,15 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     } else {
         try writer.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, packets });
     }
+    var reduction_type_buffer: [40]u8 = undefined;
+    var reduction_word_buffer: [8]u8 = undefined;
+    const reduction_word, const reduction_type = if (region.reduction) |fold| types: {
+        const ty = f.locals[fold.local.index()];
+        var word = std.Io.Writer.fixed(&reduction_word_buffer);
+        try word.print("i{d}", .{ty.integerInfo().?.bits});
+        const text = word.buffered();
+        break :types .{ text, floating.shapedType(&reduction_type_buffer, text, .{ .vector = width }) };
+    } else .{ "", "" };
     if (selection.stages) |stages| {
         try writer.print("    %l{d}_stages = arith.constant {d} : i64\n", .{ n, stages.count });
         try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one : i64 {{\n", .{ n, n, n, n });
@@ -1043,6 +1059,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
         try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : i64, i1\n    }} do {{\n", .{n});
         try writer.print("    ^bb0(%l{0d}_packet: i64, %l{0d}_prior: i1):\n", .{n});
+    } else if (region.reduction != null) {
+        std.debug.assert(selection.stages == null);
+        try writer.print("    %l{d}_or_zero = arith.constant dense<0> : {s}\n", .{ n, reduction_type });
+        try writer.print("    %l{0d}_or_result = scf.for %l{0d}_packet = %l{0d}_zero to %l{0d}_packets step %l{0d}_one iter_args(%l{0d}_or_acc = %l{0d}_or_zero) -> ({1s}) : i64 {{\n", .{ n, reduction_type });
     } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one : i64 {{\n", .{ n, n, n, n });
     if (region.runtime_bound != null) try bindUniforms(context, region, values, loaded_slots);
     try writer.print("    %l{d}_relative = arith.muli %l{d}_packet, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n });
@@ -1310,7 +1330,22 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume#0, %l{0d}_width : i64\n", .{n});
         try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
     } else {
-        try writer.writeAll("      scf.yield\n    }\n");
+        if (region.reduction) |fold| {
+            const contribution = try operations.promote(values[fold.contribution.index()].?, .varying);
+            const narrow = f.locals[fold.local.index()] != .u64;
+            var value_buffer: [40]u8 = undefined;
+            const value_type = operations.valueType(&value_buffer, contribution);
+            const word = if (narrow) converted: {
+                const narrowed = operations.fresh(contribution.ty, .varying);
+                try writer.print("    {s} = arith.trunci {s} : {s} to {s}\n", .{ narrowed.text(), contribution.text(), value_type, reduction_type });
+                break :converted narrowed;
+            } else contribution;
+            try writer.print("    %l{0d}_or_next = arith.ori %l{0d}_or_acc, {1s} : {2s}\n    scf.yield %l{0d}_or_next : {2s}\n    }}\n", .{ n, word.text(), reduction_type });
+            try writer.print("    %l{0d}_or_word = vector.reduction <or>, %l{0d}_or_result : {1s} into {2s}\n", .{ n, reduction_type, reduction_word });
+            try writer.print("    %l{d}_or_initial = llvm.load %s{d} : !llvm.ptr -> {s}\n", .{ n, fold.local.index(), reduction_word });
+            try writer.print("    %l{0d}_or_tail = arith.ori %l{0d}_or_initial, %l{0d}_or_word : {1s}\n", .{ n, reduction_word });
+            try writer.print("    llvm.store %l{d}_or_tail, %s{d} : {s}, !llvm.ptr\n", .{ n, fold.local.index(), reduction_word });
+        } else try writer.writeAll("      scf.yield\n    }\n");
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (dynamic_count != null) {
             try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});

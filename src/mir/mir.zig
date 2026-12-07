@@ -204,6 +204,11 @@ pub const Inst = struct {
 
         // Arithmetic.
 
+        bit_and,
+        bit_xor,
+        bit_or,
+        shift_left,
+        shift_right,
         add,
         sub,
         mul,
@@ -282,6 +287,13 @@ pub const Inst = struct {
         branch,
         trap,
 
+        pub fn isBitwise(self: Tag) bool {
+            return switch (self) {
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => true,
+                else => false,
+            };
+        }
+
         pub fn isTerminator(self: Tag) bool {
             return switch (self) {
                 .call_noreturn, .call_indirect_noreturn, .ret, .jump, .branch, .trap => true,
@@ -301,7 +313,7 @@ pub const Inst = struct {
                 .store_indirect, .copy_value, .move_value => .binary,
                 .field_addr => .field,
                 .store => .store,
-                .add, .sub, .mul, .div, .rem => .binary,
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => .binary,
                 .neg, .ret, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => .unary,
                 .float_math => .float_math,
@@ -1613,6 +1625,11 @@ pub const Mir = struct {
             .field_addr,
             .copy_value,
             .move_value,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,

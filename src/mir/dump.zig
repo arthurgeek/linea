@@ -158,7 +158,7 @@ fn writeInst(
             const s = mir.storeOf(id);
             try w.print(" ${d} %{d}", .{ s.local.index(), s.value.index() });
         },
-        .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+        .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
             const p = mir.binaryOf(id);
             try w.print(" %{d}, %{d}", .{ p.lhs.index(), p.rhs.index() });
         },

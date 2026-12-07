@@ -271,6 +271,11 @@ pub const TypeId = enum(u32) {
         };
     }
 
+    pub fn isUnsignedInteger(self: TypeId) bool {
+        const info = self.integerInfo() orelse return false;
+        return !info.signed;
+    }
+
     /// The values a type can represent.
     ///
     /// Wide enough for `UInt64`'s maximum and `Int64`'s minimum together, which is

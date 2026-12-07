@@ -58,6 +58,8 @@ pub const Reach = union(enum) {
 /// is a hole in the corpus.
 pub fn reachOfExpr(tag: Expr.Tag) Reach {
     return switch (tag) {
+        .bit_and, .bit_or => .{ .missing = "generated programs do not yet write unsigned bitwise expressions" },
+        .bit_not, .bit_xor, .shift_left, .shift_right => .{ .missing = "generated programs do not yet write unsigned bitwise expressions" },
         .borrow, .dereference => .generated,
         .not,
         .logical_and,
@@ -588,6 +590,8 @@ pub fn reachOfType(tag: TypeTag) Reach {
 /// instructions did.
 pub fn reachOfInst(tag: Inst.Tag) Reach {
     return switch (tag) {
+        .bit_xor, .shift_left, .shift_right => .{ .missing = "generated programs do not yet write unsigned bitwise expressions" },
+        .bit_and, .bit_or => .{ .missing = "generated programs do not yet write unsigned bitwise expressions" },
         .borrow, .observe => .generated,
         // A generated program borrows one of its module constants.
         .static_addr => .generated,

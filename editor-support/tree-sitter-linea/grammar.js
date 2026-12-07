@@ -21,6 +21,8 @@ module.exports = grammar({
 
   extras: $ => [/\s/, $.line_comment],
 
+  externals: $ => [$._inline_bar],
+
   word: $ => $.identifier,
 
   // `_type` is `_result_type` or `()`, substituted where it is written so
@@ -704,7 +706,7 @@ module.exports = grammar({
     // expression, not a call on the loop. Reading it the other way makes two
     // constructs one operation, which parses and then reports a type error
     // several lines from what caused it.
-    block_statement: $ => prec(13, choice(
+    block_statement: $ => prec(17, choice(
       $.if_expression,
       $.while_expression,
       $.for_expression,
@@ -827,11 +829,15 @@ module.exports = grammar({
     // grammar does not: accepting a chain colours it, and rejecting one would
     // leave the rest of the line uncoloured while it was being typed.
     binary_expression: $ => choice(
-      prec.left(7, seq($._expression, choice('*', '/', '%'), $._expression)),
-      prec.left(6, seq($._expression, choice('+', '-'), $._expression)),
+      prec.left(11, seq($._expression, choice('*', '/', '%'), $._expression)),
+      prec.left(10, seq($._expression, choice('+', '-'), $._expression)),
+      prec.left(9, seq($._expression, choice('<<', '>>'), $._expression)),
+      prec.left(7, seq($._expression, alias(token.immediate(prec(1, /[ \t]*\^/)), '^'), $._expression)),
+      prec.left(8, seq($._expression, alias(token.immediate(prec(1, /[ \t]*&/)), '&'), $._expression)),
+      prec.left(6, seq($._expression, alias($._inline_bar, '|'), $._expression)),
       prec.left(5, seq($._expression, choice('==', '!=', '<', '<=', '>', '>='), $._expression)),
       // `||` binds loosest and `&&` next, so a comparison groups before either.
-      prec.left(4, seq($._expression, '&&', $._expression)),
+      prec.left(4, seq($._expression, alias(token.immediate(prec(1, /[ \t]*&&/)), '&&'), $._expression)),
       prec.left(3, seq($._expression, '||', $._expression)),
     ),
 
@@ -848,7 +854,7 @@ module.exports = grammar({
       optional($._expression), choice('..', '..='), optional($._expression),
     )),
 
-    unary_expression: $ => prec(8, seq(choice('-', '!', '*'), $._expression)),
+    unary_expression: $ => prec(12, seq(choice('-', '!', '*', '~'), $._expression)),
 
     // `^k`, which counts back from the end. The parser reads it anywhere an
     // index is being read -- which is anywhere inside the brackets, however
@@ -857,7 +863,7 @@ module.exports = grammar({
     // expression here is admitted everywhere an expression is admitted, so a
     // caret written outside a bracket is highlighted rather than marked.
     // Where the two disagree the parser is the definition, and it refuses it.
-    from_end_expression: $ => prec(8, seq('^', $._expression)),
+    from_end_expression: $ => prec(12, seq('^', $._expression)),
 
     assignment_expression: $ => prec.right(1, seq(
       $._expression,
@@ -874,16 +880,16 @@ module.exports = grammar({
     // also be a tuple index key; ambiguous type-shaped runs retain a type
     // argument reading, while value-only components require an index.
     call_expression: $ => choice(
-      prec(9, seq(field('callee', $._expression), $.argument_list)),
-      prec(9, seq(field('callee', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)), $.argument_list)),
-      prec(10, seq(field('invocation', '&'), field('callee', $._expression), $.argument_list)),
-      prec(10, seq(field('invocation', '&'), field('callee', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)), $.argument_list)),
+      prec(13, seq(field('callee', $._expression), $.argument_list)),
+      prec(13, seq(field('callee', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)), $.argument_list)),
+      prec(14, seq(field('invocation', '&'), field('callee', $._expression), $.argument_list)),
+      prec(14, seq(field('invocation', '&'), field('callee', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)), $.argument_list)),
     ),
 
     // `pair[UInt8, Bool]` with no call after it is the function's instance as
     // a value. As before a call, only contents no index can have are read as
     // type arguments; `create[UInt8]` stays an index to this grammar.
-    instantiation_expression: $ => prec(9, seq(field('function', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)))),
+    instantiation_expression: $ => prec(13, seq(field('function', $._expression), field('type_arguments', alias($.call_type_arguments, $.type_arguments)))),
 
     // Type-argument contents, including runs also shaped as tuple index keys.
     // A generic type here carries
@@ -934,7 +940,7 @@ module.exports = grammar({
     // is then called: a call's head is always a name, so there is nothing for
     // the two readings to disagree about. Above both a call and a `?`, or the
     // name would be taken by whichever reached it first.
-    construction_expression: $ => prec(12, seq(
+    construction_expression: $ => prec(16, seq(
       field('type', alias($.identifier, $.type_identifier)),
       '?',
       $.argument_list,
@@ -942,7 +948,7 @@ module.exports = grammar({
 
     // Like a call's `(`, a postfix `[` stays on its head's line. A bracket
     // on the next line begins an array statement, including a nested array.
-    index_expression: $ => prec(10, seq(
+    index_expression: $ => prec(14, seq(
       field('head', $._expression), postfixBracket(),
       field('index', choice($._expression, alias($._tuple_index, $.tuple_expression))),
       ']',
@@ -967,7 +973,7 @@ module.exports = grammar({
     // A line opening with `.` and a lowercase name or ordinal continues the expression
     // above, as the compiler reads it, so a chain may put each selection on
     // a line of its own. An ordinal stays on the same line as its dot.
-    field_expression: $ => prec(11, seq(
+    field_expression: $ => prec(15, seq(
       $._expression,
       '.',
       field('field', choice($.identifier, $._numeric_selector)),
@@ -983,16 +989,16 @@ module.exports = grammar({
     // Otherwise a suffix can look like a separate statement to the editor.
     invalid_numeric_selector: _ => token.immediate(/0[0-9]+|[0-9]+[xX][0-9a-fA-F]+|[0-9]+[eE][+-]?[0-9]+/),
     reflection_root: _ => 'reflect',
-    borrow_expression: $ => prec.right(9, seq('borrow', $._expression)),
+    borrow_expression: $ => prec.right(13, seq('borrow', $._expression)),
 
-    copy_expression: $ => prec(10, seq('copy', '(', $._expression, ')')),
-    panic_expression: $ => prec(10, seq(
+    copy_expression: $ => prec(14, seq('copy', '(', $._expression, ')')),
+    panic_expression: $ => prec(14, seq(
       'panic', '(', field('message', $._expression),
       optional(seq(',', field('location', $._expression))), ')',
     )),
     // A file's text or bytes, read when the program is compiled. The path is
     // one string literal, which the compiler holds to a quoted or raw one.
-    embed_expression: $ => prec(10, seq(choice('embed', 'embed_bytes'), '(', field('path', $.string_literal), ')')),
+    embed_expression: $ => prec(14, seq(choice('embed', 'embed_bytes'), '(', field('path', $.string_literal), ')')),
 
     // Postfix, at a field selection's precedence: `f()?.n` selects from what
     // `?` yielded, and `a?.b?` chains, which is what the parser's own suffix
@@ -1002,19 +1008,19 @@ module.exports = grammar({
       // to an expression while the declining-construction rule is trying to
       // shift the same question mark. The token after it then distinguishes
       // this from `Name?(value)` without recovery.
-      prec(11, seq($.identifier, '?')),
-      prec(11, seq($._expression, '?')),
+      prec(15, seq($.identifier, '?')),
+      prec(15, seq($._expression, '?')),
     ),
 
     // `&x` at a call site, marking an argument the callee writes back through.
     // Not address-of: there are no references in the language to take.
-    marked_expression: $ => prec(8, seq('&', $._expression)),
+    marked_expression: $ => prec(12, seq('&', $._expression)),
 
     lambda_expression: $ => {
       const body = [
         choice(
           '||',
-          seq('|', commaSep(alias($._lambda_parameter, $.parameter)), '|'),
+          seq(bar($), commaSep(alias($._lambda_parameter, $.parameter)), bar($)),
         ),
         optional(seq('->', choice(
           seq(field('return_type', $._result_type), optional($.contract_clause)),
@@ -1044,14 +1050,15 @@ module.exports = grammar({
     // The same editor concept as a declared parameter. The compiler permits a
     // lambda's type to be omitted, and this permissive grammar also keeps a
     // missing name in the tree while the source is being edited.
-    _lambda_parameter: $ => seq(
+    // The closing bar, at precedence 6 as an operator, ends a default.
+    _lambda_parameter: $ => prec(7, seq(
       optional(choice('read', 'inout', 'sink')),
       choice(
         seq($._parameter_head, optional(seq(':', field('type', $._type)))),
         seq(':', field('type', $._type)),
       ),
       optional(seq('=', field('default', $._expression))),
-    ),
+    )),
 
     if_expression: $ => prec.right(seq(
       'if', field('condition', $._expression), field('consequence', $.block),
@@ -1326,6 +1333,12 @@ function rawString(n) {
 // Closed type attributes have their own position before this prefix.
 function modifiers($) {
   return [optional($.visibility), optional('export')];
+}
+
+// An inline bar can be an operator or a lambda delimiter. A delimiter can
+// also start a line, where infix OR cannot continue the preceding expression.
+function bar($) {
+  return choice('|', alias($._inline_bar, '|'));
 }
 
 // Postfix brackets follow their head on the same line, with the same inline

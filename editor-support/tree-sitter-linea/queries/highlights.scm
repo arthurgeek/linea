@@ -168,7 +168,7 @@
 ((field_pattern (identifier) @constructor) (#match? @constructor "^_*[A-Z]"))
 
 ; -- Operators and punctuation ---------------------------------------------
-["+" "-" "*" "/" "==" "!=" "<" "<=" ">" ">=" "=" "&" "!" "&&" "||" "|" ".." "..=" "^"] @operator
+["+" "-" "*" "/" "==" "!=" "<" "<=" ">" ">=" "=" "&" "!" "&&" "||" "|" ".." "..=" "^" "~" "<<" ">>"] @operator
 (format_selector ":" @operator)
 (format_spec) @operator
 (interpolation ["{" "}"] @punctuation.bracket)

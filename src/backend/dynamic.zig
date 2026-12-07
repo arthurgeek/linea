@@ -1603,7 +1603,7 @@ fn reservePrivacyUsing(gpa: std.mem.Allocator, module: *const mir.Module, candid
                 if (value.index() >= ordinal) return false;
                 tainted[ordinal] = tainted[value.index()] or privateAt(places, candidate, value) or receiverAt(places, value);
             },
-            .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 const pair = f.binaryOf(id);
                 if (pair.lhs.index() >= ordinal or pair.rhs.index() >= ordinal) return false;
                 tainted[ordinal] = tainted[pair.lhs.index()] or tainted[pair.rhs.index()] or

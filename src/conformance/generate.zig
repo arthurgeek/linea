@@ -3998,7 +3998,7 @@ fn conditionalDepth(ast: *const Ast, id: ExprId) u32 {
             }
             break :blk @max(best, conditionalDepth(ast, inner.tail));
         },
-        .grouped, .negate, .loop_, .break_, .return_, .marked, .variant_ref, .field, .copy_, .borrow, .dereference, .panic, .try_, .from_end => conditionalDepth(ast, ast.unaryOperand(id)),
+        .grouped, .bit_not, .negate, .loop_, .break_, .return_, .marked, .variant_ref, .field, .copy_, .borrow, .dereference, .panic, .try_, .from_end => conditionalDepth(ast, ast.unaryOperand(id)),
         // A pattern names fields and binders. There is no expression under it
         // to nest a conditional in, so the answer is zero rather than a case
         // that cannot happen -- a total function here is what keeps a shape
@@ -4011,7 +4011,7 @@ fn conditionalDepth(ast: *const Ast, id: ExprId) u32 {
             for (c.args) |a| best = @max(best, conditionalDepth(ast, a));
             break :blk best;
         },
-        .index, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .panic_at => blk: {
+        .index, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .panic_at => blk: {
             const b = ast.binary(id);
             break :blk @max(conditionalDepth(ast, b.lhs), conditionalDepth(ast, b.rhs));
         },

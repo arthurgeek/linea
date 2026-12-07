@@ -109,7 +109,7 @@ static bool supported(StringRef op, bool fp) {
   if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
   if (op == "load" || op == "store" || op == "gather" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
-  if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
+  if (!fp && (op == "and" || op == "or" || op == "xor" || op == "shl" || op == "lshr" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
@@ -141,6 +141,10 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
       if (op.fp) opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
       else if (op.name == "and") opcode = Instruction::And;
+      else if (op.name == "or") opcode = Instruction::Or;
+      else if (op.name == "xor") opcode = Instruction::Xor;
+      else if (op.name == "shl") opcode = Instruction::Shl;
+      else if (op.name == "lshr") opcode = Instruction::LShr;
       else if (op.name == "sdiv") opcode = Instruction::SDiv;
       else if (op.name == "udiv") opcode = Instruction::UDiv;
       else if (op.name == "srem") opcode = Instruction::SRem;

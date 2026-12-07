@@ -587,6 +587,7 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .load => lanes.scalarValue(f.typeOf(id)),
                 .constant => lanes.scalarValue(f.typeOf(id)) or f.typeOf(id) == .unit,
                 .store, .call, .call_indirect => true,
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => true,
                 .add, .sub, .mul, .div, .rem, .neg => f.typeOf(id).isFloat() or lanes.integerArithmetic(f, id),
                 .check => lanes.packetCheck(f, id) or lanes.boundsCheck(f, id),
                 .load_indirect => plan.staticRead(id) != null,
@@ -976,7 +977,12 @@ pub const Operations = struct {
                     try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ result.text(), value.text(), from, ty });
                 }
             },
-            .add, .sub, .mul, .div => {
+            .shift_left, .shift_right => {
+                const a = try self.promote(operands[0].?, role);
+                const b = try self.promote(operands[1].?, role);
+                try writeShift(self.w, tag, result.ty, self.shape(role), ty, result.text(), a.text(), b.text());
+            },
+            .bit_and, .bit_xor, .bit_or, .add, .sub, .mul, .div => {
                 const a = try self.promote(operands[0].?, role);
                 const b = try self.promote(operands[1].?, role);
                 if (!result.ty.isFloat()) {
@@ -984,6 +990,9 @@ pub const Operations = struct {
                     // widened result before committing the packet.
                     std.debug.assert(result.ty.integerInfo() != null);
                     const operation = switch (tag) {
+                        .bit_and => "andi",
+                        .bit_or => "ori",
+                        .bit_xor => "xori",
                         .add => "addi",
                         .sub => "subi",
                         .mul => "muli",
@@ -1023,6 +1032,28 @@ pub const Operations = struct {
         }
     }
 };
+
+/// Use a bounded shift count even in lanes whose result will be zero.
+pub fn writeShift(w: *std.Io.Writer, tag: mir.Inst.Tag, ty: TypeId, shape: floating.Shape, value_type: []const u8, result: []const u8, left: []const u8, right: []const u8) std.Io.Writer.Error!void {
+    const bits = ty.integerInfo().?.bits;
+    const prefix = if (shape == .scalar) "" else "dense<";
+    const suffix = if (shape == .scalar) "" else ">";
+    try w.print("    {0s}_width = arith.constant {1s}{2d}{3s} : {4s}\n", .{ result, prefix, bits, suffix, value_type });
+    try w.print("    {0s}_zero = arith.constant {1s}0{2s} : {3s}\n", .{ result, prefix, suffix, value_type });
+    try w.print("    {0s}_fits = arith.cmpi ult, {1s}, {0s}_width : {2s}\n", .{ result, right, value_type });
+    var predicate_buffer: [40]u8 = undefined;
+    const predicate = floating.shapedType(&predicate_buffer, "i1", shape);
+    const select_prefix = if (shape == .scalar) "" else predicate;
+    const select_separator = if (shape == .scalar) "" else ", ";
+    try w.print("    {0s}_count = arith.select {0s}_fits, {1s}, {0s}_zero : {2s}{3s}{4s}\n", .{ result, right, select_prefix, select_separator, value_type });
+    try w.print("    {0s}_shifted = arith.{1s} {2s}, {0s}_count : {3s}\n", .{ result, if (tag == .shift_left) "shli" else "shrui", left, value_type });
+    const shifted = if (tag == .shift_left and bits < 64) masked: {
+        try w.print("    {0s}_mask = arith.constant {1s}{2d}{3s} : {4s}\n", .{ result, prefix, ty.bounds().?.max, suffix, value_type });
+        try w.print("    {0s}_masked = arith.andi {0s}_shifted, {0s}_mask : {1s}\n", .{ result, value_type });
+        break :masked "_masked";
+    } else "_shifted";
+    try w.print("    {0s} = arith.select {0s}_fits, {0s}{1s}, {0s}_zero : {2s}{3s}{4s}\n", .{ result, shifted, select_prefix, select_separator, value_type });
+}
 
 pub fn combineMask(operations: *Operations, op: []const u8, lhs: Value, rhs: Value) std.Io.Writer.Error!Value {
     const result = operations.fresh(.bool_, .varying);

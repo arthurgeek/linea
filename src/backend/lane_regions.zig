@@ -91,6 +91,14 @@ pub const Access = struct {
         return .{ .storage = self.storage, .offset = self.offset };
     }
 };
+pub const OrReduction = struct {
+    local: mir.LocalId,
+    load: mir.InstId,
+    update: mir.InstId,
+    store: mir.InstId,
+    contribution: mir.InstId,
+};
+
 pub const Region = struct {
     entry: ?mir.BlockId = null,
     first: u64,
@@ -106,6 +114,7 @@ pub const Region = struct {
     blocks: []const mir.BlockId,
     accesses: []const Access,
     conditional: bool,
+    reduction: ?OrReduction = null,
     /// Ordered operations which can fail. The whole packet is checked before
     /// the first array store so the original loop can replay an invalid packet.
     checked: []const mir.InstId = &.{},
@@ -256,13 +265,14 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
 
 /// Mark lane predicates and value dependencies of the proved stores. The region proof
 /// independently accounts for checks and effects before this slice is used.
-fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, conditions: []const mir.InstId, checked: []const mir.InstId, checked_calls: []const mir.InstId, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
+fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, conditions: []const mir.InstId, checked: []const mir.InstId, checked_calls: []const mir.InstId, reduction: ?OrReduction, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
     @memset(live, false);
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
     try work.appendSlice(gpa, conditions);
     try work.appendSlice(gpa, checked);
     try work.appendSlice(gpa, checked_calls);
+    if (reduction) |fold| try work.append(gpa, fold.contribution);
     for (accesses) |access| if (access.writes) try work.append(gpa, f.binaryOf(access.instruction).rhs);
     while (work.pop()) |id| {
         if (live[id.index()]) continue;
@@ -280,6 +290,30 @@ fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, con
             },
         }
     }
+}
+
+/// The carried value and its update have no observer inside the loop except
+/// the OR and the store. The other operand therefore has no dependence on the
+/// incoming accumulator, even through an intervening temporary.
+fn hasOtherReductionUse(f: *const mir.Mir, order: []const mir.BlockId, inside: []const bool, fold: OrReduction) bool {
+    for (order) |block| {
+        for (f.instsOf(block)) |id| {
+            if (inside[block.index()] and id != fold.load and f.tagOf(id) == .load and f.localOf(id) == fold.local) return true;
+            var scratch: [6]mir.InstId = undefined;
+            const operands = f.operandRefs(id, &scratch);
+            for (operands.fixed) |operand| {
+                if ((operand == fold.load and id != fold.update) or (operand == fold.update and id != fold.store)) return true;
+            }
+            for (operands.args) |operand| {
+                if (operand == fold.load or operand == fold.update) return true;
+            }
+        }
+        var scratch: [6]mir.InstId = undefined;
+        const operands = f.operandRefs(f.terminatorOf(block), &scratch);
+        for (operands.fixed) |operand| if (operand == fold.load or operand == fold.update) return true;
+        for (operands.args) |operand| if (operand == fold.load or operand == fold.update) return true;
+    }
+    return false;
 }
 
 fn recurrence(a: Access, b: Access, overlap: affine.Witness) ?Sequential {
@@ -811,6 +845,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     @memset(loop_stores, .none);
     var definitions = try local_values.BlockDefinitions.init(temporary, f.locals.len);
     defer definitions.deinit(temporary);
+    var reduction: ?OrReduction = null;
     const exposed = try temporary.alloc(bool, f.locals.len);
     @memset(exposed, false);
     for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
@@ -871,6 +906,14 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                             // source load. The loop cannot write this slot
                             // through a named store or an exposed address.
                             roles[id.index()] = .uniform;
+                        } else if (reduction == null and store == .one and f.slotRoleOf(local) == .value and f.typeOf(id).isUnsignedInteger()) {
+                            const update = f.storeOf(store.one).value;
+                            if (f.tagOf(update) != .bit_or or dominated_latches[block_of[store.one.index()].index()] != latch_count)
+                                return refused(&report, .unsupported_operation, id);
+                            const pair = f.binaryOf(update);
+                            const contribution = if (pair.lhs == id and pair.rhs != id) pair.rhs else if (pair.rhs == id and pair.lhs != id) pair.lhs else return refused(&report, .unsupported_operation, id);
+                            reduction = .{ .local = local, .load = id, .update = update, .store = store.one, .contribution = contribution };
+                            roles[id.index()] = .varying;
                         } else return refused(&report, .unsupported_operation, id);
                     }
                 },
@@ -971,7 +1014,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     // callback result. The callback's actual proof follows.
                     roles[id.index()] = .varying;
                 },
-                .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                     const pair = f.binaryOf(id);
                     const lhs = roles[pair.lhs.index()] orelse return refused(&report, .unsupported_operation, id);
                     const rhs = roles[pair.rhs.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -1018,11 +1061,16 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     for (cfg.reversePostorder()) |block| if (!inside[block.index()]) {
         for (f.instsOf(block)) |id| if (f.tagOf(id) == .load) {
             const local = f.localOf(id);
-            if (local != counter and loop_stores[local.index()] != .none) return refused(&report, .unsupported_control, id);
+            if (local != counter and (reduction == null or local != reduction.?.local) and loop_stores[local.index()] != .none) return refused(&report, .unsupported_control, id);
         };
     };
     var writes: usize = 0;
     for (accesses.items) |access| writes += @intFromBool(access.writes);
+    if (reduction) |fold| {
+        if (writes != 0 or calls.items.len != 0 or checked.items.len != 0 or conditions.items.len != 0 or
+            hasOtherReductionUse(f, cfg.reversePostorder(), inside, fold))
+            return refused(&report, .dependency, fold.update);
+    }
     var sequential: ?Sequential = null;
     var store_dependencies: ?[]bool = null;
     for (accesses.items, 0..) |a, i| for (accesses.items[i..]) |b| {
@@ -1039,7 +1087,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             // The sole store must consume the read. A separate check or
             // predicate can make the read live without proving a recurrence.
             store_dependencies = try temporary.alloc(bool, f.insts.len);
-            try storedValues(temporary, f, accesses.items, &.{}, &.{}, &.{}, loads, store_dependencies.?);
+            try storedValues(temporary, f, accesses.items, &.{}, &.{}, &.{}, null, loads, store_dependencies.?);
         }
         if (!store_dependencies.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
         sequential = proved;
@@ -1063,10 +1111,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         }
     }
     const live = try temporary.alloc(bool, f.insts.len);
-    try storedValues(temporary, f, accesses.items, conditions.items, checked.items, checked_calls.items, loads, live);
+    try storedValues(temporary, f, accesses.items, conditions.items, checked.items, checked_calls.items, reduction, loads, live);
     for (roles, live) |*role, needed| {
         if (!needed) role.* = null;
     }
-    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .runtime_bound = runtime_bound, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
+    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .runtime_bound = runtime_bound, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .reduction = reduction, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;
 }

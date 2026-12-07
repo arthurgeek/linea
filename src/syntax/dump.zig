@@ -737,13 +737,13 @@ fn dumpExpr(
             if (u.binder != ExprId.none) try dumpExpr(w, ast, offsets, u.binder, depth + 1);
             try dumpExpr(w, ast, offsets, u.body, depth + 1);
         },
-        .grouped, .negate, .not, .marked, .borrow, .dereference, .copy_, .panic, .try_, .from_end => {
+        .grouped, .bit_not, .negate, .not, .marked, .borrow, .dereference, .copy_, .panic, .try_, .from_end => {
             try w.writeByte('\n');
             try dumpExpr(w, ast, offsets, ast.unaryOperand(id), depth + 1);
         },
         // A while prints its condition then its body, an assignment its target
         // then its value, so all three read in the order they are written.
-        .index, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => {
+        .index, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => {
             try w.writeByte('\n');
             const bin = ast.binary(id);
             try dumpExpr(w, ast, offsets, bin.lhs, depth + 1);

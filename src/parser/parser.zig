@@ -335,8 +335,12 @@ fn precedence(tag: Tag) u8 {
         // Comparison binds looser than arithmetic, so `a + 1 < b` groups the
         // arithmetic first.
         .equal_equal, .bang_equal, .less, .less_equal, .greater, .greater_equal => 4,
-        .plus, .minus => 5,
-        .star, .slash, .percent => 6,
+        .pipe => 5,
+        .caret => 6,
+        .ampersand => 7,
+        .less_less, .greater_greater => 8,
+        .plus, .minus => 9,
+        .star, .slash, .percent => 10,
         else => 0,
     };
 }
@@ -353,6 +357,11 @@ fn binaryTag(tag: Tag) Expr.Tag {
         .star => .mul,
         .slash => .div,
         .percent => .rem,
+        .ampersand => .bit_and,
+        .pipe => .bit_or,
+        .caret => .bit_xor,
+        .less_less => .shift_left,
+        .greater_greater => .shift_right,
         .ampersand_ampersand => .logical_and,
         .pipe_pipe => .logical_or,
         .equal_equal => .eq,
@@ -419,7 +428,7 @@ const Parser = struct {
     depth: u32 = 0,
     /// Whether a default in a lambda's parameter list is being read, where a
     /// `|` closes the list rather than opening a lambda a jump carries.
-    in_lambda_default: bool = false,
+    lambda_default_lists: ?u32 = null,
     /// The deepest `depth` reached inside the subtree being measured. A form
     /// read in a loop is built above operands already finished, so how tall
     /// its tree is cannot be read off the frames still open: this is what
@@ -574,10 +583,14 @@ const Parser = struct {
         }
     };
 
+    fn atLambdaDefault(self: *const Parser) bool {
+        return self.lambda_default_lists == self.lists;
+    }
+
     fn typeExprContext(self: *const Parser) TypeExprContext {
         return .{
             .in_written_type = self.written_type_depth != 0,
-            .in_lambda_default = self.in_lambda_default,
+            .in_lambda_default = self.atLambdaDefault(),
             .result_may_split = self.result_may_split,
             .reported_nesting = self.reported_nesting,
             .control_header = self.control_header,
@@ -5214,9 +5227,9 @@ const Parser = struct {
             var default: ExprId = ExprId.none;
             const eq = self.cursor.current();
             if (self.cursor.eat(.equal) != null) {
-                const outer_default = self.in_lambda_default;
-                self.in_lambda_default = delimiter == .pipes;
-                defer self.in_lambda_default = outer_default;
+                const outer_default = self.lambda_default_lists;
+                self.lambda_default_lists = if (delimiter == .pipes) self.lists else null;
+                defer self.lambda_default_lists = outer_default;
                 // A callable type's default is read by every reading of a
                 // bracket around the type, as an array's length is.
                 default = if (self.atCallerLocation()) blk: {
@@ -5607,9 +5620,9 @@ const Parser = struct {
         }
         // The body is no longer inside the parameter list, so a jump in it
         // may carry a lambda again.
-        const outer_default = self.in_lambda_default;
-        self.in_lambda_default = false;
-        defer self.in_lambda_default = outer_default;
+        const outer_default = self.lambda_default_lists;
+        self.lambda_default_lists = null;
+        defer self.lambda_default_lists = outer_default;
         const body = if (self.cursor.at(.l_brace))
             try self.parseBraced("this lambda body is never closed")
         else
@@ -5637,6 +5650,9 @@ const Parser = struct {
     /// A block whose extent excluded its own braces read as its contents,
     /// which is not a block: a rewrite that moved one dropped them.
     fn parseBody(self: *Parser, start: TokenId, terminator: Tag) !ExprId {
+        const outer_default = self.lambda_default_lists;
+        self.lambda_default_lists = null;
+        defer self.lambda_default_lists = outer_default;
         // A block's statements are in no list, whatever holds the block.
         const outer_lists = self.lists;
         self.lists = 0;
@@ -7166,6 +7182,7 @@ const Parser = struct {
             self.stepOverRefusedTokens();
             if (self.finishedAtALineBreak()) break;
             const op = self.cursor.peek();
+            if (op == .pipe and self.atLambdaDefault()) break;
             const prec = precedence(op);
             if (prec == 0 or prec < min_prec) break;
 
@@ -7275,11 +7292,12 @@ const Parser = struct {
             const operand = try self.parseUnary();
             return self.builder.addUnary(.borrow, at, self.rangeFrom(at), operand);
         }
-        if (self.cursor.at(.bang)) {
+        if (self.cursor.at(.bang) or self.cursor.at(.tilde)) {
+            const tag: Expr.Tag = if (self.cursor.at(.bang)) .not else .bit_not;
             const op = self.cursor.current();
             _ = self.cursor.advance();
             const operand = try self.parseUnary();
-            return self.builder.addUnary(.not, op, self.rangeFrom(op), operand);
+            return self.builder.addUnary(tag, op, self.rangeFrom(op), operand);
         }
         if (self.cursor.at(.minus)) {
             const op = self.cursor.current();
@@ -7531,6 +7549,9 @@ const Parser = struct {
     /// The index inside a bracket and the `]` that closes it, the cursor on
     /// the `[`.
     fn parseIndex(self: *Parser) std.mem.Allocator.Error!ExprId {
+        const outer_default = self.lambda_default_lists;
+        self.lambda_default_lists = null;
+        defer self.lambda_default_lists = outer_default;
         const open = self.cursor.advance();
         self.indexes += 1;
         defer self.indexes -= 1;
@@ -7889,7 +7910,7 @@ const Parser = struct {
         // A `|` here opens a lambda the jump carries, except in a lambda's
         // parameter default, where it closes the list: `|x = return| x`
         // defaults to a bare `return`.
-        const ends = inExprFollow(self.cursor.peek()) and (!self.cursor.at(.pipe) or self.in_lambda_default);
+        const ends = inExprFollow(self.cursor.peek()) and (!self.cursor.at(.pipe) or self.atLambdaDefault());
         const value = if (ends or self.cursor.at(.comma) or self.cursor.precededByNewline())
             ExprId.none
         else
@@ -8433,6 +8454,7 @@ const Parser = struct {
             .try_,
             // Built around a finished initializer, never by `parsePrimary`.
             .unwrap_else,
+            .bit_not,
             .negate,
             // `a[^k]` counts back by `k`, and a suffix after the caret belongs
             // to `k`: the caret is read around a finished operand, so nothing
@@ -8442,6 +8464,11 @@ const Parser = struct {
             .float_literal,
             .bool_literal,
             .unit_literal,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,
@@ -9822,6 +9849,28 @@ test "logical operators bind looser than comparison, and `!` tighter than both" 
     try testing.expect(std.mem.indexOf(u8, got.dump, "logical_or") != null);
     try testing.expect(std.mem.indexOf(u8, got.dump, "logical_and") != null);
     try testing.expect(std.mem.indexOf(u8, got.dump, "not") != null);
+}
+
+test "bitwise operators associate left and preserve their precedence" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "t.lin", .text = "fn f() -> Bool { a | b | c & d & e + f * g == h }" };
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(u32, 0), sink.error_count);
+    const equal = ast.blockOf(ast.declBody(node.DeclId.at(0))).tail;
+    try testing.expectEqual(Expr.Tag.eq, ast.exprTag(equal));
+    const or_outer = ast.binary(ast.binary(equal).lhs);
+    try testing.expectEqual(Expr.Tag.bit_or, ast.exprTag(ast.binary(equal).lhs));
+    try testing.expectEqual(Expr.Tag.bit_or, ast.exprTag(or_outer.lhs));
+    try testing.expectEqual(Expr.Tag.bit_and, ast.exprTag(or_outer.rhs));
+    const and_outer = ast.binary(or_outer.rhs);
+    try testing.expectEqual(Expr.Tag.bit_and, ast.exprTag(and_outer.lhs));
+    try testing.expectEqual(Expr.Tag.add, ast.exprTag(and_outer.rhs));
+    try testing.expectEqual(Expr.Tag.mul, ast.exprTag(ast.binary(and_outer.rhs).rhs));
 }
 
 test "a binding and a tail" {
