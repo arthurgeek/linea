@@ -498,6 +498,8 @@ pub const ArrayStorage = enum { ordinary, columnar };
 /// holds no descriptor. An ordinary array must be selected explicitly.
 pub const StorageType = struct {
     ty: TypeId,
+    /// For an observation this describes the reachable array. The observation
+    /// itself retains its ordinary pointer representation.
     array: ArrayStorage,
 
     pub fn compatible(self: StorageType, other: StorageType) bool {

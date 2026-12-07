@@ -674,7 +674,8 @@ fn readStoredValue(b: *Mir.Builder, block: BlockId, typing: Typing, address: Ins
     if (layout.isAggregate()) return address;
     if (layout.size == 0)
         return b.addInst(block, .{ .tag = .constant, .result_role = .value, .ty = ty, .span = span, .data = .{ .constant = 0 } });
-    return b.addInst(block, .{ .tag = .load_indirect, .result_role = .value, .ty = ty, .span = span, .data = .{ .unary = address } });
+    const mode = b.insts.items(.array_storage)[address.index()];
+    return b.addInst(block, .{ .tag = .load_indirect, .result_role = .value, .ty = ty, .array_storage = mode, .span = span, .data = .{ .unary = address } });
 }
 
 fn lowerClosureRelease(gpa: std.mem.Allocator, ast: *const Ast, typing: *const Typing, mono: *Mono, closure_type: TypeId) !Mir {
@@ -1675,6 +1676,7 @@ const Lowerer = struct {
         };
         const array_storage: types_mod.ArrayStorage = switch (tag) {
             .addr_of, .load => self.b.slot_arrays.items[data.local.index()],
+            .borrow, .observe => self.b.insts.items(.array_storage)[data.unary.index()],
             else => .ordinary,
         };
         return self.b.addInst(self.block, .{ .tag = tag, .result_role = role, .ty = ty, .array_storage = array_storage, .span = span, .data = data });
@@ -1714,7 +1716,10 @@ const Lowerer = struct {
 
     fn knownValueStorage(self: *const Lowerer, expression: ExprId) types_mod.ArrayStorage {
         var at = self.ast.withoutGroups(expression);
-        while (self.ast.exprTag(at) == .copy_) at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+        while (true) switch (self.ast.exprTag(at)) {
+            .borrow, .dereference, .copy_, .marked => at = self.ast.withoutGroups(self.ast.unaryOperand(at)),
+            else => break,
+        };
         if (self.instance_id != .none and self.mono.instances.isColumnarValue(self.instance_id, at)) return .columnar;
         if (self.typing.columnar_constructions.contains(at)) return .columnar;
         switch (self.ast.exprTag(at)) {
@@ -1769,7 +1774,7 @@ const Lowerer = struct {
             .ty = ty,
             .array = if (self.typing.columnar_bindings.contains(binding))
                 .columnar
-            else if (self.types().get(ty) == .array and d.init != .none)
+            else if (d.init != .none)
                 self.knownValueStorage(d.init)
             else
                 .ordinary,
@@ -10632,4 +10637,60 @@ test "columnar specialization keeps lending boundaries distinct from owned rows"
                 try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
         }
     }
+}
+
+test "columnar explicit array observation retains its physical projection" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn retain(rows: borrow [Particle; 2]) -> borrow [Particle; 2] where carries(rows) { copy(rows) }
+        \\fn first(rows: borrow [Particle; 2]) -> UInt8 { (*rows)[1].id }
+        \\fn main() -> UInt8 {
+        \\    let columns: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let seen = retain(borrow columns)
+        \\    first(seen)
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var projected: ?struct { target: *Mir, observation: InstId } = null;
+    var calls: usize = 0;
+    for (0..entry.insts.len) |index| {
+        const id = InstId.at(@intCast(index));
+        if (entry.tagOf(id) != .call) continue;
+        const target = &module.functions[entry.callOf(id).func.index()];
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, target.slotStorageOf(.at(0)).array);
+        if (calls == 0) {
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, target.returnStorage().array);
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(id).array);
+        }
+        calls += 1;
+        for (0..target.insts.len) |step| {
+            const field = InstId.at(@intCast(step));
+            if (target.tagOf(field) != .field_addr) continue;
+            const base = target.fieldAddrOf(field).base;
+            if (target.tagOf(base) != .observe or target.storageOf(base).array != .columnar) continue;
+            if (module.types.get(target.typeOf(field)) != .array) continue;
+            projected = .{ .target = target, .observation = base };
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), calls);
+    const column = projected orelse return error.MissingObservedColumn;
+
+    const verify = @import("verify.zig").verify;
+    var baseline = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &baseline));
+    try testing.expect(baseline.hasErrors());
+    for (baseline.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+
+    column.target.insts.items(.array_storage)[column.observation.index()] = .ordinary;
+    var altered = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &altered));
+    for (altered.items()) |report|
+        if (std.mem.endsWith(u8, report.message, "changes physical layout through an observation")) return;
+    return error.MissingObservationLayoutDiagnostic;
 }

@@ -514,7 +514,7 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
         const id = InstId.at(@intCast(i));
         out[i] = switch (mir.tagOf(id)) {
             .addr_of => .{ .origin = .{ .slot = .{ .local = mir.localOf(id), .off = 0 } }, .carrier = .{ .slot = mir.localOf(id) } },
-            .observe => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = mir.unaryOf(id) } },
+            .observe => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = mir.unaryOf(id) } },
             .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = id } },
             .static_addr => .{ .origin = .{ .static = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = id } },
             .load => blk: {
@@ -1270,6 +1270,10 @@ const Function = struct {
                             mir.resultRoleOf(pointer) != .value or mir.resultRoleOf(address) != .managed_address)
                         {
                             try self.reportInstruction(id, "%{d} has an invalid observation projection", .{id.index()});
+                            return false;
+                        }
+                        if (mir.storageOf(pointer).array != mir.storageOf(address).array) {
+                            try self.reportInstruction(id, "%{d} changes physical layout through an observation", .{id.index()});
                             return false;
                         }
                     },
@@ -2882,7 +2886,11 @@ const Function = struct {
                             try self.reportInstruction(id, "%{d} reads through an address with a different physical layout", .{id.index()});
                         }
                     },
-                    .load_raw => _ = try self.indirectAddress(id, mir.rawAccessOf(id).address, true, "reads"),
+                    .load_raw => {
+                        _ = try self.indirectAddress(id, mir.rawAccessOf(id).address, true, "reads");
+                        if (mir.storageOf(id).array != .ordinary)
+                            try self.reportInstruction(id, "%{d} reads a layout-qualified observation through a raw address", .{id.index()});
+                    },
                     .store => try self.storedValue(id),
                     .store_indirect => {
                         _ = try self.indirectAddress(id, mir.binaryOf(id).lhs, false, "writes");
@@ -2918,13 +2926,20 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} stores a value of a different type into slot ${d}", .{
                 id.index(), s.local.index(),
             });
+        } else if (!self.mir.storageOf(s.value).compatible(self.mir.slotStorageOf(s.local))) {
+            try self.reportInstruction(id, "%{d} stores a value into a slot with a different physical layout", .{id.index()});
         }
     }
 
     fn indirectStoredValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const value = if (self.mir.tagOf(id) == .store_raw) self.mir.rawAccessOf(id).value else self.mir.binaryOf(id).rhs;
-        if (self.mir.resultRoleOf(value) == .value and self.mir.typeOf(value) == self.mir.typeOf(id)) return;
-        try self.reportInstruction(id, "%{d} stores a value of a different type through an address", .{id.index()});
+        if (self.mir.resultRoleOf(value) != .value or self.mir.typeOf(value) != self.mir.typeOf(id)) {
+            try self.reportInstruction(id, "%{d} stores a value of a different type through an address", .{id.index()});
+            return;
+        }
+        const mode = if (self.mir.tagOf(id) == .store_raw) .ordinary else self.mir.storageOf(self.mir.binaryOf(id).lhs).array;
+        if (self.mir.storageOf(value).array != mode)
+            try self.reportInstruction(id, "%{d} stores a value through an address with a different physical layout", .{id.index()});
     }
 
     fn branchCondition(self: *Function, id: InstId) std.mem.Allocator.Error!void {
@@ -2959,6 +2974,8 @@ const Function = struct {
         }
         if (!self.isValueFor(value, self.mir.return_type)) {
             try self.reportInstruction(id, "%{d} returns a value with the wrong computation representation", .{id.index()});
+        } else if (self.mir.storageOf(value).array != self.mir.return_array) {
+            try self.reportInstruction(id, "%{d} returns a value with a different physical layout", .{id.index()});
         }
     }
 
@@ -3022,8 +3039,10 @@ const Function = struct {
                 );
                 continue;
             }
-            if (wants_address and !self.mir.storageOf(a).compatible(callee.slotStorageOf(LocalId.at(@intCast(i))))) {
-                try self.reportInstruction(id, "%{d} passes managed address argument {d} with a different physical layout", .{ id.index(), i });
+            const expected = callee.slotStorageOf(.at(@intCast(i)));
+            if (self.mir.storageOf(a).array != expected.array) {
+                const kind = if (wants_address) "managed address" else "value";
+                try self.reportInstruction(id, "%{d} passes {s} argument {d} with a different physical layout", .{ id.index(), kind, i });
                 continue;
             }
             const loss = if (wants_address) null else self.pointerTransportLoss(wants, self.mir.typeOf(a));
@@ -3070,8 +3089,9 @@ const Function = struct {
             const loss = if (wants_address) null else self.pointerTransportLoss(param.ty, self.mir.typeOf(arg));
             if (wants_address and self.mir.typeOf(arg) != self.module.types.erased(param.ty)) {
                 try self.reportInstruction(id, "%{d} managed argument {d} has the wrong type", .{ id.index(), i });
-            } else if (wants_address and self.mir.storageOf(arg).array != .ordinary) {
-                try self.reportInstruction(id, "%{d} managed argument {d} does not have ordinary callable layout", .{ id.index(), i });
+            } else if (self.mir.storageOf(arg).array != .ordinary) {
+                const kind = if (wants_address) "managed" else "value";
+                try self.reportInstruction(id, "%{d} {s} argument {d} does not have ordinary callable layout", .{ id.index(), kind, i });
             } else if (loss) |lost| {
                 try self.reportInstruction(id, "%{d} passes {s} argument {d} with a different {s}", .{
                     id.index(), lost.pointer, i, lost.identity,

@@ -1985,7 +1985,8 @@ const ArrayResultFlow = struct {
                         // transfers the array itself and keeps its layout.
                         const carried = try scope.through(pool, self.typing.exprType(event.source));
                         if (!canCarryColumnar(pool, carried)) continue;
-                        if (pool.get(pool.get(carried).array.element).struct_.ownership_policy != .copyable) continue;
+                        const referent = pool.view().observedReceiver(carried).receiver;
+                        if (pool.get(pool.get(referent).array.element).struct_.ownership_policy != .copyable) continue;
                         try self.storage_uses.append(self.scratch, .{
                             .instance = instance,
                             .use = .{ .at = event.source, .array = event.source, .kind = .variant_payload },
@@ -1996,7 +1997,7 @@ const ArrayResultFlow = struct {
                     else => {},
                 }
                 switch (self.typing.get(ty)) {
-                    .array, .parameter => {},
+                    .array, .borrow, .parameter => {},
                     else => continue,
                 }
                 if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
@@ -2045,7 +2046,7 @@ const ArrayResultFlow = struct {
                         if (binding == .none) continue;
                         const ty = self.typing.bindingType(binding);
                         switch (self.typing.get(ty)) {
-                            .array, .parameter => {},
+                            .array, .borrow, .parameter => {},
                             else => continue,
                         }
                         const concrete = try scope.through(pool, ty);
@@ -2120,7 +2121,7 @@ const ArrayResultFlow = struct {
                         self.typing.call_index.rangePlaceOf(self.typing, item.expr) == null;
                     self.seed(fact, if (builtin_element) .ordinary else .unresolved);
                 },
-                .borrow, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
+                .borrow, .dereference, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
@@ -2210,7 +2211,8 @@ const ArrayResultFlow = struct {
     }
 
     fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
-        return switch (pool.get(ty)) {
+        const referent = pool.view().observedReceiver(ty).receiver;
+        return switch (pool.get(referent)) {
             .array => |array| pool.get(array.element) == .struct_,
             else => false,
         };
@@ -3421,7 +3423,8 @@ const Discovery = struct {
 
     fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
         if (!ArrayResultFlow.canCarryColumnar(self.pool, storage.ty)) return;
-        const row = self.pool.get(self.pool.get(storage.ty).array.element).struct_;
+        const referent = self.pool.view().observedReceiver(storage.ty).receiver;
+        const row = self.pool.get(self.pool.get(referent).array.element).struct_;
         if (row.ownership_policy != .copyable) return;
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }

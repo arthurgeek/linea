@@ -723,14 +723,27 @@ pub const ColumnLayouts = struct {
 
     pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         for (functions) |*f| {
-            if (f.return_array == .columnar) _ = try self.getOrNote(gpa, typing, f.return_type);
-            for (f.locals, f.slot_arrays) |ty, mode| {
-                if (mode == .columnar) _ = try self.getOrNote(gpa, typing, ty);
-            }
-            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| {
-                if (mode == .columnar) _ = try self.getOrNote(gpa, typing, ty);
-            }
+            try self.require(gpa, typing, f.returnStorage());
+            for (f.locals, f.slot_arrays) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
         }
+    }
+
+    fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        if (storage.array != .columnar) return;
+        var referent = storage.ty;
+        while (referent.index() < typing.pool.len) {
+            const ty = typing.get(referent);
+            if (ty != .borrow) {
+                _ = try self.getOrNote(gpa, typing, referent);
+                return;
+            }
+            // A checked observation type is interned after its referent.
+            // Also bound the walk when validating malformed MIR.
+            if (ty.borrow.referent.index() >= referent.index()) return error.InvalidColumnarType;
+            referent = ty.borrow.referent;
+        }
+        return error.InvalidColumnarType;
     }
 
     pub fn getOrNote(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, ty: TypeId) (std.mem.Allocator.Error || error{InvalidColumnarType})!types_mod.ColumnarArrayLayout {
@@ -897,6 +910,9 @@ pub const Module = struct {
     }
 
     pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
+        // A borrow stores a word. Its layout metadata describes the object
+        // reached through that word.
+        if (self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
         return switch (storage.array) {
             .ordinary => self.layoutOf(storage.ty),
             .columnar => if (self.column_layouts.entries.get(storage.ty)) |layout|
