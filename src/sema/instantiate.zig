@@ -1748,9 +1748,10 @@ fn instantiateWithReceipts(
         }
     }
 
-    try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
     if (typing.columnar_locals.count() != 0)
-        try settleArrayResults(gpa, program, resolution, typing, &disposals.value_flow, sink, &out);
+        try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
+    if (!sink.hasErrors())
+        try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
 
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
@@ -1794,7 +1795,20 @@ const ArrayResultFlow = struct {
     const Binding = struct { instance: InstanceId, binding: BindingId };
     const Node = struct {
         modes: u3 = 0,
+        remaining: usize = 0,
+        built: bool = false,
+        ready: bool = false,
+        waiting_for_call: bool = false,
         users: std.ArrayList(Fact) = .empty,
+        calls: std.ArrayList(usize) = .empty,
+    };
+    const Argument = struct { ordinal: u32, fact: Fact };
+    const Call = struct {
+        site: Value,
+        arguments: []const Argument,
+        remaining: usize = 0,
+        selected: bool = false,
+        refused: bool = false,
     };
 
     scratch: std.mem.Allocator,
@@ -1806,7 +1820,13 @@ const ArrayResultFlow = struct {
     values: std.AutoHashMapUnmanaged(Value, Fact) = .empty,
     initializers: std.AutoHashMapUnmanaged(Binding, Fact) = .empty,
     pending: std.ArrayList(Value) = .empty,
-    results: []?Fact,
+    processed_values: usize = 0,
+    results: std.ArrayList(?Fact) = .empty,
+    ready: std.ArrayList(Fact) = .empty,
+    settled: usize = 0,
+    calls: std.ArrayList(Call) = .empty,
+    by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
+    ready_calls: std.ArrayList(usize) = .empty,
 
     fn add(self: *ArrayResultFlow) !Fact {
         const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
@@ -1826,7 +1846,24 @@ const ArrayResultFlow = struct {
 
     fn connect(self: *ArrayResultFlow, from: Fact, to: Fact) !void {
         if (from == to) return;
-        try self.nodes.items[from.index()].users.append(self.scratch, to);
+        const source = &self.nodes.items[from.index()];
+        const target = &self.nodes.items[to.index()];
+        std.debug.assert(!target.ready);
+        if (source.ready) {
+            target.modes |= source.modes;
+        } else {
+            try source.users.append(self.scratch, to);
+            target.remaining += 1;
+        }
+    }
+
+    fn enqueue(self: *ArrayResultFlow, fact: Fact) !void {
+        const entry = &self.nodes.items[fact.index()];
+        if (!entry.built or entry.ready or entry.waiting_for_call or entry.remaining != 0) return;
+        entry.ready = true;
+        self.settled += 1;
+        if (entry.modes == 0) entry.modes = @intFromEnum(Mode.unresolved);
+        try self.ready.append(self.scratch, fact);
     }
 
     fn seed(self: *ArrayResultFlow, fact: Fact, mode: Mode) void {
@@ -1846,7 +1883,7 @@ const ArrayResultFlow = struct {
         };
     }
 
-    fn recordBody(self: *ArrayResultFlow, flow: *const @import("../ownership/cfg.zig").ValueFlow, body: @import("../ownership/cfg.zig").ValueFlow.Body, instance: InstanceId, result: Fact) !void {
+    fn recordBody(self: *ArrayResultFlow, flow: *const @import("../ownership/cfg.zig").ValueFlow, body: @import("../ownership/cfg.zig").ValueFlow.Body, instance: InstanceId, result: ?Fact) !void {
         const operations = flow.operations.slice();
         for (body.blocks.start..body.blocks.end) |ordinal| {
             if (flow.dominators[ordinal] == .none) continue;
@@ -1864,11 +1901,11 @@ const ArrayResultFlow = struct {
                 const source = operations.items(.source)[index];
                 if (source == .none) continue;
                 switch (operations.items(.tag)[index]) {
-                    .returned => {
+                    .returned => if (result) |destination| {
                         if (operations.items(.projection)[index] == .whole) {
-                            try self.connectValue(instance, source, result);
+                            try self.connectValue(instance, source, destination);
                         } else {
-                            self.seed(result, .unresolved);
+                            self.seed(destination, .unresolved);
                         }
                     },
                     .init => {
@@ -1889,9 +1926,8 @@ const ArrayResultFlow = struct {
     }
 
     fn finishSources(self: *ArrayResultFlow) !void {
-        var at: usize = 0;
-        while (at < self.pending.items.len) : (at += 1) {
-            const item = self.pending.items[at];
+        while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
+            const item = self.pending.items[self.processed_values];
             const fact = self.values.get(item).?;
             switch (self.ast.exprTag(item.expr)) {
                 .name_ref, .param_argument => {
@@ -1908,101 +1944,308 @@ const ArrayResultFlow = struct {
                 .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
-                    const targets = self.table.representation_facts.get(item.instance).?;
-                    if (targets.calls.get(item.expr)) |callee| {
-                        if (self.results[callee.index()]) |result| {
-                            try self.connect(result, fact);
-                        } else {
-                            const target = self.table.instances.items[callee.index()].key.body;
-                            const external = target == .declaration and self.ast.declIsExtern(target.declaration);
-                            self.seed(fact, if (external) .ordinary else .unresolved);
+                    if (self.by_call.get(item)) |site| {
+                        if (!self.calls.items[site].selected) {
+                            self.nodes.items[fact.index()].waiting_for_call = true;
+                            continue;
                         }
-                    } else {
-                        self.seed(fact, .unresolved);
+                        if (self.calls.items[site].refused) {
+                            self.seed(fact, .unresolved);
+                            continue;
+                        }
                     }
+                    try self.followCall(item, fact);
                 },
                 else => self.seed(fact, .unresolved),
             }
         }
     }
 
-    fn propagate(self: *ArrayResultFlow) !void {
-        var work: std.ArrayList(Fact) = .empty;
-        for (self.nodes.items, 0..) |entry, ordinal| {
-            if (entry.modes != 0) try work.append(self.scratch, @enumFromInt(ordinal));
+    fn followCall(self: *ArrayResultFlow, site: Value, destination: Fact) !void {
+        const targets = self.table.representation_facts.get(site.instance).?;
+        const callee = targets.calls.get(site.expr) orelse {
+            self.seed(destination, .unresolved);
+            return;
+        };
+        if (self.results.items[callee.index()]) |result| {
+            try self.connect(result, destination);
+        } else {
+            const target = self.table.instances.items[callee.index()].key.body;
+            const external = target == .declaration and self.ast.declIsExtern(target.declaration);
+            self.seed(destination, if (external) .ordinary else .unresolved);
         }
-        try self.drain(&work);
-        // A returning path with no established origin cannot silently take
-        // the mode of another path. Unseeded cycles are unresolved too.
-        for (self.nodes.items, 0..) |*entry, ordinal| {
-            if (entry.modes != 0) continue;
-            entry.modes = @intFromEnum(Mode.unresolved);
-            try work.append(self.scratch, @enumFromInt(ordinal));
-        }
-        try self.drain(&work);
     }
 
-    fn drain(self: *ArrayResultFlow, work: *std.ArrayList(Fact)) !void {
-        while (work.pop()) |id| {
-            const entry = self.nodes.items[id.index()];
-            for (entry.users.items) |user| {
-                const modes = &self.nodes.items[user.index()].modes;
-                const combined = modes.* | entry.modes;
-                if (combined == modes.*) continue;
-                modes.* = combined;
-                try work.append(self.scratch, user);
+    fn recordCalls(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, scope: types_mod.Instantiation) !void {
+        const targets = self.table.representation_facts.get(instance).?;
+        var calls = targets.calls.iterator();
+        while (calls.next()) |entry| {
+            const target = self.table.instances.items[entry.value_ptr.index()].key.body;
+            if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration))) continue;
+            const expr = entry.key_ptr.*;
+            const normal = self.typing.call_index.callOf(self.typing, expr) orelse continue;
+            var arguments: std.ArrayList(Argument) = .empty;
+            for (normal.args, 0..) |arg, ordinal| {
+                if (arg == .none) continue;
+                const ty = try scope.through(pool, self.typing.exprType(arg));
+                if (!canCarryColumnar(pool, ty)) continue;
+                try arguments.append(self.scratch, .{ .ordinal = @intCast(ordinal), .fact = try self.value(instance, arg) });
+            }
+            if (arguments.items.len == 0) continue;
+            const site: Value = .{ .instance = instance, .expr = expr };
+            const index = self.calls.items.len;
+            try self.by_call.put(self.scratch, site, index);
+            var call: Call = .{ .site = site, .arguments = arguments.items };
+            for (arguments.items) |argument| {
+                const fact = &self.nodes.items[argument.fact.index()];
+                if (fact.ready) continue;
+                call.remaining += 1;
+                try fact.calls.append(self.scratch, index);
+            }
+            try self.calls.append(self.scratch, call);
+            if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
+        }
+    }
+
+    fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
+        return switch (pool.get(ty)) {
+            .array => |array| pool.get(array.element) == .struct_,
+            else => false,
+        };
+    }
+
+    fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
+        const start = self.results.items.len;
+        const end = self.table.instances.items.len;
+        const first_fact = self.nodes.items.len;
+        try self.results.resize(self.scratch, end);
+        @memset(self.results.items[start..], null);
+        for (start..end) |ordinal| {
+            const instance_id: InstanceId = .at(@intCast(ordinal));
+            const key = self.table.instances.items[ordinal].key;
+            const source = sourceBody(self.ast, self.resolution, self.typing, key) orelse continue;
+            if (source.body == .none) continue;
+            const parameters = typecheck.bodyParametersOf(self.ast, self.resolution, self.typing, source.decl);
+            const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+            defer self.table.gpa.free(scope.args);
+            const ty = try scope.through(pool, source.returns);
+            const result = if (canCarryColumnar(pool, ty)) try self.add() else null;
+            self.results.items[ordinal] = result;
+            const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
+                .declaration => |decl| .{ .declaration = decl },
+                .closure => |closure| .{ .closure = self.typing.closureOf(closure).expr },
+                else => unreachable,
+            };
+            if (execution.bodyFor(body_key)) |body|
+                try self.recordBody(execution, body, instance_id, result);
+            try self.recordCalls(pool, instance_id, scope);
+        }
+        try self.finishSources();
+        for (first_fact..self.nodes.items.len) |ordinal| {
+            self.nodes.items[ordinal].built = true;
+            try self.enqueue(@enumFromInt(ordinal));
+        }
+    }
+
+    /// A recursive return can close without an argument guess. Exclude
+    /// every value that still depends on an unselected call before taking
+    /// the union of origins in the remaining dependency cycles.
+    fn closeRecursiveResults(self: *ArrayResultFlow) !bool {
+        if (self.settled == self.nodes.items.len) return false;
+        var arena = std.heap.ArenaAllocator.init(self.table.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const blocked = try scratch.alloc(bool, self.nodes.items.len);
+        @memset(blocked, false);
+        var work: std.ArrayList(Fact) = .empty;
+        for (self.nodes.items, 0..) |entry, ordinal| {
+            if (!entry.waiting_for_call) continue;
+            blocked[ordinal] = true;
+            try work.append(scratch, @enumFromInt(ordinal));
+        }
+        while (work.pop()) |fact| {
+            for (self.nodes.items[fact.index()].users.items) |user| {
+                if (blocked[user.index()]) continue;
+                blocked[user.index()] = true;
+                try work.append(scratch, user);
+            }
+        }
+        for (self.nodes.items, blocked, 0..) |entry, is_blocked, ordinal| {
+            if (!entry.ready and !is_blocked and entry.modes != 0)
+                try work.append(scratch, @enumFromInt(ordinal));
+        }
+        try self.spreadCycleModes(scratch, blocked, &work);
+        for (self.nodes.items, blocked, 0..) |*entry, is_blocked, ordinal| {
+            if (entry.ready or is_blocked or entry.modes != 0) continue;
+            entry.modes = @intFromEnum(Mode.unresolved);
+            try work.append(scratch, @enumFromInt(ordinal));
+        }
+        try self.spreadCycleModes(scratch, blocked, &work);
+        const before = self.settled;
+        for (self.nodes.items, blocked, 0..) |*entry, is_blocked, ordinal| {
+            if (entry.ready or is_blocked) continue;
+            entry.ready = true;
+            self.settled += 1;
+            try self.ready.append(self.scratch, @enumFromInt(ordinal));
+        }
+        return self.settled != before;
+    }
+
+    fn spreadCycleModes(self: *ArrayResultFlow, scratch: std.mem.Allocator, blocked: []const bool, work: *std.ArrayList(Fact)) !void {
+        while (work.pop()) |fact| {
+            const source = self.nodes.items[fact.index()];
+            for (source.users.items) |user| {
+                const target = &self.nodes.items[user.index()];
+                if (target.ready or blocked[user.index()]) continue;
+                const combined = target.modes | source.modes;
+                if (combined == target.modes) continue;
+                target.modes = combined;
+                try work.append(scratch, user);
+            }
+        }
+    }
+
+    fn publishReady(self: *ArrayResultFlow) !void {
+        while (self.ready.pop()) |fact| {
+            const entry = self.nodes.items[fact.index()];
+            for (entry.users.items) |id| {
+                const user = &self.nodes.items[id.index()];
+                user.modes |= entry.modes;
+                user.remaining -= 1;
+                try self.enqueue(id);
+            }
+            for (entry.calls.items) |index| {
+                const call = &self.calls.items[index];
+                call.remaining -= 1;
+                if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
             }
         }
     }
 };
+
+/// Follow only published call targets and fixed body references. Both
+/// layout diagnostics and final instance compaction use this reachability.
+fn collectReachedInstances(
+    gpa: std.mem.Allocator,
+    builder: *const TableBuilder,
+    canonical: ?[]const InstanceId,
+    origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId),
+) ![]InstanceId {
+    const Walk = struct {
+        gpa: std.mem.Allocator,
+        canonical: ?[]const InstanceId,
+        seen: []bool,
+        reached: std.ArrayList(InstanceId) = .empty,
+
+        fn add(self: *@This(), id: InstanceId) !void {
+            const selected = if (self.canonical) |aliases| aliases[id.index()] else id;
+            if (self.seen[selected.index()]) return;
+            self.seen[selected.index()] = true;
+            try self.reached.append(self.gpa, selected);
+        }
+    };
+    const visited = try gpa.alloc(bool, builder.instances.items.len);
+    defer gpa.free(visited);
+    @memset(visited, false);
+    var walk: Walk = .{ .gpa = gpa, .canonical = canonical, .seen = visited };
+    errdefer walk.reached.deinit(gpa);
+    var roots = builder.roots.keyIterator();
+    while (roots.next()) |root| try walk.add(root.*);
+    var cursor: usize = 0;
+    while (cursor < walk.reached.items.len) : (cursor += 1) {
+        const owner = walk.reached.items[cursor];
+        const facts = builder.representation_facts.get(owner).?;
+        if (facts.erased_callable) |callee| try walk.add(callee);
+        var calls = facts.calls.valueIterator();
+        while (calls.next()) |callee| try walk.add(callee.*);
+        var placed_calls = facts.placed_calls.valueIterator();
+        while (placed_calls.next()) |callee| try walk.add(callee.*);
+        var protocols = facts.protocol_calls.valueIterator();
+        while (protocols.next()) |call| try walk.add(call.callee);
+        const logical = if (origins) |rows| rows.get(owner) orelse owner else owner;
+        const refs = builder.reference_ranges.items[logical.index()];
+        for (builder.reference_targets.items[refs.start..refs.end]) |callee| try walk.add(callee);
+        if (builder.release_plans.get(owner)) |plan|
+            for (plan.calls) |call| try walk.add(call.callee);
+    }
+    return walk.reached.toOwnedSlice(gpa);
+}
 
 fn settleArrayResults(
     gpa: std.mem.Allocator,
     program: *const ExpandedProgram,
     resolution: *const Resolution,
     typing: *const Typing,
-    execution: *const @import("../ownership/cfg.zig").ValueFlow,
+    disposals: *const DisposalPlan,
     sink: *Sink,
     out: *Instantiation,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const scratch = arena.allocator();
     var flow: ArrayResultFlow = .{
-        .scratch = scratch,
+        .scratch = arena.allocator(),
         .ast = &program.ast,
         .resolution = resolution,
         .typing = typing,
         .table = &out.builder,
-        .results = try scratch.alloc(?ArrayResultFlow.Fact, out.builder.instances.items.len),
     };
-    @memset(flow.results, null);
-    for (out.builder.instances.items, flow.results, 0..) |instance, *result, ordinal| {
-        const source = sourceBody(&program.ast, resolution, typing, instance.key) orelse continue;
-        if (source.body == .none) continue;
-        const parameters = typecheck.bodyParametersOf(&program.ast, resolution, typing, source.decl);
-        const scope = try parameters.instantiation(gpa, instance.key.body, source.decl, instance.key.args, instance.key.self_ty, instance.key.impl_args);
-        defer gpa.free(scope.args);
-        const ty = try scope.through(&out.pool, source.returns);
-        const row = switch (out.pool.get(ty)) {
-            .array => |array| array.element,
-            else => continue,
+    try flow.buildNew(&disposals.value_flow, &out.pool);
+    while (true) {
+        try flow.publishReady();
+        const index = flow.ready_calls.pop() orelse {
+            if (try flow.closeRecursiveResults()) continue;
+            break;
         };
-        if (out.pool.get(row) != .struct_) continue;
-        result.* = try flow.add();
-        const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (instance.key.body) {
-            .declaration => |decl| .{ .declaration = decl },
-            .closure => |closure| .{ .closure = typing.closureOf(closure).expr },
-            else => unreachable,
-        };
-        if (execution.bodyFor(body_key)) |body|
-            try flow.recordBody(execution, body, .at(@intCast(ordinal)), result.*.?);
+        const call = flow.calls.items[index];
+        const targets = out.builder.representation_facts.get(call.site.instance).?;
+        const provisional = targets.calls.get(call.site.expr).?;
+        var key = out.builder.instances.items[provisional.index()].key;
+        var columns: std.ArrayList(u32) = .empty;
+        for (call.arguments) |argument| {
+            switch (flow.nodes.items[argument.fact.index()].modes) {
+                @intFromEnum(ArrayResultFlow.Mode.ordinary) => {},
+                @intFromEnum(ArrayResultFlow.Mode.columnar) => try columns.append(flow.scratch, argument.ordinal),
+                else => flow.calls.items[index].refused = true,
+            }
+        }
+        flow.calls.items[index].selected = true;
+        const refused = flow.calls.items[index].refused;
+        if (!refused) {
+            key.columnar_parameters = columns.items;
+            const selected = try out.builder.intern(key, program, &out.pool);
+            targets.calls.getPtr(call.site.expr).?.* = selected.id;
+            var next = flow.results.items.len;
+            while (next < out.builder.instances.items.len) : (next += 1) {
+                try discoverReporting(gpa, &program.ast, program, resolution, typing, &out.pool, &out.builder, .at(@intCast(next)), disposals, sink);
+            }
+            if (next != flow.results.items.len) try flow.buildNew(&disposals.value_flow, &out.pool);
+        }
+        if (flow.values.get(call.site)) |fact| {
+            flow.nodes.items[fact.index()].waiting_for_call = false;
+            if (refused) flow.seed(fact, .unresolved) else try flow.followCall(call.site, fact);
+            try flow.enqueue(fact);
+        }
     }
-    try flow.finishSources();
-    try flow.propagate();
-    for (out.builder.instances.items, flow.results) |*instance, maybe_result| {
-        const result = maybe_result orelse continue;
-        switch (flow.nodes.items[result.index()].modes) {
+    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null);
+    const live = try flow.scratch.alloc(bool, flow.results.items.len);
+    @memset(live, false);
+    for (reached) |id| live[id.index()] = true;
+    for (flow.calls.items) |call| {
+        if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
+        const expression = call.site.expr;
+        try sink.addError(
+            .t_soa_layout,
+            program.ast.fileOfExpr(expression),
+            program.ast.exprSpan(expression),
+            "cannot establish a physical layout for this call argument",
+            "supply an argument with a known array representation",
+        );
+    }
+    for (reached) |id| {
+        const instance = &out.builder.instances.items[id.index()];
+        const result = flow.results.items[id.index()] orelse continue;
+        const fact = flow.nodes.items[result.index()];
+        switch (if (fact.ready) fact.modes else 0) {
             @intFromEnum(ArrayResultFlow.Mode.ordinary) => instance.array_result = .ordinary,
             @intFromEnum(ArrayResultFlow.Mode.columnar) => instance.array_result = .columnar,
             else => {
@@ -3791,88 +4034,33 @@ const RequestFlow = struct {
     /// follow their sealed selected targets instead of provisional defaults.
     /// Work is O(instances + reached call/reference edges), plus rebuilding the
     /// retained key index. The only instance-sized arrays belong to this pass.
-    fn publish(self: *RequestFlow, canonical: []const InstanceId) !void {
-        const builder = &self.out.builder;
+    fn publish(gpa: std.mem.Allocator, builder: *TableBuilder, canonical: []const InstanceId, origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId)) !void {
         const count = builder.instances.items.len;
         std.debug.assert(canonical.len == count);
-        const kept = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(kept);
+        const kept = try gpa.alloc(bool, count);
+        defer gpa.free(kept);
         @memset(kept, false);
-        const remap = try self.gpa.alloc(InstanceId, count);
-        defer self.gpa.free(remap);
+        const remap = try gpa.alloc(InstanceId, count);
+        defer gpa.free(remap);
         @memset(remap, .none);
-        var reached: std.ArrayList(InstanceId) = .empty;
-        defer reached.deinit(self.gpa);
-        try reached.ensureTotalCapacity(self.gpa, count);
-        var roots = builder.roots.keyIterator();
-        while (roots.next()) |root| {
-            const selected = canonical[root.index()];
-            if (remap[selected.index()] != .none) continue;
-            remap[selected.index()] = selected;
-            reached.appendAssumeCapacity(selected);
-        }
-        var cursor: usize = 0;
-        while (cursor < reached.items.len) : (cursor += 1) {
-            const owner = reached.items[cursor];
-            const facts = builder.representation_facts.get(owner).?;
-            if (facts.erased_callable) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] == .none) {
-                    remap[selected.index()] = selected;
-                    reached.appendAssumeCapacity(selected);
-                }
-            }
-            var calls = facts.calls.valueIterator();
-            while (calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            var placed_calls = facts.placed_calls.valueIterator();
-            while (placed_calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            var protocols = facts.protocol_calls.valueIterator();
-            while (protocols.next()) |protocol| {
-                const selected = canonical[protocol.callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            const logical = self.logical_origins.get(owner) orelse owner;
-            const refs = builder.reference_ranges.items[logical.index()];
-            for (builder.reference_targets.items[refs.start..refs.end]) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            if (builder.release_plans.get(owner)) |plan| for (plan.calls) |call| {
-                const selected = canonical[call.callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            };
-        }
+        const reached = try collectReachedInstances(gpa, builder, canonical, origins);
+        defer gpa.free(reached);
+        for (reached) |id| remap[id.index()] = id;
         // Stable original order keeps identity numbering deterministic. Allocate
         // every replacement before transferring ownership or mutating facts.
         var instances: std.ArrayList(Instance) = .empty;
-        errdefer instances.deinit(self.gpa);
-        try instances.ensureTotalCapacity(self.gpa, reached.items.len);
+        errdefer instances.deinit(gpa);
+        try instances.ensureTotalCapacity(gpa, reached.len);
         var keyed: Chain(.newest_first) = .empty;
-        errdefer keyed.deinit(self.gpa);
-        try keyed.reserve(self.gpa, @intCast(reached.items.len), reached.items.len);
+        errdefer keyed.deinit(gpa);
+        try keyed.reserve(gpa, @intCast(reached.len), reached.len);
         for (builder.instances.items, 0..) |instance, old| {
             if (remap[old] == .none) continue;
             std.debug.assert(canonical[old].index() == old);
             kept[old] = true;
             const id = InstanceId.at(@intCast(instances.items.len));
             remap[old] = id;
-            try keyed.note(self.gpa, instance.key.hash(), @intCast(id.index()));
+            try keyed.note(gpa, instance.key.hash(), @intCast(id.index()));
             instances.appendAssumeCapacity(instance);
         }
         // Alias remaps are needed by calls/references, but aliases do not
@@ -3881,26 +4069,26 @@ const RequestFlow = struct {
             remap[old] = remap[canonical[old].index()];
         };
         var published_facts: RepresentationMap = .empty;
-        errdefer published_facts.deinit(self.gpa);
-        try published_facts.ensureTotalCapacity(self.gpa, @intCast(reached.items.len));
+        errdefer published_facts.deinit(gpa);
+        try published_facts.ensureTotalCapacity(gpa, @intCast(reached.len));
         var published_roots: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
-        errdefer published_roots.deinit(self.gpa);
-        try published_roots.ensureTotalCapacity(self.gpa, builder.roots.count());
-        roots = builder.roots.keyIterator();
+        errdefer published_roots.deinit(gpa);
+        try published_roots.ensureTotalCapacity(gpa, builder.roots.count());
+        var roots = builder.roots.keyIterator();
         while (roots.next()) |root| published_roots.putAssumeCapacity(remap[root.index()], {});
         var published_plans: std.AutoHashMapUnmanaged(InstanceId, ClosureReleasePlan) = .empty;
         errdefer {
             var plans = published_plans.valueIterator();
-            while (plans.next()) |plan| self.gpa.free(plan.calls);
-            published_plans.deinit(self.gpa);
+            while (plans.next()) |plan| gpa.free(plan.calls);
+            published_plans.deinit(gpa);
         }
-        try published_plans.ensureTotalCapacity(self.gpa, builder.release_plans.count());
+        try published_plans.ensureTotalCapacity(gpa, builder.release_plans.count());
         var old_plans = builder.release_plans.iterator();
         while (old_plans.next()) |entry| {
             if (!kept[entry.key_ptr.index()]) continue;
             const id = remap[entry.key_ptr.index()];
             if (id == .none) continue;
-            const calls = try self.gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
+            const calls = try gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
             for (calls) |*call| {
                 call.callee = remap[call.callee.index()];
                 std.debug.assert(call.callee != .none);
@@ -3942,36 +4130,36 @@ const RequestFlow = struct {
             }
         }
         for (builder.instances.items, 0..) |instance, old| if (!kept[old]) {
-            self.gpa.free(instance.key.args);
-            self.gpa.free(instance.key.impl_args);
-            self.gpa.free(instance.key.representations);
-            self.gpa.free(instance.key.columnar_parameters);
-            self.gpa.free(instance.key.input_profiles);
-            freeRequestPaths(self.gpa, instance.key.creator_results);
-            freeRequestPaths(self.gpa, instance.key.schema_requests);
-            freeComponentRequests(self.gpa, instance.key.component_requests);
-            freeTypeRequests(self.gpa, instance.key.type_requests);
-            self.gpa.free(instance.name);
+            gpa.free(instance.key.args);
+            gpa.free(instance.key.impl_args);
+            gpa.free(instance.key.representations);
+            gpa.free(instance.key.columnar_parameters);
+            gpa.free(instance.key.input_profiles);
+            freeRequestPaths(gpa, instance.key.creator_results);
+            freeRequestPaths(gpa, instance.key.schema_requests);
+            freeComponentRequests(gpa, instance.key.component_requests);
+            freeTypeRequests(gpa, instance.key.type_requests);
+            gpa.free(instance.name);
         };
         old_facts = builder.representation_facts.iterator();
         while (old_facts.next()) |entry| if (!kept[entry.key_ptr.index()]) {
-            entry.value_ptr.*.deinit(self.gpa);
-            self.gpa.destroy(entry.value_ptr.*);
+            entry.value_ptr.*.deinit(gpa);
+            gpa.destroy(entry.value_ptr.*);
         };
         var plans = builder.release_plans.valueIterator();
-        while (plans.next()) |plan| self.gpa.free(plan.calls);
-        builder.instances.deinit(self.gpa);
-        builder.keyed.deinit(self.gpa);
-        builder.representation_facts.deinit(self.gpa);
-        builder.release_plans.deinit(self.gpa);
-        builder.roots.deinit(self.gpa);
+        while (plans.next()) |plan| gpa.free(plan.calls);
+        builder.instances.deinit(gpa);
+        builder.keyed.deinit(gpa);
+        builder.representation_facts.deinit(gpa);
+        builder.release_plans.deinit(gpa);
+        builder.roots.deinit(gpa);
         builder.instances = instances;
         builder.keyed = keyed;
         builder.representation_facts = published_facts;
         builder.release_plans = published_plans;
         builder.roots = published_roots;
-        builder.reference_targets.clearAndFree(self.gpa);
-        builder.reference_ranges.clearAndFree(self.gpa);
+        builder.reference_targets.clearAndFree(gpa);
+        builder.reference_ranges.clearAndFree(gpa);
     }
 
     fn deinit(self: *RequestFlow) void {
@@ -5062,6 +5250,7 @@ const RequestSummaries = struct {
                 if (target_key.input_profiles.len != 0) try profiles.noteBirth(target.id, owner, call_index);
                 if (target.fresh) {
                     builder.request_contexts_created += 1;
+                    builder.instances.items[target.id.index()].array_result = builder.instances.items[call.logical.index()].array_result;
                     try flow.logical_origins.put(self.gpa, target.id, call.logical);
                 }
                 if (call.site == .generated) {
@@ -5257,8 +5446,14 @@ fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution
 
 fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation, receipt_allocator: ReceiptAllocator) !void {
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
-        // Logical discovery already owns the ordinary call/reference/release
-        // targets. Publish those rows without constructing request topology.
+        // Physical discovery can replace tentative targets even when no
+        // body requests SIMD. Publish those targets without a SIMD graph.
+        if (typing.columnar_locals.count() != 0) {
+            const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
+            defer gpa.free(identity);
+            for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
+            try RequestFlow.publish(gpa, &out.builder, identity, null);
+        }
         var facts = out.builder.representation_facts.valueIterator();
         while (facts.next()) |row| row.*.seal(null);
         return;
@@ -5285,7 +5480,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     try summaries.materialize(logical_count);
     const canonical = try summaries.closedBehaviors();
     defer gpa.free(canonical);
-    try flow.publish(canonical);
+    try RequestFlow.publish(gpa, &out.builder, canonical, &flow.logical_origins);
     if (@import("builtin").is_test) {
         out.builder.request_work = .{
             .values = flow.values.nodes.len,
@@ -12021,7 +12216,7 @@ test "simd closed behavior publication allocation failures preserve key and fact
                 var flow: RequestFlow = .{ .gpa = gpa, .program = &res.expanded, .resolution = &res.resolution, .typing = checked, .disposals = plan, .sink = diagnostics, .out = &out };
                 defer flow.deinit();
                 failing.fail_index = failing.alloc_index + failure;
-                flow.publish(canonical) catch |err| {
+                RequestFlow.publish(flow.gpa, &flow.out.builder, canonical, &flow.logical_origins) catch |err| {
                     try testing.expectEqual(error.OutOfMemory, err);
                     try testing.expect(failing.has_induced_failure);
                     try testing.expectEqual(original + 1, out.builder.instances.items.len);
@@ -12322,7 +12517,7 @@ test "simd generated erased entry equations retain lexical ports and release all
             defer gpa.free(canonical);
             for (canonical, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
             canonical[duplicate.id.index()] = target.id;
-            flow.publish(canonical) catch |err| {
+            RequestFlow.publish(flow.gpa, &flow.out.builder, canonical, &flow.logical_origins) catch |err| {
                 // Publication is transactional even for compiler-generated
                 // edges, whose caller has no source expression identity.
                 try testing.expectEqual(duplicate.id, facts.erased_callable.?);

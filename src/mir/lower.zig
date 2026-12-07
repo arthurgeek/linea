@@ -7733,6 +7733,73 @@ test "columnar result layout follows reachable returns across an ordinary call c
     try testing.expectEqual(@as(usize, 4), sink.items().len);
 }
 
+test "columnar call arguments inherit layouts from earlier call results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn identity[T](sink value: T) -> T { value }
+        \\fn inspect(particles: [Particle; 2]) -> UInt8 { particles[1].kind }
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let carried = identity(identity(columnar))
+        \\    inspect(carried)
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), module.functions.len);
+
+    const entry = &module.functions[module.entry.index()];
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call: InstId = .at(@intCast(ordinal));
+        const target = module.functionOf(entry.callOf(call).func);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, target.slotStorageOf(.at(0)).array);
+        if (target.return_type != .u8)
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(call).array);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), count);
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    for (sink.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+    try testing.expectEqual(@as(usize, 3), sink.items().len);
+}
+
+test "columnar call layout closes a recursive result with a known base return" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn keep(depth: UInt8, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if depth == 0 { return particles }
+        \\    keep(depth - 1, particles)
+        \\}
+        \\fn inspect(particles: [Particle; 2]) -> UInt8 { particles[1].kind }
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    inspect(keep(2, columnar))
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), module.functions.len);
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    for (sink.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+    try testing.expectEqual(@as(usize, 3), sink.items().len);
+}
+
 test "columnar result layout refuses two reachable incompatible returns" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
