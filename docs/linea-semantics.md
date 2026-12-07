@@ -2764,7 +2764,9 @@ its element type and a verified columnar storage layout. A request for which
 the compiler cannot establish those facts is refused at the qualifying type use.
 A columnar row can supply an owned record value. An observation of a whole row
 or a whole-row lending walk requires a contiguous address and is refused.
-Individual fields and whole columns can be observed.
+Individual fields and whole columns can be observed. An array's `as_slice()`
+requires contiguous rows. A column can supply its own slice, and
+`mem.to_aos` explicitly produces contiguous row storage.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot

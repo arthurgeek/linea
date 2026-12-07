@@ -1947,7 +1947,12 @@ const ArrayResultFlow = struct {
                 .call => {
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
                         if (call.target == .declared) {
-                            if (self.typing.raw_accesses.relayout(call.target.declared)) |mode| {
+                            const raw = self.typing.raw_accesses;
+                            const result_mode: ?types_mod.ArrayStorage = if (call.target.declared == raw.array_filled)
+                                .ordinary
+                            else
+                                raw.relayout(call.target.declared);
+                            if (result_mode) |mode| {
                                 self.seed(fact, if (mode == .columnar) .columnar else .ordinary);
                                 continue;
                             }

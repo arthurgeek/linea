@@ -18335,6 +18335,21 @@ const Checker = struct {
         return self.ast.exprTag(owner) == .name_ref and self.columnar_locals.contains(self.res.targetOf(owner));
     }
 
+    /// A relayout's result establishes storage just as a named columnar
+    /// binding does. Copying either preserves its layout.
+    fn isKnownColumnarValue(self: *const Checker, expression: ExprId) bool {
+        if (expression == .none) return false;
+        var value = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(value) == .copy_)
+            value = self.ast.withoutGroups(self.ast.unaryOperand(value));
+        if (self.isColumnarArrayPlace(value)) return true;
+        if (self.ast.exprTag(value) != .call) return false;
+        const index = self.call_of[value.index()];
+        if (index == no_call) return false;
+        const call = self.calls.items[index];
+        return call.target == .declared and call.target.declared == self.raw_accesses.to_soa;
+    }
+
     fn isColumnarRowPlace(self: *const Checker, value: ExprId) bool {
         const row = self.ast.withoutGroups(value);
         if (self.ast.exprTag(row) != .index) return false;
@@ -18536,7 +18551,9 @@ const Checker = struct {
             // nothing more.
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
-            if (bound != .poison and d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) {
+            if (self.builder.get(bound) == .array and
+                ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
+            {
                 try self.columnar_locals.put(self.gpa, b, {});
             }
             const labels = if (d.annotation.wasWritten())
@@ -25554,6 +25571,8 @@ const Checker = struct {
         }
         if (invocation_marked)
             return try self.report(.s_mutation, id, "an array view reads its receiver", .{}, "remove `&` from this call");
+        if (self.isKnownColumnarValue(receiver))
+            return try self.report(.t_soa_layout, id, "a columnar array cannot supply a contiguous row slice", .{}, "slice a column or convert the array with `mem.to_aos`");
         const array = self.builder.get(adjustment.receiver).array;
         const declaration = self.raw_accesses.slice;
         const result_type = try self.builder.instantiate(self.type_of_decl.get(declaration), declaration, &.{array.element});

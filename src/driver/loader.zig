@@ -22502,12 +22502,13 @@ test "columnar array relayout resolves the public memory functions" {
         \\@(copyable)
         \\struct Particle { id: UInt8, mass: Float64, flags: UInt8 }
         \\fn main() -> UInt8 {
-        \\    let ordinary = [Particle { id = 7, mass = 2.0, flags = 3 }]
+        \\    let ordinary: [Particle; 2] = mem.filled(Particle { id = 7, mass = 2.0, flags = 3 })
         \\    let columnar = mem.to_soa(ordinary)
-        \\    let same = mem.to_soa(columnar)
+        \\    let observed = columnar.id.as_slice()[0]
+        \\    let same: [Particle; 2] = mem.to_soa(columnar)
         \\    let restored = mem.to_aos(same)
         \\    let final = mem.to_aos(restored)
-        \\    final[0].id
+        \\    if observed == final.as_slice()[0].id { 0 } else { 1 }
         \\}
     );
     defer semantics.deinit(gpa);
@@ -22544,4 +22545,29 @@ test "columnar array relayout resolves the public memory functions" {
     try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &lowering));
     for (lowering.items()) |said|
         try testing.expectStringEndsWith(said.message, "columnar storage has no verified lowering");
+}
+
+test "columnar array relayout rejects exposing a row slice" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable)
+        \\struct Particle { id: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles = mem.to_soa([Particle { id = 7 }])
+        \\    particles.as_slice()[0].id
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    var rejected = false;
+    for (sink.items()) |said| {
+        try testing.expectEqual(.t_soa_layout, said.code);
+        if (std.mem.eql(u8, said.message, "a columnar array cannot supply a contiguous row slice")) rejected = true;
+    }
+    try testing.expect(rejected);
 }
