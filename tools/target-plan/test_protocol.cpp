@@ -61,7 +61,7 @@ static Object probe(StringRef triple, ArrayRef<StringRef> flags) {
 }
 static Object op(unsigned id, StringRef name, Array deps = {}, StringRef kind = "float", unsigned bits = 32) {
   Object result{{"id", id}, {"op", name}, {"kind", kind}, {"bits", bits}, {"deps", std::move(deps)}};
-  if (name == "load" || name == "store" || name == "gather" || name == "scatter" || name == "affine_load" || name == "affine_store") result["alignment"] = 4;
+  if (name == "load" || name == "store" || name == "gather" || name == "scatter" || name == "affine_load" || name == "affine_store" || name == "affine_store_pair") result["alignment"] = 4;
   return result;
 }
 static Object request(const Object &target) {
@@ -265,6 +265,28 @@ int main(int argc, char **argv) {
     candidates = (*rows)[0].getAsObject()->getArray("candidates");
     check(candidates && !candidates->empty() && candidates->back().getAsObject()->getInteger("vf") == *bits / 64,
           "ordinary planning caps packets at the widest operation");
+  }
+  ++cases;
+  const auto m1 = probe("aarch64-apple-macosx14.0.0", {"-mcpu=apple-m1"});
+  auto grouped = request(m1);
+  auto &group = *(*grouped.getArray("regions"))[0].getAsObject();
+  group["ops"] = Array{op(1, "affine_store_pair"), op(2, "affine_store")};
+  auto groupedResult = invoke(grouped);
+  const auto *groupedReply = groupedResult.getAsObject();
+  const auto *groupedRows = groupedReply ? groupedReply->getArray("regions") : nullptr;
+  if (check(groupedRows && groupedRows->size() == 1 && status((*groupedRows)[0], "plan"),
+            "adjacent float stores have a target cost plan")) {
+    const auto *groupedPlan = (*groupedRows)[0].getAsObject();
+    const auto *width = groupedPlan->getObject("vf");
+    check(width && width->getInteger("minimum_lanes") == 2,
+          "two-lane native shuffles are cheaper per row than four-lane subvector shuffles");
+    group["ops"] = Array{op(1, "affine_store"), op(2, "affine_store"), op(3, "affine_store")};
+    auto separate = invoke(grouped);
+    const auto *separateRows = separate.getAsObject()->getArray("regions");
+    check(separateRows && separateRows->size() == 1 &&
+          (*separateRows)[0].getAsObject()->getObject("scalar_cost") &&
+          *(*separateRows)[0].getAsObject()->getObject("scalar_cost") == *groupedPlan->getObject("scalar_cost"),
+          "the scalar reference still costs both stores");
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;

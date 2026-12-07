@@ -117,7 +117,7 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
   return CmpInst::BAD_ICMP_PREDICATE;
 }
 static bool affineMemory(StringRef op) {
-  return op == "affine_load" || op == "affine_store";
+  return op == "affine_load" || op == "affine_store" || op == "affine_store_pair";
 }
 static bool irregularMemory(StringRef op) {
   return op == "gather" || op == "scatter" || affineMemory(op);
@@ -164,7 +164,17 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     } else if (irregularMemory(op.name)) {
       const bool load = op.name == "gather" || op.name == "affine_load";
       const unsigned opcode = load ? Instruction::Load : Instruction::Store;
-      if (scalarAffine && affineMemory(op.name)) {
+      const bool pair = op.name == "affine_store_pair";
+      if (scalarAffine && pair) {
+        auto *packet = cast<VectorType>(ty);
+        auto *row = cast<VectorType>(numericType(ctx, op.fp, op.bits, 2));
+        c = tti.getMemoryOpCost(Instruction::Store, row, Align(op.alignment), 0,
+                                TargetTransformInfo::TCK_RecipThroughput) * lanes;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+          const int mask[] = {int(lane), int(lane + lanes)};
+          c += tti.getShuffleCost(TargetTransformInfo::SK_PermuteTwoSrc, row, packet, mask);
+        }
+      } else if (scalarAffine && affineMemory(op.name)) {
         c = tti.getMemoryOpCost(opcode, numericType(ctx, op.fp, op.bits, 1), Align(op.alignment), 0,
                                 TargetTransformInfo::TCK_RecipThroughput) * lanes;
         const unsigned laneOp = load ? Instruction::InsertElement : Instruction::ExtractElement;
@@ -174,6 +184,7 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
         ? tti.getMemoryOpCost(opcode, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
         : tti.getGatherScatterOpCost(opcode, ty,
             UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
+      if (pair && !scalarAffine) c *= 2;
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
     } else if ((!op.fp && integerPredicate(op.name) != CmpInst::BAD_ICMP_PREDICATE) || op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
@@ -255,6 +266,7 @@ int main() {
       op.fp = kind == "float";
       op.bits = id(*o, "bits");
       require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && (op.bits == 1 || integerBits(op.bits))), "unsupported_protocol_type");
+      require(op.name != "affine_store_pair" || op.fp, "invalid_affine_store_pair_type");
       if (const unsigned opcode = castOpcode(op.name)) {
         op.sourceBits = id(*o, "source_bits");
         const bool valid = floatToInteger(opcode)

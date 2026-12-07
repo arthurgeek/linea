@@ -240,7 +240,9 @@ fn validateRequest(gpa: Allocator, request: Request) !void {
             for (operation.dependencies) |dependency| if (!operations.contains(dependency)) return error.InvalidRequest;
             const known = try operations.getOrPut(gpa, operation.id);
             if (known.found_existing) return error.InvalidRequest;
-            const memory = std.mem.eql(u8, operation.name, "load") or std.mem.eql(u8, operation.name, "store") or std.mem.eql(u8, operation.name, "gather") or std.mem.eql(u8, operation.name, "scatter") or std.mem.eql(u8, operation.name, "affine_load") or std.mem.eql(u8, operation.name, "affine_store");
+            const pair = std.mem.eql(u8, operation.name, "affine_store_pair");
+            if (pair and operation.kind != .float) return error.InvalidRequest;
+            const memory = pair or std.mem.eql(u8, operation.name, "load") or std.mem.eql(u8, operation.name, "store") or std.mem.eql(u8, operation.name, "gather") or std.mem.eql(u8, operation.name, "scatter") or std.mem.eql(u8, operation.name, "affine_load") or std.mem.eql(u8, operation.name, "affine_store");
             if (memory) {
                 const alignment = operation.alignment orelse return error.InvalidRequest;
                 if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidRequest;

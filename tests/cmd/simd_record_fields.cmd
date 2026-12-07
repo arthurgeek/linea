@@ -30,19 +30,21 @@ The strided record loop and checked replay keep their original packet loops.
   $ mkdir packet-planner
   $ cat > packet-planner/linea-target-plan <<'SH'
   > #!/bin/sh
-  > "$LINEA_REAL_TARGET_PLAN" | sed -E "s/\"max_interleave\":[0-9]+/\"max_interleave\":$LINEA_TEST_INTERLEAVE/g; s/\"scalar_affine\":false/\"scalar_affine\":true/g"
+  > tee target-request.json | "$LINEA_REAL_TARGET_PLAN" | sed -E "s/\"max_interleave\":[0-9]+/\"max_interleave\":$LINEA_TEST_INTERLEAVE/g; s/\"scalar_affine\":false/\"scalar_affine\":true/g"
   > SH
   $ chmod +x packet-planner/linea-target-plan
   $ LINEA_TEST_INTERLEAVE=1 PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > single-packet.mlir
   $ ! grep -q 'loop_annotation.*unroll' single-packet.mlir
   $ LINEA_TEST_INTERLEAVE=2; export LINEA_TEST_INTERLEAVE
   $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=integrate_position "$LINEA_ROOT/examples/soa_particles.lin" > grouped.mlir
+  $ grep -q '"op":"affine_store_pair"' target-request.json
   $ grep -q 'vector.shuffle' grouped.mlir
   $ grep -q 'llvm.store.*_lane_pointer.* : vector<2xf32>' grouped.mlir
   $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > temperature.mlir
   $ grep -c 'loop_annotation = #llvm.loop_annotation<unroll = <count = 2 : i32>>' temperature.mlir
   1
   $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --function=advance "$source" > checked.mlir
+  $ ! grep -q '"op":"affine_store_pair"' target-request.json
   $ ! grep -q 'loop_annotation.*unroll' checked.mlir
 
 Both requests work independently of the automatic LLVM vectorizers.

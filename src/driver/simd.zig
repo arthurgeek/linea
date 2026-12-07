@@ -218,8 +218,25 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             var selection: vectors.Selection = .{ .function = owner, .report = report, .width = 0 };
             selection.exact_count = vectors.exactCount(module, selection);
             var body: Costs = .{ .gpa = retained };
-            for (region.accesses) |access| {
+            const group_stores = vectors.groupsAdjacentStores(function, region);
+            var paired_store: ?usize = null;
+            for (region.accesses, 0..) |access, access_index| {
                 const kind: target.NumericKind = if (function.typeOf(access.instruction).isFloat()) .float else .integer;
+                if (group_stores and access.writes) {
+                    if (paired_store == access_index) {
+                        paired_store = null;
+                        continue;
+                    }
+                    // The emitter pairs consecutive pending stores. Reads between
+                    // them still incur their own costs and retain their order.
+                    var next = access_index + 1;
+                    while (next < region.accesses.len and !region.accesses[next].writes) : (next += 1) {}
+                    if (next < region.accesses.len and vectors.adjacentStoreBase(function, access, region.accesses[next]) != null) {
+                        try body.add("affine_store_pair", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                        paired_store = next;
+                        continue;
+                    }
+                }
                 if (access.indexed != null) {
                     try body.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
                     try body.add("mul", .integer, access.indexedOffsetBits(), null, null);

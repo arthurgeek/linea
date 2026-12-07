@@ -800,7 +800,7 @@ fn loadAffinePacket(operations: *vector.Operations, header: u32, access: regions
     }
 }
 
-fn adjacentStoreBase(f: *const mir.Mir, first: regions.Access, second: regions.Access) ?regions.Access {
+pub fn adjacentStoreBase(f: *const mir.Mir, first: regions.Access, second: regions.Access) ?regions.Access {
     const ty = f.typeOf(first.instruction);
     if (!ty.isFloat() or ty != f.typeOf(second.instruction) or first.bytes != second.bytes) return null;
     const lower, const upper = if (first.offset < second.offset) .{ first, second } else .{ second, first };
@@ -809,8 +809,8 @@ fn adjacentStoreBase(f: *const mir.Mir, first: regions.Access, second: regions.A
     return lower;
 }
 
-fn groupsAdjacentStores(f: *const mir.Mir, region: regions.Region) bool {
-    if (region.requiresReplay() or region.calls.len != 0 or region.accesses.len < 2) return false;
+pub fn groupsAdjacentStores(f: *const mir.Mir, region: regions.Region) bool {
+    if (region.conditional or region.requiresReplay() or region.calls.len != 0 or region.accesses.len < 2) return false;
     const first = region.accesses[0];
     var previous: ?regions.Access = null;
     var pair = false;

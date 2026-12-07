@@ -65,7 +65,10 @@ The caller can describe a verified unmasked strided operation as
 `affine_load` or `affine_store`. A candidate reports `scalar_affine` when
 none of those operations has a legal native gather or scatter. In that case
 the helper costs the scalar lane loads and stores plus their vector
-inserts or extracts. Irregular or masked accesses retain the variable-mask
+inserts or extracts. `affine_store_pair` represents two verified adjacent
+floating-point fields. Scalar-affine packets cost a shuffle and a grouped
+store per row. Other plans cost the two individual stores.
+Irregular or masked accesses retain the variable-mask
 cost query. Cast requests specify the
 source width and the destination type. Integer operations describe already
 expanded primitive work. Other masked memory operations, reductions, effects,
