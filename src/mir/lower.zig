@@ -1715,6 +1715,7 @@ const Lowerer = struct {
     fn knownValueStorage(self: *const Lowerer, expression: ExprId) types_mod.ArrayStorage {
         var at = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(at) == .copy_) at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+        if (self.typing.columnar_result_storage.contains(at)) return .columnar;
         switch (self.ast.exprTag(at)) {
             .call => if (self.instance_id != .none) {
                 if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
@@ -1765,7 +1766,7 @@ const Lowerer = struct {
         // the binding it belongs to is not in scope until this statement ends.
         const storage: types_mod.StorageType = .{
             .ty = ty,
-            .array = if (self.typing.columnar_locals.contains(binding))
+            .array = if (self.typing.columnar_bindings.contains(binding))
                 .columnar
             else if (self.types().get(ty) == .array and d.init != .none)
                 self.knownValueStorage(d.init)
@@ -2307,7 +2308,8 @@ const Lowerer = struct {
 
         // A slot only where there is a value to carry.
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = self.knownValueStorage(id) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
             .tag = .branch,
@@ -2454,7 +2456,8 @@ const Lowerer = struct {
         const exit = try self.b.addBlock();
 
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = self.knownValueStorage(id) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
             .tag = .jump,
@@ -3221,7 +3224,11 @@ const Lowerer = struct {
             return self.poison(span);
         }
 
-        const base = try self.baseFor(ty, span, dest);
+        const wants_columns = self.typing.columnar_result_storage.contains(id);
+        const base = if (wants_columns and (dest == null or self.b.insts.items(.array_storage)[dest.?.at.index()] != .columnar))
+            try self.emit(.addr_of, ty, span, .{ .local = try self.b.addStorageLocal(.{ .ty = ty, .array = .columnar }, .value) })
+        else
+            try self.baseFor(ty, span, dest);
         if (self.b.insts.items(.array_storage)[base.index()] == .columnar) {
             try self.writeColumnarLiteral(base, ty, c.args, span);
             return base;
@@ -3670,7 +3677,8 @@ const Lowerer = struct {
 
         const exit = try self.b.addBlock();
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = self.knownValueStorage(id) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         var i: usize = 0;
         while (i + 1 < m.args.len) : (i += 2) {
@@ -10037,4 +10045,99 @@ test "columnar record field rejects a nonrecord generic row before lowering" {
     try testing.expect(result.module == null);
     try testing.expectEqual(@as(usize, 1), result.reports.len);
     try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+}
+
+test "columnar formal requires the physical layout declared by the callee" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn first[let n: UInt64](particles: @soa [Particle; n]) -> UInt8 {
+        \\    particles.id[0]
+        \\}
+    ;
+    const allowed = declarations ++ "\n" ++
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 1] = [.{ id = 2, mass = 3, kind = 4 }]
+        \\    first(particles)
+        \\}
+    ;
+    var module = try lowerSourceAs(gpa, allowed, .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    try testing.expectEqual(@as(usize, 1), countTag(entry, .call));
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call = entry.callOf(.at(@intCast(ordinal)));
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, module.functionOf(call.func).slotStorageOf(.at(0)).array);
+    }
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+
+    const refused = declarations ++ "\n" ++
+        \\fn main() -> UInt8 {
+        \\    let particles: [Particle; 1] = [.{ id = 2, mass = 3, kind = 4 }]
+        \\    first(particles)
+        \\}
+    ;
+    const rejection = try lowerSourceWithReports(gpa, refused, .gated_soa);
+    try testing.expect(rejection.module == null);
+    try testing.expectEqual(@as(usize, 1), rejection.reports.len);
+    try testing.expectEqual(.t_soa_layout, rejection.reports[0].code);
+    try testing.expectEqualStrings("this parameter requires a columnar array", rejection.reports[0].message);
+}
+
+test "columnar result constructs directly and rejects an ordinary returned local" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+    ;
+    var module = try lowerSourceAs(gpa, declarations ++ "\n" ++
+        \\fn make(early: Bool, left: Bool) -> @soa [Particle; 2] {
+        \\    if early { return [.{ id = 1, mass = 2, kind = 3 }, .{ id = 4, mass = 5, kind = 6 }] }
+        \\    if left { [.{ id = 7, mass = 8, kind = 9 }, .{ id = 10, mass = 11, kind = 12 }] }
+        \\    else { [.{ id = 13, mass = 14, kind = 15 }, .{ id = 16, mass = 17, kind = 18 }] }
+        \\}
+        \\fn main() -> UInt8 { make(false, true)[1].kind }
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var calls: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const id: InstId = .at(@intCast(ordinal));
+        const callee = module.functionOf(entry.callOf(id).func);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(id).array);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, callee.returnStorage().array);
+        for (callee.insts.items(.tag), 0..) |inner_tag, j| {
+            if (inner_tag != .ret) continue;
+            const answer = callee.unaryOf(.at(@intCast(j)));
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, callee.storageOf(answer).array);
+        }
+        calls += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), calls);
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+
+    const refused = try lowerSourceWithReports(gpa, declarations ++ "\n" ++
+        \\fn make() -> @soa [Particle; 1] {
+        \\    let ordinary = [Particle { id = 1, mass = 2, kind = 3 }]
+        \\    ordinary
+        \\}
+        \\fn main() -> UInt8 { make()[0].id }
+    , .gated_soa);
+    try testing.expect(refused.module == null);
+    try testing.expectEqual(@as(usize, 1), refused.reports.len);
+    try testing.expectEqual(.t_soa_layout, refused.reports[0].code);
+    try testing.expectEqualStrings("this result requires a columnar array on every returning path", refused.reports[0].message);
 }

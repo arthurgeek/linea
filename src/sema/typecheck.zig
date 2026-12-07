@@ -773,7 +773,8 @@ fn typecheckInternal(
     defer c.length_reads.deinit(gpa);
     defer c.selected_places.deinit(gpa);
     defer c.place_projections.deinit(gpa);
-    defer c.columnar_locals.deinit(gpa);
+    defer c.columnar_bindings.deinit(gpa);
+    defer c.columnar_result_storage.deinit(gpa);
     defer c.swizzles.deinit(gpa);
     defer c.implicit_test_successes.deinit(gpa);
     defer c.try_conversions.deinit(gpa);
@@ -1622,9 +1623,12 @@ fn typecheckInternal(
         c.current = program.moduleOf(owner);
         c.generic = owner;
         c.self_at_call = if (ast.declIsSignature(owner)) try c.signatureSelfType(owner) else null;
-        for (resolution.parametersOf(owner)) |b| {
-            const p = ast.declParams(owner)[resolution.paramIndexOf(b)];
-            c.setBindingType(b, try c.typeOfRef(p.written));
+        for (resolution.parametersOf(owner)) |binding| {
+            const ordinal = resolution.paramIndexOf(binding);
+            const ty = try c.parameterType(owner, ordinal);
+            c.setBindingType(binding, ty);
+            if (ty != .poison and qualifiedParameter(ast, owner, ordinal))
+                try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
         c.generic = node.DeclId.none;
@@ -1634,9 +1638,12 @@ fn typecheckInternal(
         c.generic = plan.member;
         c.symbolic_self_owner = plan.member;
         c.self_at_call = try c.templateSelf(plan.template);
-        for (resolution.parametersOf(plan.member)) |b| {
-            const p = ast.declParams(plan.member)[resolution.paramIndexOf(b)];
-            c.setBindingType(b, try c.typeOfRef(p.written));
+        for (resolution.parametersOf(plan.member)) |binding| {
+            const ordinal = resolution.paramIndexOf(binding);
+            const ty = try c.parameterType(plan.member, ordinal);
+            c.setBindingType(binding, ty);
+            if (ty != .poison and qualifiedParameter(ast, plan.member, ordinal))
+                try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
         c.symbolic_self_owner = node.DeclId.none;
@@ -2084,8 +2091,10 @@ fn typecheckInternal(
     c.try_conversions = .empty;
     typing.place_projections = c.place_projections;
     c.place_projections = .empty;
-    typing.columnar_locals = c.columnar_locals;
-    c.columnar_locals = .empty;
+    typing.columnar_bindings = c.columnar_bindings;
+    c.columnar_bindings = .empty;
+    typing.columnar_result_storage = c.columnar_result_storage;
+    c.columnar_result_storage = .empty;
     typing.swizzles = c.swizzles;
     c.swizzles = .empty;
     typing.field_names = c.field_names;
@@ -5339,6 +5348,26 @@ fn readHolders(builder: *Typing.Builder, holders: *std.AutoHashMapUnmanaged(Type
     }
 }
 
+/// Direct Linea bodies can fix array representations in their signatures.
+fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
+    return ast.declTag(d) == .function and ast.declBody(d) != .none and
+        !ast.declIsExtern(d) and !ast.declIsExport(d);
+}
+
+pub fn qualifiedParameter(ast: *const Ast, d: DeclId, ordinal: usize) bool {
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    const params = ast.declParams(d);
+    if (ordinal >= params.len or params[ordinal].pattern != .none) return false;
+    const written = ast.withoutTypeGroups(params[ordinal].written);
+    return written.kind == .array and written.soa;
+}
+
+pub fn qualifiedResult(ast: *const Ast, d: DeclId) bool {
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    const written = ast.withoutTypeGroups(ast.declReturnRef(d));
+    return written.kind == .array and written.soa;
+}
+
 fn reportOversized(sink: *Sink, file: FileId, span: Span, name: []const u8) !void {
     try sink.addErrorFmt(
         .l_size,
@@ -6476,7 +6505,8 @@ const Checker = struct {
     length_reads: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, types_mod.PlaceProjection) = .empty,
-    columnar_locals: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
+    columnar_result_storage: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, types_mod.Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
@@ -6954,7 +6984,7 @@ const Checker = struct {
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
         try self.type_application_arguments.appendSlice(gpa, saved.type_application_arguments);
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
-        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_locals", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
+        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_bindings", "columnar_result_storage", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
         }
         var callable_sources = saved.callable_bound_sources.iterator();
@@ -7791,6 +7821,7 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
+        if (qualifiedResult(self.ast, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -8923,7 +8954,7 @@ const Checker = struct {
         }
     }
 
-    const ArrayStorageSite = enum { local, field, other };
+    const ArrayStorageSite = enum { local, field, signature, other };
 
     fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
@@ -8957,7 +8988,7 @@ const Checker = struct {
         }
         // A field fixes the owner's layout. Its concrete geometry is checked
         // after recursive field resolution and generic substitution.
-        if (site == .field) return if (candidate) array else .poison;
+        if (site == .field or site == .signature) return if (candidate) array else .poison;
         if (layout == null) return .poison;
         try self.builder.prepareColumnArrayTypes(array);
         return array;
@@ -9746,7 +9777,21 @@ const Checker = struct {
     /// so has no binding, is resolved here, by its one reader.
     fn declaredParamType(self: *Checker, d: node.DeclId, index: usize) std.mem.Allocator.Error!TypeId {
         if (self.parameterBinding(d, index)) |binding| return self.binding_types.get(binding);
-        return self.typeOfRefOf(self.program.moduleOf(d), d, self.ast.declParams(d)[index].written);
+        return self.parameterType(d, index);
+    }
+
+    fn parameterType(self: *Checker, d: DeclId, index: usize) !TypeId {
+        const written = self.ast.declParams(d)[index].written;
+        const module = self.program.moduleOf(d);
+        if (!qualifiedParameter(self.ast, d, index)) return self.typeOfRefOf(module, d, written);
+        return self.typeOfQualifiedSignatureArray(module, d, written);
+    }
+
+    fn typeOfQualifiedSignatureArray(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
+        const qualified = self.ast.withoutTypeGroups(written);
+        var ordinary = qualified;
+        ordinary.soa = false;
+        return self.checkWrittenArrayStorage(qualified, try self.typeOfRefOf(module, owner, ordinary), .signature);
     }
 
     /// Returns the binding a declaration's parameter declares, or null when its
@@ -18346,7 +18391,7 @@ const Checker = struct {
 
     fn isColumnarArrayPlace(self: *const Checker, value: ExprId) bool {
         const owner = self.ast.withoutGroups(value);
-        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_locals.contains(self.res.targetOf(owner));
+        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.contains(self.res.targetOf(owner));
         const projection = self.place_projections.get(owner) orelse return false;
         if (projection.column) return false;
         const member = projection.field orelse return false;
@@ -18572,7 +18617,7 @@ const Checker = struct {
             if (self.builder.get(bound) == .array and
                 ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
             {
-                try self.columnar_locals.put(self.gpa, b, {});
+                try self.columnar_bindings.put(self.gpa, b, {});
             }
             const labels = if (d.annotation.wasWritten())
                 self.labelSources().ofWritten(d.annotation, bound)
@@ -19340,6 +19385,16 @@ const Checker = struct {
     fn checkInner(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
         const checked = try self.checkExpression(id, expected);
         if (checked == .poison and self.mismatched != id) try self.refused.put(self.gpa, id, {});
+        // Only fresh result storage inherits the written qualifier. A name
+        // or call reaching established storage keeps its own layout.
+        if (expected) |want| if (want.reason == .return_type and self.builder.get(checked) == .array) {
+            if (want.source) |source| if (source == .written and qualifiedResult(self.ast, source.written.within)) {
+                switch (self.ast.exprTag(id)) {
+                    .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_result_storage.put(self.gpa, id, {}),
+                    else => {},
+                }
+            };
+        };
         return checked;
     }
 

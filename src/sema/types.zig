@@ -7531,7 +7531,9 @@ pub const Typing = struct {
     /// mismatches. Rejected selection steps have no entry.
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
-    columnar_locals: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
+    /// Fresh storage supplied by a written columnar result expectation.
+    columnar_result_storage: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here
@@ -8100,7 +8102,8 @@ pub const Typing = struct {
         self.length_reads.deinit(gpa);
         self.selected_places.deinit(gpa);
         self.place_projections.deinit(gpa);
-        self.columnar_locals.deinit(gpa);
+        self.columnar_bindings.deinit(gpa);
+        self.columnar_result_storage.deinit(gpa);
         self.swizzles.deinit(gpa);
         self.implicit_test_successes.deinit(gpa);
         self.try_conversions.deinit(gpa);
@@ -13548,6 +13551,21 @@ pub const Typing = struct {
         /// number of nominal types entered before its first occurrence.
         pub fn arrayOf(self: *Builder, element: TypeId, count: u32) !TypeId {
             return self.arrayOfLength(element, try self.lengthOf(count));
+        }
+
+        /// Settle the concrete requirements shared by a qualified field,
+        /// callable signature and explicit relayout.
+        pub fn prepareColumnarArray(self: *Builder, array_type: TypeId) !bool {
+            const array = switch (self.get(array_type)) {
+                .array => |array| array,
+                else => return false,
+            };
+            const row = self.get(array.element);
+            if (row != .struct_ or row.struct_.ownership_policy != .copyable or
+                !try self.mayCopy(array.element) or try self.mayCarryDependencies(array.element) or
+                self.view().storageLayout(.{ .ty = array_type, .array = .columnar }) == null) return false;
+            try self.prepareColumnArrayTypes(array_type);
+            return true;
         }
 
         /// Intern the ordinary column types before the pool is sealed.
