@@ -35,7 +35,14 @@ without consulting the host. Deployment must pair the helper with the supported
 production compiler/toolchain; cost estimates do not certify two arbitrary LLVM
 versions have identical defaults.
 
-## Protocol 2, selection policy 1
+## Protocol 3, selection policy 1
+
+Protocol 3 requires `scalar_affine` in every candidate and carries the
+split-vector request and adjacent-store cost operation. The compiler and helper
+require matching protocol versions. The helper build identity fingerprints cost
+results for caching. It cannot substitute for the wire version when locating
+a helper on `PATH`. A mismatched pair requires refreshing both tools with
+`nix develop -c zig build` from the current checkout.
 
 One stdin JSON object produces one stdout JSON object. Unknown object fields,
 wrong versions, invalid IDs/dependencies/types and malformed alignments are
@@ -47,7 +54,7 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 ```json
 {
-  "protocol": 2,
+  "protocol": 3,
   "policy": 1,
   "request_digest": "opaque-caller-proof-fingerprint",
   "target": {"triple": "...", "layout": "...", "cpu": null, "features": null},

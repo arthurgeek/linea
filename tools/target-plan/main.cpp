@@ -29,7 +29,7 @@
 using namespace llvm;
 using Object = json::Object;
 using Array = json::Array;
-static constexpr int WireProtocol = 2;
+static constexpr int WireProtocol = 3;
 
 [[noreturn]] static void fail(StringRef status, StringRef reason, int code) {
   outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"status", status}, {"reason", reason}}));

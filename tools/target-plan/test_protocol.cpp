@@ -69,7 +69,7 @@ static Object request(const Object &target) {
   ops.push_back(op(1, "load")); ops.push_back(op(2, "broadcast"));
   ops.push_back(op(3, "add", Array{1, 2})); ops.push_back(op(4, "lt", Array{3}));
   ops.push_back(op(5, "select", Array{4, 3})); ops.push_back(op(6, "store", Array{5}));
-  return Object{{"protocol", 2}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
+  return Object{{"protocol", 3}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
                 {"target", json::Value(Object(target))}, {"regions", Array{Object{{"id", 19}, {"count", uint64_t(65536)}, {"ops", std::move(ops)}}}}};
 }
 static json::Value invoke(StringRef payload, int expected) {
@@ -93,6 +93,15 @@ int main(int argc, char **argv) {
   const auto x86 = probe("x86_64-unknown-linux-gnu", {"-march=x86-64", "-mavx2"});
   ++cases;
   for (StringRef malformed : {"{", "[]", "{}"}) check(status(invoke(malformed, 2), "protocol_error"), "malformed input");
+  ++cases;
+  auto oldRequest = request(arm);
+  oldRequest["protocol"] = 2;
+  const auto oldResult = invoke(oldRequest, 2);
+  const auto *oldReply = oldResult.getAsObject();
+  check(oldReply && status(oldResult, "protocol_error") &&
+            oldReply->getInteger("protocol") == 3 &&
+            oldReply->getString("reason") == "unsupported_version",
+        "previous protocol request is refused before planning");
   ++cases;
   for (unsigned mutation = 0; mutation < 5; ++mutation) {
     auto q = request(arm); auto &region = (*q.getArray("regions"))[0];
@@ -118,6 +127,7 @@ int main(int argc, char **argv) {
     auto q = request(*target); auto result = invoke(q);
     if (!check(status(result, "ok"), "cross-target plan accepted")) continue;
     auto *o = result.getAsObject();
+    check(o->getInteger("protocol") == 3, "current wire protocol");
     check(o->getString("request_digest") == "caller-owned-proof-digest", "digest echo");
     auto *echoed = o->get("target");
     check(echoed && *echoed == json::Value(Object(*target)), "exact CC target echo");

@@ -4,6 +4,9 @@ const std = @import("std");
 const TargetInfo = @import("target_info.zig").TargetInfo;
 const Allocator = std.mem.Allocator;
 
+const wire_protocol: u32 = 3;
+const selection_policy: u32 = 1;
+
 pub const RegionId = enum(u32) { _ };
 pub const OperationId = enum(u32) { _ };
 pub const NumericKind = enum { float, integer };
@@ -50,8 +53,8 @@ pub const Plan = struct { vf: u32, interleave: u32, scalar_cost: Cost, vector_co
 pub const Refusal = union(enum) { unsupported_operation: OperationId, no_fixed_vector_candidate, invalid_vector_costs };
 pub const RegionResult = struct { id: RegionId, outcome: union(enum) { plan: Plan, refused: Refusal } };
 pub const Fingerprint = struct {
-    protocol: u32 = 2,
-    policy: u32 = 1,
+    protocol: u32 = wire_protocol,
+    policy: u32 = selection_policy,
     helper_build: [32]u8,
     target: [32]u8,
     llvm_version: [3]u16 = .{ 21, 1, 8 },
@@ -84,7 +87,7 @@ pub const Reply = struct {
 /// return OutOfMemory, independently of a writer's chosen backing allocator.
 pub fn writeRequest(gpa: Allocator, writer: *std.Io.Writer, request: Request) !void {
     try validateRequest(gpa, request);
-    try writer.writeAll("{\"protocol\":2,\"policy\":1,\"request_digest\":");
+    try writer.print("{{\"protocol\":{d},\"policy\":{d},\"request_digest\":", .{ wire_protocol, selection_policy });
     try std.json.Stringify.value(request.digest, .{}, writer);
     try writer.writeAll(",\"target\":");
     try std.json.Stringify.value(.{ .triple = request.target.triple, .layout = request.target.layout, .cpu = request.target.cpu, .features = request.target.features }, .{}, writer);
@@ -128,7 +131,7 @@ pub fn parseResponse(gpa: Allocator, request: Request, exit_code: u8, text: []co
     errdefer parsed.deinit();
     const alloc = parsed.arena.allocator();
     const root = try object(parsed.value);
-    if (try number(root, "protocol") != 2) return error.InvalidResponse;
+    if (try number(root, "protocol") != wire_protocol) return error.InvalidResponse;
     const status = try string(root, "status");
     if (!std.mem.eql(u8, status, "ok")) {
         try keys(root, &.{ "protocol", "status", "reason" });
@@ -137,7 +140,7 @@ pub fn parseResponse(gpa: Allocator, request: Request, exit_code: u8, text: []co
     }
     if (exit_code != 0) return error.InvalidResponse;
     try keys(root, &.{ "protocol", "policy", "status", "request_digest", "target", "target_identity", "helper_build_id", "llvm_version", "semantic_legality_certified", "fixed_register_bits", "regions" });
-    if (try number(root, "policy") != 1 or !std.mem.eql(u8, try string(root, "request_digest"), request.digest) or
+    if (try number(root, "policy") != selection_policy or !std.mem.eql(u8, try string(root, "request_digest"), request.digest) or
         !std.mem.eql(u8, try string(root, "llvm_version"), "21.1.8") or try boolean(root, "semantic_legality_certified")) return error.InvalidResponse;
     const target = try object(try field(root, "target"));
     try keys(target, &.{ "triple", "layout", "cpu", "features" });
@@ -387,7 +390,7 @@ const fixture_regions = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .op
 const fixture_request: Request = .{ .target = &fixture_target, .digest = "caller-owned-proof-digest", .regions = &fixture_regions };
 // Exact successful native LLVM21 helper response, not a synthesized plan oracle.
 const fixture_response =
-    \\{"fixed_register_bits":128,"helper_build_id":"950d31dec3c109c16cc6b068c9ee444103c9bff554e4d3903ff0e3022f458ce5","llvm_version":"21.1.8","policy":1,"protocol":2,"regions":[{"candidates":[{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":2},{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":4}],"cost_model":"throughput_only_if1","id":19,"if":1,"interleave_reason":"latency_and_register_pressure_unavailable","latency_cost":{"reason":"not_modeled_in_v1","status":"unknown"},"legalization":"target_backend_not_certified_by_cost_query","register_pressure":{"reason":"not_modeled_in_v1","status":"unknown"},"scalar_cost":{"status":"valid","value":5},"status":"plan","tail":"scalar_cleanup","vector_cost":{"status":"valid","value":6},"vf":{"minimum_lanes":4,"scalable":false}}],"request_digest":"caller-owned-proof-digest","semantic_legality_certified":false,"status":"ok","target":{"cpu":"generic","features":"+ete,+fp-armv8,+neon,+trbe,+v8a,-fmv","layout":"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32","triple":"aarch64-unknown-linux-gnu"},"target_identity":"44e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a"}
+    \\{"fixed_register_bits":128,"helper_build_id":"a996f87f802407c5bc93b490db0f2f9e2fa10d090fd154d7ab0f990b9d2665ec","llvm_version":"21.1.8","policy":1,"protocol":3,"regions":[{"candidates":[{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":true,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":2},{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":4}],"cost_model":"throughput_only_if1","id":19,"if":1,"interleave_reason":"latency_and_register_pressure_unavailable","latency_cost":{"reason":"not_modeled_in_v1","status":"unknown"},"legalization":"target_backend_not_certified_by_cost_query","register_pressure":{"reason":"not_modeled_in_v1","status":"unknown"},"scalar_cost":{"status":"valid","value":5},"status":"plan","tail":"scalar_cleanup","vector_cost":{"status":"valid","value":6},"vf":{"minimum_lanes":4,"scalable":false}}],"request_digest":"caller-owned-proof-digest","semantic_legality_certified":false,"status":"ok","target":{"cpu":"generic","features":"+ete,+fp-armv8,+neon,+trbe,+v8a,-fmv","layout":"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32","triple":"aarch64-unknown-linux-gnu"},"target_identity":"44e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a"}
 ;
 
 test "target plan adapter writes typed requests without hiding unknown operations" {
@@ -398,7 +401,7 @@ test "target plan adapter writes typed requests without hiding unknown operation
     const written = try std.json.parseFromSlice(std.json.Value, gpa, output.written(), .{});
     defer written.deinit();
     try std.testing.expect(written.value.object.contains("protocol"));
-    try std.testing.expectEqual(@as(i64, 2), written.value.object.get("protocol").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), written.value.object.get("protocol").?.integer);
     const region = written.value.object.get("regions").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 19), region.get("id").?.integer);
     try std.testing.expectEqual(@as(i64, 65536), region.get("count").?.integer);
@@ -477,12 +480,12 @@ fn regionBody() []const u8 {
 
 test "target plan adapter rejects malformed binding IDs candidates and costs" {
     const cases = [_][2][]const u8{
-        .{ "\"protocol\":2", "\"protocol\":1" },
+        .{ "\"protocol\":3", "\"protocol\":2" },
         .{ "\"policy\":1", "\"policy\":2" },
         .{ "caller-owned-proof-digest", "different-proof" },
         .{ "\"cpu\":\"generic\"", "\"cpu\":null" },
         .{ "44e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a", "04e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a" },
-        .{ "950d31dec3c109c16cc6b068c9ee444103c9bff554e4d3903ff0e3022f458ce5", "not-a-fingerprint" },
+        .{ "a996f87f802407c5bc93b490db0f2f9e2fa10d090fd154d7ab0f990b9d2665ec", "not-a-fingerprint" },
         .{ "21.1.8", "21.1.7" },
         .{ "\"semantic_legality_certified\":false", "\"semantic_legality_certified\":true" },
         .{ "\"id\":19", "\"id\":20" },
@@ -493,12 +496,13 @@ test "target plan adapter rejects malformed binding IDs candidates and costs" {
         .{ "\"max_interleave\":2", "\"max_interleave\":0" },
         .{ "\"prefer_umax_i32\":true", "\"prefer_umax_i32\":1" },
         .{ "\"prefer_umax_i64\":false,", "" },
+        .{ "\"scalar_affine\":false,", "" },
         .{ "\"vf\":2", "\"vf\":4" },
         .{ "\"vector_cost\":{\"status\":\"valid\",\"value\":6},\"vf\":{", "\"vector_cost\":{\"status\":\"invalid\",\"value\":0},\"vf\":{" },
         .{ "\"vector_cost\":{\"status\":\"valid\",\"value\":6},\"vf\":{", "\"vector_cost\":{\"status\":\"valid\",\"value\":0},\"vf\":{" },
         .{ "\"value\":6", "\"value\":-1" },
-        .{ "\"protocol\":2", "\"protocol\":2,\"protocol\":2" },
-        .{ "\"protocol\":2", "\"protocol\":2,\"unexpected\":true" },
+        .{ "\"protocol\":3", "\"protocol\":3,\"protocol\":3" },
+        .{ "\"protocol\":3", "\"protocol\":3,\"unexpected\":true" },
     };
     for (cases) |case| {
         const text = try changed(std.testing.allocator, case[0], case[1]);
@@ -535,7 +539,7 @@ test "target plan adapter preserves zero invalid and structured failure distinct
             3 => "target_error",
             else => "tool_error",
         };
-        const text = try std.fmt.allocPrint(gpa, "{{\"protocol\":2,\"status\":\"{s}\",\"reason\":\"owned reason\"}}", .{status});
+        const text = try std.fmt.allocPrint(gpa, "{{\"protocol\":3,\"status\":\"{s}\",\"reason\":\"owned reason\"}}", .{status});
         defer gpa.free(text);
         const reply = try parseResponse(gpa, fixture_request, exit_code, text);
         defer reply.deinit();
@@ -621,14 +625,14 @@ test "target plan adapter matches multiple region IDs independent of response or
 }
 
 fn failureAllocationCase(gpa: Allocator) !void {
-    const reply = try parseResponse(gpa, fixture_request, 4, "{\"protocol\":2,\"status\":\"tool_error\",\"reason\":\"owned tool reason\"}");
+    const reply = try parseResponse(gpa, fixture_request, 4, "{\"protocol\":3,\"status\":\"tool_error\",\"reason\":\"owned tool reason\"}");
     defer reply.deinit();
     try std.testing.expectEqualStrings("owned tool reason", reply.value.failed.reason);
 }
 
 test "target plan adapter failure reason owns bytes and survives all refused allocations" {
     const gpa = std.testing.allocator;
-    const text = try gpa.dupe(u8, "{\"protocol\":2,\"status\":\"tool_error\",\"reason\":\"owned tool reason\"}");
+    const text = try gpa.dupe(u8, "{\"protocol\":3,\"status\":\"tool_error\",\"reason\":\"owned tool reason\"}");
     defer gpa.free(text);
     const reply = try parseResponse(gpa, fixture_request, 4, text);
     defer reply.deinit();
