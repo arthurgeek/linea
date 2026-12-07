@@ -1069,7 +1069,12 @@ fn typecheckInternal(
             const run = try gpa.alloc(types_mod.Field, ast.declFields(d).len);
             defer gpa.free(run);
             for (ast.declFields(d), 0..) |f, k| {
-                run[k] = .{ .name = ast.tokenText(f.name), .ty = .poison };
+                const written = ast.withoutTypeGroups(f.written);
+                run[k] = .{
+                    .name = ast.tokenText(f.name),
+                    .ty = .poison,
+                    .layout = if (written.kind == .array and written.soa) .columnar else .ordinary,
+                };
                 if (ast.tokenName(f.name) != .none) try c.field_name_spellings.put(gpa, ast.tokenName(f.name), ast.tokenText(f.name));
             }
             type_of_decl.set(d, try c.builder.addStruct(
@@ -7817,7 +7822,7 @@ const Checker = struct {
                 for (0..self.partCount(d)) |k| {
                     const part: DeclaredPart = .{ .decl = d, .index = @intCast(k) };
                     self.skipped_selection = false;
-                    try self.setPart(part, try self.typeOfPart(try self.partRef(part)));
+                    try self.setPart(part, try self.typeOfPart(part, try self.partRef(part)));
                     if (self.skipped_selection) try self.unsettled_parts.put(self.gpa, part, {});
                 }
             }
@@ -7879,9 +7884,16 @@ const Checker = struct {
     /// that does not terminate or one that mints a type nothing can lay out.
     /// Breaking is not tidying: the declaration keeps the part, and every pass
     /// below here still asks for its layout.
-    fn typeOfPart(self: *Checker, ref: node.TypeRef) !TypeId {
+    fn typeOfPart(self: *Checker, part: DeclaredPart, ref: node.TypeRef) !TypeId {
         for (self.refused_parts.items) |seen| {
             if (seen == ref.at) return .poison;
+        }
+        const written = self.ast.withoutTypeGroups(ref);
+        if (self.ast.declTag(part.decl) == .struct_ and written.kind == .array and written.soa) {
+            var ordinary = written;
+            ordinary.soa = false;
+            const logical = try self.typeOfRef(ordinary);
+            return self.checkWrittenArrayStorage(written, logical, .field);
         }
         // Whole, not rebuilt from its head and its arguments. An array has no
         // head, so a `TypeRef` reassembled from those two is a named type with
@@ -8911,7 +8923,9 @@ const Checker = struct {
         }
     }
 
-    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, local: bool) !TypeId {
+    const ArrayStorageSite = enum { local, field, other };
+
+    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
         const shape = self.builder.get(array).array;
         const element = shape.element;
@@ -8925,11 +8939,11 @@ const Checker = struct {
             .parameter => true,
             else => false,
         };
-        if (candidate and local and row == .struct_) {
+        if (candidate and site == .local and row == .struct_) {
             candidate = (try self.builder.capabilityOfWithin(self.generic, element)) == .copyable and
                 !try self.builder.mayCarryDependencies(element);
         }
-        const layout = if (candidate and local and row == .struct_)
+        const layout = if (candidate and site == .local and row == .struct_)
             self.builder.view().storageLayout(.{ .ty = array, .array = .columnar })
         else
             null;
@@ -8941,14 +8955,11 @@ const Checker = struct {
                 try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical lowering", "columnar emission is not yet admitted", null);
             }
         }
-        // Preserve the local's type so place checking can qualify projections
-        // while the diagnostic keeps the program out of lowering.
+        // A field fixes the owner's layout. Its concrete geometry is checked
+        // after recursive field resolution and generic substitution.
+        if (site == .field) return if (candidate) array else .poison;
         if (layout == null) return .poison;
-        const field_count = self.builder.view().fieldCount(element);
-        for (0..field_count) |field| {
-            const field_type = self.builder.view().fieldType(element, @intCast(field));
-            _ = try self.builder.arrayOfLength(field_type, shape.length);
-        }
+        try self.builder.prepareColumnArrayTypes(array);
         return array;
     }
 
@@ -11290,7 +11301,7 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), false);
+        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), .other);
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11322,7 +11333,7 @@ const Checker = struct {
             try self.builder.arrayOf(element, @intCast(items.?.len))
         else
             try self.arrayTypeWithElement(ref, element);
-        return self.checkWrittenArrayStorage(ref, array, local);
+        return self.checkWrittenArrayStorage(ref, array, if (local) .local else .other);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`
@@ -18335,7 +18346,11 @@ const Checker = struct {
 
     fn isColumnarArrayPlace(self: *const Checker, value: ExprId) bool {
         const owner = self.ast.withoutGroups(value);
-        return self.ast.exprTag(owner) == .name_ref and self.columnar_locals.contains(self.res.targetOf(owner));
+        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_locals.contains(self.res.targetOf(owner));
+        const projection = self.place_projections.get(owner) orelse return false;
+        if (projection.column) return false;
+        const member = projection.field orelse return false;
+        return self.builder.view().fieldStorage(projection.receiver, member.index()).array == .columnar;
     }
 
     /// A relayout's result establishes storage just as a named columnar
@@ -33880,7 +33895,7 @@ const Checker = struct {
         const outer = settling.watch.hit;
         settling.watch.hit = null;
         const written = try self.partRef(part);
-        var ty = try self.typeOfPart(written);
+        var ty = try self.typeOfPart(part, written);
         const hit = settling.watch.hit;
         settling.watch.hit = outer;
         // Reported whatever a part read inside this one reported: each part

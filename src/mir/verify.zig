@@ -2250,6 +2250,30 @@ const Function = struct {
         return true;
     }
 
+    /// An enclosing field is a storage boundary. Compare the field's logical
+    /// identity, physical layout and exact displacement independently of
+    /// whether the function carries any other columnar places.
+    fn qualifiedFieldProjection(self: *Function, id: InstId) !bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const field = mir.fieldAddrOf(id);
+        const base = mir.typeOf(field.base);
+        const result = mir.storageOf(id);
+        const ordinal = @intFromEnum(field.part);
+        if (types.get(base) == .struct_ and field.part != .none and
+            field.variant == .none and ordinal < types.fieldCount(base))
+        {
+            const wanted = types.fieldStorage(base, ordinal);
+            if (wanted.array == .ordinary and result.array == .ordinary) return true;
+            if (wanted.array == .columnar and result.compatible(wanted) and
+                mir.tagOf(field.offset) == .constant and mir.typeOf(field.offset) == .u64 and
+                mir.constantOf(field.offset) == types.fieldOffset(base, ordinal)) return true;
+        } else if (result.array == .ordinary) return true;
+
+        try self.reportInstruction(id, "%{d} projection does not match its qualified record field", .{id.index()});
+        return false;
+    }
+
     // -- Phase three: every instruction records the physical role it produces. --
 
     fn roles(self: *Function) std.mem.Allocator.Error!bool {
@@ -2336,6 +2360,7 @@ const Function = struct {
                     }
                 }
                 if (tag == .trap and !try self.trapMessage(id)) return false;
+                if (tag == .field_addr and !try self.qualifiedFieldProjection(id)) return false;
                 if ((tag == .load_raw or tag == .store_raw or tag == .storage_addr) and !try self.checkedRawAccess(id)) return false;
                 if (got != .none and self.module.representationOf(mir.typeOf(id)).computation == .no_value) {
                     try self.reportInstruction(id, "%{d} produces a value of type Never", .{id.index()});

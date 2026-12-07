@@ -1753,7 +1753,7 @@ fn instantiateWithReceipts(
         }
     }
 
-    if (typing.columnar_locals.count() != 0 or out.builder.reaches_array_relayout)
+    if (typing.columnar_locals.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_array_relayout)
         try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
     if (!sink.hasErrors())
         try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
@@ -1761,10 +1761,42 @@ fn instantiateWithReceipts(
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
     try reportOversizedTypes(sink, program, &out.pool, @intCast(typing.pool.len), &typing.written_arrays);
+    if (typing.columnar_fields.len != 0) try prepareQualifiedFieldColumns(sink, program, &out.pool);
 
     out.builder.request_owner_names = null;
     try out.pool.seal();
     return out;
+}
+
+/// Fields keep their written layout through substitution. Validate the concrete
+/// row and intern the column types before any physical storage is lowered.
+fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, pool: *Typing.Builder) !void {
+    var prepared: std.AutoHashMapUnmanaged(TypeId, bool) = .empty;
+    defer prepared.deinit(pool.gpa);
+    const count = pool.view().pool.len;
+    for (0..count) |index| {
+        const owner: TypeId = @enumFromInt(@as(u32, @intCast(index)));
+        const record = switch (pool.get(owner)) {
+            .struct_ => |record| record,
+            else => continue,
+        };
+        const decl = pool.view().declOfType(owner) orelse continue;
+        for (0..record.field_count) |ordinal| {
+            const field = pool.view().fieldStorage(owner, @intCast(ordinal));
+            if (field.array != .columnar or field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
+            const entry = try prepared.getOrPut(pool.gpa, field.ty);
+            if (!entry.found_existing) {
+                const row = pool.get(field.ty).array.element;
+                entry.value_ptr.* = pool.get(row) == .struct_ and try pool.mayCopy(row) and
+                    !try pool.mayCarryDependencies(row) and pool.view().storageLayout(field) != null;
+                if (entry.value_ptr.*) try pool.prepareColumnArrayTypes(field.ty);
+            }
+            if (!entry.value_ptr.*) {
+                const at = program.ast.declFields(decl)[ordinal].name;
+                try sink.addError(.t_soa_layout, program.ast.fileOf(at), program.ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
+            }
+        }
+    }
 }
 
 fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key: InstanceKey, binding: BindingId) ?types_mod.ArrayStorage {
@@ -3201,10 +3233,7 @@ const Discovery = struct {
             try self.sink.addError(.t_soa_layout, self.ast.fileOfExpr(call_row.at), self.ast.exprSpan(call_row.at), "array relayout requires an owned, copyable record with a representable column layout", "use a fixed array of owned, copyable records");
             return;
         }
-        for (0..self.pool.view().fieldCount(array.element)) |ordinal| {
-            const field = self.pool.view().fieldType(array.element, @intCast(ordinal));
-            _ = try self.pool.arrayOfLength(field, array.length);
-        }
+        try self.pool.prepareColumnArrayTypes(array_type);
         self.table.reaches_array_relayout = true;
     }
 
@@ -5546,7 +5575,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
         // Physical discovery can replace tentative targets even when no
         // body requests SIMD. Publish those targets without a SIMD graph.
-        if (typing.columnar_locals.count() != 0 or out.builder.reaches_array_relayout) {
+        if (typing.columnar_locals.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_array_relayout) {
             const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
             defer gpa.free(identity);
             for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));

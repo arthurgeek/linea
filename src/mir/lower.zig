@@ -1720,6 +1720,11 @@ const Lowerer = struct {
                 if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
                     return self.mono.instances.instances[target.index()].array_result;
             },
+            .field => if (self.typing.placeProjection(at)) |projection| {
+                if (!projection.column) if (projection.field) |field| {
+                    return self.typing.fieldStorage(projection.receiver, field.index()).array;
+                };
+            },
             .name_ref, .param_argument => {
                 const binding = self.res.targetOf(at);
                 if (binding == .none) return .ordinary;
@@ -2920,7 +2925,18 @@ const Lowerer = struct {
     /// offset, but MIR may not erase the type transition with it.
     fn fieldAddr(self: *Lowerer, base: InstId, result_ty: TypeId, offset: u32, part: Inst.Part, span: Span) !InstId {
         const off = try self.emit(.constant, .u64, span, .{ .constant = offset });
-        return self.emit(.field_addr, result_ty, span, .{ .field = .{ .base = base, .offset = off, .part = part } });
+        const data: Inst.Data = .{ .field = .{ .base = base, .offset = off, .part = part } };
+        if (self.types().get(result_ty) == .array and part != .none) {
+            const record_ty = self.b.insts.items(.ty)[base.index()];
+            const record = self.types().get(record_ty);
+            const ordinal = @intFromEnum(part);
+            if (record == .struct_ and ordinal < record.struct_.field_count) {
+                const storage = self.types().fieldStorage(record_ty, ordinal);
+                if (storage.ty == result_ty and storage.array == .columnar)
+                    return self.b.addInst(self.block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = result_ty, .array_storage = storage.array, .span = span, .data = data });
+            }
+        }
+        return self.emit(.field_addr, result_ty, span, data);
     }
 
     /// The address of the value at position `j` of variant `k`'s payload in
@@ -3296,16 +3312,7 @@ const Lowerer = struct {
     fn columnarRow(self: *const Lowerer, id: ExprId) ?ColumnarRow {
         if (self.ast.exprTag(id) != .index or self.calls.rangePlaceOf(self.typing, id) != null) return null;
         const subscript = self.ast.binary(id);
-        const owner = self.ast.withoutGroups(subscript.lhs);
-        if (self.ast.exprTag(owner) != .name_ref) return null;
-        const binding = self.res.targetOf(owner);
-        if (binding == .none) return null;
-        switch (self.res.kindOf(binding)) {
-            .parameter, .local => {},
-            else => return null,
-        }
-        const slot = self.local_of_binding[binding.index()];
-        if (slot.index() >= self.b.slot_arrays.items.len or self.b.slot_arrays.items[slot.index()] != .columnar) return null;
+        if (self.knownValueStorage(subscript.lhs) != .columnar) return null;
         return .{ .array = subscript.lhs, .index = subscript.rhs };
     }
 
@@ -9923,4 +9930,111 @@ test "precondition scalar pattern binders retain their existing entry slots" {
     try testing.expectEqual(@as(usize, 1), requirements);
     var sink = Sink.init(gpa);
     try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar record field uses its physical extent and projected layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\@(copyable)
+        \\struct Batch { prefix: UInt8, particles: @soa [Particle; 2], suffix: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch {
+        \\        prefix = 1,
+        \\        particles = [.{ id = 2, mass = 3, kind = 4 }, .{ id = 5, mass = 6, kind = 7 }],
+        \\        suffix = 8,
+        \\    }
+        \\    let snapshot = copy(batch)
+        \\    batch.prefix + snapshot.particles[1].kind + snapshot.particles.id[0] + snapshot.suffix
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    const batch = f.locals[0];
+    try testing.expectEqual(@as(u32, 48), module.layoutOf(batch).size);
+    try testing.expectEqual(@as(u32, 40), module.types.fieldOffset(batch, 2));
+
+    var projected: usize = 0;
+    var first_projection: InstId = .none;
+    for (f.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .field_addr) continue;
+        const id: InstId = .at(@intCast(index));
+        const field = f.fieldAddrOf(id);
+        if (f.typeOf(field.base) != batch or field.part != Inst.Part.at(1)) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, f.storageOf(id).array);
+        try testing.expectEqual(@as(i128, 8), f.constantOf(field.offset));
+        if (first_projection == .none) first_projection = id;
+        projected += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), projected);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectStringEndsWith(sink.items()[0].message, "columnar storage has no verified lowering");
+
+    const modes = f.insts.items(.array_storage);
+    modes[first_projection.index()] = .ordinary;
+    var wrong_mode = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_mode));
+    try testing.expectStringEndsWith(wrong_mode.items()[0].message, "does not match its qualified record field");
+    modes[first_projection.index()] = .columnar;
+
+    const offset = f.fieldAddrOf(first_projection).offset;
+    f.insts.items(.data)[offset.index()].constant = 16;
+    var wrong_offset = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_offset));
+    try testing.expectStringEndsWith(wrong_offset.items()[0].message, "does not match its qualified record field");
+}
+
+test "columnar record field survives generic substitution and pool reopening" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\struct Batch[T, let n: UInt64] { prefix: UInt8, particles: @soa [T; n], suffix: UInt8 }
+        \\fn build() -> Batch[Particle, 2] {
+        \\    Batch[Particle, 2] {
+        \\        prefix = 1,
+        \\        particles = [.{ id = 2, mass = 3, kind = 4 }, .{ id = 5, mass = 6, kind = 7 }],
+        \\        suffix = 8,
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let batch = build()
+        \\    batch.prefix + batch.particles[1].kind + batch.suffix
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    const batch = f.locals[0];
+    try testing.expectEqual(@as(u32, 48), module.layoutOf(batch).size);
+    try testing.expectEqual(@as(u32, 40), module.types.fieldOffset(batch, 2));
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, module.types.fieldStorage(batch, 1).array);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    try testing.expectEqual(@as(usize, 2), sink.items().len);
+    for (sink.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}
+
+test "columnar record field rejects a nonrecord generic row before lowering" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\struct Batch[T] { items: @soa [T; 2] }
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch[UInt8] { items = [1, 2] }
+        \\    batch.items[0]
+        \\}
+    , .gated_soa);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
 }

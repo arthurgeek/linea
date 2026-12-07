@@ -773,19 +773,26 @@ const Arrangement = struct {
 
     fn fieldLayout(self: Arrangement, index: usize) Layout {
         const storage = self.fieldStorage(index);
-        if (storage.array == .ordinary) return self.layoutOf(storage.ty);
+        if (storage.array == .ordinary or storage.ty == .poison) return self.layoutOf(storage.ty);
         const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
         if (entry) |cached| {
             if (cached.generation == self.generation) return cached.value;
         }
-        const layout = self.storageLayout(storage) orelse Layout.recorded(Layout.stop, 1, true);
+        // A symbolic field, or an inadmissible row reported during checking,
+        // has no concrete extent. In particular the generic minimum-width
+        // probe uses Unit, which is not a row. Only a concrete column shape
+        // whose placement exceeds the target limit is oversized.
+        const layout = if (self.columnarShape(storage.ty)) |shape|
+            self.placeColumns(shape, null) orelse Layout.recorded(Layout.stop, 1, true)
+        else
+            Layout.recorded(0, 1, true);
         if (entry) |cached| cached.* = .{ .value = layout, .generation = self.generation };
         return layout;
     }
 
-    /// Arrange the record's top-level fields by column. A field's elements
-    /// keep their declared storage, including any nested qualified fields.
-    fn columnarArrayLayout(self: Arrangement, ty: TypeId, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+    const ColumnarShape = struct { count: u32, record: @FieldType(Type, "struct_") };
+
+    fn columnarShape(self: Arrangement, ty: TypeId) ?ColumnarShape {
         const array = switch (self.pool[ty.index()]) {
             .array => |array| array,
             else => return null,
@@ -795,14 +802,24 @@ const Arrangement = struct {
             .struct_ => |record| record,
             else => return null,
         };
+        return .{ .count = count, .record = record };
+    }
+
+    fn columnarArrayLayout(self: Arrangement, ty: TypeId, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        return self.placeColumns(self.columnarShape(ty) orelse return null, columns);
+    }
+
+    /// Arrange the record's top-level fields by column. A field's elements
+    /// keep their declared storage, including any nested qualified fields.
+    fn placeColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
         var offset: u64 = 0;
         var alignment: u32 = 1;
-        for (0..record.field_count) |i| {
-            const field = self.fieldLayout(record.first_field + i);
+        for (0..shape.record.field_count) |i| {
+            const field = self.fieldLayout(shape.record.first_field + i);
             if (field.too_wide) return null;
             const stride = Layout.alignUp(field.size, field.alignment);
             const start = Layout.alignUp(offset, field.alignment);
-            const end = start +| (stride *| count);
+            const end = start +| (stride *| shape.count);
             if (stride > Layout.max_size or end > Layout.max_size) return null;
             if (columns) |out| out[i] = .{ .offset = @intCast(start), .stride = @intCast(stride) };
             offset = end;
@@ -13531,6 +13548,15 @@ pub const Typing = struct {
         /// number of nominal types entered before its first occurrence.
         pub fn arrayOf(self: *Builder, element: TypeId, count: u32) !TypeId {
             return self.arrayOfLength(element, try self.lengthOf(count));
+        }
+
+        /// Intern the ordinary column types before the pool is sealed.
+        pub fn prepareColumnArrayTypes(self: *Builder, array_type: TypeId) !void {
+            const array = self.get(array_type).array;
+            for (0..self.view().fieldCount(array.element)) |ordinal| {
+                const field = self.view().fieldType(array.element, @intCast(ordinal));
+                _ = try self.arrayOfLength(field, array.length);
+            }
         }
 
         pub fn knownArray(self: *const Builder, element: TypeId, length: TypeId) ?TypeId {
