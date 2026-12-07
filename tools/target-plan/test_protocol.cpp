@@ -61,7 +61,7 @@ static Object probe(StringRef triple, ArrayRef<StringRef> flags) {
 }
 static Object op(unsigned id, StringRef name, Array deps = {}, StringRef kind = "float", unsigned bits = 32) {
   Object result{{"id", id}, {"op", name}, {"kind", kind}, {"bits", bits}, {"deps", std::move(deps)}};
-  if (name == "load" || name == "store" || name == "gather" || name == "scatter") result["alignment"] = 4;
+  if (name == "load" || name == "store" || name == "gather" || name == "scatter" || name == "affine_load" || name == "affine_store") result["alignment"] = 4;
   return result;
 }
 static Object request(const Object &target) {
@@ -219,6 +219,24 @@ int main(int argc, char **argv) {
     check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "strided stores have a target cost plan");
     (*ops)[2].getAsObject()->operator[]("alignment") = 3;
     check(status(invoke(strided, 2), "protocol_error"), "scatter alignment must be a power of two");
+  }
+  ++cases;
+  const auto avx512 = probe("x86_64-unknown-linux-gnu", {"-march=skylake-avx512"});
+  for (const auto *target : {&arm, &avx512}) {
+    auto affine = request(*target);
+    auto *ops = (*affine.getArray("regions"))[0].getAsObject()->getArray("ops");
+    *ops = Array{op(1, "affine_load", {}, "float", 32), op(2, "add", Array{1}, "float", 32)};
+    auto answer = invoke(affine);
+    auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+    auto *plan = rows && rows->size() == 1 ? (*rows)[0].getAsObject() : nullptr;
+    auto *candidates = plan ? plan->getArray("candidates") : nullptr;
+    check(plan && status((*rows)[0], "plan") && candidates && !candidates->empty(),
+          "affine reads have target candidates");
+    if (candidates) for (const auto &candidate : *candidates) {
+      const auto scalar = candidate.getAsObject()->getBoolean("scalar_affine");
+      check(scalar && *scalar == (target == &arm),
+            "AArch64 scalarizes affine addresses while AVX-512 retains native gathers");
+    }
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;

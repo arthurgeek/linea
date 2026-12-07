@@ -27,6 +27,7 @@ pub const Candidate = struct {
     max_interleave: u32,
     prefer_umax_i32: bool,
     prefer_umax_i64: bool,
+    scalar_affine: bool,
 };
 pub const Plan = struct { vf: u32, interleave: u32, scalar_cost: Cost, vector_cost: u63, candidates: []const Candidate };
 pub const Refusal = union(enum) { unsupported_operation: OperationId, no_fixed_vector_candidate, invalid_vector_costs };
@@ -222,7 +223,7 @@ fn validateRequest(gpa: Allocator, request: Request) !void {
             for (operation.dependencies) |dependency| if (!operations.contains(dependency)) return error.InvalidRequest;
             const known = try operations.getOrPut(gpa, operation.id);
             if (known.found_existing) return error.InvalidRequest;
-            const memory = std.mem.eql(u8, operation.name, "load") or std.mem.eql(u8, operation.name, "store") or std.mem.eql(u8, operation.name, "gather") or std.mem.eql(u8, operation.name, "scatter");
+            const memory = std.mem.eql(u8, operation.name, "load") or std.mem.eql(u8, operation.name, "store") or std.mem.eql(u8, operation.name, "gather") or std.mem.eql(u8, operation.name, "scatter") or std.mem.eql(u8, operation.name, "affine_load") or std.mem.eql(u8, operation.name, "affine_store");
             if (memory) {
                 const alignment = operation.alignment orelse return error.InvalidRequest;
                 if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidRequest;
@@ -328,7 +329,7 @@ fn parseCandidates(gpa: Allocator, value: std.json.Value, cap: u64) ![]const Can
     var seen: u32 = 0;
     for (raw, candidates) |item, *candidate| {
         const row = try object(item);
-        try keys(row, &.{ "vf", "vector_cost", "max_interleave", "prefer_umax_i32", "prefer_umax_i64" });
+        try keys(row, &.{ "vf", "vector_cost", "max_interleave", "prefer_umax_i32", "prefer_umax_i64", "scalar_affine" });
         const vf = try unsigned32(row, "vf");
         if (vf < 2 or !std.math.isPowerOfTwo(vf) or vf > cap) return error.InvalidResponse;
         const bit = @as(u32, 1) << @as(u5, @intCast(@ctz(vf)));
@@ -342,6 +343,7 @@ fn parseCandidates(gpa: Allocator, value: std.json.Value, cap: u64) ![]const Can
             .max_interleave = maximum,
             .prefer_umax_i32 = try boolean(row, "prefer_umax_i32"),
             .prefer_umax_i64 = try boolean(row, "prefer_umax_i64"),
+            .scalar_affine = try boolean(row, "scalar_affine"),
         };
     }
     return candidates;
@@ -366,7 +368,7 @@ const fixture_regions = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .op
 const fixture_request: Request = .{ .target = &fixture_target, .digest = "caller-owned-proof-digest", .regions = &fixture_regions };
 // Exact successful native LLVM21 helper response, not a synthesized plan oracle.
 const fixture_response =
-    \\{"fixed_register_bits":128,"helper_build_id":"950d31dec3c109c16cc6b068c9ee444103c9bff554e4d3903ff0e3022f458ce5","llvm_version":"21.1.8","policy":1,"protocol":2,"regions":[{"candidates":[{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"vector_cost":{"status":"valid","value":6},"vf":2},{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"vector_cost":{"status":"valid","value":6},"vf":4}],"cost_model":"throughput_only_if1","id":19,"if":1,"interleave_reason":"latency_and_register_pressure_unavailable","latency_cost":{"reason":"not_modeled_in_v1","status":"unknown"},"legalization":"target_backend_not_certified_by_cost_query","register_pressure":{"reason":"not_modeled_in_v1","status":"unknown"},"scalar_cost":{"status":"valid","value":5},"status":"plan","tail":"scalar_cleanup","vector_cost":{"status":"valid","value":6},"vf":{"minimum_lanes":4,"scalable":false}}],"request_digest":"caller-owned-proof-digest","semantic_legality_certified":false,"status":"ok","target":{"cpu":"generic","features":"+ete,+fp-armv8,+neon,+trbe,+v8a,-fmv","layout":"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32","triple":"aarch64-unknown-linux-gnu"},"target_identity":"44e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a"}
+    \\{"fixed_register_bits":128,"helper_build_id":"950d31dec3c109c16cc6b068c9ee444103c9bff554e4d3903ff0e3022f458ce5","llvm_version":"21.1.8","policy":1,"protocol":2,"regions":[{"candidates":[{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":2},{"max_interleave":2,"prefer_umax_i32":true,"prefer_umax_i64":false,"scalar_affine":false,"vector_cost":{"status":"valid","value":6},"vf":4}],"cost_model":"throughput_only_if1","id":19,"if":1,"interleave_reason":"latency_and_register_pressure_unavailable","latency_cost":{"reason":"not_modeled_in_v1","status":"unknown"},"legalization":"target_backend_not_certified_by_cost_query","register_pressure":{"reason":"not_modeled_in_v1","status":"unknown"},"scalar_cost":{"status":"valid","value":5},"status":"plan","tail":"scalar_cleanup","vector_cost":{"status":"valid","value":6},"vf":{"minimum_lanes":4,"scalable":false}}],"request_digest":"caller-owned-proof-digest","semantic_legality_certified":false,"status":"ok","target":{"cpu":"generic","features":"+ete,+fp-armv8,+neon,+trbe,+v8a,-fmv","layout":"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32","triple":"aarch64-unknown-linux-gnu"},"target_identity":"44e459578c30fef0ce49291f80797dd01cf3bfaaaac6b61d7a6d9d15280fde2a"}
 ;
 
 test "target plan adapter writes typed requests without hiding unknown operations" {
@@ -424,7 +426,7 @@ test "target plan adapter bounds every candidate by the retained iteration exten
             defer reply.deinit();
             try std.testing.expect(reply.value.ready.regions[0].outcome.refused == .no_fixed_vector_candidate);
         } else {
-            const narrowed = try changed(gpa, ",{\"max_interleave\":2,\"prefer_umax_i32\":true,\"prefer_umax_i64\":false,\"vector_cost\":{\"status\":\"valid\",\"value\":6},\"vf\":4}", "");
+            const narrowed = try changed(gpa, ",{\"max_interleave\":2,\"prefer_umax_i32\":true,\"prefer_umax_i64\":false,\"scalar_affine\":false,\"vector_cost\":{\"status\":\"valid\",\"value\":6},\"vf\":4}", "");
             defer gpa.free(narrowed);
             const text = try std.mem.replaceOwned(u8, gpa, narrowed, "\"minimum_lanes\":4", "\"minimum_lanes\":2");
             defer gpa.free(text);

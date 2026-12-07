@@ -19,6 +19,7 @@ pub const Selection = struct {
     width: u32,
     stages: ?Stages = null,
     interleave_divergent: bool = false,
+    scalar_affine: bool = false,
     exact_count: ?ExactCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
@@ -750,12 +751,55 @@ fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u
     try vector.checkedGather(operations, base.text(), values[indexed.index.index()].?, values[indexed.check.index()].?, mask, result, access.bytes, access.indexedOffsetBits(), storage_type);
 }
 
-fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
+fn affineLaneAddress(w: *std.Io.Writer, header: u32, access: regions.Access, lane: usize) std.Io.Writer.Error!void {
+    const id = access.instruction.index();
+    try w.print("    %l{d}_lane_delta{d}_{d} = arith.constant {d} : i64\n", .{ header, id, lane, @as(i128, @intCast(lane)) * access.stride });
+    try w.print("    %l{d}_lane_pointer{d}_{d} = llvm.getelementptr %l{d}_pointer{d}[%l{d}_lane_delta{d}_{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{
+        header, id, lane, header, id, header, id, lane,
+    });
+}
+
+fn loadAffinePacket(operations: *vector.Operations, header: u32, access: regions.Access, result: vector.Value, storage_type: []const u8) std.Io.Writer.Error!void {
+    const id = access.instruction.index();
+    var scalar_buffer: [40]u8 = undefined;
+    const scalar_type = try accessType(&scalar_buffer, null, result, access.bytes);
+    var assembled = operations.fresh(result.ty, .varying);
+    try operations.w.print("    {s} = llvm.mlir.undef : {s}\n", .{ assembled.text(), storage_type });
+    for (0..operations.width) |lane| {
+        try affineLaneAddress(operations.w, header, access, lane);
+        const element = operations.fresh(result.ty, .uniform);
+        try operations.w.print("    {s} = llvm.load %l{d}_lane_pointer{d}_{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{
+            element.text(), header, id, lane, access.bytes, scalar_type,
+        });
+        const combined = if (lane + 1 == operations.width) result else operations.fresh(result.ty, .varying);
+        try operations.w.print("    {s} = vector.insert {s}, {s}[{d}] : {s} into {s}\n", .{
+            combined.text(), element.text(), assembled.text(), lane, scalar_type, storage_type,
+        });
+        assembled = combined;
+    }
+}
+
+fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8, scalar_affine: bool) std.Io.Writer.Error!void {
     var buffer: [40]u8 = undefined;
     const ty = try accessType(&buffer, width, stored.value, access.bytes);
     const alignment = if (access.borrowed != null) 1 else access.bytes;
     if (access.record_field and access.stride != access.bytes) {
         const id = access.instruction.index();
+        if (scalar_affine) {
+            std.debug.assert(stored.mask == null);
+            var scalar_buffer: [40]u8 = undefined;
+            const scalar_type = try accessType(&scalar_buffer, null, stored.value, access.bytes);
+            for (0..width) |lane| {
+                try affineLaneAddress(w, header, access, lane);
+                try w.print("    %l{d}_lane_store{d}_{d} = vector.extract {s}[{d}] : {s} from {s}\n", .{
+                    header, id, lane, stored.value.text(), lane, scalar_type, ty,
+                });
+                try w.print("    llvm.store %l{d}_lane_store{d}_{d}, %l{d}_lane_pointer{d}_{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{
+                    header, id, lane, header, id, lane, alignment, scalar_type,
+                });
+            }
+            return;
+        }
         const mask = try stridedMask(w, header, id, stored.mask, mask_type);
         try w.print("    \"llvm.intr.masked.scatter\"({s}, %l{d}_pointers{d}, {s}) {{alignment = {d} : i32}} : ({s}, vector<{d}x!llvm.ptr>, {s}) -> ()\n", .{
             stored.value.text(), header, id, mask.text(), alignment, ty, width, mask_type,
@@ -1066,6 +1110,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     // Every packet contains at least two elements, so the unsigned
     // quotient fits in a positive i64 or is zero.
     const replay = region.requiresReplay();
+    const scalar_affine = selection.scalar_affine and !region.conditional and !selection.interleave_divergent;
     if (replay) {
         try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
         try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (i64, i1) -> (i64, i1) {{\n", .{n});
@@ -1146,7 +1191,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         try context.writeValue(f.fieldAddrOf(access.address).base);
                     }
                     try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
-                    if (access.record_field and access.stride != access.bytes) {
+                    if (access.record_field and access.stride != access.bytes and !scalar_affine) {
                         try writer.print("    %l{d}_deltas{d} = arith.constant dense<[", .{ n, id.index() });
                         for (0..width) |lane| {
                             if (lane != 0) try writer.writeAll(", ");
@@ -1179,7 +1224,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         try pending.append(gpa, .{ .access = ordinal, .store = store });
                         try stageStore(gpa, &operations, &cells, access.cell(), store, storage_type, mask_type);
                     } else {
-                        try storePacket(writer, n, access, store, width, mask_type);
+                        try storePacket(writer, n, access, store, width, mask_type, scalar_affine);
                     }
                 } else {
                     const forwarded = cells.get(access.cell());
@@ -1196,7 +1241,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
                         const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
-                        if (access.record_field and access.stride != access.bytes) {
+                        if (access.record_field and access.stride != access.bytes and scalar_affine) {
+                            std.debug.assert(memory_mask == null);
+                            try loadAffinePacket(&operations, n, access, source, storage_type);
+                        } else if (access.record_field and access.stride != access.bytes) {
                             const guard = try stridedMask(writer, n, id.index(), memory_mask, mask_type);
                             const passthrough = operations.fresh(result.ty, .varying);
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
@@ -1350,7 +1398,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     if (replay) {
         std.debug.assert(next_check == region.checked.len);
         try openPacketCommit(&operations, n, failed.?);
-        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type);
+        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type, scalar_affine);
         try writer.writeAll("      scf.yield\n    }\n");
         try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : i64\n", .{n});
         try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : i64\n", .{n});

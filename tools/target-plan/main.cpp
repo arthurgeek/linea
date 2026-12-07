@@ -104,8 +104,11 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
   if (op == "uge") return CmpInst::ICMP_UGE;
   return CmpInst::BAD_ICMP_PREDICATE;
 }
+static bool affineMemory(StringRef op) {
+  return op == "affine_load" || op == "affine_store";
+}
 static bool irregularMemory(StringRef op) {
-  return op == "gather" || op == "scatter";
+  return op == "gather" || op == "scatter" || affineMemory(op);
 }
 static bool memory(StringRef op) {
   return op == "load" || op == "store" || irregularMemory(op);
@@ -118,7 +121,22 @@ static bool supported(StringRef op, bool fp) {
   if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
-static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
+static bool preferScalarAffine(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
+  bool hasAffine = false;
+  for (const auto &op : r.ops) {
+    if (!affineMemory(op.name)) continue;
+    hasAffine = true;
+    auto *ty = numericType(ctx, op.fp, op.bits, lanes);
+    const Align alignment(op.alignment);
+    const bool legal = op.name == "affine_load" ? tti.isLegalMaskedGather(ty, alignment)
+                                               : tti.isLegalMaskedScatter(ty, alignment);
+    if (legal) return false;
+  }
+  return hasAffine;
+}
+
+static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti,
+                 bool scalarAffine = false) {
   Type *predicate = Type::getInt1Ty(ctx);
   if (lanes != 1) predicate = FixedVectorType::get(predicate, lanes);
   Cost result;
@@ -132,8 +150,15 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
     } else if (irregularMemory(op.name)) {
-      const unsigned opcode = op.name == "gather" ? Instruction::Load : Instruction::Store;
-      c = lanes == 1
+      const bool load = op.name == "gather" || op.name == "affine_load";
+      const unsigned opcode = load ? Instruction::Load : Instruction::Store;
+      if (scalarAffine && affineMemory(op.name)) {
+        c = tti.getMemoryOpCost(opcode, numericType(ctx, op.fp, op.bits, 1), Align(op.alignment), 0,
+                                TargetTransformInfo::TCK_RecipThroughput) * lanes;
+        const unsigned laneOp = load ? Instruction::InsertElement : Instruction::ExtractElement;
+        for (unsigned lane = 0; lane < lanes; ++lane)
+          c += tti.getVectorInstrCost(laneOp, ty, TargetTransformInfo::TCK_RecipThroughput, lane);
+      } else c = lanes == 1
         ? tti.getMemoryOpCost(opcode, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
         : tti.getGatherScatterOpCost(opcode, ty,
             UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
@@ -279,8 +304,9 @@ int main() {
       Array candidates; Cost best; unsigned bestVF = 0;
       const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
-        auto c = cost(r, vf, ctx, tti);
-        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()},
+        const bool scalarAffine = preferScalarAffine(r, vf, ctx, tti);
+        auto c = cost(r, vf, ctx, tti, scalarAffine);
+        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"scalar_affine", scalarAffine},
                                     {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))},
                                     {"prefer_umax_i32", preferMaximumReduction(vf, 32, ctx, tti)},
                                     {"prefer_umax_i64", preferMaximumReduction(vf, 64, ctx, tti)}});

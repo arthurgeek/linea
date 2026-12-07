@@ -1,11 +1,16 @@
 A caller can request the same checked record update for either storage layout.
-The AoS version emits strided gathers and scatters, while the SoA version
+The AoS version uses the target’s strided access plan. The SoA version
 emits contiguous vector loads and stores. Both keep checked packet replay.
 
   $ source="$LINEA_ROOT/tests/arrays/columnar/simd_over_record_fields.lin"
   $ linea dump-mlir --function=advance "$source" > advance.mlir
-  $ grep -q 'llvm.intr.masked.gather.*vector<' advance.mlir
-  $ grep -q 'llvm.intr.masked.scatter.*vector<' advance.mlir
+  $ if grep -q '_lane_pointer' advance.mlir; then
+  >     grep -q 'vector.insert' advance.mlir && grep -q 'vector.extract' advance.mlir &&
+  >     ! grep -Eq 'masked[.](gather|scatter)' advance.mlir
+  > else
+  >     grep -q 'llvm.intr.masked.gather.*vector<' advance.mlir &&
+  >     grep -q 'llvm.intr.masked.scatter.*vector<' advance.mlir
+  > fi
   $ grep -q 'llvm.load.*vector<.*xf32>' advance.mlir
   $ grep -q 'llvm.store.*vector<.*xf32>' advance.mlir
   $ grep -c 'scf.while' advance.mlir

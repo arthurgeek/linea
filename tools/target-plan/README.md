@@ -60,8 +60,13 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 Each region can describe different scalar types and widths. Costs cover
 arithmetic, comparisons, select, broadcast, numeric casts, and address-space0
-load/store and masked gathers with supplied power-of-two alignment. Gather
-costs use the target’s variable-mask query for vector candidates. Cast requests specify the
+load/store, masked gathers and scatters with supplied power-of-two alignment.
+The caller can describe a verified unmasked strided operation as
+`affine_load` or `affine_store`. A candidate reports `scalar_affine` when
+none of those operations has a legal native gather or scatter. In that case
+the helper costs the scalar lane loads and stores plus their vector
+inserts or extracts. Irregular or masked accesses retain the variable-mask
+cost query. Cast requests specify the
 source width and the destination type. Integer operations describe already
 expanded primitive work. Other masked memory operations, reductions, effects,
 calls and scalable planning have no direct query. Unknown

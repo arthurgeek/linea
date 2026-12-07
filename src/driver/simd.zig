@@ -207,10 +207,12 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     if (access.guarded) try body.add("and", .integer, 1, null, null);
                 } else {
                     const strided = access.record_field and access.stride != access.bytes;
-                    const operation = if (access.writes)
-                        (if (strided) "scatter" else "store")
+                    const operation = if (!strided)
+                        (if (access.writes) "store" else "load")
+                    else if (region.conditional)
+                        (if (access.writes) "scatter" else "gather")
                     else
-                        (if (strided) "gather" else "load");
+                        (if (access.writes) "affine_store" else "affine_load");
                     const alignment = if (access.borrowed != null) 1 else access.bytes;
                     try body.add(operation, kind, @intCast(access.bytes * 8), @intCast(alignment), null);
                 }
@@ -360,7 +362,14 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     }
                     result.ready = false;
                 } else {
-                    selection.width = answer.outcome.plan.vf;
+                    const plan = answer.outcome.plan;
+                    selection.width = plan.vf;
+                    for (plan.candidates) |candidate| {
+                        if (candidate.vf == plan.vf) {
+                            selection.scalar_affine = candidate.scalar_affine;
+                            break;
+                        }
+                    }
                     if (selection.report.functions == null) continue;
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
                     _ = selectPaired(module, selection, answer.outcome.plan);
