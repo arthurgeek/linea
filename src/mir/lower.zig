@@ -10540,3 +10540,96 @@ test "columnar array cannot be wrapped implicitly by a value-producing walk" {
     try testing.expectEqual(.t_soa_layout, result.reports[0].code);
     try testing.expectEqualStrings("a columnar array cannot be stored in an ordinary variant payload", result.reports[0].message);
 }
+
+test "columnar specialization refuses whole-row argument observations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn inspect(row: Particle) -> UInt8 { row.id }
+        \\fn first(rows: [Particle; 2]) -> UInt8 { inspect(rows[0]) }
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    first(ordinary) + first(columns)
+        \\}
+    , .gated_soa);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar row has no contiguous address", result.reports[0].message);
+}
+
+test "columnar specialization keeps lending boundaries distinct from owned rows" {
+    const cases = [_]struct { body: []const u8, message: ?[]const u8 }{
+        .{
+            .body = "let row = borrow rows[0]\n    row.id",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "rows[0].inspect()",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "match read rows[0] { Particle { id: id, kind: _ } => id }",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "let callback = read [read row = rows[0]] || row.id\n    callback()",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "var total = UInt8(0)\n    for read row in rows { total = total + row.id }\n    total",
+            .message = "a columnar array cannot lend whole rows during iteration",
+        },
+        .{
+            .body = "let row = copy(rows[0])\n    row.inspect()",
+            .message = null,
+        },
+        .{
+            .body = "let id = borrow rows[0].id\n    *id",
+            .message = null,
+        },
+    };
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\impl Particle {
+        \\    pub fn inspect(self: Self) -> UInt8 { self.id }
+        \\}
+        \\fn first(rows: [Particle; 2]) -> UInt8 {
+        \\
+    ;
+    const entry =
+        \\
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    first(ordinary) + first(columns)
+        \\}
+    ;
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.fmt.allocPrint(gpa, "{s}    {s}{s}", .{ declarations, case.body, entry });
+        errdefer std.debug.print("row observation case: {s}\n", .{case.body});
+        const result = try lowerSourceWithReports(gpa, source, .gated_soa);
+        errdefer for (result.reports) |said| std.debug.print("row observation: {s}\n", .{said.message});
+        if (case.message) |message| {
+            try testing.expect(result.module == null);
+            try testing.expectEqual(@as(usize, 1), result.reports.len);
+            try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+            try testing.expectEqualStrings(message, result.reports[0].message);
+        } else {
+            var module = result.module orelse return error.SourceRejected;
+            defer module.deinit(gpa);
+            var verified = Sink.init(gpa);
+            try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+            for (verified.items()) |report|
+                try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+        }
+    }
+}

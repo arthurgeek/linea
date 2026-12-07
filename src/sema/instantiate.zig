@@ -1392,11 +1392,29 @@ const InstanceReferences = struct { start: u32, end: u32 };
 
 const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
 
+/// The backing array of a built-in row subscript. A projected field and an
+/// operation reached through the Index protocol do not borrow a whole row
+/// by this route.
+fn fixedArrayRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId) !?ExprId {
+    if (operand == .none) return null;
+    const row = ast.withoutGroups(operand);
+    if (ast.exprTag(row) != .index or
+        typing.call_index.projectionOf(typing, row) != null or
+        typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    const base = ast.binary(row).lhs;
+    const held = try scope.through(pool, typing.exprType(base));
+    const receiver = pool.view().observedReceiver(held).receiver;
+    if (!ArrayResultFlow.canCarryColumnar(pool, receiver)) return null;
+    const element = pool.get(receiver).array.element;
+    if (pool.get(element).struct_.ownership_policy != .copyable) return null;
+    return if (element == try scope.through(pool, typing.exprType(row))) base else null;
+}
+
 const ArrayStorageUse = struct {
     at: ExprId,
     array: ExprId,
     required: types_mod.ArrayStorage = .ordinary,
-    kind: enum { row_slice, callable_abi, field, element, variant_payload, capture },
+    kind: enum { row_slice, row_observation, row_walk, callable_abi, field, element, variant_payload, capture },
 };
 
 /// Observed pass-owned work, not a promise of a zero-cost ordinary path.
@@ -1986,8 +2004,22 @@ const ArrayResultFlow = struct {
             }
             for (block.operations.start..block.operations.end) |index| {
                 const source = operations.items(.source)[index];
+                const tag = operations.items(.tag)[index];
+                // A call holds each borrowed argument (including the
+                // selected branch of a conditional operand) until it runs.
+                // A lending pattern records the place it observes as source.
+                if (tag == .held or tag == .lent) {
+                    const row = if (tag == .held) operations.items(.expression)[index] else source;
+                    if (try fixedArrayRowBase(self.ast, self.typing, pool, scope, row)) |base| {
+                        try self.storage_uses.append(self.scratch, .{
+                            .instance = instance,
+                            .use = .{ .at = row, .array = base, .kind = .row_observation },
+                            .array = try self.value(instance, base),
+                        });
+                    }
+                }
                 if (source == .none) continue;
-                switch (operations.items(.tag)[index]) {
+                switch (tag) {
                     .returned => if (result) |destination| {
                         if (operations.items(.projection)[index] == .whole) {
                             try self.connectValue(instance, source, destination);
@@ -2483,6 +2515,8 @@ fn settleArrayResults(
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
+            .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
+            .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => "this field initializer does not match its declared array layout",
             .element => "an array element must match its declared array layout",
@@ -2491,6 +2525,8 @@ fn settleArrayResults(
         };
         const help = switch (tracked.use.kind) {
             .row_slice => typecheck.columnar_row_slice_help,
+            .row_observation => typecheck.columnar_row_observation_help,
+            .row_walk => typecheck.columnar_row_walk_help,
             .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
             .field, .element, .variant_payload, .capture => switch (required) {
                 .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
@@ -3133,6 +3169,7 @@ const Discovery = struct {
                 const held = try self.through(self.typing.exprType(capture.source));
                 const receiver = self.pool.view().observedReceiver(held).receiver;
                 try self.requireArrayStorage(capture.source, .{ .ty = receiver, .array = .ordinary }, .capture);
+                if (capture.convention != .sink) try self.requireRowObservation(capture.source);
             },
 
             .block => try self.block(id),
@@ -3211,7 +3248,12 @@ const Discovery = struct {
                 try self.expr(ends.lhs);
                 try self.expr(ends.rhs);
             },
-            .grouped, .negate, .not, .marked, .field, .dereference, .copy_, .borrow, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .grouped, .negate, .not, .marked, .field, .dereference, .copy_, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .borrow => {
+                const operand = self.ast.unaryOperand(id);
+                try self.expr(operand);
+                try self.requireRowObservation(operand);
+            },
             .panic_at => {
                 const operands = self.ast.binary(id);
                 try self.expr(operands.lhs);
@@ -3251,6 +3293,7 @@ const Discovery = struct {
             .match_, .match_read => {
                 const match = self.ast.call(id);
                 try self.expr(match.callee);
+                if (tag == .match_read) try self.requireRowObservation(match.callee);
                 var i: usize = 1;
                 while (i < match.args.len) : (i += 2) try self.expr(match.args[i]);
             },
@@ -3381,6 +3424,11 @@ const Discovery = struct {
         const row = self.pool.get(self.pool.get(storage.ty).array.element).struct_;
         if (row.ownership_policy != .copyable) return;
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
+    }
+
+    fn requireRowObservation(self: *Discovery, operand: ExprId) !void {
+        if (try fixedArrayRowBase(self.ast, self.typing, self.pool, self.instance, operand)) |base|
+            try self.retainStorageUse(.{ .at = self.ast.withoutGroups(operand), .array = base, .kind = .row_observation });
     }
 
     fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
@@ -3743,6 +3791,7 @@ const Discovery = struct {
     fn walkFor(self: *Discovery, id: ExprId, tag: node.Expr.Tag, head: ExprId) std.mem.Allocator.Error!void {
         const walked = try self.through(self.typing.exprType(head));
         try self.expr(head);
+        if (tag != .for_) try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
 
         switch (self.pool.view().get(walked)) {
             // A walk whose head diverges never asks what it yields.

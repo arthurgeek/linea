@@ -2,6 +2,10 @@ const std = @import("std");
 
 pub const columnar_row_slice_message = "a columnar array cannot supply a contiguous row slice";
 pub const columnar_row_slice_help = "slice a column or convert the array with `mem.to_aos`";
+pub const columnar_row_observation_message = "a columnar row has no contiguous address";
+pub const columnar_row_observation_help = "observe a field or column, or copy the row into ordinary storage first";
+pub const columnar_row_walk_message = "a columnar array cannot lend whole rows during iteration";
+pub const columnar_row_walk_help = "walk the array by value or lend the elements of a column";
 const slow_tests = @import("../support/slow_tests.zig");
 const module_route = @import("../support/module_route.zig");
 const builtin = @import("builtin");
@@ -18438,8 +18442,8 @@ const Checker = struct {
             .t_soa_layout,
             self.ast.fileOfExpr(row),
             self.ast.exprSpan(row),
-            "a columnar row has no contiguous address",
-            "observe a field or column, or copy the row into ordinary storage first",
+            columnar_row_observation_message,
+            columnar_row_observation_help,
         );
     }
 
@@ -21815,8 +21819,8 @@ const Checker = struct {
                 .t_soa_layout,
                 self.ast.fileOfExpr(f.callee),
                 self.ast.exprSpan(f.callee),
-                "a columnar array cannot lend whole rows during iteration",
-                "walk the array by value or lend the elements of a column",
+                columnar_row_walk_message,
+                columnar_row_walk_help,
             );
         }
         const element = if (lends)
