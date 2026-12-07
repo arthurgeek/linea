@@ -4,6 +4,12 @@ import std.io
 import std.mem
 import std.testing
 
+@copyable
+struct Parcel {
+    tracking_id: UInt64,
+    weight: UInt64,
+}
+
 @derive(Equatable, Debug)
 struct Inspection {
     overweight: Option[UInt64],
@@ -46,12 +52,22 @@ test "a parcel at the limit is accepted" {
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    let weights = [UInt64(1200), 3500, 6400, 5100, 900]
+    let parcels: @soa [Parcel; _] = [
+        .{ tracking_id = 101, weight = 1200 },
+        .{ tracking_id = 102, weight = 3500 },
+        .{ tracking_id = 103, weight = 6400 },
+        .{ tracking_id = 104, weight = 5100 },
+        .{ tracking_id = 105, weight = 900 },
+    ]
     let limit = 5000
-    let report = inspect(weights.as_slice(), limit)
-    // `match read` looks at the Option and leaves it in `report`.
+    // Inspect the contiguous weights and fetch the tracking ID only for
+    // the parcel that needs attention.
+    let report = inspect(parcels.weight.as_slice(), limit)
     match read report.overweight {
-        Some(weight) => io.println("First overweight parcel: {weight} g (limit: {limit} g)")?,
+        Some(weight) => {
+            let id = parcels[report.inspected - 1].tracking_id
+            io.println("First overweight parcel: {weight} g (limit: {limit} g), tracking ID {id}")?
+        },
         None => io.println("All parcels are within the {limit} g limit")?,
     }
     io.println("Parcels inspected: {report.inspected}")?
