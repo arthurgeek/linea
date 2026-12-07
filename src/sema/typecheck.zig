@@ -5350,7 +5350,7 @@ fn readHolders(builder: *Typing.Builder, holders: *std.AutoHashMapUnmanaged(Type
 
 /// Direct Linea bodies can fix array representations in their signatures.
 fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
-    return ast.declTag(d) == .function and ast.declBody(d) != .none and
+    return d != .none and ast.declTag(d) == .function and ast.declBody(d) != .none and
         !ast.declIsExtern(d) and !ast.declIsExport(d);
 }
 
@@ -19388,7 +19388,9 @@ const Checker = struct {
         // Only fresh result storage inherits the written qualifier. A name
         // or call reaching established storage keeps its own layout.
         if (expected) |want| if (want.reason == .return_type and self.builder.get(checked) == .array) {
-            if (want.source) |source| if (source == .written and qualifiedResult(self.ast, source.written.within)) {
+            if (want.source) |source| if (source == .written and qualifiedResult(self.ast, source.written.within) and
+                self.ast.declReturnRef(source.written.within).at == source.written.reference.at)
+            {
                 switch (self.ast.exprTag(id)) {
                     .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_result_storage.put(self.gpa, id, {}),
                     else => {},

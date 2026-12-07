@@ -10101,7 +10101,9 @@ test "columnar result constructs directly and rejects an ordinary returned local
     ;
     var module = try lowerSourceAs(gpa, declarations ++ "\n" ++
         \\fn make(early: Bool, left: Bool) -> @soa [Particle; 2] {
-        \\    if early { return [.{ id = 1, mass = 2, kind = 3 }, .{ id = 4, mass = 5, kind = 6 }] }
+        \\    let seed = || -> [Particle; 1] { [.{ id = 1, mass = 2, kind = 3 }] }
+        \\    let ordinary = seed()
+        \\    if early { return [.{ id = ordinary[0].id, mass = 2, kind = 3 }, .{ id = 4, mass = 5, kind = 6 }] }
         \\    if left { [.{ id = 7, mass = 8, kind = 9 }, .{ id = 10, mass = 11, kind = 12 }] }
         \\    else { [.{ id = 13, mass = 14, kind = 15 }, .{ id = 16, mass = 17, kind = 18 }] }
         \\}
@@ -10124,6 +10126,17 @@ test "columnar result constructs directly and rejects an ordinary returned local
         calls += 1;
     }
     try testing.expectEqual(@as(usize, 1), calls);
+    var ordinary_results: usize = 0;
+    for (module.functions) |function| {
+        const result = switch (module.types.get(function.return_type)) {
+            .array => |array| array,
+            else => continue,
+        };
+        if (module.types.concreteCount(result.length) != 1) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.ordinary, function.returnStorage().array);
+        ordinary_results += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ordinary_results);
     var verified = Sink.init(gpa);
     try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
     for (verified.items()) |report|
