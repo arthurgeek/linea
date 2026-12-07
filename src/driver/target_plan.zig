@@ -18,7 +18,24 @@ pub const Operation = struct {
     source_bits: ?u16 = null,
     dependencies: []const OperationId = &.{},
 };
-pub const Region = struct { id: RegionId, count: u64, operations: []const Operation };
+pub const Region = struct {
+    id: RegionId,
+    count: u64,
+    operations: []const Operation,
+    split_wider_vectors: bool = false,
+
+    fn packetElementBits(self: Region) u16 {
+        var widest: u16 = 0;
+        var narrowest_memory: u16 = std.math.maxInt(u16);
+        for (self.operations) |operation| {
+            widest = @max(widest, operation.bits, operation.source_bits orelse 0);
+            if (std.mem.eql(u8, operation.name, "load") or std.mem.eql(u8, operation.name, "store"))
+                narrowest_memory = @min(narrowest_memory, operation.bits);
+        }
+        if (!self.split_wider_vectors) return widest;
+        return @max(widest / 2, @min(widest, narrowest_memory));
+    }
+};
 pub const Request = struct { target: *const TargetInfo, digest: []const u8, regions: []const Region };
 pub const Cost = union(enum) { valid: u63, invalid };
 pub const Candidate = struct {
@@ -74,7 +91,9 @@ pub fn writeRequest(gpa: Allocator, writer: *std.Io.Writer, request: Request) !v
     try writer.writeAll(",\"regions\":[");
     for (request.regions, 0..) |region, ordinal| {
         if (ordinal != 0) try writer.writeByte(',');
-        try writer.print("{{\"id\":{d},\"count\":{d},\"ops\":[", .{ @intFromEnum(region.id), region.count });
+        try writer.print("{{\"id\":{d},\"count\":{d}", .{ @intFromEnum(region.id), region.count });
+        if (region.split_wider_vectors) try writer.writeAll(",\"split_wider_vectors\":true");
+        try writer.writeAll(",\"ops\":[");
         for (region.operations, 0..) |operation, index| {
             if (index != 0) try writer.writeByte(',');
             try writer.print("{{\"id\":{d},\"op\":", .{@intFromEnum(operation.id)});
@@ -143,9 +162,7 @@ pub fn parseResponse(gpa: Allocator, request: Request, exit_code: u8, text: []co
         if (seen[ordinal]) return error.InvalidResponse;
         seen[ordinal] = true;
         const input = request.regions[ordinal];
-        var widest: u16 = 0;
-        for (input.operations) |operation| widest = @max(widest, operation.bits, operation.source_bits orelse 0);
-        const cap = @min(fixed_bits / widest, input.count);
+        const cap = @min(fixed_bits / input.packetElementBits(), input.count);
         const row_status = try string(row, "status");
         if (std.mem.eql(u8, row_status, "refused")) {
             const reason = try string(row, "reason");

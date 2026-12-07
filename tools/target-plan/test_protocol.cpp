@@ -238,6 +238,34 @@ int main(int argc, char **argv) {
             "AArch64 scalarizes affine addresses while AVX-512 retains native gathers");
     }
   }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    auto mixed = request(*target);
+    auto &region = *(*mixed.getArray("regions"))[0].getAsObject();
+    region["ops"] = Array{op(1, "load"), op(2, "mul", Array{1}), op(3, "store", Array{2}),
+                          op(4, "load", {}, "integer", 64), op(5, "add", Array{4}, "integer", 64),
+                          op(6, "store", Array{5}, "integer", 64)};
+    region["split_wider_vectors"] = true;
+    auto answer = invoke(mixed);
+    const auto *reply = answer.getAsObject();
+    const auto *rows = reply ? reply->getArray("regions") : nullptr;
+    if (!check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "mixed-width plan accepted")) continue;
+    const auto *candidates = (*rows)[0].getAsObject()->getArray("candidates");
+    const auto bits = reply->getInteger("fixed_register_bits");
+    if (!check(candidates && !candidates->empty() && bits, "mixed-width target candidates")) continue;
+    check(candidates->back().getAsObject()->getInteger("vf") == *bits / 32,
+          "wider memory values may use two vectors at the narrower native width");
+    region["split_wider_vectors"] = "true";
+    check(status(invoke(mixed, 2), "protocol_error"), "split vector request must be Boolean");
+    region.erase("split_wider_vectors");
+    answer = invoke(mixed);
+    reply = answer.getAsObject();
+    rows = reply ? reply->getArray("regions") : nullptr;
+    if (!check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "ordinary mixed-width plan accepted")) continue;
+    candidates = (*rows)[0].getAsObject()->getArray("candidates");
+    check(candidates && !candidates->empty() && candidates->back().getAsObject()->getInteger("vf") == *bits / 64,
+          "ordinary planning caps packets at the widest operation");
+  }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;
 }

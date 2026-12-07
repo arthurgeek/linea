@@ -56,7 +56,19 @@ static uint32_t id(const Object &o, StringRef key) {
   return uint32_t(*n);
 }
 struct Op { uint32_t id; std::string name; bool fp; unsigned bits; unsigned sourceBits = 0; unsigned alignment = 1; };
-struct Region { uint32_t id; uint64_t count; unsigned widest = 0; std::vector<Op> ops; };
+struct Region {
+  uint32_t id;
+  uint64_t count;
+  bool splitWiderVectors = false;
+  unsigned widest = 0;
+  unsigned narrowestMemory = std::numeric_limits<unsigned>::max();
+  std::vector<Op> ops;
+
+  unsigned packetElementBits() const {
+    if (!splitWiderVectors) return widest;
+    return std::max(widest / 2, std::min(widest, narrowestMemory));
+  }
+};
 struct Cost {
   bool valid = true;
   int64_t value = 0;
@@ -222,8 +234,12 @@ int main() {
   std::set<uint32_t> regionIDs;
   for (const auto &item : *rs) {
     const auto *r = item.getAsObject();
-    require(r != nullptr, "invalid_region"); keys(*r, {"id", "count", "ops"});
+    require(r != nullptr, "invalid_region"); keys(*r, {"id", "count", "ops", "split_wider_vectors"});
     Region region; region.id = id(*r, "id");
+    if (const auto *split = r->get("split_wider_vectors")) {
+      require(split->getAsBoolean().has_value(), "invalid_split_wider_vectors");
+      region.splitWiderVectors = *split->getAsBoolean();
+    }
     const auto *count = r->get("count");
     require(count && count->getAsUINT64(), "invalid_unsigned_count");
     region.count = *count->getAsUINT64();
@@ -249,6 +265,8 @@ int main() {
         require(valid, "invalid_cast_shape");
       } else require(o->get("source_bits") == nullptr, "source_width_on_noncast_operation");
       region.widest = std::max({region.widest, op.bits, op.sourceBits});
+      if (op.name == "load" || op.name == "store")
+        region.narrowestMemory = std::min(region.narrowestMemory, op.bits);
       const auto *deps = o->getArray("deps"); require(deps != nullptr, "missing_dependencies");
       for (const auto &d : *deps) {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
@@ -302,7 +320,7 @@ int main() {
       output["status"] = "refused"; output["reason"] = "unsupported_operation"; output["operation_id"] = unsupported->id;
     } else {
       Array candidates; Cost best; unsigned bestVF = 0;
-      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
+      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.packetElementBits(), r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
         const bool scalarAffine = preferScalarAffine(r, vf, ctx, tti);
         auto c = cost(r, vf, ctx, tti, scalarAffine);

@@ -77,6 +77,13 @@ for a requested scalar full-width fallback.
 Each region supplies its exact unsigned64 iteration count. The helper asks the
 target's fixed register width, then enumerates powers of two from the minimum
 multi-lane VF2 through the smaller of the count and register-bits/element-bits.
+The normal element width is the widest operand. For admitted straight-line
+loops over contiguous streams with different element widths, the driver can
+set `split_wider_vectors` to `true`. The width cap can then rise to the lanes
+that fit the narrowest memory element, up to twice the normal cap. LLVM costs
+the operations at each full logical width and may legalize wider values into
+multiple native registers. The emitter still checks the entire logical packet
+before committing any of its stores and replays from its first lane if needed.
 These are bounded candidates, not a claim of globally optimal widths. Each candidate costs
 the entire submitted operation list using TTI reciprocal-throughput queries.
 The selected valid candidate minimizes vector-cost/VF; ties keep the smaller VF.

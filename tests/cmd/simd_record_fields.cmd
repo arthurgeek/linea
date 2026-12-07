@@ -79,3 +79,26 @@ A checked failure in either layout reports the scalar update's overflow.
   >     test "$status" -eq 134 || exit 1
   >     grep -q 'linea: integer overflow' "$mode.err" || exit 1
   > done
+
+An overflow in a later lane reports the same source failure as the scalar
+columnar loop. On targets that split a four-lane packet across two integer
+vectors, this places the failure in the second integer vector.
+
+  $ awk '{ sub(/age = UInt64[.]max/, "age = 9"); print; if (/seed\[1\][.]signal/) print "    seed[2].age = bench.black_box(UInt64.max)" }' overflow-soa.lin > later-lane.lin
+  $ sed -e 's/@simd //g' later-lane.lin > scalar-lane.lin
+  $ for mode in later-lane scalar-lane; do
+  >     status=0
+  >     PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 "$1.lin" > "$1.out" 2> "$1.err"; exit "$?"' sh "$mode" 2>/dev/null || status=$?
+  >     test "$status" -eq 134 || exit 1
+  >     grep -q 'linea: integer overflow' "$mode.err" || exit 1
+  > done
+  $ sed 's/later-lane[.]lin/scalar-lane.lin/g' later-lane.err > normalized.err
+  $ cmp scalar-lane.err normalized.err
+
+The same mixed-width planner applies to separate ordinary arrays. The
+checked addition, float conversion and scalar tail preserve exact results.
+
+  $ arrays="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/mixed_width_arrays.lin"
+  $ linea dump-mlir --function=compute "$arrays" > arrays.mlir
+  $ grep -Eq 'arith.uitofp.* : vector<[0-9]+xi64> to vector<[0-9]+xf32>' arrays.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$arrays"

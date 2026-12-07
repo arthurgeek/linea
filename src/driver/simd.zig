@@ -109,10 +109,29 @@ const CostsForSelection = struct {
     paired: ?target.RegionId = null,
 };
 
-fn appendCost(regions_cost: *std.ArrayList(target.Region), cost: *Costs, count: u64) !target.RegionId {
+fn appendCost(regions_cost: *std.ArrayList(target.Region), cost: *Costs, count: u64, split_wider_vectors: bool) !target.RegionId {
     const id: target.RegionId = @enumFromInt(regions_cost.items.len);
-    try regions_cost.append(cost.gpa, .{ .id = id, .count = count, .operations = try cost.operations.toOwnedSlice(cost.gpa) });
+    try regions_cost.append(cost.gpa, .{
+        .id = id,
+        .count = count,
+        .operations = try cost.operations.toOwnedSlice(cost.gpa),
+        .split_wider_vectors = split_wider_vectors,
+    });
     return id;
+}
+
+fn canSplitWiderVectors(region: regions.Region) bool {
+    if (region.conditional or region.calls.len != 0) return false;
+    var narrowest: u64 = std.math.maxInt(u64);
+    var widest: u64 = 0;
+    for (region.accesses) |access| {
+        if (access.stride != access.bytes or access.indexed != null or access.guarded) return false;
+        narrowest = @min(narrowest, access.bytes);
+        widest = @max(widest, access.bytes);
+    }
+    // The full logical packet still uses the same commit guard and scalar
+    // replay. Only the target's legalization of its wider values changes.
+    return narrowest < widest;
 }
 
 fn addLiftedCost(cost: *Costs, plan: *const lanes.FunctionPlan, f: *const mir.Mir, id: mir.InstId) !void {
@@ -271,8 +290,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 };
             };
             try alternatives.append(retained, .{
-                .ordinary = try appendCost(&costs, &body, region.count),
-                .paired = if (epilogues.len != 0) try appendCost(&costs, &paired, region.count) else null,
+                .ordinary = try appendCost(&costs, &body, region.count, canSplitWiderVectors(region)),
+                .paired = if (epilogues.len != 0) try appendCost(&costs, &paired, region.count, false) else null,
             });
             try selections.append(retained, selection);
         }
