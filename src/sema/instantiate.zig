@@ -1067,7 +1067,7 @@ fn keyedBody(externs: *const ExternSymbols, body: BodyOrigin) BodyOrigin {
     };
 }
 
-const ColumnarExpressions = std.AutoHashMapUnmanaged(ExprId, void);
+const ArrayExpressionLayouts = std.AutoHashMapUnmanaged(ExprId, types_mod.ArrayStorage);
 
 /// One discovered instance: its identity, and the symbol derived from it.
 pub const Instance = struct {
@@ -1075,7 +1075,7 @@ pub const Instance = struct {
     name: []const u8,
     array_result: types_mod.ArrayStorage = .ordinary,
     /// Physical facts shared by the SIMD variants of this logical instance.
-    columnar_values: ?*const ColumnarExpressions = null,
+    array_value_layouts: ?*const ArrayExpressionLayouts = null,
 };
 
 /// A position in the instance set, in first-discovery order.
@@ -1216,9 +1216,9 @@ pub const InstanceTable = struct {
         return self.representation_facts.get(id);
     }
 
-    pub fn isColumnarValue(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
-        const values = self.instances[instance.index()].columnar_values orelse return false;
-        return values.contains(expression);
+    pub fn arrayValueLayout(self: *const InstanceTable, instance: InstanceId, expression: ExprId) ?types_mod.ArrayStorage {
+        const values = self.instances[instance.index()].array_value_layouts orelse return null;
+        return values.get(expression);
     }
 
     pub fn modeFor(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
@@ -1452,7 +1452,7 @@ pub const TableBuilder = struct {
     gpa: std.mem.Allocator,
     /// Pass-local symbol context, cleared before returning the instance set.
     request_owner_names: ?*TypeRequestOwnerNames = null,
-    columnar_value_arena: std.heap.ArenaAllocator,
+    array_value_layout_arena: std.heap.ArenaAllocator,
     instances: std.ArrayList(Instance) = .empty,
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
@@ -1487,7 +1487,7 @@ pub const TableBuilder = struct {
     layouts: ?LayoutDecls = null,
 
     pub fn init(gpa: std.mem.Allocator) TableBuilder {
-        return .{ .gpa = gpa, .columnar_value_arena = .init(gpa) };
+        return .{ .gpa = gpa, .array_value_layout_arena = .init(gpa) };
     }
 
     pub fn deinit(self: *TableBuilder) void {
@@ -1519,7 +1519,7 @@ pub const TableBuilder = struct {
         while (storage_uses.next()) |sites| sites.deinit(self.gpa);
         self.array_storage_uses.deinit(self.gpa);
         self.fixed_generic_calls.deinit(self.gpa);
-        self.columnar_value_arena.deinit();
+        self.array_value_layout_arena.deinit();
         if (self.representation_graph) |*graph| graph.deinit();
         self.request_profiles.deinit(self.gpa);
         self.schema_inputs.deinit(self.gpa);
@@ -1876,6 +1876,15 @@ fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key
 /// Physical result layout is a union of reachable layout origins.
 /// Edges connect checked values and already selected calls. Three bits
 /// can enter any node, so propagation does not rewalk source or call bodies.
+/// A record array or a reference to it can transport a columnar layout.
+/// Nested arrays can carry complete columnar elements.
+pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
+    var referent = types.observedReceiver(ty).receiver;
+    if (types.get(referent) != .array) return null;
+    while (types.get(referent) == .array) referent = types.get(referent).array.element;
+    return if (types.get(referent) == .struct_) referent else null;
+}
+
 const ArrayResultFlow = struct {
     const Fact = enum(u32) {
         _,
@@ -2008,7 +2017,7 @@ const ArrayResultFlow = struct {
                         // Option payload. A break from a plain loop instead
                         // transfers the array itself and keeps its layout.
                         const carried = try scope.through(pool, self.typing.exprType(event.source));
-                        const row = columnarRowType(pool, carried) orelse continue;
+                        const row = columnarRowType(pool.view(), carried) orelse continue;
                         if (pool.get(row).struct_.ownership_policy != .copyable) continue;
                         try self.storage_uses.append(self.scratch, .{
                             .instance = instance,
@@ -2132,6 +2141,10 @@ const ArrayResultFlow = struct {
         while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
             const item = self.pending.items[self.processed_values];
             const fact = self.values.get(item).?;
+            if (self.typing.constantValue(self.resolution.targetOf(item.expr)) != null) {
+                self.seed(fact, .ordinary);
+                continue;
+            }
             switch (self.ast.exprTag(item.expr)) {
                 .name_ref, .param_argument => {
                     const binding = self.resolution.targetOf(item.expr);
@@ -2278,15 +2291,8 @@ const ArrayResultFlow = struct {
         if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
     }
 
-    fn columnarRowType(pool: *const Typing.Builder, ty: TypeId) ?TypeId {
-        var referent = pool.view().observedReceiver(ty).receiver;
-        if (pool.get(referent) != .array) return null;
-        while (pool.get(referent) == .array) referent = pool.get(referent).array.element;
-        return if (pool.get(referent) == .struct_) referent else null;
-    }
-
     fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
-        return columnarRowType(pool, ty) != null;
+        return columnarRowType(pool.view(), ty) != null;
     }
 
     fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
@@ -2376,22 +2382,26 @@ const ArrayResultFlow = struct {
     }
 
     fn publishLocalLayouts(self: *ArrayResultFlow, live: []const bool, sink: *Sink, refused: *std.AutoHashMapUnmanaged(ExprId, void)) !void {
-        const kept = self.table.columnar_value_arena.allocator();
-        var values_by_instance: std.AutoHashMapUnmanaged(InstanceId, *ColumnarExpressions) = .empty;
+        const kept = self.table.array_value_layout_arena.allocator();
+        var values_by_instance: std.AutoHashMapUnmanaged(InstanceId, *ArrayExpressionLayouts) = .empty;
         for (self.pending.items) |site| {
             if (!live[site.instance.index()]) continue;
             const fact = self.nodes.items[self.values.get(site).?.index()];
-            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) {
+            const layout: ?types_mod.ArrayStorage = if (fact.ready) switch (fact.modes) {
+                @intFromEnum(Mode.ordinary) => .ordinary,
+                @intFromEnum(Mode.columnar) => .columnar,
+                else => null,
+            } else null;
+            if (layout) |storage| {
                 const row = try values_by_instance.getOrPut(self.scratch, site.instance);
                 if (!row.found_existing) {
-                    row.value_ptr.* = try kept.create(ColumnarExpressions);
+                    row.value_ptr.* = try kept.create(ArrayExpressionLayouts);
                     row.value_ptr.*.* = .empty;
-                    self.table.instances.items[site.instance.index()].columnar_values = row.value_ptr.*;
+                    self.table.instances.items[site.instance.index()].array_value_layouts = row.value_ptr.*;
                 }
-                try row.value_ptr.*.put(kept, site.expr, {});
+                try row.value_ptr.*.put(kept, site.expr, storage);
             } else switch (self.ast.exprTag(site.expr)) {
                 .conditional, .match_, .match_read, .loop_, .unwrap_else => {
-                    if (fact.ready and fact.modes == @intFromEnum(Mode.ordinary)) continue;
                     if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
                     const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
                     const message = if (fact.modes & mixed == mixed)
@@ -3511,7 +3521,7 @@ const Discovery = struct {
     }
 
     fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
-        const row = ArrayResultFlow.columnarRowType(self.pool, storage.ty) orelse return;
+        const row = columnarRowType(self.pool.view(), storage.ty) orelse return;
         if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
@@ -3558,7 +3568,7 @@ const Discovery = struct {
             .closure_recovery, .array_length => return,
             .array_view => {
                 const receiver = try self.through(normal.receiver_adjustments[0].?.receiver);
-                const row = ArrayResultFlow.columnarRowType(self.pool, receiver) orelse return;
+                const row = columnarRowType(self.pool.view(), receiver) orelse return;
                 if (self.pool.get(row).struct_.ownership_policy == .copyable)
                     try self.retainStorageUse(.{ .at = id, .array = normal.args[0], .kind = .row_slice });
                 return;
@@ -5822,7 +5832,7 @@ const RequestSummaries = struct {
                     builder.request_contexts_created += 1;
                     const logical_target = builder.instances.items[call.logical.index()];
                     builder.instances.items[target.id.index()].array_result = logical_target.array_result;
-                    builder.instances.items[target.id.index()].columnar_values = logical_target.columnar_values;
+                    builder.instances.items[target.id.index()].array_value_layouts = logical_target.array_value_layouts;
                     try flow.logical_origins.put(self.gpa, target.id, call.logical);
                 }
                 if (call.site == .generated) {

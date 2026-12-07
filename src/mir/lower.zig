@@ -1715,7 +1715,8 @@ const Lowerer = struct {
         return value;
     }
 
-    fn knownValueStorage(self: *Lowerer, expression: ExprId) std.mem.Allocator.Error!types_mod.ArrayStorage {
+    fn knownValueStorage(self: *Lowerer, expression: ExprId, ty: TypeId) std.mem.Allocator.Error!types_mod.ArrayStorage {
+        if (instantiate_mod.columnarRowType(self.types(), ty) == null) return .ordinary;
         var at = self.ast.withoutGroups(expression);
         var selected_element = false;
         while (true) {
@@ -1727,9 +1728,14 @@ const Lowerer = struct {
                 },
                 else => {},
             }
-            if (self.instance_id != .none and self.mono.instances.isColumnarValue(self.instance_id, at)) return .columnar;
+            if (self.instance_id != .none) {
+                if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
+            }
             if (self.typing.columnar_constructions.contains(at)) return .columnar;
+            // Named constants are materialized in their declared static layout.
+            if (self.typing.constantValue(self.res.targetOf(at)) != null) return .ordinary;
             switch (tag) {
+                .array_literal, .try_ => return .ordinary,
                 .call => if (self.instance_id != .none) {
                     if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
                         return self.mono.instances.instances[target.index()].array_result;
@@ -1753,8 +1759,7 @@ const Lowerer = struct {
                 },
                 .name_ref, .param_argument => {
                     const binding = self.res.targetOf(at);
-                    if (binding == .none) return .ordinary;
-                    switch (self.res.kindOf(binding)) {
+                    if (binding != .none) switch (self.res.kindOf(binding)) {
                         .parameter, .local, .binder => {
                             if (self.lent.get(binding)) |address|
                                 return self.b.insts.items(.array_storage)[address.index()];
@@ -1762,9 +1767,16 @@ const Lowerer = struct {
                             if (slot.index() < self.b.slot_arrays.items.len) return self.b.slot_arrays.items[slot.index()];
                         },
                         else => {},
-                    }
+                    };
                 },
                 else => {},
+            }
+            // Synthetic and unreachable code has no instance layout to carry.
+            if (self.instance_id != .none and !self.unreached.contains(self.block)) {
+                const span = self.ast.exprSpan(expression);
+                std.debug.panic("compiler defect: missing physical array layout for {s} at byte {d}", .{
+                    @tagName(self.ast.exprTag(expression)), span.start,
+                });
             }
             return .ordinary;
         }
@@ -1797,7 +1809,7 @@ const Lowerer = struct {
             .array = if (self.typing.columnar_bindings.contains(binding))
                 .columnar
             else if (d.init != .none)
-                try self.knownValueStorage(d.init)
+                try self.knownValueStorage(d.init, ty)
             else
                 .ordinary,
         };
@@ -2347,7 +2359,7 @@ const Lowerer = struct {
 
         // A slot only where there is a value to carry.
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id) };
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
         const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
@@ -2504,7 +2516,7 @@ const Lowerer = struct {
         const exit = try self.b.addBlock();
 
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id) };
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
         const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
@@ -3375,10 +3387,10 @@ const Lowerer = struct {
         if (self.ast.exprTag(id) != .index or self.calls.rangePlaceOf(self.typing, id) != null or
             self.calls.projectionOf(self.typing, id) != null) return null;
         const subscript = self.ast.binary(id);
-        if (try self.knownValueStorage(subscript.lhs) != .columnar) return null;
         const array_type = try self.typeAt(subscript.lhs);
         const array = self.types().get(array_type);
         if (array != .array or self.types().get(array.array.element) != .struct_) return null;
+        if (try self.knownValueStorage(subscript.lhs, array_type) != .columnar) return null;
         return .{ .array = subscript.lhs, .index = subscript.rhs };
     }
 
@@ -3736,7 +3748,7 @@ const Lowerer = struct {
 
         const exit = try self.b.addBlock();
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id) };
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
         const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         var i: usize = 0;
@@ -7917,6 +7929,52 @@ test "columnar call layout closes a recursive result with a known base return" {
     try testing.expectEqual(@as(usize, 3), module.functions.len);
     var sink = Sink.init(gpa);
     try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "recursive array joins publish explicit layout facts for both specializations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn keep(depth: UInt8, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if depth == 0 { particles } else { keep(depth - 1, particles) }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columnar: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    let a = keep(2, ordinary)
+        \\    let b = keep(2, columnar)
+        \\    a[0].kind + b[0].kind
+        \\}
+    };
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    defer resolved.deinit(gpa);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var discovery = try instantiate(gpa, &resolved.expanded, &resolved.resolution, &typing, &disposals, &sink, .program);
+    defer discovery.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = discovery.table();
+    const tree = &resolved.expanded.ast;
+    var layouts: std.EnumSet(types_mod.ArrayStorage) = .initEmpty();
+    for (0..tree.exprCount()) |expr_index| {
+        const expr: ExprId = @enumFromInt(@as(u32, @intCast(expr_index)));
+        if (tree.exprTag(expr) != .conditional) continue;
+        for (table.instances, 0..) |_, index| {
+            const layout = table.arrayValueLayout(.at(@intCast(index)), expr) orelse continue;
+            layouts.insert(layout);
+        }
+    }
+    try testing.expect(layouts.contains(.ordinary));
+    try testing.expect(layouts.contains(.columnar));
 }
 
 test "columnar result layout refuses two reachable incompatible returns" {
