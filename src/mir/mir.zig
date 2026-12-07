@@ -729,6 +729,28 @@ pub const ColumnLayouts = struct {
         }
     }
 
+    /// Static aggregates can contain declared columnar fields even when no
+    /// function projects their addresses. Walk each owned type once for the
+    /// physical layouts needed to verify those bytes.
+    pub fn collectStatics(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, statics: []const Static) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        var pending: std.ArrayList(TypeId) = .empty;
+        defer pending.deinit(gpa);
+        var seen: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(gpa);
+        for (statics) |value| try pending.append(gpa, value.ty);
+        while (pending.pop()) |ty| {
+            if (ty.index() >= typing.pool.len or (try seen.getOrPut(gpa, ty)).found_existing) continue;
+            if (typing.get(ty) == .struct_) {
+                for (0..typing.fieldCount(ty)) |ordinal| {
+                    const storage = typing.fieldStorage(ty, @intCast(ordinal));
+                    try self.require(gpa, typing, storage);
+                }
+            }
+            var parts = typing.ownedParts(ty);
+            while (parts.next()) |part| try pending.append(gpa, part);
+        }
+    }
+
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         if (storage.array != .columnar) return;
         var referent = storage.ty;

@@ -1992,6 +1992,7 @@ const ArrayResultFlow = struct {
         scope: types_mod.Instantiation,
     ) !void {
         const operations = flow.operations.slice();
+        var returns_value = false;
         for (body.blocks.start..body.blocks.end) |ordinal| {
             if (flow.dominators[ordinal] == .none) continue;
             const block = flow.blocks[ordinal];
@@ -2041,14 +2042,16 @@ const ArrayResultFlow = struct {
                 if (source == .none) continue;
                 switch (tag) {
                     .returned => if (result) |destination| {
+                        if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
+                        returns_value = true;
                         if (operations.items(.projection)[index] == .whole) {
                             try self.connectValue(instance, source, destination);
                         } else {
                             self.seed(destination, .unresolved);
                         }
                     },
-                    .init => {
-                        if (operations.items(.replaces)[index]) {
+                    .init, .lent => {
+                        if (tag == .init and operations.items(.replaces)[index]) {
                             const target = operations.items(.expression)[index];
                             const target_type = self.typing.exprType(target);
                             if (!canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
@@ -2060,7 +2063,10 @@ const ArrayResultFlow = struct {
                             continue;
                         }
                         const projection = operations.items(.projection)[index];
-                        if (projection != .whole and projection != .payload and projection != .element) continue;
+                        const step = if (projection == .part)
+                            (flow.pattern_parts.get(projection.part) orelse continue).step
+                        else
+                            projection;
                         const binding = operations.items(.place)[index].root;
                         if (binding == .none) continue;
                         const ty = self.typing.bindingType(binding);
@@ -2070,25 +2076,26 @@ const ArrayResultFlow = struct {
                         }
                         const concrete = try scope.through(pool, ty);
                         if (!canCarryColumnar(pool, concrete)) continue;
-                        const input = switch (projection) {
-                            .whole => try self.value(instance, source),
+                        const declared = self.modeOfBinding(instance, binding);
+                        const input = switch (step) {
+                            .whole => if (projection == .whole) try self.value(instance, source) else continue,
                             .element => element: {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
                                 if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
                                 break :element try self.value(instance, source);
                             },
-                            .payload => |part| payload: {
-                                const carrier = try scope.through(pool, self.typing.exprType(source));
-                                if (pool.get(carrier) != .enum_ or
-                                    part.index >= pool.view().variantFieldCount(carrier, part.variant) or
-                                    pool.view().variantFieldType(carrier, part.variant, part.index) != concrete) continue;
+                            // A projected part has the storage fixed by
+                            // its declaration. An explicitly qualified record
+                            // field is the one projected part with a columnar
+                            // binding here.
+                            .field, .element_component, .payload => fixed: {
                                 const fact = try self.add();
-                                self.seed(fact, .ordinary);
-                                break :payload fact;
+                                self.seed(fact, declared orelse .ordinary);
+                                break :fixed fact;
                             },
-                            else => unreachable,
+                            else => continue,
                         };
-                        if (self.modeOfBinding(instance, binding)) |mode| {
+                        if (declared) |mode| {
                             if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
                                 .array = input,
@@ -2101,6 +2108,13 @@ const ArrayResultFlow = struct {
                 }
             }
         }
+        if (result) |destination| if (!returns_value) {
+            // A body with no value-producing exit still has a callable ABI.
+            // Use its declared layout, with the ordinary ABI as the default.
+            const declaration = self.table.instances.items[instance.index()].key.body;
+            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, declaration.declaration);
+            self.seed(destination, if (qualified) .columnar else .ordinary);
+        };
     }
 
     fn finishSources(self: *ArrayResultFlow) !void {
@@ -2635,6 +2649,17 @@ fn settleArrayResults(
     // concrete result facts as well as written qualifiers so an ordinary
     // signature cannot erase a columnar result inferred from its body.
     for (reached) |id| {
+        const instance = out.builder.instances.items[id.index()];
+        if (instance.key.body == .erased_entry) {
+            const range = out.builder.reference_ranges.items[id.index()];
+            for (out.builder.reference_targets.items[range.start..range.end]) |closure_id| {
+                const target = out.builder.instances.items[closure_id.index()];
+                if (target.key.body != .closure or target.array_result == .ordinary) continue;
+                const expression = typing.closureOf(target.key.body.closure).expr;
+                if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
+                try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this erased closure requires an ordinary array result", "return an ordinary array or explicitly convert its result with `mem.to_aos`");
+            }
+        }
         const facts = out.builder.representation_facts.get(id).?;
         var calls = facts.calls.iterator();
         while (calls.next()) |entry| {

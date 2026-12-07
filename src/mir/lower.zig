@@ -470,6 +470,7 @@ pub fn lower(
         try gpuReductionWrappers(gpa, program);
     errdefer gpa.free(gpu_map_reduce_wrappers);
     try mono.column_layouts.collect(gpa, &pool, lowered.items);
+    try mono.column_layouts.collectStatics(gpa, &pool, statics);
     var column_layouts = mono.column_layouts;
     mono.column_layouts = .{};
     errdefer column_layouts.deinit(gpa);
@@ -1755,6 +1756,8 @@ const Lowerer = struct {
                     if (binding == .none) return .ordinary;
                     switch (self.res.kindOf(binding)) {
                         .parameter, .local, .binder => {
+                            if (self.lent.get(binding)) |address|
+                                return self.b.insts.items(.array_storage)[address.index()];
                             const slot = self.local_of_binding[binding.index()];
                             if (slot.index() < self.b.slot_arrays.items.len) return self.b.slot_arrays.items[slot.index()];
                         },
@@ -2916,7 +2919,8 @@ const Lowerer = struct {
                 continue;
             }
             const value = try self.matchedValue(at, span);
-            const local = try self.b.addLocal(at.ty, .value);
+            const storage: types_mod.StorageType = .{ .ty = at.ty, .array = self.b.insts.items(.array_storage)[value.index()] };
+            const local = try self.b.addStorageLocal(storage, .value);
             self.local_of_binding[target.index()] = local;
             try self.storeLocal(local, at.ty, span, value);
         }
@@ -6835,7 +6839,7 @@ const Lowerer = struct {
                 // The decoded length, which is the blob's and not the spelling's.
                 try parts.append(gpa, .{ .offset = offset + fields.len.offset, .ty = fields.len.ty, .value = .{ .constant = @intCast(bytes.len) } });
             },
-            .aggregate => |id| try self.layOutNode(parts, id, ty, offset),
+            .aggregate => |id| try self.layOutNode(parts, id, .{ .ty = ty, .array = .ordinary }, offset),
         }
     }
 
@@ -6843,10 +6847,11 @@ const Lowerer = struct {
         self: *Lowerer,
         parts: *std.ArrayList(mir_mod.StaticPart),
         id: types_mod.constants.ConstantId,
-        ty: TypeId,
+        storage: types_mod.StorageType,
         offset: u32,
     ) std.mem.Allocator.Error!void {
         const gpa = self.mono.gpa;
+        const ty = self.types().erased(storage.ty);
         const node_value = self.typing.constant_pool.get(id);
         switch (node_value) {
             .integer => |value| return self.layOutConstant(parts, .{ .integer = value }, ty, offset),
@@ -6860,12 +6865,27 @@ const Lowerer = struct {
             .record => |fields| for (fields, plan.fields) |field, ordinal| {
                 const index = @intFromEnum(ordinal);
                 const at = offset + self.types().fieldOffset(ty, index);
-                try self.layOutNode(parts, field.value, self.types().erased(self.types().fieldType(ty, index)), at);
+                try self.layOutNode(parts, field.value, self.types().fieldStorage(ty, index), at);
             },
             .array => |values| {
-                const element = self.types().erased(self.types().get(ty).array.element);
-                const stride = self.types().strideOf(element);
-                for (values, 0..) |child, i| try self.layOutNode(parts, child, element, offset + @as(u32, @intCast(stride * i)));
+                const element = self.types().get(ty).array.element;
+                if (storage.array == .columnar) {
+                    const types_view = self.types();
+                    const geometry = try self.noteColumnarLayout(ty, &types_view);
+                    for (values, 0..) |child, row| {
+                        const fields = self.typing.constant_pool.get(child).record;
+                        const row_plan = self.typing.constant_materializations.get(.{ .value = child, .ty = element }).?;
+                        for (fields, row_plan.fields) |field, ordinal| {
+                            const column = geometry.columns[@intFromEnum(ordinal)];
+                            const at = offset + column.offset + @as(u32, @intCast(@as(u64, column.stride) * row));
+                            try self.layOutNode(parts, field.value, column.element, at);
+                        }
+                    }
+                } else {
+                    const stride = self.types().strideOf(element);
+                    for (values, 0..) |child, i|
+                        try self.layOutNode(parts, child, .{ .ty = element, .array = .ordinary }, offset + @as(u32, @intCast(stride * i)));
+                }
             },
             .variant => |variant| {
                 const ordinal = @intFromEnum(plan.variant.?);
@@ -6877,8 +6897,8 @@ const Lowerer = struct {
                 }
                 try parts.append(gpa, .{ .offset = offset, .ty = tag_type, .value = .{ .constant = ordinal } });
                 for (variant.payloads, 0..) |child, i| {
-                    const field = self.types().erased(self.types().variantFieldType(ty, ordinal, @intCast(i)));
-                    try self.layOutNode(parts, child, field, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
+                    const field = self.types().variantFieldType(ty, ordinal, @intCast(i));
+                    try self.layOutNode(parts, child, .{ .ty = field, .array = .ordinary }, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
                 }
             },
             .integer, .truth, .string, .unit => unreachable,

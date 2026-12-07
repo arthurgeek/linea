@@ -123,8 +123,6 @@ pub fn verify(
         return false;
     }
 
-    if (!try verifyStatics(module, sink)) return false;
-
     // One symbol names one function. Emitting is what pairs the two, and
     // nothing between the checker and the assembler looked: two functions
     // under one name is a well-formed module by every other rule here, so the
@@ -207,6 +205,7 @@ pub fn verify(
         if (!try v.describes()) ok = false;
     }
     if (!ok or !try verifyColumnLayouts(gpa, module, sink)) return false;
+    if (!try verifyStatics(module, sink)) return false;
     for (module.functions, 0..) |*f, i| {
         // Failed retention only loses preheating; reset still releases all
         // temporary values, including on a refused body or allocation failure.
@@ -305,6 +304,10 @@ fn verifyColumnLayouts(gpa: std.mem.Allocator, module: *const Module, sink: *Sin
         error.InvalidColumnarType => return columnLayoutDefect(sink),
     };
     defer expected.deinit(gpa);
+    expected.collectStatics(gpa, &module.types, module.statics) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidColumnarType => return columnLayoutDefect(sink),
+    };
     if (expected.entries.count() != module.column_layouts.entries.count()) return columnLayoutDefect(sink);
     var entries = expected.entries.iterator();
     while (entries.next()) |entry| {
@@ -1260,6 +1263,10 @@ const Function = struct {
                     .address_bits => {
                         if (mir.typeOf(id) != .u64 or mir.resultRoleOf(id) != .value or mir.resultRoleOf(operand) != .managed_address) {
                             try self.reportInstruction(id, "%{d} requires a managed storage address and a UInt64 result", .{id.index()});
+                            return false;
+                        }
+                        if (mir.storageOf(operand).array == .columnar) {
+                            try self.reportInstruction(id, "%{d} cannot erase a columnar array address", .{id.index()});
                             return false;
                         }
                     },
@@ -7092,6 +7099,28 @@ test "array view address bits require a managed source and UInt64 result" {
             try testing.expectEqual(managed and result == .u64, got.ok);
             if (!got.ok) try expectSaid(got.said, "requires a managed storage address and a UInt64 result");
         }
+    }
+}
+
+test "columnar array addresses cannot be erased into ordinary slice addresses" {
+    const gpa = testing.allocator;
+    for ([_]types_mod.ArrayStorage{ .ordinary, .columnar }) |layout| {
+        var b = Builder.init(gpa);
+        defer b.deinit();
+        b.return_type = .u64;
+        b.param_count = 1;
+        const array = Harness.plain_array;
+        const slot = try b.addStorageLocal(.{ .ty = array, .array = layout }, .managed_address);
+        const entry = try b.addBlock();
+        const address = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = array, .array_storage = layout, .span = Span.empty, .data = .{ .local = slot } });
+        const bits = try b.addInst(entry, .{ .tag = .address_bits, .ty = .u64, .span = Span.empty, .data = .{ .unary = address } });
+        _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = bits } });
+
+        var harness = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+        defer harness.deinit();
+        const checked = try harness.run();
+        try testing.expectEqual(layout == .ordinary, checked.ok);
+        if (!checked.ok) try expectSaid(checked.said, "cannot erase a columnar array address");
     }
 }
 

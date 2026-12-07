@@ -17517,7 +17517,12 @@ const Checker = struct {
 
             const field_name = self.ast.tokenName(self.ast.exprMain(part.label));
             const selection: types_mod.PartSelection = .{ .field = .{ .index = @intCast(field), .name = field_name } };
-            sound = sound.join(try self.checkPart(part.node, try self.builder.fieldType(of, field), at, selection, .{ .field = field_name }));
+            const storage = self.builder.view().fieldStorage(of, @intCast(field));
+            if (storage.array == .columnar and self.ast.partBinds(part.node)) {
+                const binding = self.res.targetOf(part.node);
+                if (binding != .none) try self.columnar_bindings.put(self.gpa, binding, {});
+            }
+            sound = sound.join(try self.checkPart(part.node, storage.ty, at, selection, .{ .field = field_name }));
         }
 
         // Whole-struct: every field is named exactly once. There are no
