@@ -595,7 +595,7 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
         try w.writeAll(" : !llvm.ptr to i64\n");
         const disjoint = try guardDisjoint(&operations, output, .{
             .start = address,
-            .size = try guardConstant(&operations, module.layoutOf(callee.locals[i]).size),
+            .size = try guardConstant(&operations, module.layoutOfStorage(callee.slotStorageOf(.at(@intCast(i)))).size),
         });
         condition = try joinGuard(&operations, condition, disjoint);
     }
@@ -684,10 +684,10 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                 if (access.storage != field.storage or access.stride != field.stride or
                     access.record_column != field.column or
                     access.origin != .mutable_parameter or access.indexed != null or
+                    f.typeOf(access.instruction) != f.typeOf(access.address) or
                     access.bytes != module.layoutOf(f.typeOf(access.instruction)).size or
                     access.extent != module.layoutOfStorage(f.slotStorageOf(access.storage)).size or
-                    access.offset < 0 or access.offset > access.extent or
-                    @rem(access.offset - field.start, field.stride) != 0)
+                    !selection.report.matchesRecordOffset(region, field, access))
                     return .{ .row = row, .reason = .access };
                 if (access.writes) {
                     if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };

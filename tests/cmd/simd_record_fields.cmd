@@ -67,6 +67,23 @@ fields alone even when the fields are assigned in reverse layout order.
   $ grep -q 'vector.shuffle' grouped-values.mlir
   $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$grouped_source"
 
+Two grouped writes to the same fields preserve the intermediate value in a
+separate field. The bit oracle checks that arithmetic canonicalizes NaNs
+and later copies preserve their original bits.
+
+  $ staged_bits="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/staged_record_bits.lin"
+  $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --function=update "$staged_bits" > staged-bits.mlir
+  $ grep -q 'vector.shuffle' staged-bits.mlir
+  $ grep -Eq 'arith[.]cmpf uno.* : vector<[0-9]+xf32>' staged-bits.mlir
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$staged_bits"
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$staged_bits"
+
+A shifted write overlapping the following iteration cannot use that scheduling.
+
+  $ sed -e 's/UInt64(0)[.][.]11/UInt64(0)..10/g' -e 's/samples\[i\][.]second = samples\[i\][.]first/samples[i + 1].second = samples[i].first/' "$staged_bits" > cross-row.lin
+  $ if linea dump-mlir --function=update cross-row.lin > cross-row.mlir 2> cross-row.err; then exit 1; fi
+  $ grep -q 'these iterations access storage independently' cross-row.err
+
 The unrolled traversal preserves the packet remainder and the scalar tail.
 
   $ tail_source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/contiguous_packet_tail.lin"

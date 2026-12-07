@@ -104,6 +104,14 @@ pub const FixedRecordField = struct {
     stride: u32,
     count: u32,
     column: ?u32,
+
+    fn affineOffset(self: FixedRecordField, expression: Linear, first: u64, limit: u64) ?i128 {
+        if (self.count == 0 or expression.stride != self.stride or
+            @rem(expression.offset, self.stride) != 0 or
+            !expression.bounded(first, limit, @as(u64, self.count - 1) * self.stride)) return null;
+        const offset, const overflow = @addWithOverflow(expression.offset, @as(i128, self.start));
+        return if (overflow == 0) offset else null;
+    }
 };
 
 pub fn fixedRecordField(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId) ?FixedRecordField {
@@ -186,7 +194,20 @@ pub const Report = struct {
     functions: ?lanes.Report = null,
     observation_failure: ?lanes.ObservationFailure = null,
     induction: ?induction.Report = null,
+    record_affine: ?RecordAffine = null,
     arena: std.heap.ArenaAllocator,
+
+    /// Bind the retained address description to the induction facts already
+    /// established for its MIR offset. Profitability supplies no address facts.
+    pub fn matchesRecordOffset(self: *const Report, region: Region, field: FixedRecordField, access: Access) bool {
+        const proof = self.record_affine orelse return false;
+        const limit, const overflow = @addWithOverflow(region.first, region.count);
+        if (overflow != 0 or region.first != proof.first or limit != proof.limit or region.runtime_bound != proof.runtime_bound)
+            return false;
+        const expression = proof.offsets.get(field.offset) orelse return false;
+        return (field.affineOffset(expression, proof.first, proof.limit) orelse return false) == access.offset;
+    }
+
     pub fn deinit(self: *Report) void {
         if (self.functions) |*functions| functions.deinit();
         if (self.induction) |*proof| proof.deinit();
@@ -194,7 +215,26 @@ pub const Report = struct {
         self.* = undefined;
     }
 };
-const Linear = struct { offset: i128, stride: i128 };
+const RecordAffine = struct {
+    first: u64,
+    limit: u64,
+    runtime_bound: ?mir.LocalId,
+    offsets: std.AutoHashMapUnmanaged(mir.InstId, Linear) = .empty,
+};
+const Linear = struct {
+    offset: i128,
+    stride: i128,
+
+    fn bounded(self: Linear, first: u64, limit: u64, maximum: u64) bool {
+        if (first >= limit) return true;
+        const a = @mulWithOverflow(self.stride, @as(i128, first));
+        const b = @mulWithOverflow(self.stride, @as(i128, limit - 1));
+        if (a[1] != 0 or b[1] != 0) return false;
+        const low = @addWithOverflow(@min(a[0], b[0]), self.offset);
+        const high = @addWithOverflow(@max(a[0], b[0]), self.offset);
+        return low[1] == 0 and high[1] == 0 and low[0] >= 0 and high[0] <= maximum;
+    }
+};
 const LoopStore = union(enum) { none, one: mir.InstId, multiple };
 const Prepared = struct {
     f: *const mir.Mir,
@@ -251,13 +291,7 @@ const Prepared = struct {
         };
     }
     fn bounded(self: Prepared, expression: Linear, maximum: u64) bool {
-        if (self.first >= self.limit) return true;
-        const a = @mulWithOverflow(expression.stride, @as(i128, self.first));
-        const b = @mulWithOverflow(expression.stride, @as(i128, self.limit - 1));
-        if (a[1] != 0 or b[1] != 0) return false;
-        const low = @addWithOverflow(@min(a[0], b[0]), expression.offset);
-        const high = @addWithOverflow(@max(a[0], b[0]), expression.offset);
-        return low[1] == 0 and high[1] == 0 and low[0] >= 0 and high[0] <= maximum;
+        return expression.bounded(self.first, self.limit, maximum);
     }
     /// A check may disappear only after its original predicate or range has
     /// been established for every source iteration, independent of packet width.
@@ -980,12 +1014,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     }
                     if (fixedRecordField(module, f, address)) |field| {
                         const expression = prepared.linear(field.offset) orelse return refused(&report, .unsupported_access, id);
-                        if (field.count == 0 or expression.stride != field.stride or
-                            @rem(expression.offset, field.stride) != 0 or
-                            !prepared.bounded(expression, @as(u64, field.count - 1) * field.stride))
-                            return refused(&report, .unsupported_access, id);
-                        const offset, const overflow = @addWithOverflow(expression.offset, @as(i128, field.start));
-                        if (overflow != 0) return refused(&report, .unsupported_access, id);
+                        const offset = field.affineOffset(expression, first, limit) orelse return refused(&report, .unsupported_access, id);
+                        if (report.record_affine == null)
+                            report.record_affine = .{ .first = first, .limit = limit, .runtime_bound = runtime_bound };
+                        try report.record_affine.?.offsets.put(retained, field.offset, expression);
                         try accesses.append(retained, .{
                             .instruction = id,
                             .address = address,

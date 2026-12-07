@@ -292,10 +292,13 @@ the verified packet body. The scalar cleanup still starts after the last
 full packet. Loops with checked replay use their existing commit boundary.
 
 On the scalar-affine path, a non-failing loop over fields of one ordinary
-record array can combine adjacent floating-point stores. The packet keeps
-written field values for subsequent reads and emits the stores in their
-original order, combining consecutive writes when the two fields are
-adjacent in the same record.
+record array can combine adjacent floating-point stores. Admission excludes
+calls, conditional execution and unproved checks. The affine dependence
+proof rejects overlapping accesses across iterations. Within one iteration,
+verified field geometry makes overlapping scalar accesses name the same cell.
+Each read of a written cell takes its latest staged value. The packet emits
+stores in source order and combines consecutive writes only when their
+distinct fields are adjacent in the same record.
 
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
@@ -487,6 +490,11 @@ It settles calls, control-flow joins, and results before publishing
 reachable function instances. Each parameter can specialize independently,
 including operands selected through a comparison trait. Ordinary pointer
 storage keeps its width when the pointer observes a columnar array.
+Discovery records both settled layouts for reachable layout-dependent
+expressions. Lowering can also read the representation of a construction,
+declared projection, selected result or already established slot directly.
+If none of those sources supplies a fact for a reachable instantiated
+record-array value, lowering reports a compiler defect.
 
 MIR records storage layouts on locals, values, and returns. Its shared
 column descriptor derives offsets and strides from the target type layout.
@@ -2802,10 +2810,17 @@ integer array cells. Boolean predicates use one SSA bit per lane and store
 normalized bytes. Packed loads normalize Boolean bytes and widen stored
 integers according to their signedness. Vector emission and numerical cost
 collection share the slice rooted at stores, branch predicates and checks.
+For fixed record fields the checker retains the affine expression keyed by
+its MIR offset, along with the proved iteration interval. Emission validation
+matches the retained access to that expression and checks both endpoints
+against the selected field's range before using distinct columns as disjoint.
 
 For integer addition, subtraction, multiplication and negation, packet
-arithmetic uses widened words for narrower integers and LLVM overflow operations for 64-bit
-integers. A packet with potentially failing operations stages its array
+arithmetic uses widened words for narrower integers. Packed 64-bit lanes
+check carry, borrow, signed overflow or exact product range directly.
+LLVM 21.1.8 on AArch64 can commit a store and report a different replay cursor
+when lowering a reduction of vector overflow-intrinsic flags, even if every
+input fits. A packet with potentially failing operations stages its array
 stores. Later reads of the same cell forward the latest staged value for
 each lane and read memory only for lanes with no staged value. The dependence
 proof forbids memory conflicts across iterations. The packet commits stores

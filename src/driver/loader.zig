@@ -21626,6 +21626,79 @@ test "lane regions emit packed numerical work through the full MLIR emitter" {
     try checkOrdinaryLaneRegions(checkLaneRegionEmission);
 }
 
+test "retained SIMD record accesses must match the proved column and interval" {
+    const mir = @import("../mir/mir.zig");
+    const regions = @import("../backend/lane_regions.zig");
+    const vectors = @import("../backend/lane_region_vector.zig");
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable)
+        \\struct Sample { x: Float32, y: Float32, z: Float32 }
+        \\fn update(inout records: [Sample; 12]) {
+        \\    for i in UInt64(0)..8 {
+        \\        records[i].x = records[i].y * 2.0
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var records: @simd @soa [Sample; 12] = mem.to_soa(mem.filled[Sample, 12](.{ x = 0.0, y = 3.0, z = 1.0 }))
+        \\    update(&records)
+        \\    if records[0].x == 6.0 { 0 } else { 1 }
+        \\}
+        \\
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    for (module.functions, 0..) |*function, ordinal| {
+        if (function.loop_requests.len == 0) continue;
+        const owner = mir.FunctionId.at(@intCast(ordinal));
+        var cfg = try @import("../mir/control_flow.zig").analyze(gpa, function);
+        defer cfg.deinit(gpa);
+        var report = try regions.analyze(gpa, &module, owner, &cfg, function.loop_requests[0], .{});
+        defer report.deinit();
+        try testing.expect(report.outcome == .accepted);
+        const original = report.outcome.accepted;
+        try testing.expectEqual(@as(u64, 8), original.count);
+        const accesses = try gpa.dupe(regions.Access, original.accesses);
+        const read = accesses[0];
+        try testing.expectEqual(@as(?u32, 1), read.record_column);
+        const selections = [_]vectors.Selection{.{ .function = owner, .report = &report, .width = 4 }};
+        var index = try vectors.Index.init(gpa, &selections);
+        defer index.deinit(gpa);
+        try testing.expect(vectors.invalid(&module, &index) == null);
+        const Mutation = enum { cross_column, last_packet, short_extent, column_identity, in_column_shift };
+        for (std.enums.values(Mutation)) |mutation| {
+            report.outcome.accepted = original;
+            report.outcome.accepted.accesses = accesses;
+            accesses[0] = read;
+            switch (mutation) {
+                .cross_column => accesses[0].offset += 12 * read.stride,
+                .last_packet => report.outcome.accepted.count = 16,
+                .short_extent => accesses[0].extent = @intCast(read.offset + 4 * read.stride),
+                .column_identity => accesses[0].record_column = 2,
+                .in_column_shift => accesses[0].offset += read.stride,
+            }
+            if (vectors.invalid(&module, &index) == null) {
+                std.debug.print("retained SIMD record access accepted {s}\n", .{@tagName(mutation)});
+                return error.AcceptedMutatedRecordAccess;
+            }
+        }
+        return;
+    }
+    return error.MissingRecordLoop;
+}
+
 fn checkLaneRegionEmission(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, owner: @import("../mir/mir.zig").FunctionId, report: *const @import("../backend/lane_regions.zig").Report, table: *FileTable, sink: *Sink) !void {
     const mlir = @import("../backend/mlir.zig");
     const vector_regions = @import("../backend/lane_region_vector.zig");

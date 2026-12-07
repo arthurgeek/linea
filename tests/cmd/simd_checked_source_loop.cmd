@@ -29,14 +29,17 @@ before overflow occurs.
   $ sed 's/unused[.]lin/ordinary.lin/g' unused.err > normalized.err
   $ cmp ordinary.err normalized.err
 
-Signed 64-bit lanes use overflow bits from the arithmetic. Unsigned addition
-checks carry by comparing its wrapped result with an input.
+Signed 64-bit lanes check the operand and result signs for addition and
+subtraction. Unsigned lanes check carry or borrow. A 128-bit product checks
+that narrowing preserves the exact value.
 
   $ sed -e 's/Int32/Int64/g' -e 's/let shifted = values\[index\] + 1/let shifted = values[index] + 2 - 1/' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > signed.lin
   $ sed -e 's/Int32/UInt64/g' -e 's/let shifted = values\[index\] + 1/let shifted = values[index] + 2 - 1/' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > unsigned.lin
   $ for sign in signed unsigned; do linea emit-mlir "$sign.lin" > "$sign.mlir" || exit 1; mlir-opt "$sign.mlir" -o /dev/null || exit 1; done
-  $ for op in add sub mul; do grep -q "llvm.intr.s$op.with.overflow.*vector<" signed.mlir || exit 1; done
-  $ for op in sub mul; do grep -q "llvm.intr.u$op.with.overflow.*vector<" unsigned.mlir || exit 1; done
+  $ for sign in signed unsigned; do grep -q 'arith.muli.*vector<.*xi128>' "$sign.mlir" && grep -q 'arith.cmpi ne.*vector<.*xi128>' "$sign.mlir" && ! grep -q 'llvm.intr.[su].*with.overflow.*vector<' "$sign.mlir" || exit 1; done
+  $ grep -q 'arith.xori.*vector<.*xi64>' signed.mlir
+  $ grep -q 'arith.cmpi slt.*vector<.*xi64>' signed.mlir
+  $ grep -q 'arith.subi.*vector<.*xi64>' unsigned.mlir
   $ awk '$3=="arith.addi" && /vector<[0-9]+xi64>/{sub(/,$/, "", $4); addend[$1]=$4} $3=="arith.cmpi" && $4=="ult," && /vector<[0-9]+xi64>/{sub(/,$/, "", $5); if ($5 in addend && addend[$5]==$6) carry++} END{exit !carry}' unsigned.mlir
   $ for sign in signed unsigned; do for opt in 0 3; do PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage "-O$opt" "$sign.lin" || exit 1; done; done
   $ sed 's/Int64(1), 2,/Int64(100000000000000000), 9223372036854775807,/' signed.lin > wide-overflow.lin
