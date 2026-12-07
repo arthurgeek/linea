@@ -68,6 +68,23 @@ fn main() -> UInt8 {
     if columnar.elapsed != 0.5 {
         return 9
     }
+    var ordinary_thermal: [ThermalParticle; 2] = mem.filled(thermal_particle())
+    var columnar_thermal = mem.to_soa(copy(ordinary_thermal))
+    cool(&ordinary_thermal, 0.5)
+    cool(&columnar_thermal, 0.5)
+    integrate_position(&ordinary_thermal, 0.5)
+    integrate_position(&columnar_thermal, 0.5)
+    for i in UInt64(0)..2 {
+        if ordinary_thermal[i].temperature != 150.0 || columnar_thermal[i].temperature != 150.0 {
+            return 10
+        }
+        if ordinary_thermal[i].x != 3.0 || ordinary_thermal[i].y != 1.0 || ordinary_thermal[i].z != 3.25 {
+            return 11
+        }
+        if columnar_thermal[i].x != 3.0 || columnar_thermal[i].y != 1.0 || columnar_thermal[i].z != 3.25 {
+            return 12
+        }
+    }
     0
 }
 
@@ -104,6 +121,96 @@ bench "particles SoA" -> Result[bench.Measurement, mem.Oom] {
             advance(&state.particles, 0.5)
             let index = iteration % benchmark_count
             (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+@(copyable)
+struct ThermalParticle {
+    x: Float32,
+    y: Float32,
+    z: Float32,
+    vx: Float32,
+    vy: Float32,
+    vz: Float32,
+    mass: Float32,
+    temperature: Float32,
+    id: UInt64,
+    age: UInt64,
+}
+
+fn cool[let count: UInt64](inout particles: [ThermalParticle; count], factor: Float32) {
+    for i in UInt64(0)..count {
+        particles[i].temperature = particles[i].temperature * factor
+    }
+}
+
+fn integrate_position[let count: UInt64](inout particles: [ThermalParticle; count], dt: Float32) {
+    for i in UInt64(0)..count {
+        particles[i].x = particles[i].x + dt * particles[i].vx
+        particles[i].y = particles[i].y + dt * particles[i].vy
+        particles[i].z = particles[i].z + dt * particles[i].vz
+    }
+}
+
+// At 48 bytes per particle, this count keeps fixed-array setup within the
+// native stack budget even when the compiler needs a temporary copy.
+let thermal_count: UInt64 = 16384
+
+fn thermal_particle() -> ThermalParticle {
+    .{ x = 1.0, y = 2.0, z = 3.0, vx = 4.0, vy = -2.0, vz = 0.5, mass = 2.0, temperature = 300.0, id = 7, age = 9 }
+}
+
+fn thermal_input() -> [ThermalParticle; thermal_count] {
+    bench.black_box(mem.filled[ThermalParticle, thermal_count](thermal_particle()))
+}
+
+struct OrdinaryThermalBenchmark {
+    particles: [ThermalParticle; thermal_count],
+}
+
+struct ColumnarThermalBenchmark {
+    particles: @soa [ThermalParticle; thermal_count],
+}
+
+bench "temperature AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryThermalBenchmark { particles = thermal_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            cool(&state.particles, 0.99999)
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "temperature SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            cool(&state.particles, 0.99999)
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "position AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryThermalBenchmark { particles = thermal_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "position SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
         },
     )
 }
