@@ -1762,7 +1762,7 @@ const Lowerer = struct {
             .ty = ty,
             .array = if (self.typing.columnar_locals.contains(binding))
                 .columnar
-            else if (self.types().get(ty) == .array and self.typing.columnar_locals.count() != 0 and d.init != .none)
+            else if (self.types().get(ty) == .array and d.init != .none)
                 self.knownValueStorage(d.init)
             else
                 .ordinary,
@@ -3352,6 +3352,34 @@ const Lowerer = struct {
             };
             try self.writeThrough(to, member, try self.readThrough(from, member, span), span);
         }
+    }
+
+    /// The consuming call already evaluated its operand. Equal layouts can
+    /// transfer that value directly; different layouts move each field with
+    /// its own storage stride and leave the field's bits untouched.
+    fn relayoutArray(
+        self: *Lowerer,
+        ty: TypeId,
+        source: InstId,
+        mode: types_mod.ArrayStorage,
+        span: Span,
+    ) std.mem.Allocator.Error!InstId {
+        if (self.b.insts.items(.array_storage)[source.index()] == mode) return source;
+        const slot = try self.b.addStorageLocal(.{ .ty = ty, .array = mode }, .value);
+        const result = try self.emit(.addr_of, ty, span, .{ .local = slot });
+        const array = self.types().get(ty).array;
+        const count = self.types().concreteCount(array.length);
+        if (count == 0 or !self.carriesBytes(array.element)) return result;
+
+        const loop = try self.numericLoop(count, span);
+        _ = try self.check(loop.more, .bool_, span, .index_out_of_bounds);
+        const position: ArrayPosition = .{ .checked = loop.position };
+        const to_columns = mode == .columnar;
+        const rows, const columns = if (to_columns) .{ source, result } else .{ result, source };
+        const row = try self.arrayAddressAt(rows, array.element, position, span);
+        try self.transferColumnFields(columns, row, position, if (to_columns) .scatter else .gather, span);
+        try self.endNumericLoop(loop, span);
+        return result;
     }
 
     /// `"hello"` becomes the `Str` the library declares: the address of a blob
@@ -4969,7 +4997,7 @@ const Lowerer = struct {
         return self.check(result, ty, checked_at, .overflow);
     }
 
-    const NumericLoop = struct { witness: mir_mod.IndexLoopId, counter: LocalId, position: InstId, header: BlockId, exit: BlockId };
+    const NumericLoop = struct { witness: mir_mod.IndexLoopId, counter: LocalId, position: InstId, more: InstId, header: BlockId, exit: BlockId };
 
     fn numericLoop(self: *Lowerer, count: u64, span: Span) !NumericLoop {
         const counter = try self.b.addLocal(.u64, .value);
@@ -4999,7 +5027,7 @@ const Lowerer = struct {
             .exit = exit,
         });
         self.block = body;
-        return .{ .witness = witness, .counter = counter, .position = position, .header = header, .exit = exit };
+        return .{ .witness = witness, .counter = counter, .position = position, .more = more, .header = header, .exit = exit };
     }
 
     fn endNumericLoop(self: *Lowerer, loop: NumericLoop, span: Span) !void {
@@ -6155,6 +6183,8 @@ const Lowerer = struct {
             return self.checkedAccess(.byte, args.items[0..3].*, null, span);
         if (self.library.raw.floatBits(d))
             return self.emit(.bit_cast, ty, span, .{ .unary = args.items[0] });
+        if (self.library.raw.relayout(d)) |mode|
+            return self.relayoutArray(ty, args.items[0], mode, span);
 
         // Which instantiation this call reaches. The checker recorded what it
         // settled the callee's parameters to; those arguments are themselves

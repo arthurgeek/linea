@@ -1,0 +1,12 @@
+// Consume a fixed array of owned, copyable records and store its fields in columns.
+pub fn to_soa[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values) {
+    array_to_columns(values)
+}
+
+// Consume a fixed array of owned, copyable records and store its rows contiguously.
+pub fn to_aos[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values) {
+    array_to_rows(values)
+}
+
+extern fn array_to_columns[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)
+extern fn array_to_rows[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)

@@ -1423,6 +1423,7 @@ pub const TableBuilder = struct {
     reference_ranges: std.ArrayList(InstanceReferences) = .empty,
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
+    reaches_array_relayout: bool = false,
     request_profiles: RequestProfiles = .{},
     schema_inputs: RequestSchemaInputs = .{},
 
@@ -1748,7 +1749,7 @@ fn instantiateWithReceipts(
         }
     }
 
-    if (typing.columnar_locals.count() != 0)
+    if (typing.columnar_locals.count() != 0 or out.builder.reaches_array_relayout)
         try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
     if (!sink.hasErrors())
         try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
@@ -1944,6 +1945,14 @@ const ArrayResultFlow = struct {
                 .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
+                    if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
+                        if (call.target == .declared) {
+                            if (self.typing.raw_accesses.relayout(call.target.declared)) |mode| {
+                                self.seed(fact, if (mode == .columnar) .columnar else .ordinary);
+                                continue;
+                            }
+                        }
+                    }
                     if (self.by_call.get(item)) |site| {
                         if (!self.calls.items[site].selected) {
                             self.nodes.items[fact.index()].waiting_for_call = true;
@@ -3101,6 +3110,10 @@ const Discovery = struct {
                 _ = try self.reference(.{ .body = body, .args = &.{}, .self_ty = .poison });
             return;
         }
+        if (self.raw_accesses.relayout(decl) != null) {
+            try self.prepareArrayRelayout(normal);
+            return;
+        }
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
         const recorded = normal.selection.own_args;
@@ -3108,6 +3121,27 @@ const Discovery = struct {
         defer self.gpa.free(args);
         for (recorded, 0..) |arg, i| args[i] = try self.through(arg);
         try self.internCalled(id, .{ .body = .{ .declaration = decl }, .args = args, .self_ty = held, .impl_args = impl_args });
+    }
+
+    /// Canonicalize the column types before sealing the concrete pool. The
+    /// primitive's generic signature cannot establish the shape of its row.
+    fn prepareArrayRelayout(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
+        const array_type = try self.through(self.typing.exprType(call_row.at));
+        if (array_type == .never or array_type == .poison) return;
+        const array = self.pool.get(array_type).array;
+        const row = self.pool.get(array.element);
+        if (row != .struct_ or row.struct_.ownership_policy != .copyable or
+            !try self.pool.mayCopy(array.element) or try self.pool.mayCarryDependencies(array.element) or
+            self.pool.view().storageLayout(.{ .ty = array_type, .array = .columnar }) == null)
+        {
+            try self.sink.addError(.t_soa_layout, self.ast.fileOfExpr(call_row.at), self.ast.exprSpan(call_row.at), "array relayout requires an owned, copyable record with a representable column layout", "use a fixed array of owned, copyable records");
+            return;
+        }
+        for (0..self.pool.view().fieldCount(array.element)) |ordinal| {
+            const field = self.pool.view().fieldType(array.element, @intCast(ordinal));
+            _ = try self.pool.arrayOfLength(field, array.length);
+        }
+        self.table.reaches_array_relayout = true;
     }
 
     /// No predicate work exists for ordinary calls. Accepted generic arguments
@@ -5448,7 +5482,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
         // Physical discovery can replace tentative targets even when no
         // body requests SIMD. Publish those targets without a SIMD graph.
-        if (typing.columnar_locals.count() != 0) {
+        if (typing.columnar_locals.count() != 0 or out.builder.reaches_array_relayout) {
             const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
             defer gpa.free(identity);
             for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));

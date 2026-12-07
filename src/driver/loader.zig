@@ -22489,3 +22489,59 @@ fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8
     }
     try testing.expectEqual(function_names.len, selected);
 }
+
+test "columnar array relayout resolves the public memory functions" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: Float64, flags: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let ordinary = [Particle { id = 7, mass = 2.0, flags = 3 }]
+        \\    let columnar = mem.to_soa(ordinary)
+        \\    let same = mem.to_soa(columnar)
+        \\    let restored = mem.to_aos(same)
+        \\    let final = mem.to_aos(restored)
+        \\    final[0].id
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    for (sink.items()) |said| {
+        errdefer std.debug.print("array relayout: {s}\n", .{said.message});
+        try testing.expectEqualStrings("this array relayout has no verified physical lowering", said.message);
+    }
+    try testing.expectEqual(@as(usize, 4), sink.items().len);
+
+    var lowering = Sink.init(gpa);
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &lowering, .program);
+    defer instances.deinit();
+    errdefer for (lowering.items()) |said| std.debug.print("array relayout MIR: {s}\n", .{said.message});
+    try testing.expect(!lowering.hasErrors());
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &lowering, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!lowering.hasErrors());
+
+    var variant_count: usize = 0;
+    var transpositions: usize = 0;
+    for (module.functions, module.origins) |function, origin| {
+        if (origin.decl != semantics.typing.raw_accesses.to_soa and origin.decl != semantics.typing.raw_accesses.to_aos) continue;
+        const result_mode: @import("../sema/types.zig").ArrayStorage =
+            if (origin.decl == semantics.typing.raw_accesses.to_soa) .columnar else .ordinary;
+        try testing.expectEqual(result_mode, function.return_array);
+        const converts = function.slot_arrays[0] != result_mode;
+        try testing.expectEqual(@as(usize, @intFromBool(converts)), function.index_loops.len);
+        variant_count += 1;
+        transpositions += @intFromBool(converts);
+    }
+    try testing.expectEqual(@as(usize, 4), variant_count);
+    try testing.expectEqual(@as(usize, 2), transpositions);
+
+    try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &lowering));
+    for (lowering.items()) |said|
+        try testing.expectStringEndsWith(said.message, "columnar storage has no verified lowering");
+}

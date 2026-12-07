@@ -1880,6 +1880,14 @@ fn typecheckInternal(
     // so each stops at `handed_over`; the walk helps written after it read
     // the finished typing, and a failure there releases it whole.
     z_obligations.end();
+    // Keep the checked call for ownership and staged MIR qualification. Public
+    // admission still depends on verification of the complete physical ABI.
+    for (c.calls.items) |call| {
+        if (call.target != .declared) continue;
+        const target = call.target.declared;
+        if (target != c.raw_accesses.to_soa and target != c.raw_accesses.to_aos) continue;
+        try sink.addError(.t_soa_layout, c.ast.fileOfExpr(call.at), c.ast.exprSpan(call.at), "this array relayout has no verified physical lowering", "columnar emission is not yet admitted");
+    }
     const calls = try c.calls.toOwnedSlice(gpa);
     errdefer if (!handed_over) {
         for (calls) |call| call.deinit(gpa);
@@ -24163,7 +24171,7 @@ const Checker = struct {
         if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
-        if (d == raw.array_filled) {
+        if (d == raw.array_filled or raw.relayout(d) != null) {
             if (contracts.len == 0) return true;
             const carried = contracts[0];
             return contracts.len == 1 and carried.kind == .carries and carried.destination == null and
@@ -24227,6 +24235,16 @@ const Checker = struct {
             const types = self.builder.view();
             return raw.slice != .none and types.declOfType(owner) == raw.slice and owner_args.len == 1 and owner_args[0] == row and
                 types.declOfType(result) == raw.slice and result_args.len == 1 and result_args[0] == element;
+        }
+        if (raw.relayout(d) != null) {
+            if (tps[0].kind != .type or tps[1].kind != .length or ps.len != 1 or
+                ps[0].convention != .sink or ps[0].default != .none or
+                tps[0].default.wasWritten() or tps[1].default.wasWritten() or
+                self.ast.declWherePredicates(d).len != 0) return false;
+            const element = self.param_types[d.index()][0];
+            const array = try self.builder.arrayOfLength(element, self.param_types[d.index()][1]);
+            return self.builder.get(element).parameter.requirement == .copyable and
+                result == array and try self.declaredParamType(d, 0) == array;
         }
         if (d == raw.array_filled) {
             // `array_filled[T: Copyable, let n: UInt64](value: T) -> [T; n]`.
