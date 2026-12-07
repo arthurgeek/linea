@@ -1,3 +1,8 @@
+// Run: linea run examples/soa_particles.lin
+// Benchmark: linea bench -O3 examples/soa_particles.lin
+import std.bench
+import std.mem
+
 @(copyable)
 struct Particle {
     x: Float32,
@@ -6,8 +11,8 @@ struct Particle {
     age: UInt64,
 }
 
-fn advance(inout particles: [Particle; 2], dt: Float32) {
-    for i in UInt64(0)..2 {
+fn advance[let count: UInt64](inout particles: [Particle; count], dt: Float32) {
+    for i in UInt64(0)..count {
         particles[i].x = particles[i].x + dt * particles[i].velocity
         particles[i].age = particles[i].age + 1
     }
@@ -64,4 +69,41 @@ fn main() -> UInt8 {
         return 9
     }
     0
+}
+
+let benchmark_count: UInt64 = 65536
+
+fn benchmark_input() -> [Particle; benchmark_count] {
+    bench.black_box(mem.filled[Particle, benchmark_count](.{ x = 1.0, velocity = 4.0, id = 7, age = 9 }))
+}
+
+// Both cases prepare their storage before timing and run the same update.
+struct OrdinaryBenchmark {
+    particles: [Particle; benchmark_count],
+}
+
+struct ColumnarBenchmark {
+    particles: @soa [Particle; benchmark_count],
+}
+
+bench "particles AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryBenchmark { particles = benchmark_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "particles SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarBenchmark { particles = mem.to_soa(benchmark_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
 }
