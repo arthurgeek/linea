@@ -173,11 +173,20 @@ struct ColumnarThermalBenchmark {
     particles: @soa [ThermalParticle; thermal_count],
 }
 
+// Keep temperatures at 300 or 150 even when the sampler runs different
+// numbers of invocations or restarts its index for a new batch.
 bench "temperature AoS" -> Result[bench.Measurement, mem.Oom] {
     var state = OrdinaryThermalBenchmark { particles = thermal_input() }
+    var halve = true
     bench.iter(
-        inout [inout state] |iteration| {
-            cool(&state.particles, 0.99999)
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
             state.particles[iteration % thermal_count].temperature
         },
     )
@@ -185,9 +194,16 @@ bench "temperature AoS" -> Result[bench.Measurement, mem.Oom] {
 
 bench "temperature SoA" -> Result[bench.Measurement, mem.Oom] {
     var state = ColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    var halve = true
     bench.iter(
-        inout [inout state] |iteration| {
-            cool(&state.particles, 0.99999)
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
             state.particles[iteration % thermal_count].temperature
         },
     )
