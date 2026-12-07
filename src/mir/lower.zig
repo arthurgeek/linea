@@ -2694,7 +2694,7 @@ const Lowerer = struct {
         const slot = try self.b.addStorageLocal(storage, .value);
         const dst = try self.emit(.addr_of, ty, span, .{ .local = slot });
         _ = try self.emit(transfer, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
-        return dst;
+        return self.loadLocal(slot, ty, span);
     }
 
     /// The value of a slot.

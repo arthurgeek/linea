@@ -938,14 +938,10 @@ pub const Module = struct {
     pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
-        if (self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
-        return switch (storage.array) {
-            .ordinary => self.layoutOf(storage.ty),
-            .columnar => if (self.column_layouts.entries.get(storage.ty)) |layout|
-                layout.storage
-            else
-                std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()}),
-        };
+        if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
+        const layout = self.column_layouts.entries.get(storage.ty) orelse
+            std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
+        return layout.storage;
     }
 
     pub fn representationOf(self: *const Module, ty: TypeId) TypeRepresentation {
