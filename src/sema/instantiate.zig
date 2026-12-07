@@ -1960,6 +1960,23 @@ const ArrayResultFlow = struct {
             for (flow.values[block.values.start..block.values.end]) |event| {
                 if (event.source == .none) continue;
                 const ty = self.typing.exprType(event.expression);
+                switch (self.ast.exprTag(event.expression)) {
+                    .for_, .for_read, .for_inout => {
+                        // A value carried out of a walk becomes an ordinary
+                        // Option payload. A break from a plain loop instead
+                        // transfers the array itself and keeps its layout.
+                        const carried = try scope.through(pool, self.typing.exprType(event.source));
+                        if (!canCarryColumnar(pool, carried)) continue;
+                        if (pool.get(pool.get(carried).array.element).struct_.ownership_policy != .copyable) continue;
+                        try self.storage_uses.append(self.scratch, .{
+                            .instance = instance,
+                            .use = .{ .at = event.source, .array = event.source, .kind = .variant_payload },
+                            .array = try self.value(instance, event.source),
+                        });
+                        continue;
+                    },
+                    else => {},
+                }
                 switch (self.typing.get(ty)) {
                     .array, .parameter => {},
                     else => continue,

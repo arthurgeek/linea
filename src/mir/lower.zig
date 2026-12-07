@@ -7431,7 +7431,7 @@ fn lowerSourceAsPrelude(gpa: std.mem.Allocator, text: []const u8) !Module {
     return lowerSourceAs(gpa, text, .own_prelude);
 }
 
-const TestPrelude = enum { no_prelude, own_prelude, gated_soa };
+const TestPrelude = enum { no_prelude, own_prelude, gated_soa, gated_soa_with_own_prelude };
 const TestLowering = struct {
     module: ?Module,
     reports: []const @import("../diagnostics/diagnostic.zig").Diagnostic,
@@ -7449,12 +7449,12 @@ fn lowerSourceWithReports(gpa: std.mem.Allocator, text: []const u8, prelude: Tes
     var ast = try parse(gpa, &source, .from(0), tokens, &sink);
     var resolved = try resolveTree(gpa, &ast, &sink);
     defer resolved.deinit(gpa);
-    if (prelude == .own_prelude) {
+    if (prelude == .own_prelude or prelude == .gated_soa_with_own_prelude) {
         resolved.resolution.prelude = resolved.expanded.declsOf(.from(0));
         resolved.resolution.tuple_decls = resolve_mod.tupleDeclsIn(&resolved.expanded.ast, resolved.resolution.prelude);
     }
     var typing = try typecheckTree(gpa, &resolved, &sink);
-    if (prelude == .gated_soa) {
+    if (prelude == .gated_soa or prelude == .gated_soa_with_own_prelude) {
         try testing.expect(sink.hasErrors());
         for (sink.items()) |report| {
             try testing.expectEqualStrings("this SoA array has no verified physical lowering", report.message);
@@ -10516,4 +10516,27 @@ test "columnar aggregate construction preserves qualified fields and ordinary pa
     try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
     for (verified.items()) |report|
         try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}
+test "columnar array cannot be wrapped implicitly by a value-producing walk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\enum Option[T] { None, Some(T) }
+        \\fn main() -> UInt8 {
+        \\    let picks: [UInt8; 1] = [1]
+        \\    let selected: Option[[Particle; 2]] = for pick in picks {
+        \\        if pick != 0 {
+        \\            let rows: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\            break rows
+        \\        }
+        \\    }
+        \\    match selected { Some(rows) => rows[0].id, None => 0 }
+        \\}
+    , .gated_soa_with_own_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar array cannot be stored in an ordinary variant payload", result.reports[0].message);
 }
