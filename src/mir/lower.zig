@@ -10402,3 +10402,118 @@ test "columnar assignment refuses a layout change for an established local or fi
         try testing.expectEqualStrings("this assignment changes the array's established layout", result.reports[0].message);
     }
 }
+
+test "columnar aggregate construction checks fixed field and variant payload layouts" {
+    const cases = [_]struct { body: []const u8, message: []const u8 }{
+        .{
+            .body =
+            \\struct Batch { rows: [Particle; 1] }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    let batch = Batch { rows = rows }
+            \\    batch.rows[0].id
+            \\}
+            ,
+            .message = "this field initializer does not match its declared array layout",
+        },
+        .{
+            .body =
+            \\struct Batch { rows: @soa [Particle; 1] }
+            \\fn main() -> UInt8 {
+            \\    let rows = [Particle { id = 1, kind = 2 }]
+            \\    let batch = Batch { rows = rows }
+            \\    batch.rows[0].id
+            \\}
+            ,
+            .message = "this field initializer does not match its declared array layout",
+        },
+        .{
+            .body =
+            \\enum Option[T] { None, Some(T) }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    let wrapped: Option[[Particle; 1]] = .Some(rows)
+            \\    match wrapped { Some(value) => value[0].id, None => 0 }
+            \\}
+            ,
+            .message = "a columnar array cannot be stored in an ordinary variant payload",
+        },
+        .{
+            .body =
+            \\enum Result[T, E] { Ok(T), Err(E) }
+            \\fn make(sink rows: [Particle; 1]) -> Result[[Particle; 1], UInt8] { .Ok(rows) }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    match make(rows) { Ok(value) => value[0].id, Err(code) => code }
+            \\}
+            ,
+            .message = "a columnar array cannot be stored in an ordinary variant payload",
+        },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", case.body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .gated_soa);
+        errdefer for (result.reports) |said| std.debug.print("aggregate layout: {s}\n", .{said.message});
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings(case.message, result.reports[0].message);
+    }
+}
+
+test "columnar aggregate construction preserves qualified fields and ordinary payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\struct Batch { rows: @soa [Particle; 2] }
+        \\enum Option[T] { None, Some(T) }
+        \\fn choose() -> Bool { true }
+        \\fn unpack(sink value: Option[[Particle; 2]]) -> [Particle; 2] {
+        \\    match value {
+        \\        Some(rows) => rows,
+        \\        None => [.{ id = 0, kind = 0 }, .{ id = 0, kind = 0 }],
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch { rows = if choose() {
+        \\        [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    } else {
+        \\        [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    } }
+        \\    let wrapped: Option[[Particle; 2]] = .Some([.{ id = 9, kind = 10 }, .{ id = 11, kind = 12 }])
+        \\    let ordinary = unpack(wrapped)
+        \\    ordinary[0].id + batch.rows[1].kind
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var saw_qualified_field = false;
+    var saw_ordinary_result = false;
+    for (entry.locals, entry.slot_arrays) |ty, storage| {
+        switch (module.types.get(ty)) {
+            .struct_ => {
+                if (module.types.fieldCount(ty) == 1 and module.types.fieldStorage(ty, 0).array == .columnar)
+                    saw_qualified_field = true;
+            },
+            .array => if (storage == .ordinary) {
+                saw_ordinary_result = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_qualified_field);
+    try testing.expect(saw_ordinary_result);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}

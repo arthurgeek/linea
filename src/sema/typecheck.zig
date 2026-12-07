@@ -19396,18 +19396,31 @@ const Checker = struct {
         if (checked == .poison and self.mismatched != id) try self.refused.put(self.gpa, id, {});
         // A written storage context reaches fresh constructions and join
         // slots. An established value still supplies its own layout.
-        if (self.builder.get(checked) == .array) if (expected) |want| if (want.source) |source| {
-            if (source == .written and self.ast.withoutTypeGroups(source.written.reference).soa) {
-                const qualified_context = want.reason == .annotation or (want.reason == .return_type and
-                    qualifiedResult(self.ast, source.written.within) and
-                    self.ast.declReturnRef(source.written.within).at == source.written.reference.at);
-                if (qualified_context) switch (self.ast.exprTag(id)) {
-                    .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, {}),
-                    else => {},
-                };
+        if (self.builder.get(checked) == .array) if (expected) |want| if (self.hasColumnarConstructionContext(want)) {
+            switch (self.ast.exprTag(id)) {
+                .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, {}),
+                else => {},
             }
         };
         return checked;
+    }
+
+    fn hasColumnarConstructionContext(self: *const Checker, want: Expected) bool {
+        const source = want.source orelse return false;
+        return switch (source) {
+            .written => |written| self.ast.withoutTypeGroups(written.reference).soa and
+                (want.reason == .annotation or (want.reason == .return_type and
+                    qualifiedResult(self.ast, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
+            .component => |component| switch (component.part) {
+                .field => |field| storage: {
+                    const enclosing = self.builder.construction_types.items[component.construction.index()];
+                    if (self.builder.get(enclosing) != .struct_) break :storage false;
+                    break :storage self.builder.view().fieldStorage(enclosing, field.index()).array == .columnar;
+                },
+                else => false,
+            },
+            .argument => false,
+        };
     }
 
     fn checkExpression(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {

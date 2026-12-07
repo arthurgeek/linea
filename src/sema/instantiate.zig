@@ -1392,10 +1392,11 @@ const InstanceReferences = struct { start: u32, end: u32 };
 
 const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
 
-const ContiguousArrayUse = struct {
+const ArrayStorageUse = struct {
     at: ExprId,
     array: ExprId,
-    kind: enum { row_slice, callable_abi },
+    required: types_mod.ArrayStorage = .ordinary,
+    kind: enum { row_slice, callable_abi, field, element, variant_payload, capture },
 };
 
 /// Observed pass-owned work, not a promise of a zero-cost ordinary path.
@@ -1442,7 +1443,7 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_physical_result: bool = false,
-    contiguous_array_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ContiguousArrayUse)) = .empty,
+    array_storage_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ArrayStorageUse)) = .empty,
     fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
     schema_inputs: RequestSchemaInputs = .{},
@@ -1492,9 +1493,9 @@ pub const TableBuilder = struct {
             self.gpa.destroy(row.*);
         }
         self.representation_facts.deinit(self.gpa);
-        var contiguous_uses = self.contiguous_array_uses.valueIterator();
-        while (contiguous_uses.next()) |sites| sites.deinit(self.gpa);
-        self.contiguous_array_uses.deinit(self.gpa);
+        var storage_uses = self.array_storage_uses.valueIterator();
+        while (storage_uses.next()) |sites| sites.deinit(self.gpa);
+        self.array_storage_uses.deinit(self.gpa);
         self.fixed_generic_calls.deinit(self.gpa);
         self.columnar_value_arena.deinit();
         if (self.representation_graph) |*graph| graph.deinit();
@@ -1819,7 +1820,7 @@ fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key
     if (binding == .none) return null;
     if (typing.columnar_bindings.contains(binding)) return .columnar;
     switch (resolution.kindOf(binding)) {
-        .constant => return .ordinary,
+        .constant, .capture => return .ordinary,
         .parameter => {
             const owns = switch (resolution.parameterOwner(binding)) {
                 .declaration => |decl| key.body == .declaration and key.body.declaration == decl,
@@ -1856,7 +1857,7 @@ const ArrayResultFlow = struct {
         calls: std.ArrayList(usize) = .empty,
     };
     const Argument = struct { ordinal: u32, fact: Fact, columnar_required: bool };
-    const ContiguousUse = struct { instance: InstanceId, use: ContiguousArrayUse, array: Fact };
+    const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
     const QualifiedBinding = struct { source: Value, array: Fact };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
     const Call = struct {
@@ -1884,7 +1885,7 @@ const ArrayResultFlow = struct {
     calls: std.ArrayList(Call) = .empty,
     by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
     ready_calls: std.ArrayList(usize) = .empty,
-    contiguous_uses: std.ArrayList(ContiguousUse) = .empty,
+    storage_uses: std.ArrayList(StorageUse) = .empty,
     qualified_bindings: std.ArrayList(QualifiedBinding) = .empty,
     assignments: std.ArrayList(Assignment) = .empty,
 
@@ -1989,7 +1990,8 @@ const ArrayResultFlow = struct {
                             });
                             continue;
                         }
-                        if (operations.items(.projection)[index] != .whole) continue;
+                        const projection = operations.items(.projection)[index];
+                        if (projection != .whole and projection != .payload) continue;
                         const binding = operations.items(.place)[index].root;
                         if (binding == .none) continue;
                         const ty = self.typing.bindingType(binding);
@@ -1997,8 +1999,21 @@ const ArrayResultFlow = struct {
                             .array, .parameter => {},
                             else => continue,
                         }
-                        if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
-                        const input = try self.value(instance, source);
+                        const concrete = try scope.through(pool, ty);
+                        if (!canCarryColumnar(pool, concrete)) continue;
+                        const input = switch (projection) {
+                            .whole => try self.value(instance, source),
+                            .payload => |part| payload: {
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                if (pool.get(carrier) != .enum_ or
+                                    part.index >= pool.view().variantFieldCount(carrier, part.variant) or
+                                    pool.view().variantFieldType(carrier, part.variant, part.index) != concrete) continue;
+                                const fact = try self.add();
+                                self.seed(fact, .ordinary);
+                                break :payload fact;
+                            },
+                            else => unreachable,
+                        };
                         if (self.modeOfBinding(instance, binding)) |mode| {
                             if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
@@ -2030,6 +2045,9 @@ const ArrayResultFlow = struct {
                     }
                 },
                 .array_literal => self.seed(fact, if (self.typing.columnar_constructions.contains(item.expr)) .columnar else .ordinary),
+                // Success extracts the fixed ordinary payload. For an
+                // `else` the ownership graph supplies the other incoming edge.
+                .try_, .unwrap_else => self.seed(fact, .ordinary),
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
                         self.seed(fact, .unresolved);
@@ -2174,9 +2192,9 @@ const ArrayResultFlow = struct {
             if (execution.bodyFor(body_key)) |body|
                 try self.recordBody(execution, body, instance_id, result, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
-            if (self.table.contiguous_array_uses.get(instance_id)) |sites| {
+            if (self.table.array_storage_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
-                    try self.contiguous_uses.append(self.scratch, .{
+                    try self.storage_uses.append(self.scratch, .{
                         .instance = instance_id,
                         .use = site,
                         .array = try self.value(instance_id, site.array),
@@ -2250,7 +2268,7 @@ const ArrayResultFlow = struct {
                 }
                 try row.value_ptr.*.put(kept, site.expr, {});
             } else switch (self.ast.exprTag(site.expr)) {
-                .conditional, .match_, .match_read, .loop_ => {
+                .conditional, .match_, .match_read, .loop_, .unwrap_else => {
                     if (fact.ready and fact.modes == @intFromEnum(Mode.ordinary)) continue;
                     if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
                     const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
@@ -2435,20 +2453,33 @@ fn settleArrayResults(
     for (reached) |id| live[id.index()] = true;
     var refused_uses: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
     try flow.publishLocalLayouts(live, sink, &refused_uses);
-    for (flow.contiguous_uses.items) |tracked| {
+    for (flow.storage_uses.items) |tracked| {
         if (!live[tracked.instance.index()]) continue;
         const fact = flow.nodes.items[tracked.array.index()];
-        if (fact.ready and fact.modes == @intFromEnum(ArrayResultFlow.Mode.ordinary)) continue;
+        const required = switch (tracked.use.required) {
+            .ordinary => ArrayResultFlow.Mode.ordinary,
+            .columnar => ArrayResultFlow.Mode.columnar,
+        };
+        if (fact.ready and fact.modes == @intFromEnum(required)) continue;
         const expression = tracked.use.at;
         if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
             .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+            .field => "this field initializer does not match its declared array layout",
+            .element => "an array element must match its declared array layout",
+            .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
+            .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
         };
         const help = switch (tracked.use.kind) {
             .row_slice => typecheck.columnar_row_slice_help,
             .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
+            .field, .element, .variant_payload, .capture => switch (required) {
+                .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
+                .columnar => "supply a columnar array or convert with `mem.to_soa`",
+                .unresolved => unreachable,
+            },
         };
         try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
     }
@@ -3032,7 +3063,7 @@ const Discovery = struct {
         // Every reached expression is emitted at its concrete type. Settling
         // it is discovery work even where the expression contributes no call
         // key of its own.
-        _ = try self.through(self.typing.exprType(id));
+        const concrete = try self.through(self.typing.exprType(id));
 
         // A checked constant contributes its retained value and concrete type,
         // with no calls or dependencies left to discover in its initializer.
@@ -3079,7 +3110,13 @@ const Discovery = struct {
             .tuple_pattern,
             => {},
 
-            .lambda => for (self.ast.lambda(id).captures) |capture| try self.expr(capture.source),
+            .lambda => for (self.ast.lambda(id).captures) |capture| {
+                try self.expr(capture.source);
+                if (capture.source == .none) continue;
+                const held = try self.through(self.typing.exprType(capture.source));
+                const receiver = self.pool.view().observedReceiver(held).receiver;
+                try self.requireArrayStorage(capture.source, .{ .ty = receiver, .array = .ordinary }, .capture);
+            },
 
             .block => try self.block(id),
             .conditional => {
@@ -3166,11 +3203,27 @@ const Discovery = struct {
             .variant_ref => {},
 
             .interp => for (self.ast.interpolation(id).pieces) |part| try self.expr(part),
-            .array_literal, .tuple_literal => for (self.ast.call(id).args) |part| try self.expr(part),
+            .array_literal => for (self.ast.call(id).args) |part| {
+                try self.expr(part);
+                if (self.pool.get(concrete) == .array) try self.requireArrayStorage(part, .{ .ty = self.pool.get(concrete).array.element, .array = .ordinary }, .element);
+            },
+            .tuple_literal => {
+                try self.pool.ensureFilled(concrete);
+                for (self.ast.call(id).args, 0..) |part, index| {
+                    try self.expr(part);
+                    if (self.pool.get(concrete) == .struct_) try self.requireArrayStorage(part, self.pool.view().fieldStorage(concrete, @intCast(index)), .field);
+                }
+            },
             .struct_literal => {
+                try self.pool.ensureFilled(concrete);
                 const fields = self.ast.call(id).args;
                 var i: usize = 1;
-                while (i < fields.len) : (i += 2) try self.expr(fields[i]);
+                while (i < fields.len) : (i += 2) {
+                    try self.expr(fields[i]);
+                    if (self.pool.get(concrete) != .struct_) continue;
+                    const field = self.typing.fieldSelection(self.ast.exprMain(fields[i - 1])) orelse continue;
+                    try self.requireArrayStorage(fields[i], self.pool.view().fieldStorage(concrete, field.field.index()), .field);
+                }
                 if (self.ast.structLiteralBase(id)) |base| try self.expr(base);
             },
             .unwrap_else => {
@@ -3300,10 +3353,17 @@ const Discovery = struct {
         }
     }
 
-    fn retainContiguousUse(self: *Discovery, use: ContiguousArrayUse) !void {
-        const entry = try self.table.contiguous_array_uses.getOrPut(self.gpa, self.owner);
+    fn retainStorageUse(self: *Discovery, use: ArrayStorageUse) !void {
+        const entry = try self.table.array_storage_uses.getOrPut(self.gpa, self.owner);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(self.gpa, use);
+    }
+
+    fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
+        if (!ArrayResultFlow.canCarryColumnar(self.pool, storage.ty)) return;
+        const row = self.pool.get(self.pool.get(storage.ty).array.element).struct_;
+        if (row.ownership_policy != .copyable) return;
+        try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
 
     fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
@@ -3311,9 +3371,7 @@ const Discovery = struct {
             if (argument == .none) continue;
             const held = try self.through(self.typing.exprType(argument));
             const receiver = self.pool.view().observedReceiver(held).receiver;
-            if (!ArrayResultFlow.canCarryColumnar(self.pool, receiver)) continue;
-            if (self.pool.get(self.pool.get(receiver).array.element).struct_.ownership_policy != .copyable) continue;
-            try self.retainContiguousUse(.{ .at = argument, .array = argument, .kind = .callable_abi });
+            try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
         }
     }
 
@@ -3321,6 +3379,13 @@ const Discovery = struct {
         const call_node = self.ast.call(id);
         const normal = self.calls.callOf(self.typing, id) orelse {
             for (call_node.args) |arg| try self.expr(arg);
+            const variant = types_mod.variantOrdinalOf(&self.resolution.variant_ordinals, &self.typing.variant_uses, self.ast.withoutGroups(call_node.callee)) orelse return;
+            const carrier = try self.through(self.typing.exprType(id));
+            if (self.pool.get(carrier) != .enum_) return;
+            for (call_node.args, 0..) |arg, index| {
+                const ty = try self.pool.variantFieldType(carrier, variant, @intCast(index));
+                try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);
+            }
             return;
         };
         if (normal.target.calleeIsValue()) try self.expr(call_node.callee);
@@ -3335,7 +3400,7 @@ const Discovery = struct {
                 if (ArrayResultFlow.canCarryColumnar(self.pool, receiver) and
                     self.pool.get(self.pool.get(receiver).array.element).struct_.ownership_policy == .copyable)
                 {
-                    try self.retainContiguousUse(.{ .at = id, .array = normal.args[0], .kind = .row_slice });
+                    try self.retainStorageUse(.{ .at = id, .array = normal.args[0], .kind = .row_slice });
                 }
                 return;
             },
