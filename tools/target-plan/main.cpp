@@ -104,10 +104,16 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
   if (op == "uge") return CmpInst::ICMP_UGE;
   return CmpInst::BAD_ICMP_PREDICATE;
 }
+static bool irregularMemory(StringRef op) {
+  return op == "gather" || op == "scatter";
+}
+static bool memory(StringRef op) {
+  return op == "load" || op == "store" || irregularMemory(op);
+}
 static bool supported(StringRef op, bool fp) {
   if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
   if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
-  if (op == "load" || op == "store" || op == "gather" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
+  if (memory(op) || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
   if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
@@ -125,10 +131,11 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
                                TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
-    } else if (op.name == "gather") {
+    } else if (irregularMemory(op.name)) {
+      const unsigned opcode = op.name == "gather" ? Instruction::Load : Instruction::Store;
       c = lanes == 1
-        ? tti.getMemoryOpCost(Instruction::Load, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
-        : tti.getGatherScatterOpCost(Instruction::Load, ty,
+        ? tti.getMemoryOpCost(opcode, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
+        : tti.getGatherScatterOpCost(opcode, ty,
             UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
@@ -222,7 +229,7 @@ int main() {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
       }
       require(opIDs.insert(op.id).second, "duplicate_operation_id");
-      if (op.name == "load" || op.name == "store" || op.name == "gather") {
+      if (memory(op.name)) {
         op.alignment = id(*o, "alignment"); require(op.alignment && !(op.alignment & (op.alignment - 1)), "invalid_alignment");
       } else require(o->get("alignment") == nullptr, "alignment_on_nonmemory_operation");
       region.ops.push_back(std::move(op));

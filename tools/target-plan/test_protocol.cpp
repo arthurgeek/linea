@@ -61,7 +61,7 @@ static Object probe(StringRef triple, ArrayRef<StringRef> flags) {
 }
 static Object op(unsigned id, StringRef name, Array deps = {}, StringRef kind = "float", unsigned bits = 32) {
   Object result{{"id", id}, {"op", name}, {"kind", kind}, {"bits", bits}, {"deps", std::move(deps)}};
-  if (name == "load" || name == "store" || name == "gather") result["alignment"] = 4;
+  if (name == "load" || name == "store" || name == "gather" || name == "scatter") result["alignment"] = 4;
   return result;
 }
 static Object request(const Object &target) {
@@ -208,6 +208,17 @@ int main(int argc, char **argv) {
     check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "checked gather has a target cost plan");
     (*ops)[2].getAsObject()->operator[]("alignment") = 3;
     check(status(invoke(lookup, 2), "protocol_error"), "gather alignment must be a power of two");
+  }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    auto strided = request(*target);
+    auto *ops = (*strided.getArray("regions"))[0].getAsObject()->getArray("ops");
+    *ops = Array{op(1, "gather"), op(2, "add", Array{1}), op(3, "scatter", Array{2})};
+    auto answer = invoke(strided);
+    auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+    check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "strided stores have a target cost plan");
+    (*ops)[2].getAsObject()->operator[]("alignment") = 3;
+    check(status(invoke(strided, 2), "protocol_error"), "scatter alignment must be a power of two");
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;
