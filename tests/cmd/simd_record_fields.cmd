@@ -30,12 +30,15 @@ The strided record loop and checked replay keep their original packet loops.
   $ mkdir packet-planner
   $ cat > packet-planner/linea-target-plan <<'SH'
   > #!/bin/sh
-  > "$LINEA_REAL_TARGET_PLAN" | sed -E "s/\"max_interleave\":[0-9]+/\"max_interleave\":$LINEA_TEST_INTERLEAVE/g"
+  > "$LINEA_REAL_TARGET_PLAN" | sed -E "s/\"max_interleave\":[0-9]+/\"max_interleave\":$LINEA_TEST_INTERLEAVE/g; s/\"scalar_affine\":false/\"scalar_affine\":true/g"
   > SH
   $ chmod +x packet-planner/linea-target-plan
   $ LINEA_TEST_INTERLEAVE=1 PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > single-packet.mlir
   $ ! grep -q 'loop_annotation.*unroll' single-packet.mlir
   $ LINEA_TEST_INTERLEAVE=2; export LINEA_TEST_INTERLEAVE
+  $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=integrate_position "$LINEA_ROOT/examples/soa_particles.lin" > grouped.mlir
+  $ grep -q 'vector.shuffle' grouped.mlir
+  $ grep -q 'llvm.store.*_lane_pointer.* : vector<2xf32>' grouped.mlir
   $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --benchmarks --function=cool "$LINEA_ROOT/examples/soa_particles.lin" > temperature.mlir
   $ grep -c 'loop_annotation = #llvm.loop_annotation<unroll = <count = 2 : i32>>' temperature.mlir
   1
@@ -50,6 +53,14 @@ Both requests work independently of the automatic LLVM vectorizers.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O1 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -Oz "$source"
+
+Grouped stores preserve a read of the earlier write and leave neighbouring
+fields alone even when the fields are assigned in reverse layout order.
+
+  $ grouped_source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/adjacent_record_stores.lin"
+  $ PATH="$PWD/packet-planner:$PATH" linea dump-mlir --function=update "$grouped_source" > grouped-values.mlir
+  $ grep -q 'vector.shuffle' grouped-values.mlir
+  $ PATH="$PWD/packet-planner:$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$grouped_source"
 
 The unrolled traversal preserves the packet remainder and the scalar tail.
 

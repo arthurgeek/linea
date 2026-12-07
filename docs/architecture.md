@@ -291,6 +291,12 @@ as an unroll count, bounded by the number of full packets. LLVM duplicates
 the verified packet body. The scalar cleanup still starts after the last
 full packet. Loops with checked replay use their existing commit boundary.
 
+On the scalar-affine path, a non-failing loop over fields of one ordinary
+record array can combine adjacent floating-point stores. The packet keeps
+written field values for subsequent reads and emits the stores in their
+original order, combining consecutive writes when the two fields are
+adjacent in the same record.
+
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
 has one divergent loop. Other numerical helpers are non-iterating, and
