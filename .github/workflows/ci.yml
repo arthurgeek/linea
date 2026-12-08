@@ -608,12 +608,14 @@ jobs:
       # `-Dsequential` for the reasons given on the `check` job's test step:
       # the compiles of the compiler and the runner, and the walk with the
       # compilers it starts, each hold several gigabytes and wait for one
-      # another.
+      # another. Two walkers bound concurrent case state. The default
+      # four walkers brought a 16 GiB runner below 300 MiB available
+      # during the HTTP cases in PR #221.
       - name: Conformance suite, optimised
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
