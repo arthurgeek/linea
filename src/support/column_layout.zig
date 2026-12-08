@@ -11,6 +11,26 @@ pub const Extent = struct {
     alignment: u32,
 };
 
+/// A window in the backing owner's row coordinates. Its numeric bounds are
+/// independent of the backing loan that authorizes access.
+pub const RowRange = struct {
+    start: u64,
+    count: u64,
+
+    pub fn fromLive(capacity: u64, live: u64, start: u64, count: u64) ?RowRange {
+        if (live > capacity) return null;
+        const whole: RowRange = .{ .start = 0, .count = live };
+        return whole.narrow(start, count);
+    }
+
+    pub fn narrow(self: RowRange, start: u64, count: u64) ?RowRange {
+        if (start > self.count or count > self.count - start) return null;
+        const origin = std.math.add(u64, self.start, start) catch return null;
+        if (count > std.math.maxInt(u64) - origin) return null;
+        return .{ .start = origin, .count = count };
+    }
+};
+
 /// Place one column per field, in declaration order. The caller supplies the
 /// target field layouts and the byte limit of the enclosing storage.
 pub const Placement = struct {
@@ -76,4 +96,20 @@ test "column placement refuses overflowing extents without changing placed colum
     _ = bounded.append(4, 4).?;
     try testing.expect(bounded.append(1, 4) == null);
     try testing.expectEqual(Extent{ .size = 12, .alignment = 4 }, bounded.extent().?);
+}
+
+test "columnar row ranges retain live bounds when narrowed" {
+    const rows = RowRange.fromLive(19, 11, 3, 7).?;
+    try testing.expectEqual(RowRange{ .start = 7, .count = 3 }, rows.narrow(4, 3).?);
+    try testing.expectEqual(RowRange{ .start = 10, .count = 0 }, rows.narrow(7, 0).?);
+    try testing.expect(rows.narrow(4, 4) == null);
+    try testing.expect(rows.narrow(8, 0) == null);
+    try testing.expect(RowRange.fromLive(19, 11, 10, 2) == null);
+    try testing.expect(RowRange.fromLive(19, 11, 12, 0) == null);
+    try testing.expect(RowRange.fromLive(10, 11, 0, 0) == null);
+
+    const limit = std.math.maxInt(u64);
+    const tail = RowRange.fromLive(limit, limit, limit - 7, 7).?;
+    try testing.expectEqual(RowRange{ .start = limit, .count = 0 }, tail.narrow(7, 0).?);
+    try testing.expect(tail.narrow(7, 1) == null);
 }

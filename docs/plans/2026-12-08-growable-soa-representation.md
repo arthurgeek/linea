@@ -51,10 +51,11 @@
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 
-**Files:** `src/sema/types.zig`, `src/sema/instantiate.zig`, `src/mir/mir.zig`, `src/mir/lower.zig`, `src/mir/verify.zig`, `src/mir/dump.zig`, `src/backend/mlir.zig`.
+**Files:** `src/support/column_layout.zig`, `src/sema/types.zig`, `src/sema/instantiate.zig`, `src/mir/mir.zig`, `src/mir/lower.zig`, `src/mir/verify.zig`, `src/mir/dump.zig`, `src/backend/mlir.zig`.
 
 **Interface:** Extend settled storage descriptors to represent a collection's ordinary or columnar ABI and the affected paths in enclosing aggregates. Publish them at reachable instance inputs and outputs. Lowering and verification consume the same descriptor for locals, transfers, payload paths and callable signatures.
 
+- [x] Share row-window arithmetic with fixed-column verification. Check live length against capacity, preserve absolute origins through narrowing, and reject windows that reach only spare capacity.
 - [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
 - [x] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined fixed-array cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts appear even when the callee wrote no qualifiers.
 - [ ] Extend the MIR inspection tests to growable descriptors as the new representation and execution facts reach lowering.
