@@ -1904,7 +1904,7 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
 
 fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key: InstanceKey, binding: BindingId) ?types_mod.ArrayStorage {
     if (binding == .none) return null;
-    if (typing.columnar_bindings.contains(binding)) return .columnar;
+    if (typing.columnar_bindings.get(binding)) |storage| return storage;
     switch (resolution.kindOf(binding)) {
         .constant, .capture => return .ordinary,
         .parameter => {
@@ -2241,7 +2241,7 @@ const ArrayResultFlow = struct {
                         self.seed(fact, .unresolved);
                     }
                 },
-                .array_literal => self.seed(fact, if (self.typing.columnar_constructions.contains(item.expr)) .columnar else .ordinary),
+                .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
                 // Success extracts the fixed ordinary payload. For an
                 // `else` the ownership graph supplies the other incoming edge.
                 .try_, .unwrap_else => self.seed(fact, .ordinary),
@@ -3228,13 +3228,14 @@ const Discovery = struct {
 
     /// Physical layout evidence for known arguments. A parameter reads the
     /// ABI of this instance; an annotated local reads its checked binding.
-    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) bool {
+    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) ?types_mod.ArrayStorage {
         var at = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(at) == .marked or self.ast.exprTag(at) == .copy_)
             at = self.ast.withoutGroups(self.ast.unaryOperand(at));
-        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return false;
+        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return null;
         const key = self.table.instances.items[self.owner.index()].key;
-        return bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) == .columnar;
+        const storage = bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) orelse return null;
+        return if (storage == .ordinary) null else storage;
     }
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
@@ -3247,8 +3248,13 @@ const Discovery = struct {
             if (self.calls.callOf(self.typing, expression)) |normal| {
                 for (normal.args, 0..) |argument, ordinal| {
                     const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, key.body.declaration, ordinal);
-                    if (required or (argument != .none and self.knownColumnarArgument(argument)))
-                        try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = .columnar });
+                    const storage: types_mod.ArrayStorage = if (required)
+                        .columnar
+                    else if (argument != .none)
+                        self.knownColumnarArgument(argument) orelse continue
+                    else
+                        continue;
+                    try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = storage });
                 }
                 formed.parameter_layouts = layouts.items;
             }

@@ -1747,7 +1747,7 @@ const Lowerer = struct {
             if (self.instance_id != .none) {
                 if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
             }
-            if (self.typing.columnar_constructions.contains(at)) return .columnar;
+            if (self.typing.columnar_constructions.get(at)) |storage| return storage;
             // Named constants are materialized in their declared static layout.
             if (self.typing.constantValue(self.res.targetOf(at)) != null) return .ordinary;
             switch (tag) {
@@ -1825,9 +1825,7 @@ const Lowerer = struct {
         // the binding it belongs to is not in scope until this statement ends.
         const storage: types_mod.StorageType = .{
             .ty = ty,
-            .array = if (self.typing.columnar_bindings.contains(binding))
-                .columnar
-            else if (d.init != .none)
+            .array = self.typing.columnar_bindings.get(binding) orelse if (d.init != .none)
                 try self.knownValueStorage(d.init, ty)
             else
                 .ordinary,
@@ -3312,7 +3310,7 @@ const Lowerer = struct {
             return self.poison(span);
         }
 
-        const wants_columns = self.typing.columnar_constructions.contains(id);
+        const wants_columns = self.typing.columnar_constructions.get(id) == .columnar;
         const base = if (wants_columns and (dest == null or self.b.insts.items(.array_storage)[dest.?.at.index()] != .columnar))
             try self.emit(.addr_of, ty, span, .{ .local = try self.b.addStorageLocal(.{ .ty = ty, .array = .columnar }, .value) })
         else

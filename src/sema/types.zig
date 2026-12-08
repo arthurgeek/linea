@@ -7646,9 +7646,9 @@ pub const Typing = struct {
     /// mismatches. Rejected selection steps have no entry.
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
-    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, ArrayStorage) = .empty,
     /// Fresh storage supplied by a written columnar binding or result.
-    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, ArrayStorage) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here

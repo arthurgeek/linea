@@ -1639,7 +1639,7 @@ fn typecheckInternal(
             const ty = try c.parameterType(owner, ordinal);
             c.setBindingType(binding, ty);
             if (ty != .poison and qualifiedParameter(ast, owner, ordinal))
-                try c.columnar_bindings.put(gpa, binding, {});
+                try c.columnar_bindings.put(gpa, binding, .columnar);
         }
         c.self_at_call = null;
         c.generic = node.DeclId.none;
@@ -1654,7 +1654,7 @@ fn typecheckInternal(
             const ty = try c.parameterType(plan.member, ordinal);
             c.setBindingType(binding, ty);
             if (ty != .poison and qualifiedParameter(ast, plan.member, ordinal))
-                try c.columnar_bindings.put(gpa, binding, {});
+                try c.columnar_bindings.put(gpa, binding, .columnar);
         }
         c.self_at_call = null;
         c.symbolic_self_owner = node.DeclId.none;
@@ -6517,8 +6517,8 @@ const Checker = struct {
     length_reads: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, types_mod.PlaceProjection) = .empty,
-    columnar_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
-    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(BindingId, types_mod.ArrayStorage) = .empty,
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, types_mod.ArrayStorage) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, types_mod.Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
@@ -17565,7 +17565,7 @@ const Checker = struct {
             const storage = self.builder.view().fieldStorage(of, @intCast(field));
             if (storage.array == .columnar and self.ast.partBinds(part.node)) {
                 const binding = self.res.targetOf(part.node);
-                if (binding != .none) try self.columnar_bindings.put(self.gpa, binding, {});
+                if (binding != .none) try self.columnar_bindings.put(self.gpa, binding, storage.array);
             }
             sound = sound.join(try self.checkPart(part.node, storage.ty, at, selection, .{ .field = field_name }));
         }
@@ -18462,7 +18462,7 @@ const Checker = struct {
                 self.builder.get(element.array.element) != .struct_) return false;
             owner = base;
         }
-        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.contains(self.res.targetOf(owner));
+        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.get(self.res.targetOf(owner)) == .columnar;
         const projection = self.place_projections.get(owner) orelse return false;
         const member = projection.field orelse return false;
         const receiver = if (projection.column) self.builder.get(projection.receiver).array.element else projection.receiver;
@@ -18721,7 +18721,7 @@ const Checker = struct {
             if (self.builder.get(bound) == .array and
                 ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
             {
-                try self.columnar_bindings.put(self.gpa, b, {});
+                try self.columnar_bindings.put(self.gpa, b, .columnar);
             }
             const labels = if (d.annotation.wasWritten())
                 self.labelSources().ofWritten(d.annotation, bound)
@@ -19493,7 +19493,7 @@ const Checker = struct {
         // slots. An established value still supplies its own layout.
         if (self.builder.get(checked) == .array) if (expected) |want| if (self.hasColumnarConstructionContext(want)) {
             switch (self.ast.exprTag(id)) {
-                .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, {}),
+                .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, .columnar),
                 else => {},
             }
         };
@@ -32701,7 +32701,7 @@ const Checker = struct {
             // receive only compatible arrays, including fresh literals.
             if (self.generic != .none and self.ast.declTag(self.generic) == .constant and self.builder.get(v) == .array) {
                 const value = self.ast.withoutGroups(c.args[i + 1]);
-                const columnar = self.columnar_constructions.contains(value) or self.isKnownColumnarValue(value);
+                const columnar = self.columnar_constructions.get(value) == .columnar or self.isKnownColumnarValue(value);
                 const required = self.builder.view().fieldStorage(want, at).array;
                 if (required.isGrowableColumnar() or columnar != (required == .columnar)) {
                     const help = switch (required) {
