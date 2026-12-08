@@ -1516,6 +1516,16 @@ pub const Mir = struct {
         return .{ .ty = self.return_type, .array = self.return_array };
     }
 
+    /// Whether a signature alone describes this body's physical boundary.
+    /// Local storage beyond the formal parameters never enters the ABI.
+    pub fn hasOrdinaryCallableLayout(self: *const Mir) bool {
+        if (self.return_array != .ordinary) return false;
+        for (self.slot_arrays[0..self.param_count]) |mode| {
+            if (mode != .ordinary) return false;
+        }
+        return true;
+    }
+
     pub fn resultRoleOf(self: *const Mir, i: InstId) ResultRole {
         return self.insts.items(.result_role)[i.index()];
     }

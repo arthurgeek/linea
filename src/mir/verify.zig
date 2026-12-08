@@ -1297,7 +1297,7 @@ const Function = struct {
                             try self.reportInstruction(id, "%{d} requires a managed storage address and a UInt64 result", .{id.index()});
                             return false;
                         }
-                        if (mir.storageOf(operand).array == .columnar) {
+                        if (mir.storageOf(operand).array != .ordinary) {
                             try self.reportInstruction(id, "%{d} cannot erase a columnar array address", .{id.index()});
                             return false;
                         }
@@ -1497,9 +1497,7 @@ const Function = struct {
                     return false;
                 }
                 const body = self.module.functionOf(function);
-                if (body.return_array != .ordinary or
-                    std.mem.indexOfScalar(types_mod.ArrayStorage, body.slot_arrays[0..body.param_count], .columnar) != null)
-                {
+                if (!body.hasOrdinaryCallableLayout()) {
                     try self.reportInstruction(id, "%{d} code pointer cannot erase a columnar function ABI", .{id.index()});
                     return false;
                 }
@@ -2358,8 +2356,13 @@ const Function = struct {
         const mir = self.mir;
         const types = &self.module.types;
         const field = mir.fieldAddrOf(id);
+        const base_storage = mir.storageOf(field.base).array;
         // Column projections have their own offset and element-stride proof.
-        if (mir.storageOf(field.base).array == .columnar) return true;
+        if (base_storage == .columnar) return true;
+        if (base_storage.isGrowableColumnar()) {
+            try self.reportInstruction(id, "%{d} requires a verified growable columnar projection", .{id.index()});
+            return false;
+        }
         const base = mir.typeOf(field.base);
         const result = mir.storageOf(id);
         const ordinal = @intFromEnum(field.part);
@@ -2629,7 +2632,7 @@ const Function = struct {
                     const source = mir.storageOf(p.rhs);
                     const ty = mir.typeOf(id);
                     if (destination.array != source.array or
-                        (destination.array == .columnar and (destination.ty != ty or source.ty != ty)))
+                        (destination.array != .ordinary and (destination.ty != ty or source.ty != ty)))
                     {
                         try self.reportInstruction(id, "%{d} copies between incompatible physical layouts", .{id.index()});
                         continue;
@@ -6550,6 +6553,32 @@ test "columnar direct ABI reads the physical parameter and return layouts" {
     try testing.expect(!h.module.returnsByAddress(array));
     try testing.expect(h.module.returnsIndirectly(function));
     try testing.expect(h.module.arrivesByAddress(h.module.functionOf(function), 0));
+}
+
+test "columnar modes are not ordinary callable layouts" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    const parameter = try b.addLocal(Harness.callback_array, .managed_address);
+    const local = try b.addLocal(Harness.callback_array, .value);
+    const entry = try b.addBlock();
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+    var body = try b.finish(entry, .from(0));
+    defer body.deinit(gpa);
+    const slots = @constCast(body.slot_arrays);
+    try testing.expect(body.hasOrdinaryCallableLayout());
+    for ([_]types_mod.ArrayStorage{ .columnar, .columnar_range, .columnar_vec }) |mode| {
+        slots[local.index()] = mode;
+        try testing.expect(body.hasOrdinaryCallableLayout());
+        slots[parameter.index()] = mode;
+        try testing.expect(!body.hasOrdinaryCallableLayout());
+        slots[parameter.index()] = .ordinary;
+        body.return_array = mode;
+        try testing.expect(!body.hasOrdinaryCallableLayout());
+        body.return_array = .ordinary;
+    }
 }
 
 test "an indirect return requires the declared physical array layout" {
