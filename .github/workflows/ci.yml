@@ -378,11 +378,12 @@ jobs:
         # Keep compiler builds and corpus walks apart, and bound both the
         # corpus and transcript worker pools. The address runner shut down
         # during transcripts with less than 1 GB available at three walkers.
-        # Use the existing two-walker limit for both sanitizers.
+        # AddressSanitizer can also exhaust memory with two large corpus cases
+        # in flight. Keep one worker there and two for ThreadSanitizer.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=${{ matrix.sanitizer == 'address' && 1 || 2 }} -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,

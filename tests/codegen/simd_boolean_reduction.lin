@@ -1,0 +1,51 @@
+import std.mem
+import std.simd
+
+fn any(mask: [Bool; 5]) -> Bool {
+    let fixed: UInt64 = 0
+    var index: UInt64 = 0
+    while index < mask.length() {
+        if mask[fixed] {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+fn every(mask: [Bool; 5]) -> Bool {
+    var index: UInt64 = 0
+    while index < mask.length() {
+        if !mask[index] {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+fn probe(input: [UInt8; 5]) -> Bool {
+    var mask: @simd [Bool; 5] = mem.filled(false)
+    for i in UInt64(0)..5 {
+        mask[i] = input[i] > 4
+    }
+    simd.any(mask) && !simd.all(mask) && !every(mask) && !any(mask)
+}
+
+fn extents() -> Bool {
+    let empty: @simd [Bool; 0] = []
+    let single: @simd [Bool; 1] = [true]
+    var wide_false: @simd [Bool; 65] = mem.filled(false)
+    wide_false[64] = true
+    var wide_true: @simd [Bool; 65] = mem.filled(true)
+    wide_true[64] = false
+    simd.all(empty) && !simd.any(empty) && simd.all(single) && simd.any(single) && simd.any(wide_false) && !simd.all(wide_false) && !simd.all(wide_true) && simd.any(wide_true)
+}
+
+fn main() -> UInt8 {
+    if probe([2, 9, 2, 2, 2]) && extents() {
+        0
+    } else {
+        1
+    }
+}

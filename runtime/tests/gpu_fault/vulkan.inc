@@ -141,8 +141,15 @@ static void VKAPI_CALL fake_FreeMemory(VkDevice device, VkDeviceMemory memory, c
     released(ID(memory), MEMORY);
 }
 static VkResult VKAPI_CALL fake_BindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
-    (void)device; (void)buffer; (void)memory; (void)memoryOffset;
-    VkResult r = tick("BindBufferMemory"); if (r == VK_SUCCESS) { REQUIRE(memoryOffset == 0); REQUIRE(state.objects[ID(memory)].size >= state.objects[ID(buffer)].requirements); state.objects[ID(buffer)].bound = ID(memory); } return r;
+    (void)device;
+    VkResult r = tick("BindBufferMemory");
+    if (r != VK_SUCCESS) return r;
+    lock_state();
+    REQUIRE(memoryOffset == 0);
+    REQUIRE(state.objects[ID(memory)].size >= state.objects[ID(buffer)].requirements);
+    state.objects[ID(buffer)].bound = ID(memory);
+    unlock_state();
+    return r;
 }
 static VkResult VKAPI_CALL fake_MapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** ppData) {
     (void)device; (void)memory; (void)offset; (void)size; (void)flags; (void)ppData;
