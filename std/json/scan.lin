@@ -197,12 +197,65 @@ fn unicode_scalar(input: Str, inout at: UInt64, source: UInt64) -> Result[UInt32
     .Ok(65536 + (first - high_start) * 1024 + second - low_start)
 }
 
+let string_block_width: UInt64 = 16
+
+// The caller supplies a full block. Bytes above 127 belong to the input's
+// validated UTF-8 and can cross block boundaries unchanged.
+fn string_block_is_plain(block: mem.Slice[UInt8]) -> Bool {
+    var special: @simd [Bool; string_block_width] = mem.filled(false)
+    for lane in UInt64(0)..string_block_width {
+        let byte: UInt8 = block[lane]
+        let control = byte < 32
+        let quote = byte == 34
+        let backslash = byte == 92
+        // The predicates are disjoint, so XOR detects any of the three.
+        special[lane] = (control != quote) != backslash
+    }
+    special == mem.filled(false)
+}
+
 // Decode string contents up to the closing quote (34), refusing a raw control
 // byte below 32 and an unknown escape after a backslash (92).
 fn string_contents[A: Allocator](input: Str, inout at: UInt64, inout bytes: Vec[UInt8, A], max_bytes: UInt64) -> Result[(), ParseError] where carries() {
-    while at < input.length() {
+    let source_bytes = input.as_bytes()
+    let length = source_bytes.length()
+    var plain_start = at
+    while at < length {
+        // Skip the probe for short runs and escape-heavy strings. The first
+        // few scalar pushes also establish storage for the larger copies.
+        if at - plain_start >= 2 * string_block_width + 1 && length - at >= string_block_width {
+            let spare = bytes.spare_capacity()
+            let remaining = max_bytes - bytes.length()
+            let room = if spare < remaining {
+                spare
+            } else {
+                remaining
+            }
+            var end = at
+            while length - end >= string_block_width && room - (end - at) >= string_block_width {
+                let block = source_bytes.subspan(end, string_block_width).unwrap()
+                if !string_block_is_plain(block) {
+                    // Scalar decoding finds the first interesting byte in
+                    // this block. Avoid probing it again on successive bytes.
+                    plain_start = end
+                    break
+                }
+                end += string_block_width
+            }
+            if end != at {
+                // The entire run fits without growing or hitting the limit.
+                // Only scalar pushes make allocation requests.
+                let plain = source_bytes.subspan(at, end - at).unwrap()
+                match &bytes.append_slice(plain) {
+                    Ok(_) => {},
+                    Err(_) => panic("JSON string grew despite sufficient capacity"),
+                }
+                at = end
+                continue
+            }
+        }
         let source = at
-        let byte = input.byte(at).unwrap()
+        let byte: UInt8 = source_bytes[at]
         at += 1
         if byte == 34 {
             return .Ok(())
@@ -215,7 +268,7 @@ fn string_contents[A: Allocator](input: Str, inout at: UInt64, inout bytes: Vec[
             continue
         }
         let escape = input.byte(at) else {
-            return .Err(.{ kind = .InvalidEscape, offset = input.length() })
+            return .Err(.{ kind = .InvalidEscape, offset = length })
         }
         let escape_at = at
         at += 1
@@ -234,8 +287,9 @@ fn string_contents[A: Allocator](input: Str, inout at: UInt64, inout bytes: Vec[
             _ => return .Err(.{ kind = .InvalidEscape, offset = escape_at }),
         }
         decoded_scalar(&bytes, scalar, source, max_bytes)?
+        plain_start = at
     }
-    .Err(.{ kind = .Syntax, offset = input.length() })
+    .Err(.{ kind = .Syntax, offset = length })
 }
 
 // Input is validated UTF-8; only decoded escapes introduce new byte sequences.
