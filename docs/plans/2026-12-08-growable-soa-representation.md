@@ -37,6 +37,7 @@
 - [x] Implement placement and replace the fixed-array field accumulation with the shared authority. Leave target field sizes, strides and alignment sourced from the type layout.
 - [x] Run the direct placement tests and the existing fixed-column layout tests under the pinned toolchain. Check formatting. Commit the tested change.
 - [x] Expose the same target row geometry at a supplied growable capacity and backing-byte limit. Check that the fixed and growable layouts agree at capacity two and that a capacity of `2^32` succeeds only under a suitable backing limit.
+- [x] Return the checked offsets, strides and element representations of the runtime-sized columns from the same placement calculation. Test a nested qualified column whose offset exceeds `UInt32.max`.
 
 ## Task 2. Resolve collection qualification sites and contextual construction
 

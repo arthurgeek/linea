@@ -698,6 +698,14 @@ pub const ColumnarArrayLayout = struct {
     };
 };
 
+/// One field within a capacity-sized backing buffer. Its offset can exceed
+/// the width of an inline layout even though the field itself fits one.
+pub const ColumnarRecordColumn = struct {
+    offset: u64,
+    stride: u64,
+    element: StorageType,
+};
+
 /// Physical payload shared by columnar slices and writable row views.
 /// The backing dependency and mutability are checked separately.
 pub const ColumnarRangeLayout = struct {
@@ -902,20 +910,21 @@ const Arrangement = struct {
     }
 
     fn placeFixedColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
-        const extent = self.placeColumns(shape.record, .{ .count = shape.count, .limit = Layout.max_size }, columns) orelse return null;
+        const extent = self.placeColumns(shape.record, .{ .count = shape.count, .limit = Layout.max_size }, ColumnarArrayLayout.Column, columns) orelse return null;
         return Layout.recorded(extent.size, extent.alignment, true);
     }
 
     /// Arrange the record's top-level fields by column. A field's elements
     /// keep their declared storage, including any nested qualified fields.
-    fn placeColumns(self: Arrangement, record: @FieldType(Type, "struct_"), geometry: column_layout.Placement, fixed_columns: ?[]ColumnarArrayLayout.Column) ?column_layout.Extent {
+    fn placeColumns(self: Arrangement, record: @FieldType(Type, "struct_"), geometry: column_layout.Placement, comptime Column: type, columns: ?[]Column) ?column_layout.Extent {
+        if (columns) |out| if (out.len != record.field_count) return null;
         var placement = geometry;
         for (0..record.field_count) |i| {
             const index = record.first_field + i;
             const field = self.fieldLayout(index);
             if (field.too_wide) return null;
             const column = placement.append(field.size, field.alignment) orelse return null;
-            if (fixed_columns) |out| out[i] = .{
+            if (columns) |out| out[i] = .{
                 .offset = @intCast(column.offset),
                 .stride = @intCast(column.stride),
                 .element = self.fieldStorage(index),
@@ -10126,16 +10135,16 @@ pub const Typing = struct {
         return self.arrangement().columnarRangeLayout();
     }
 
-    /// Size and alignment of one columnar buffer for a concrete record at
-    /// the supplied capacity. Buffer extents use a separate limit from the
-    /// inline type layout, whose offsets are recorded with a smaller width.
-    pub fn columnarRecordExtent(self: *const Typing, row: TypeId, capacity: u64, limit: u64) ?column_layout.Extent {
+    /// Places one buffer for a concrete record at the supplied capacity.
+    /// On success, `columns` has the geometry of each field in declaration
+    /// order. A refused placement leaves its scratch output unspecified.
+    pub fn placeColumnarRecord(self: *const Typing, row: TypeId, capacity: u64, limit: u64, columns: ?[]ColumnarRecordColumn) ?column_layout.Extent {
         const record = switch (self.get(row)) {
             .struct_ => |record| record,
             else => return null,
         };
         self.readsParts(row);
-        return self.arrangement().placeColumns(record, .{ .count = capacity, .limit = limit }, null);
+        return self.arrangement().placeColumns(record, .{ .count = capacity, .limit = limit }, ColumnarRecordColumn, columns);
     }
 
     /// Arrange a concrete fixed array of records by column using the same
@@ -17803,16 +17812,42 @@ test "columnar layout places unequal field strides without changing the ordinary
     try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
     try testing.expectEqual(
         column_layout.Extent{ .size = layout.storage.size, .alignment = layout.storage.alignment },
-        typing.columnarRecordExtent(particle, 2, Layout.max_size).?,
+        typing.placeColumnarRecord(particle, 2, Layout.max_size, null).?,
     );
     const capacity: u64 = 1 << 32;
     try testing.expectEqual(
         column_layout.Extent{ .size = capacity * 10, .alignment = 8 },
-        typing.columnarRecordExtent(particle, capacity, std.math.maxInt(u64)).?,
+        typing.placeColumnarRecord(particle, capacity, std.math.maxInt(u64), null).?,
     );
-    try testing.expect(typing.columnarRecordExtent(particle, capacity, Layout.max_size) == null);
-    try testing.expect(typing.columnarRecordExtent(particle, capacity, capacity * 10 - 1) == null);
-    try testing.expect(typing.columnarRecordExtent(.u8, 1, Layout.max_size) == null);
+    try testing.expect(typing.placeColumnarRecord(particle, capacity, Layout.max_size, null) == null);
+    try testing.expect(typing.placeColumnarRecord(particle, capacity, capacity * 10 - 1, null) == null);
+    try testing.expect(typing.placeColumnarRecord(.u8, 1, Layout.max_size, null) == null);
+}
+
+test "growable column geometry preserves wide offsets and nested storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "kind", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const row = try builder.addStruct("Row", .copyable, &.{
+        .{ .name = "tag", .ty = .u8 },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+    });
+    const pool = builder.view();
+    var columns: [2]ColumnarRecordColumn = undefined;
+    const capacity: u64 = (1 << 32) + 1;
+    const pair_start: u64 = (1 << 32) + 8;
+    const extent: u64 = pair_start + capacity * 24;
+    try testing.expectEqual(column_layout.Extent{ .size = extent, .alignment = 8 }, pool.placeColumnarRecord(row, capacity, extent, &columns).?);
+    try testing.expectEqual(ColumnarRecordColumn{ .offset = 0, .stride = 1, .element = .{ .ty = .u8, .array = .ordinary } }, columns[0]);
+    try testing.expectEqual(ColumnarRecordColumn{ .offset = pair_start, .stride = 24, .element = .{ .ty = pair, .array = .columnar } }, columns[1]);
+    try testing.expect(pool.placeColumnarRecord(row, capacity, extent - 1, &columns) == null);
+    try testing.expect(pool.placeColumnarRecord(row, capacity, extent, columns[0..1]) == null);
 }
 
 test "equal-sized arrays have incompatible ordinary and columnar storage" {
