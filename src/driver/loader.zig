@@ -20482,9 +20482,9 @@ test "request source domains bound independent ordinary roots and preserve share
         try testing.expectEqual(@as(usize, 1), requested);
         const values = instances.builder.request_work.values;
         std.debug.print("request domains known={} values={d} body_values={d}\n", .{ control == 0, values, instances.builder.request_work.body_values });
-        // The requested root also reaches scalar assertion/formatting code.
-        // Bound the total by the fixture's actual body domain; the ordinary
-        // forwarding tree must not replicate all of its unused field words.
+        // The fixture keeps its comparisons local so library formatting does
+        // not enter the graph measured here. The ordinary forwarding tree
+        // must not replicate all of its unused field words.
         if (control == 0) bounded = values <= instances.builder.request_work.body_values * 3;
     }
     try testing.expect(bounded);

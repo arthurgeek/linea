@@ -1,5 +1,3 @@
-import std.testing
-
 struct Level0 { values: [Float32; 4] }
 
 fn make0() -> Level0 {
@@ -143,9 +141,13 @@ fn requested_root() -> Float32 {
 }
 
 test "ordinary tree stays independent of the requested root" {
-    testing.assert_eq(ordinary_root(), Float32(34.0), "ordinary forwarding changed")?
+    if ordinary_root() != Float32(34.0) {
+        panic("ordinary forwarding changed")
+    }
 }
 
 test "requested root retains its shared helper specialization" {
-    testing.assert_eq(requested_root(), Float32(2.0), "requested forwarding changed")?
+    if requested_root() != Float32(2.0) {
+        panic("requested forwarding changed")
+    }
 }
