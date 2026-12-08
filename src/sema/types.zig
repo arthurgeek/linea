@@ -494,7 +494,16 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
 
 /// Physical storage of an array or a collection of rows, independent of
 /// its logical type.
-pub const ArrayStorage = enum { ordinary, columnar, columnar_range };
+pub const ArrayStorage = enum {
+    ordinary,
+    columnar,
+    columnar_range,
+    columnar_vec,
+
+    pub fn isGrowableColumnar(self: ArrayStorage) bool {
+        return self == .columnar_range or self == .columnar_vec;
+    }
+};
 
 /// A settled storage representation. A context that has no settled answer
 /// holds no descriptor. An ordinary array must be selected explicitly.
@@ -820,7 +829,10 @@ const Arrangement = struct {
 
     fn storageLayout(self: Arrangement, storage: StorageType) ?Layout {
         return switch (storage.array) {
-            .ordinary => self.layoutOf(storage.ty),
+            // The owned vector uses the library header's allocator, buffer,
+            // base address and length fields. Its storage mode changes the
+            // interpretation of the backing bytes and capacity word.
+            .ordinary, .columnar_vec => self.layoutOf(storage.ty),
             .columnar => self.columnarArrayLayout(storage.ty, null),
             .columnar_range => if (self.pool[storage.ty.index()] == .borrow) self.layoutOf(storage.ty) else self.columnarRangeLayout().storage,
         };
@@ -839,7 +851,7 @@ const Arrangement = struct {
     fn fieldLayout(self: Arrangement, index: usize) Layout {
         const storage = self.fieldStorage(index);
         if (storage.array == .ordinary or storage.ty == .poison) return self.layoutOf(storage.ty);
-        if (storage.array == .columnar_range) return self.storageLayout(storage).?;
+        if (storage.array.isGrowableColumnar()) return self.storageLayout(storage).?;
         const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
         if (entry) |cached| {
             if (cached.generation == self.generation) return cached.value;
@@ -10098,13 +10110,14 @@ pub const Typing = struct {
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
         self.readsParts(storage.ty);
-        if (storage.array == .columnar_range) {
+        if (storage.array.isGrowableColumnar()) {
             const logical = switch (self.get(storage.ty)) {
                 .borrow => |borrow| borrow.referent,
                 else => storage.ty,
             };
             const collection = self.collectionOf(logical) orelse return null;
-            if (collection.kind == .vec) return null;
+            const required: ArrayStorage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
+            if (storage.array != required) return null;
         }
         return self.arrangement().storageLayout(storage);
     }
@@ -17879,6 +17892,38 @@ test "growable storage identity survives a reopened type pool" {
         try testing.expectEqual(pool.columnarRangeLayout().storage, pool.storageLayout(.{ .ty = view, .array = .columnar_range }).?);
         try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
     }
+}
+
+test "columnar Vec keeps the allocator layout and a distinct storage identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const declaration: DeclId = .at(0);
+    builder.certified_vec = declaration;
+    const row = try builder.addStruct("Row", .copyable, &.{});
+    const element = try builder.addParameter("T", declaration.index(), 0, .unrestricted, &.{});
+    const allocator = try builder.addParameter("A", declaration.index(), 1, .unrestricted, &.{});
+    const template = try builder.addStruct("Vec", .affine, &.{
+        .{ .name = "row", .ty = element },
+        .{ .name = "allocator", .ty = allocator },
+        .{ .name = "len", .ty = .u64 },
+    });
+    const small = try builder.instantiate(template, declaration, &.{ row, .u8 });
+    const wide_allocator = try builder.arrayOf(.u64, 4);
+    const wide = try builder.instantiate(template, declaration, &.{ row, wide_allocator });
+    try builder.ensureFilled(small);
+    try builder.ensureFilled(wide);
+    const pool = builder.view();
+    try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
+    for ([_]TypeId{ small, wide }) |logical| {
+        const ordinary: StorageType = .{ .ty = logical, .array = .ordinary };
+        const columnar: StorageType = .{ .ty = logical, .array = .columnar_vec };
+        try testing.expect(!ordinary.compatible(columnar));
+        try testing.expectEqual(pool.storageLayout(ordinary).?, pool.storageLayout(columnar).?);
+        try testing.expect(pool.storageLayout(.{ .ty = logical, .array = .columnar_range }) == null);
+    }
+    try testing.expect(pool.storageLayout(.{ .ty = row, .array = .columnar_vec }) == null);
 }
 
 test "columnar layout inside a record determines the following field offset" {

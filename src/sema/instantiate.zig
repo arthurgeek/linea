@@ -1991,7 +1991,7 @@ const ArrayResultFlow = struct {
         return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
             .ordinary => .ordinary,
             .columnar => .columnar,
-            .columnar_range => .unresolved,
+            .columnar_range, .columnar_vec => .unresolved,
         };
     }
 
@@ -2594,7 +2594,7 @@ fn settleArrayResults(
         const required: ?ArrayResultFlow.Mode = switch (tracked.use.required) {
             .ordinary => ArrayResultFlow.Mode.ordinary,
             .columnar => ArrayResultFlow.Mode.columnar,
-            .columnar_range => null,
+            .columnar_range, .columnar_vec => null,
         };
         if (required) |mode| {
             if (fact.ready and fact.modes == @intFromEnum(mode)) continue;
@@ -2622,6 +2622,7 @@ fn settleArrayResults(
                 .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
                 .columnar_range => "supply a range borrowed from a columnar owner",
+                .columnar_vec => "supply a vector with columnar storage",
             },
         };
         try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);

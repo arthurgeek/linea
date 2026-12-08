@@ -32664,11 +32664,12 @@ const Checker = struct {
                 const value = self.ast.withoutGroups(c.args[i + 1]);
                 const columnar = self.columnar_constructions.contains(value) or self.isKnownColumnarValue(value);
                 const required = self.builder.view().fieldStorage(want, at).array;
-                if (required == .columnar_range or columnar != (required == .columnar)) {
+                if (required.isGrowableColumnar() or columnar != (required == .columnar)) {
                     const help = switch (required) {
                         .ordinary => "supply a fresh array literal or an existing ordinary array",
                         .columnar => "supply a fresh array literal",
                         .columnar_range => "supply a range borrowed from a columnar owner",
+                        .columnar_vec => "supply a vector with columnar storage",
                     };
                     _ = try self.report(.t_soa_layout, value, array_field_layout_message, .{}, help);
                     poisoned = true;
