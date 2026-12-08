@@ -1,0 +1,27 @@
+@(copyable)
+struct Sample {
+    data: UInt64,
+    id: UInt8,
+}
+
+fn keep[T](values: borrow T) -> borrow T where carries(values) {
+    copy(values)
+}
+
+fn update(inout samples: @soa [Sample; 2], index: UInt64) -> UInt8 {
+    let retained = keep(borrow samples.data)
+    samples[index].data = 9
+    if (*retained)[0] == 9 {
+        1
+    } else {
+        0
+    }
+}
+
+fn main() -> UInt8 {
+    var samples: @soa [Sample; 2] = [
+        .{ data = 2, id = 3 },
+        .{ data = 7, id = 8 },
+    ]
+    update(&samples, 1)
+}

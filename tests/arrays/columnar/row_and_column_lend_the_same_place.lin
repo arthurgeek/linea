@@ -1,0 +1,19 @@
+@(copyable)
+struct Sample {
+    data: UInt64,
+    id: UInt8,
+}
+
+fn write_both(inout first: UInt64, inout second: UInt64) {
+    first = 2
+    second = 3
+}
+
+fn main() -> UInt8 {
+    var samples: @soa [Sample; 2] = [
+        .{ data = 1, id = 2 },
+        .{ data = 3, id = 4 },
+    ]
+    write_both(&samples.data[0], &samples[0].data)
+    samples[0].id
+}

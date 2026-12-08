@@ -1,0 +1,5 @@
+error[T-SoaLayout]: this field initializer does not match its declared array layout
+  --> tests/arrays/columnar/static_field_cannot_relayout_an_existing_array.lin:15:31
+   |
+15 | let batch: Batch = .{ items = rows }
+   |                               ^^^^ supply a fresh array literal

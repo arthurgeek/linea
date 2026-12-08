@@ -1,0 +1,47 @@
+@(copyable)
+struct Particle {
+    id: UInt8,
+    mass: UInt64,
+    tag: UInt8,
+}
+
+@(copyable)
+struct Batch {
+    particles: @soa [Particle; 2],
+}
+
+fn identity[T](sink value: T) -> T {
+    value
+}
+
+fn mass_at(batches: [[Particle; 2]; 2], batch: UInt64, particle: UInt64) -> UInt64 {
+    let rows = borrow batches[batch]
+    (*rows)[particle].mass
+}
+
+fn sum_first(sink batches: [[Particle; 2]; 2]) -> UInt64 {
+    var total = UInt64(0)
+    for rows in batches {
+        total = total + rows[0].mass
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    let ordinary: [[Particle; 2]; 2] = [
+        [.{ id = 1, mass = 22, tag = 3 }, .{ id = 4, mass = 25, tag = 6 }],
+        [.{ id = 7, mass = 39, tag = 8 }, .{ id = 9, mass = 42, tag = 10 }],
+    ]
+    let batches: @soa [Batch; 2] = [
+        .{ particles = [.{ id = 1, mass = 22, tag = 3 }, .{ id = 4, mass = 25, tag = 6 }] },
+        .{ particles = [.{ id = 7, mass = 39, tag = 8 }, .{ id = 9, mass = 42, tag = 10 }] },
+    ]
+    let column = identity(copy(batches.particles))
+    if mass_at(ordinary, 1, 0) != mass_at(column, 1, 0) {
+        return 1
+    }
+    if sum_first(ordinary) != sum_first(column) {
+        return 2
+    }
+    0
+}

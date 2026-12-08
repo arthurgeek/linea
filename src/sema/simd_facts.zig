@@ -337,7 +337,16 @@ pub const Site = struct {
     placement: @import("../ownership/cfg.zig").Placement,
 };
 
-pub const ProtocolRole = enum { iterate, next };
+pub const ProtocolRole = enum {
+    iterate,
+    next,
+    equals,
+    less,
+
+    pub fn comparisonArguments(self: ProtocolRole, tag: @import("../syntax/node.zig").Expr.Tag, left: anytype, right: @TypeOf(left)) [2]@TypeOf(left) {
+        return if (self == .less and (tag == .gt or tag == .ge)) .{ right, left } else .{ left, right };
+    }
+};
 pub const ProtocolSite = struct {
     expression: ExprId,
     role: ProtocolRole,

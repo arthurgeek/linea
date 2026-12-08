@@ -29,7 +29,7 @@
 using namespace llvm;
 using Object = json::Object;
 using Array = json::Array;
-static constexpr int WireProtocol = 2;
+static constexpr int WireProtocol = 3;
 
 [[noreturn]] static void fail(StringRef status, StringRef reason, int code) {
   outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"status", status}, {"reason", reason}}));
@@ -56,7 +56,19 @@ static uint32_t id(const Object &o, StringRef key) {
   return uint32_t(*n);
 }
 struct Op { uint32_t id; std::string name; bool fp; unsigned bits; unsigned sourceBits = 0; unsigned alignment = 1; };
-struct Region { uint32_t id; uint64_t count; unsigned widest = 0; std::vector<Op> ops; };
+struct Region {
+  uint32_t id;
+  uint64_t count;
+  bool splitWiderVectors = false;
+  unsigned widest = 0;
+  unsigned narrowestMemory = std::numeric_limits<unsigned>::max();
+  std::vector<Op> ops;
+
+  unsigned packetElementBits() const {
+    if (!splitWiderVectors) return widest;
+    return std::max(widest / 2, std::min(widest, narrowestMemory));
+  }
+};
 struct Cost {
   bool valid = true;
   int64_t value = 0;
@@ -104,15 +116,39 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
   if (op == "uge") return CmpInst::ICMP_UGE;
   return CmpInst::BAD_ICMP_PREDICATE;
 }
+static bool affineMemory(StringRef op) {
+  return op == "affine_load" || op == "affine_store" || op == "affine_store_pair";
+}
+static bool irregularMemory(StringRef op) {
+  return op == "gather" || op == "scatter" || affineMemory(op);
+}
+static bool memory(StringRef op) {
+  return op == "load" || op == "store" || irregularMemory(op);
+}
 static bool supported(StringRef op, bool fp) {
   if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
   if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
-  if (op == "load" || op == "store" || op == "gather" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
+  if (memory(op) || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
   if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
-static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
+static bool preferScalarAffine(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
+  bool hasAffine = false;
+  for (const auto &op : r.ops) {
+    if (!affineMemory(op.name)) continue;
+    hasAffine = true;
+    auto *ty = numericType(ctx, op.fp, op.bits, lanes);
+    const Align alignment(op.alignment);
+    const bool legal = op.name == "affine_load" ? tti.isLegalMaskedGather(ty, alignment)
+                                               : tti.isLegalMaskedScatter(ty, alignment);
+    if (legal) return false;
+  }
+  return hasAffine;
+}
+
+static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti,
+                 bool scalarAffine = false) {
   Type *predicate = Type::getInt1Ty(ctx);
   if (lanes != 1) predicate = FixedVectorType::get(predicate, lanes);
   Cost result;
@@ -125,11 +161,30 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
                                TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
-    } else if (op.name == "gather") {
-      c = lanes == 1
-        ? tti.getMemoryOpCost(Instruction::Load, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
-        : tti.getGatherScatterOpCost(Instruction::Load, ty,
+    } else if (irregularMemory(op.name)) {
+      const bool load = op.name == "gather" || op.name == "affine_load";
+      const unsigned opcode = load ? Instruction::Load : Instruction::Store;
+      const bool pair = op.name == "affine_store_pair";
+      if (scalarAffine && pair) {
+        auto *packet = cast<VectorType>(ty);
+        auto *row = cast<VectorType>(numericType(ctx, op.fp, op.bits, 2));
+        c = tti.getMemoryOpCost(Instruction::Store, row, Align(op.alignment), 0,
+                                TargetTransformInfo::TCK_RecipThroughput) * lanes;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+          const int mask[] = {int(lane), int(lane + lanes)};
+          c += tti.getShuffleCost(TargetTransformInfo::SK_PermuteTwoSrc, row, packet, mask);
+        }
+      } else if (scalarAffine && affineMemory(op.name)) {
+        c = tti.getMemoryOpCost(opcode, numericType(ctx, op.fp, op.bits, 1), Align(op.alignment), 0,
+                                TargetTransformInfo::TCK_RecipThroughput) * lanes;
+        const unsigned laneOp = load ? Instruction::InsertElement : Instruction::ExtractElement;
+        for (unsigned lane = 0; lane < lanes; ++lane)
+          c += tti.getVectorInstrCost(laneOp, ty, TargetTransformInfo::TCK_RecipThroughput, lane);
+      } else c = lanes == 1
+        ? tti.getMemoryOpCost(opcode, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
+        : tti.getGatherScatterOpCost(opcode, ty,
             UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
+      if (pair && !scalarAffine) c *= 2;
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
     } else if ((!op.fp && integerPredicate(op.name) != CmpInst::BAD_ICMP_PREDICATE) || op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
@@ -190,8 +245,12 @@ int main() {
   std::set<uint32_t> regionIDs;
   for (const auto &item : *rs) {
     const auto *r = item.getAsObject();
-    require(r != nullptr, "invalid_region"); keys(*r, {"id", "count", "ops"});
+    require(r != nullptr, "invalid_region"); keys(*r, {"id", "count", "ops", "split_wider_vectors"});
     Region region; region.id = id(*r, "id");
+    if (const auto *split = r->get("split_wider_vectors")) {
+      require(split->getAsBoolean().has_value(), "invalid_split_wider_vectors");
+      region.splitWiderVectors = *split->getAsBoolean();
+    }
     const auto *count = r->get("count");
     require(count && count->getAsUINT64(), "invalid_unsigned_count");
     region.count = *count->getAsUINT64();
@@ -207,6 +266,7 @@ int main() {
       op.fp = kind == "float";
       op.bits = id(*o, "bits");
       require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && (op.bits == 1 || integerBits(op.bits))), "unsupported_protocol_type");
+      require(op.name != "affine_store_pair" || op.fp, "invalid_affine_store_pair_type");
       if (const unsigned opcode = castOpcode(op.name)) {
         op.sourceBits = id(*o, "source_bits");
         const bool valid = floatToInteger(opcode)
@@ -217,12 +277,14 @@ int main() {
         require(valid, "invalid_cast_shape");
       } else require(o->get("source_bits") == nullptr, "source_width_on_noncast_operation");
       region.widest = std::max({region.widest, op.bits, op.sourceBits});
+      if (op.name == "load" || op.name == "store")
+        region.narrowestMemory = std::min(region.narrowestMemory, op.bits);
       const auto *deps = o->getArray("deps"); require(deps != nullptr, "missing_dependencies");
       for (const auto &d : *deps) {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
       }
       require(opIDs.insert(op.id).second, "duplicate_operation_id");
-      if (op.name == "load" || op.name == "store" || op.name == "gather") {
+      if (memory(op.name)) {
         op.alignment = id(*o, "alignment"); require(op.alignment && !(op.alignment & (op.alignment - 1)), "invalid_alignment");
       } else require(o->get("alignment") == nullptr, "alignment_on_nonmemory_operation");
       region.ops.push_back(std::move(op));
@@ -270,10 +332,11 @@ int main() {
       output["status"] = "refused"; output["reason"] = "unsupported_operation"; output["operation_id"] = unsupported->id;
     } else {
       Array candidates; Cost best; unsigned bestVF = 0;
-      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
+      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.packetElementBits(), r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
-        auto c = cost(r, vf, ctx, tti);
-        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()},
+        const bool scalarAffine = preferScalarAffine(r, vf, ctx, tti);
+        auto c = cost(r, vf, ctx, tti, scalarAffine);
+        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"scalar_affine", scalarAffine},
                                     {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))},
                                     {"prefer_umax_i32", preferMaximumReduction(vf, 32, ctx, tti)},
                                     {"prefer_umax_i64", preferMaximumReduction(vf, 64, ctx, tti)}});

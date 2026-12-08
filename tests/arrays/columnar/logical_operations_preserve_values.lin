@@ -1,0 +1,54 @@
+import std.hash
+import std.testing
+
+@(copyable)
+struct Sample {
+    id: UInt8,
+    data: UInt64,
+}
+
+fn same(left: [Sample; 2], right: [Sample; 2]) -> Bool {
+    for i in UInt64(0)..2 {
+        if left[i].id != right[i].id || left[i].data != right[i].data {
+            return false
+        }
+    }
+    true
+}
+
+fn digest(sink samples: [Sample; 2]) -> UInt64 {
+    var state = hash.Hasher.new()
+    for sample in samples {
+        &state.write_byte(sample.id)
+        &state.write_u64(sample.data)
+    }
+    state.finish()
+}
+
+fn renders(samples: [Sample; 2]) -> Bool {
+    var writer = testing.Recorder.of(32).unwrap()
+    let text = "{samples[0].id}:{samples[0].data},{samples[1].id}:{samples[1].data}"
+    let wrote = text.fmt(&writer).is_ok()
+    let matches = writer.holds("3:14,7:51")
+    writer.release()
+    wrote && matches
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Sample; 2] = [.{ id = 3, data = 14 }, .{ id = 7, data = 51 }]
+    let columns: @soa [Sample; 2] = [.{ id = 3, data = 14 }, .{ id = 7, data = 51 }]
+    if !same(ordinary, columns) || !same(columns, ordinary) {
+        return 1
+    }
+    if !renders(ordinary) || !renders(columns) {
+        return 2
+    }
+    let view = columns.data.as_slice()
+    if view[0] != 14 || view[1] != 51 {
+        return 4
+    }
+    if digest(ordinary) != digest(columns) {
+        return 3
+    }
+    0
+}

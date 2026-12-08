@@ -1,0 +1,18 @@
+@(copyable)
+struct Sample {
+    data: UInt64,
+    id: UInt8,
+}
+
+fn replace(inout values: [Sample; 2], destination: UInt64, source: UInt64) {
+    values[destination] = copy(values[source])
+}
+
+fn main() -> UInt8 {
+    var values: [Sample; 2] = [
+        .{ data = 2, id = 3 },
+        .{ data = 5, id = 7 },
+    ]
+    replace(&values, 2, 3)
+    values[0].id
+}

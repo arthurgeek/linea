@@ -3,7 +3,7 @@ Ordinary loops use checked negation and integer conversion in SIMD packets.
   $ source="$LINEA_ROOT/tests/codegen/simd_integer_conversion.lin"
   $ linea emit-mlir "$source" > conversion.mlir
   $ grep -q 'arith.subi.*vector<' conversion.mlir
-  $ grep -q 'llvm.intr.ssub.with.overflow.*vector<' conversion.mlir
+  $ grep -q 'arith.cmpi slt.*vector<.*xi64>' conversion.mlir
   $ grep -q 'arith.cmpi ugt.*vector<' conversion.mlir
   $ mlir-opt conversion.mlir -o /dev/null
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC

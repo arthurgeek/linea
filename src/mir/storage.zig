@@ -377,6 +377,9 @@ const Base = struct {
     steps: [verify_mod.max_computed_steps]Step = [_]Step{.{}} ** verify_mod.max_computed_steps,
     depth: u8 = 0,
     inner: u32 = 0,
+    /// Physical extent for a columnar address. Its logical type retains the
+    /// ordinary layout, so byte effects read the verified address extent.
+    columnar_extent: ?u32 = null,
     /// Whether the address points into what a pointer value points at, so a
     /// read through it carries what those bytes hold and not the pointer's
     /// own observation of them.
@@ -724,7 +727,7 @@ pub const Phase = struct {
             const e = slotEntity(local);
             if (mir.slotRoleOf(local) == .managed_address) {
                 self.root_kind[e] = .lent;
-                self.root_extent[e] = self.layoutSize(ty);
+                self.root_extent[e] = self.module.layoutOfStorage(mir.slotStorageOf(local)).size;
             } else if (self.module.representationOf(ty).storage == .bytes) {
                 self.root_kind[e] = .owned;
                 self.root_extent[e] = self.module.slotExtentOf(mir, local);
@@ -743,8 +746,10 @@ pub const Phase = struct {
                 .slot => |l| slotEntity(l),
                 .inst => |v| self.instEntity(v),
             };
+            const storage = mir.storageOf(id);
             var b: Base = .{
                 .carrier = carrier,
+                .columnar_extent = if (storage.array == .columnar) self.module.layoutOfStorage(storage).size else null,
                 .steps = a.steps,
                 .depth = a.depth,
                 .inner = a.inner,
@@ -766,7 +771,7 @@ pub const Phase = struct {
                     // the carrier of every address formed from its result.
                     if (carrier == e) {
                         self.root_kind[e] = .temp;
-                        self.root_extent[e] = self.layoutSize(p.ty);
+                        self.root_extent[e] = b.columnar_extent orelse self.layoutSize(p.ty);
                     }
                     b.root = carrier;
                     b.off = p.off;
@@ -1663,12 +1668,13 @@ pub const Phase = struct {
 
     /// The bytes an address of `ty` covers.
     fn accessOf(self: *const Phase, b: Base, ty: TypeId) Access {
-        if (!b.computed() or b.steps[0].elem == 0) return .{ .off = b.off, .len = self.layoutSize(ty), .payload = if (b.computed()) .{} else b.payload };
-        return .{ .off = b.off, .len = self.layoutSize(ty), .steps = b.steps, .depth = b.depth, .inner = b.inner };
+        const width = b.columnar_extent orelse self.layoutSize(ty);
+        if (!b.computed() or b.steps[0].elem == 0) return .{ .off = b.off, .len = width, .payload = if (b.computed()) .{} else b.payload };
+        return .{ .off = b.off, .len = width, .steps = b.steps, .depth = b.depth, .inner = b.inner };
     }
 
     fn wholeRoot(self: *const Phase, b: Base, ty: TypeId) bool {
-        return b.root != no_entity and !b.computed() and b.off == 0 and self.layoutSize(ty) == self.root_extent[b.root];
+        return b.root != no_entity and !b.computed() and b.off == 0 and (b.columnar_extent orelse self.layoutSize(ty)) == self.root_extent[b.root];
     }
 
     /// A write into a root: dependents of the bytes written go stale, a
@@ -1718,7 +1724,7 @@ pub const Phase = struct {
     /// is such a value, each field is taken on its own; one that must be
     /// settled is held to its one move by `moveOut`.
     fn movesOut(self: *const Phase, src: Base, ty: TypeId) bool {
-        return self.layoutSize(ty) != 0 and self.wholeRoot(src, ty) and self.root_kind[src.root] != .lent;
+        return (src.columnar_extent orelse self.layoutSize(ty)) != 0 and self.wholeRoot(src, ty) and self.root_kind[src.root] != .lent;
     }
 
     /// Whether a value of `ty` has no bytes and owes no settlement. Such a

@@ -1,0 +1,28 @@
+import std.mem
+
+@(copyable)
+struct Reading {
+    before: Float32,
+    after: Float32,
+    quantity: UInt64,
+}
+
+fn update(inout readings: [Reading; 33]) {
+    for i in UInt64(0)..33 {
+        readings[i].before += 1.0
+        readings[i].quantity += 3
+        readings[i].after += 2.0
+    }
+}
+
+fn main() -> UInt8 {
+    var rows: @simd [Reading; 33] = mem.filled[Reading, 33](.{ before = 5.0, after = 7.0, quantity = 10 })
+    var columns: @simd @soa [Reading; 33] = mem.to_soa(copy(rows))
+    update(&rows)
+    update(&columns)
+    if rows[32].quantity == columns[32].quantity {
+        0
+    } else {
+        1
+    }
+}

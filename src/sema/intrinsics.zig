@@ -330,6 +330,10 @@ pub const RawAccesses = struct {
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
     array_filled: DeclId = DeclId.none,
+    array_to_columns: DeclId = .none,
+    array_to_rows: DeclId = .none,
+    to_soa: DeclId = .none,
+    to_aos: DeclId = .none,
     benchmark_barrier: DeclId = DeclId.none,
     take: DeclId = DeclId.none,
     put: DeclId = DeclId.none,
@@ -505,6 +509,10 @@ pub const RawAccesses = struct {
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
+            .array_to_columns = rawAccessDecl(program, ast, "array_to_columns", 1),
+            .array_to_rows = rawAccessDecl(program, ast, "array_to_rows", 1),
+            .to_soa = program.libraryDeclIn("mem", "to_soa") orelse .none,
+            .to_aos = program.libraryDeclIn("mem", "to_aos") orelse .none,
             .take = rawAccessDecl(program, ast, "slot_take", 2),
             .put = rawAccessDecl(program, ast, "slot_put", 3),
             .place = rawAccessDecl(program, ast, "slot_place", 3),
@@ -945,8 +953,15 @@ pub const RawAccesses = struct {
         }
     };
 
+    pub fn relayout(self: RawAccesses, d: DeclId) ?types_mod.ArrayStorage {
+        if (d == .none) return null;
+        if (d == self.array_to_columns) return .columnar;
+        if (d == self.array_to_rows) return .ordinary;
+        return null;
+    }
+
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or d == self.stride or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

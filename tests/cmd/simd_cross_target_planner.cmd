@@ -8,7 +8,7 @@ divergent loop with checked integer arithmetic to assembly.
   $ mkdir cross-tools
   $ cat > cross-tools/cc <<'WRAPPER'
   > #!/bin/sh
-  > exec "$LINEA_REAL_CC" -target "$LINEA_TEST_TRIPLE" "$LINEA_TEST_CPU" -fno-vectorize -fno-slp-vectorize "$@"
+  > exec "$LINEA_REAL_CC" -target "$LINEA_TEST_TRIPLE" "$LINEA_TEST_CPU" "$@" -fno-vectorize -fno-slp-vectorize
   > WRAPPER
   $ cat > cross-tools/linea-target-plan <<'WRAPPER'
   > #!/bin/sh

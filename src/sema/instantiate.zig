@@ -941,6 +941,9 @@ pub const InstanceKey = struct {
     /// Canonical parameter/component order for this concrete logical body.
     /// These bits belong to positions, never to the shared logical TypeIds.
     representations: []const bool = &.{},
+    /// Sorted formal positions with columnar storage. Logical substitutions
+    /// still identify their array types; the position supplies the ABI mode.
+    columnar_parameters: []const u32 = &.{},
     component_requests: []const ComponentRequest = &.{},
     type_requests: []const TypeRequest = &.{},
     input_profiles: []const RequestProfileId = &.{},
@@ -951,13 +954,21 @@ pub const InstanceKey = struct {
     self_ty: TypeId,
     impl_args: []const TypeId = &.{},
 
-    /// Every field outside canonical logical body/substitution identity is
-    /// supplied representation input. New slice channels participate without
-    /// a second hand-maintained list; an unknown shape conservatively keeps
-    /// request settlement until its meaning is explicitly classified here.
+    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
+        const Order = struct {
+            fn compare(wanted: u32, present: u32) std.math.Order {
+                return std.math.order(wanted, present);
+            }
+        };
+        return if (std.sort.binarySearch(u32, self.columnar_parameters, ordinal, Order.compare) != null) .columnar else .ordinary;
+    }
+
+    /// SIMD requests supplement the body, substitutions and physical ABI
+    /// that initial discovery has already settled. Unknown channels keep
+    /// request settlement until explicitly classified here.
     pub fn hasSuppliedRepresentationInputs(self: InstanceKey) bool {
         inline for (@typeInfo(InstanceKey).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args")) continue;
+            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "columnar_parameters")) continue;
             switch (@typeInfo(field.type)) {
                 .pointer => |pointer| {
                     if (comptime pointer.size == .slice) {
@@ -1000,6 +1011,8 @@ pub const InstanceKey = struct {
             const byte: u8 = @intFromBool(mode);
             h.update(&.{byte});
         }
+        h.update(std.mem.asBytes(&self.columnar_parameters.len));
+        h.update(std.mem.sliceAsBytes(self.columnar_parameters));
         h.update(std.mem.asBytes(&self.component_requests.len));
         for (self.component_requests) |request| {
             h.update(std.mem.asBytes(&request.parameter));
@@ -1029,6 +1042,7 @@ pub const InstanceKey = struct {
             std.mem.eql(TypeId, self.args, other.args) and
             std.mem.eql(TypeId, self.impl_args, other.impl_args) and
             std.mem.eql(bool, self.representations, other.representations) and
+            std.mem.eql(u32, self.columnar_parameters, other.columnar_parameters) and
             componentRequestsEqual(self.component_requests, other.component_requests) and
             typeRequestsEqual(self.type_requests, other.type_requests) and
             std.mem.eql(RequestProfileId, self.input_profiles, other.input_profiles) and creatorResultsEqual(self.creator_results, other.creator_results) and schemaRequestsEqual(self.schema_requests, other.schema_requests);
@@ -1053,10 +1067,15 @@ fn keyedBody(externs: *const ExternSymbols, body: BodyOrigin) BodyOrigin {
     };
 }
 
+const ArrayExpressionLayouts = std.AutoHashMapUnmanaged(ExprId, types_mod.ArrayStorage);
+
 /// One discovered instance: its identity, and the symbol derived from it.
 pub const Instance = struct {
     key: InstanceKey,
     name: []const u8,
+    array_result: types_mod.ArrayStorage = .ordinary,
+    /// Physical facts shared by the SIMD variants of this logical instance.
+    array_value_layouts: ?*const ArrayExpressionLayouts = null,
 };
 
 /// A position in the instance set, in first-discovery order.
@@ -1197,6 +1216,11 @@ pub const InstanceTable = struct {
         return self.representation_facts.get(id);
     }
 
+    pub fn arrayValueLayout(self: *const InstanceTable, instance: InstanceId, expression: ExprId) ?types_mod.ArrayStorage {
+        const values = self.instances[instance.index()].array_value_layouts orelse return null;
+        return values.get(expression);
+    }
+
     pub fn modeFor(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
         return self.modeAt(instance, expression, null);
     }
@@ -1225,17 +1249,20 @@ pub const InstanceTable = struct {
     pub fn protocolAt(self: *const InstanceTable, instance: InstanceId, head: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, role: ProtocolRole) ?InstanceId {
         const facts = self.factsFor(instance) orelse return null;
         std.debug.assert(facts.state == .sealed);
-        const selected = facts.protocol_calls.get(.{ .expression = head, .placement = placement, .role = role }) orelse return null;
+        const site = if (self.representation_graph == null) null else placement;
+        const selected = facts.protocol_calls.get(.{ .expression = head, .placement = site, .role = role }) orelse return null;
         return selected.callee;
     }
 
     pub fn callAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) ?InstanceId {
         const facts = self.factsFor(instance) orelse return null;
         std.debug.assert(facts.state == .sealed);
-        return if (placement) |site|
-            facts.placed_calls.get(.{ .expression = expression, .placement = site })
-        else
-            facts.calls.get(expression);
+        // Physical discovery selects one layout for the source call. Only
+        // the execution-request graph publishes targets per cleanup placement.
+        if (self.representation_graph != null) {
+            if (placement) |site| return facts.placed_calls.get(.{ .expression = expression, .placement = site });
+        }
+        return facts.calls.get(expression);
     }
 
     /// Reads the concrete choice retained by checking or discovery. An absent row is a
@@ -1366,6 +1393,34 @@ pub const InstanceTable = struct {
 /// downstream sees the `InstanceTable` view, so growth ends where this ends.
 const InstanceReferences = struct { start: u32, end: u32 };
 
+const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
+
+/// The backing array of a built-in row subscript. A projected field and an
+/// operation reached through the Index protocol do not borrow a whole row
+/// by this route.
+fn fixedArrayRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId) !?ExprId {
+    if (operand == .none) return null;
+    const row = ast.withoutGroups(operand);
+    if (ast.exprTag(row) != .index or
+        typing.call_index.projectionOf(typing, row) != null or
+        typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    const base = ast.binary(row).lhs;
+    const held = try scope.through(pool, typing.exprType(base));
+    const receiver = pool.view().observedReceiver(held).receiver;
+    if (pool.get(receiver) != .array) return null;
+    const element = pool.get(receiver).array.element;
+    const row_type = pool.get(element);
+    if (row_type != .struct_ or row_type.struct_.ownership_policy != .copyable) return null;
+    return if (element == try scope.through(pool, typing.exprType(row))) base else null;
+}
+
+const ArrayStorageUse = struct {
+    at: ExprId,
+    array: ExprId,
+    required: types_mod.ArrayStorage = .ordinary,
+    kind: enum { row_slice, row_observation, row_walk, callable_abi, field, element, variant_payload, newtype_base, capture },
+};
+
 /// Observed pass-owned work, not a promise of a zero-cost ordinary path.
 /// The counts include scratch values/patterns before final publication.
 const RequestWork = if (@import("builtin").is_test) struct {
@@ -1397,6 +1452,7 @@ pub const TableBuilder = struct {
     gpa: std.mem.Allocator,
     /// Pass-local symbol context, cleared before returning the instance set.
     request_owner_names: ?*TypeRequestOwnerNames = null,
+    array_value_layout_arena: std.heap.ArenaAllocator,
     instances: std.ArrayList(Instance) = .empty,
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
@@ -1408,6 +1464,9 @@ pub const TableBuilder = struct {
     reference_ranges: std.ArrayList(InstanceReferences) = .empty,
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
+    reaches_physical_result: bool = false,
+    array_storage_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ArrayStorageUse)) = .empty,
+    fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
     schema_inputs: RequestSchemaInputs = .{},
 
@@ -1428,7 +1487,7 @@ pub const TableBuilder = struct {
     layouts: ?LayoutDecls = null,
 
     pub fn init(gpa: std.mem.Allocator) TableBuilder {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .array_value_layout_arena = .init(gpa) };
     }
 
     pub fn deinit(self: *TableBuilder) void {
@@ -1439,6 +1498,7 @@ pub const TableBuilder = struct {
             self.gpa.free(i.key.args);
             self.gpa.free(i.key.impl_args);
             self.gpa.free(i.key.representations);
+            self.gpa.free(i.key.columnar_parameters);
             self.gpa.free(i.key.input_profiles);
             freeRequestPaths(self.gpa, i.key.creator_results);
             freeRequestPaths(self.gpa, i.key.schema_requests);
@@ -1455,6 +1515,11 @@ pub const TableBuilder = struct {
             self.gpa.destroy(row.*);
         }
         self.representation_facts.deinit(self.gpa);
+        var storage_uses = self.array_storage_uses.valueIterator();
+        while (storage_uses.next()) |sites| sites.deinit(self.gpa);
+        self.array_storage_uses.deinit(self.gpa);
+        self.fixed_generic_calls.deinit(self.gpa);
+        self.array_value_layout_arena.deinit();
         if (self.representation_graph) |*graph| graph.deinit();
         self.request_profiles.deinit(self.gpa);
         self.schema_inputs.deinit(self.gpa);
@@ -1479,6 +1544,7 @@ pub const TableBuilder = struct {
         // specialize; their unknown derived modes do not enter identity.
         if (key.body == .declaration and program.ast.declIsExtern(key.body.declaration)) {
             key.representations = &.{};
+            std.debug.assert(key.columnar_parameters.len == 0);
             key.component_requests = &.{};
             key.type_requests = &.{};
             key.input_profiles = &.{};
@@ -1501,6 +1567,8 @@ pub const TableBuilder = struct {
         errdefer self.gpa.free(owned_impl);
         const owned_modes = try self.gpa.dupe(bool, key.representations);
         errdefer self.gpa.free(owned_modes);
+        const owned_columns = try self.gpa.dupe(u32, key.columnar_parameters);
+        errdefer self.gpa.free(owned_columns);
         const owned_schema_requests = try copyRequestPaths(SchemaRequest, self.gpa, key.schema_requests);
         errdefer freeRequestPaths(self.gpa, owned_schema_requests);
         const owned_creator_results = try copyRequestPaths(CreatorResultRequest, self.gpa, key.creator_results);
@@ -1525,10 +1593,18 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
-        if (owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+        if (owned_columns.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
             var profile_name: std.ArrayList(u8) = .empty;
             defer profile_name.deinit(self.gpa);
             try profile_name.appendSlice(self.gpa, name);
+            if (owned_columns.len != 0) {
+                try profile_name.appendSlice(self.gpa, "!soa[");
+                for (owned_columns, 0..) |parameter, ordinal| {
+                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
+                    try profile_name.print(self.gpa, "{d}", .{parameter});
+                }
+                try profile_name.append(self.gpa, ']');
+            }
             if (owned_profiles.len != 0) {
                 try profile_name.appendSlice(self.gpa, "!profiles[");
                 for (owned_profiles, 0..) |profile, ordinal| {
@@ -1548,7 +1624,7 @@ pub const TableBuilder = struct {
         }
         const claimed: u32 = @intCast(self.instances.items.len);
         try self.instances.append(self.gpa, .{
-            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
+            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .columnar_parameters = owned_columns, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
             .name = name,
         });
         errdefer _ = self.instances.pop();
@@ -1721,15 +1797,904 @@ fn instantiateWithReceipts(
         }
     }
 
-    try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
+    if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result)
+        try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
+    if (!sink.hasErrors())
+        try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
 
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
     try reportOversizedTypes(sink, program, &out.pool, @intCast(typing.pool.len), &typing.written_arrays);
+    if (typing.columnar_fields.len != 0) try prepareQualifiedFieldColumns(sink, program, &out.pool);
 
     out.builder.request_owner_names = null;
     try out.pool.seal();
     return out;
+}
+
+/// Fields keep their written layout through substitution. Validate the concrete
+/// row and intern the column types before any physical storage is lowered.
+fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, pool: *Typing.Builder) !void {
+    var arena = std.heap.ArenaAllocator.init(pool.gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var prepared: std.AutoHashMapUnmanaged(TypeId, bool) = .empty;
+    var qualified: std.AutoHashMapUnmanaged(DeclId, []const u32) = .empty;
+    const ast = &program.ast;
+    const count = pool.view().pool.len;
+    for (0..count) |index| {
+        const owner: TypeId = @enumFromInt(@as(u32, @intCast(index)));
+        if (pool.get(owner) != .struct_) continue;
+        const decl = pool.declOfType(owner) orelse continue;
+        if (ast.declTag(decl) != .struct_) continue;
+        const fields = ast.declFields(decl);
+        const entry = try qualified.getOrPut(scratch, decl);
+        if (!entry.found_existing) {
+            const declared = pool.typeOfDecl(decl) orelse unreachable;
+            var ordinals: std.ArrayList(u32) = .empty;
+            for (0..fields.len) |ordinal| {
+                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array == .columnar)
+                    try ordinals.append(scratch, @intCast(ordinal));
+            }
+            entry.value_ptr.* = ordinals.items;
+        }
+        if (entry.value_ptr.*.len == 0) continue;
+
+        // Unrelated nominal instances may be kept for a type-level fact.
+        // Only owners with qualified fields need their concrete parts here.
+        try pool.ensureFilled(owner);
+        for (entry.value_ptr.*) |ordinal| {
+            const field = pool.view().fieldStorage(owner, ordinal);
+            if (field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
+            const result = try prepared.getOrPut(scratch, field.ty);
+            if (!result.found_existing) result.value_ptr.* = try pool.prepareColumnarArray(field.ty);
+            if (!result.value_ptr.*) {
+                const at = fields[ordinal].name;
+                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
+            }
+        }
+    }
+}
+
+fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key: InstanceKey, binding: BindingId) ?types_mod.ArrayStorage {
+    if (binding == .none) return null;
+    if (typing.columnar_bindings.contains(binding)) return .columnar;
+    switch (resolution.kindOf(binding)) {
+        .constant, .capture => return .ordinary,
+        .parameter => {
+            const owns = switch (resolution.parameterOwner(binding)) {
+                .declaration => |decl| key.body == .declaration and key.body.declaration == decl,
+                .closure => |closure| key.body == .closure and key.body.closure == closure,
+            };
+            if (owns) return key.parameterStorage(resolution.paramIndexOf(binding));
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// Physical result layout is a union of reachable layout origins.
+/// Edges connect checked values and already selected calls. Three bits
+/// can enter any node, so propagation does not rewalk source or call bodies.
+/// A record array or a reference to it can transport a columnar layout.
+/// Nested arrays can carry complete columnar elements.
+pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
+    var referent = types.observedReceiver(ty).receiver;
+    if (types.get(referent) != .array) return null;
+    while (types.get(referent) == .array) referent = types.get(referent).array.element;
+    return if (types.get(referent) == .struct_) referent else null;
+}
+
+const ArrayResultFlow = struct {
+    const Fact = enum(u32) {
+        _,
+
+        fn index(self: Fact) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const Mode = enum(u3) { ordinary = 1, columnar = 2, unresolved = 4 };
+    const Value = InstanceExpression;
+    const Binding = struct { instance: InstanceId, binding: BindingId };
+    const Node = struct {
+        modes: u3 = 0,
+        remaining: usize = 0,
+        built: bool = false,
+        ready: bool = false,
+        waiting_for_call: bool = false,
+        users: std.ArrayList(Fact) = .empty,
+        calls: std.ArrayList(usize) = .empty,
+    };
+    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
+    const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
+    const QualifiedBinding = struct { source: Value, array: Fact };
+    const Assignment = struct { source: Value, from: Fact, to: Fact };
+    const Call = struct {
+        site: Value,
+        protocol: ?ProtocolRole,
+        arguments: []const Argument,
+        remaining: usize = 0,
+        selected: bool = false,
+        refused: bool = false,
+        layout_mismatch: ExprId = .none,
+    };
+
+    scratch: std.mem.Allocator,
+    ast: *const Ast,
+    typing: *const Typing,
+    resolution: *const Resolution,
+    table: *TableBuilder,
+    nodes: std.ArrayList(Node) = .empty,
+    values: std.AutoHashMapUnmanaged(Value, Fact) = .empty,
+    initializers: std.AutoHashMapUnmanaged(Binding, Fact) = .empty,
+    pending: std.ArrayList(Value) = .empty,
+    processed_values: usize = 0,
+    results: std.ArrayList(?Fact) = .empty,
+    ready: std.ArrayList(Fact) = .empty,
+    settled: usize = 0,
+    calls: std.ArrayList(Call) = .empty,
+    by_call: std.AutoHashMapUnmanaged(Value, usize) = .empty,
+    ready_calls: std.ArrayList(usize) = .empty,
+    storage_uses: std.ArrayList(StorageUse) = .empty,
+    qualified_bindings: std.ArrayList(QualifiedBinding) = .empty,
+    assignments: std.ArrayList(Assignment) = .empty,
+
+    fn add(self: *ArrayResultFlow) !Fact {
+        const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
+        try self.nodes.append(self.scratch, .{});
+        return id;
+    }
+
+    fn value(self: *ArrayResultFlow, instance: InstanceId, expr: ExprId) !Fact {
+        const key: Value = .{ .instance = instance, .expr = self.ast.withoutGroups(expr) };
+        const entry = try self.values.getOrPut(self.scratch, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try self.add();
+            try self.pending.append(self.scratch, key);
+        }
+        return entry.value_ptr.*;
+    }
+
+    fn connect(self: *ArrayResultFlow, from: Fact, to: Fact) !void {
+        if (from == to) return;
+        const source = &self.nodes.items[from.index()];
+        const target = &self.nodes.items[to.index()];
+        std.debug.assert(!target.ready);
+        if (source.ready) {
+            target.modes |= source.modes;
+        } else {
+            try source.users.append(self.scratch, to);
+            target.remaining += 1;
+        }
+    }
+
+    fn enqueue(self: *ArrayResultFlow, fact: Fact) !void {
+        const entry = &self.nodes.items[fact.index()];
+        if (!entry.built or entry.ready or entry.waiting_for_call or entry.remaining != 0) return;
+        entry.ready = true;
+        self.settled += 1;
+        if (entry.modes == 0) entry.modes = @intFromEnum(Mode.unresolved);
+        try self.ready.append(self.scratch, fact);
+    }
+
+    fn seed(self: *ArrayResultFlow, fact: Fact, mode: Mode) void {
+        self.nodes.items[fact.index()].modes |= @intFromEnum(mode);
+    }
+
+    fn connectValue(self: *ArrayResultFlow, instance: InstanceId, source: ExprId, target: Fact) !void {
+        if (source == .none) return;
+        try self.connect(try self.value(instance, source), target);
+    }
+
+    fn modeOfBinding(self: *const ArrayResultFlow, instance: InstanceId, binding: BindingId) ?Mode {
+        const key = self.table.instances.items[instance.index()].key;
+        return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
+            .ordinary => .ordinary,
+            .columnar => .columnar,
+        };
+    }
+
+    fn recordBody(
+        self: *ArrayResultFlow,
+        flow: *const @import("../ownership/cfg.zig").ValueFlow,
+        body: @import("../ownership/cfg.zig").ValueFlow.Body,
+        instance: InstanceId,
+        result: ?Fact,
+        pool: *Typing.Builder,
+        scope: types_mod.Instantiation,
+    ) !void {
+        const operations = flow.operations.slice();
+        var returns_value = false;
+        for (body.blocks.start..body.blocks.end) |ordinal| {
+            if (flow.dominators[ordinal] == .none) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.values[block.values.start..block.values.end]) |event| {
+                if (event.source == .none) continue;
+                const ty = self.typing.exprType(event.expression);
+                switch (self.ast.exprTag(event.expression)) {
+                    .for_, .for_read, .for_inout => {
+                        // A value carried out of a walk becomes an ordinary
+                        // Option payload. A break from a plain loop instead
+                        // transfers the array itself and keeps its layout.
+                        const carried = try scope.through(pool, self.typing.exprType(event.source));
+                        const row = columnarRowType(pool.view(), carried) orelse continue;
+                        if (pool.get(row).struct_.ownership_policy != .copyable) continue;
+                        try self.storage_uses.append(self.scratch, .{
+                            .instance = instance,
+                            .use = .{ .at = event.source, .array = event.source, .kind = .variant_payload },
+                            .array = try self.value(instance, event.source),
+                        });
+                        continue;
+                    },
+                    else => {},
+                }
+                switch (self.typing.get(ty)) {
+                    .array, .borrow, .parameter => {},
+                    else => continue,
+                }
+                if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
+                try self.connectValue(instance, event.source, try self.value(instance, event.expression));
+            }
+            for (block.operations.start..block.operations.end) |index| {
+                const source = operations.items(.source)[index];
+                const tag = operations.items(.tag)[index];
+                // A call holds each borrowed argument (including the
+                // selected branch of a conditional operand) until it runs.
+                // A lending pattern records the place it observes as source.
+                if (tag == .held or tag == .lent) {
+                    const row = if (tag == .held) operations.items(.expression)[index] else source;
+                    if (try fixedArrayRowBase(self.ast, self.typing, pool, scope, row)) |base| {
+                        try self.storage_uses.append(self.scratch, .{
+                            .instance = instance,
+                            .use = .{ .at = row, .array = base, .kind = .row_observation },
+                            .array = try self.value(instance, base),
+                        });
+                    }
+                }
+                if (source == .none) continue;
+                switch (tag) {
+                    .returned => if (result) |destination| {
+                        if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
+                        returns_value = true;
+                        if (operations.items(.projection)[index] == .whole) {
+                            try self.connectValue(instance, source, destination);
+                        } else {
+                            self.seed(destination, .unresolved);
+                        }
+                    },
+                    .init, .lent => {
+                        if (tag == .init and operations.items(.replaces)[index]) {
+                            const target = operations.items(.expression)[index];
+                            const target_type = self.typing.exprType(target);
+                            if (!canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
+                            try self.assignments.append(self.scratch, .{
+                                .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
+                                .from = try self.value(instance, source),
+                                .to = try self.value(instance, target),
+                            });
+                            continue;
+                        }
+                        const projection = operations.items(.projection)[index];
+                        const step = if (projection == .part)
+                            (flow.pattern_parts.get(projection.part) orelse continue).step
+                        else
+                            projection;
+                        const binding = operations.items(.place)[index].root;
+                        if (binding == .none) continue;
+                        const ty = self.typing.bindingType(binding);
+                        switch (self.typing.get(ty)) {
+                            .array, .borrow, .parameter => {},
+                            else => continue,
+                        }
+                        const concrete = try scope.through(pool, ty);
+                        if (!canCarryColumnar(pool, concrete)) continue;
+                        const declared = self.modeOfBinding(instance, binding);
+                        const fixed = switch (step) {
+                            .field, .element_component, .payload => true,
+                            .whole => if (projection == .part)
+                                (self.typing.partSelection(projection.part) orelse continue) == .base
+                            else newtype: {
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                const receiver = pool.view().observedReceiver(carrier).receiver;
+                                break :newtype pool.get(receiver) == .newtype;
+                            },
+                            else => false,
+                        };
+                        // Fields, variant payloads and newtype bases have
+                        // the storage fixed by their declarations.
+                        const input = if (fixed) value: {
+                            const fact = try self.add();
+                            self.seed(fact, declared orelse .ordinary);
+                            break :value fact;
+                        } else switch (step) {
+                            .whole => if (projection == .whole) try self.value(instance, source) else continue,
+                            .element => element: {
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
+                                break :element try self.value(instance, source);
+                            },
+                            else => continue,
+                        };
+                        if (declared) |mode| {
+                            if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
+                                .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
+                                .array = input,
+                            });
+                        } else {
+                            try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (result) |destination| if (!returns_value) {
+            // A body with no value-producing exit still has a callable ABI.
+            // Use its declared layout, with the ordinary ABI as the default.
+            const declaration = self.table.instances.items[instance.index()].key.body;
+            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, declaration.declaration);
+            self.seed(destination, if (qualified) .columnar else .ordinary);
+        };
+    }
+
+    fn finishSources(self: *ArrayResultFlow) !void {
+        while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
+            const item = self.pending.items[self.processed_values];
+            const fact = self.values.get(item).?;
+            if (self.typing.constantValue(self.resolution.targetOf(item.expr)) != null) {
+                self.seed(fact, .ordinary);
+                continue;
+            }
+            switch (self.ast.exprTag(item.expr)) {
+                .name_ref, .param_argument => {
+                    const binding = self.resolution.targetOf(item.expr);
+                    if (self.modeOfBinding(item.instance, binding)) |mode| {
+                        self.seed(fact, mode);
+                    } else if (self.initializers.get(.{ .instance = item.instance, .binding = binding })) |source| {
+                        try self.connect(source, fact);
+                    } else {
+                        self.seed(fact, .unresolved);
+                    }
+                },
+                .array_literal => self.seed(fact, if (self.typing.columnar_constructions.contains(item.expr)) .columnar else .ordinary),
+                // Success extracts the fixed ordinary payload. For an
+                // `else` the ownership graph supplies the other incoming edge.
+                .try_, .unwrap_else => self.seed(fact, .ordinary),
+                .field => {
+                    const projection = self.typing.placeProjection(item.expr) orelse {
+                        self.seed(fact, .unresolved);
+                        continue;
+                    };
+                    const member = projection.field orelse {
+                        self.seed(fact, .unresolved);
+                        continue;
+                    };
+                    const receiver = if (projection.column) self.typing.get(projection.receiver).array.element else projection.receiver;
+                    const storage = self.typing.fieldStorage(receiver, member.index()).array;
+                    self.seed(fact, if (storage == .columnar) .columnar else .ordinary);
+                },
+                .index => {
+                    const base = self.ast.binary(item.expr).lhs;
+                    const receiver = self.typing.observedReceiver(self.typing.exprType(base)).receiver;
+                    const shape = self.typing.get(receiver);
+                    if (self.typing.call_index.rangePlaceOf(self.typing, item.expr) != null) {
+                        self.seed(fact, .ordinary);
+                    } else if (shape == .array and shape.array.element == self.typing.exprType(item.expr) and
+                        self.typing.call_index.projectionOf(self.typing, item.expr) == null)
+                    {
+                        try self.connectValue(item.instance, base, fact);
+                    } else self.seed(fact, .unresolved);
+                },
+                .borrow, .dereference, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
+                .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
+                .call => {
+                    if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
+                        if (call.target == .declared) {
+                            const raw = self.typing.raw_accesses;
+                            const result_mode: ?types_mod.ArrayStorage = if (call.target.declared == raw.array_filled)
+                                .ordinary
+                            else
+                                raw.relayout(call.target.declared);
+                            if (result_mode) |mode| {
+                                self.seed(fact, if (mode == .columnar) .columnar else .ordinary);
+                                continue;
+                            }
+                        }
+                    }
+                    if (self.by_call.get(item)) |site| {
+                        if (!self.calls.items[site].selected) {
+                            self.nodes.items[fact.index()].waiting_for_call = true;
+                            continue;
+                        }
+                        if (self.calls.items[site].refused) {
+                            self.seed(fact, .unresolved);
+                            continue;
+                        }
+                    }
+                    try self.followCall(item, fact);
+                },
+                else => self.seed(fact, .unresolved),
+            }
+        }
+    }
+
+    fn followCall(self: *ArrayResultFlow, site: Value, destination: Fact) !void {
+        const targets = self.table.representation_facts.get(site.instance).?;
+        const callee = targets.calls.get(site.expr) orelse {
+            const normal = self.typing.call_index.callOf(self.typing, site.expr);
+            const ordinary = if (normal) |call| switch (call.target) {
+                .indirect, .erased => true,
+                .generic_callable => self.table.fixed_generic_calls.contains(site),
+                else => false,
+            } else false;
+            self.seed(destination, if (ordinary) .ordinary else .unresolved);
+            return;
+        };
+        if (self.results.items[callee.index()]) |result| {
+            try self.connect(result, destination);
+        } else {
+            const target = self.table.instances.items[callee.index()].key.body;
+            const external = target == .declaration and self.ast.declIsExtern(target.declaration);
+            self.seed(destination, if (external) .ordinary else .unresolved);
+        }
+    }
+
+    fn recordCalls(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, scope: types_mod.Instantiation) !void {
+        const targets = self.table.representation_facts.get(instance).?;
+        var calls = targets.calls.iterator();
+        while (calls.next()) |entry| {
+            const expression = entry.key_ptr.*;
+            const normal = self.typing.call_index.callOf(self.typing, expression) orelse continue;
+            try self.recordCall(pool, scope, .{ .instance = instance, .expr = expression }, null, entry.value_ptr.*, normal.args);
+        }
+        var protocols = targets.protocol_calls.iterator();
+        while (protocols.next()) |entry| {
+            const protocol = entry.key_ptr.*;
+            switch (protocol.role) {
+                .iterate, .next => continue,
+                .equals, .less => {},
+            }
+            if (protocol.placement != null) continue;
+            const pair = self.ast.binary(protocol.expression);
+            const tag = self.ast.exprTag(protocol.expression);
+            const args = protocol.role.comparisonArguments(tag, pair.lhs, pair.rhs);
+            try self.recordCall(pool, scope, .{ .instance = instance, .expr = protocol.expression }, protocol.role, entry.value_ptr.callee, &args);
+        }
+    }
+
+    fn recordCall(self: *ArrayResultFlow, pool: *Typing.Builder, scope: types_mod.Instantiation, site: Value, protocol: ?ProtocolRole, callee: InstanceId, args: []const ExprId) !void {
+        const target = self.table.instances.items[callee.index()].key.body;
+        if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) return;
+        var arguments: std.ArrayList(Argument) = .empty;
+        for (args, 0..) |arg, ordinal| {
+            if (arg == .none) continue;
+            const ty = try scope.through(pool, self.typing.exprType(arg));
+            if (!canCarryColumnar(pool, ty)) continue;
+            try arguments.append(self.scratch, .{
+                .ordinal = @intCast(ordinal),
+                .expression = arg,
+                .fact = try self.value(site.instance, arg),
+                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, target.declaration, ordinal),
+            });
+        }
+        if (arguments.items.len == 0) return;
+        const index = self.calls.items.len;
+        if (protocol == null) try self.by_call.put(self.scratch, site, index);
+        var call: Call = .{ .site = site, .protocol = protocol, .arguments = arguments.items };
+        for (arguments.items) |argument| {
+            const fact = &self.nodes.items[argument.fact.index()];
+            if (fact.ready) continue;
+            call.remaining += 1;
+            try fact.calls.append(self.scratch, index);
+        }
+        try self.calls.append(self.scratch, call);
+        if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
+    }
+
+    fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
+        return columnarRowType(pool.view(), ty) != null;
+    }
+
+    fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
+        const start = self.results.items.len;
+        const end = self.table.instances.items.len;
+        const first_fact = self.nodes.items.len;
+        try self.results.resize(self.scratch, end);
+        @memset(self.results.items[start..], null);
+        for (start..end) |ordinal| {
+            const instance_id: InstanceId = .at(@intCast(ordinal));
+            const key = self.table.instances.items[ordinal].key;
+            const source = sourceBody(self.ast, self.resolution, self.typing, key) orelse continue;
+            if (source.body == .none) continue;
+            const parameters = typecheck.bodyParametersOf(self.ast, self.resolution, self.typing, source.decl);
+            const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+            defer self.table.gpa.free(scope.args);
+            const ty = try scope.through(pool, source.returns);
+            const result = if (canCarryColumnar(pool, ty)) try self.add() else null;
+            self.results.items[ordinal] = result;
+            const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
+                .declaration => |decl| .{ .declaration = decl },
+                .closure => |closure| .{ .closure = self.typing.closureOf(closure).expr },
+                else => unreachable,
+            };
+            if (execution.bodyFor(body_key)) |body|
+                try self.recordBody(execution, body, instance_id, result, pool, scope);
+            try self.recordCalls(pool, instance_id, scope);
+            if (self.table.array_storage_uses.get(instance_id)) |sites| {
+                for (sites.items) |site| {
+                    try self.storage_uses.append(self.scratch, .{
+                        .instance = instance_id,
+                        .use = site,
+                        .array = try self.value(instance_id, site.array),
+                    });
+                }
+            }
+        }
+        try self.finishSources();
+        for (first_fact..self.nodes.items.len) |ordinal| {
+            self.nodes.items[ordinal].built = true;
+            try self.enqueue(@enumFromInt(ordinal));
+        }
+    }
+
+    /// A recursive return can close without an argument guess. Exclude
+    /// every value that still depends on an unselected call before taking
+    /// the union of origins in the remaining dependency cycles.
+    fn closeRecursiveResults(self: *ArrayResultFlow) !bool {
+        if (self.settled == self.nodes.items.len) return false;
+        var arena = std.heap.ArenaAllocator.init(self.table.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const blocked = try scratch.alloc(bool, self.nodes.items.len);
+        @memset(blocked, false);
+        var work: std.ArrayList(Fact) = .empty;
+        for (self.nodes.items, 0..) |entry, ordinal| {
+            if (!entry.waiting_for_call) continue;
+            blocked[ordinal] = true;
+            try work.append(scratch, @enumFromInt(ordinal));
+        }
+        while (work.pop()) |fact| {
+            for (self.nodes.items[fact.index()].users.items) |user| {
+                if (blocked[user.index()]) continue;
+                blocked[user.index()] = true;
+                try work.append(scratch, user);
+            }
+        }
+        for (self.nodes.items, blocked, 0..) |entry, is_blocked, ordinal| {
+            if (!entry.ready and !is_blocked and entry.modes != 0)
+                try work.append(scratch, @enumFromInt(ordinal));
+        }
+        try self.spreadCycleModes(scratch, blocked, &work);
+        for (self.nodes.items, blocked, 0..) |*entry, is_blocked, ordinal| {
+            if (entry.ready or is_blocked or entry.modes != 0) continue;
+            entry.modes = @intFromEnum(Mode.unresolved);
+            try work.append(scratch, @enumFromInt(ordinal));
+        }
+        try self.spreadCycleModes(scratch, blocked, &work);
+        const before = self.settled;
+        for (self.nodes.items, blocked, 0..) |*entry, is_blocked, ordinal| {
+            if (entry.ready or is_blocked) continue;
+            entry.ready = true;
+            self.settled += 1;
+            try self.ready.append(self.scratch, @enumFromInt(ordinal));
+        }
+        return self.settled != before;
+    }
+
+    fn publishLocalLayouts(self: *ArrayResultFlow, live: []const bool, sink: *Sink, refused: *std.AutoHashMapUnmanaged(ExprId, void)) !void {
+        const kept = self.table.array_value_layout_arena.allocator();
+        var values_by_instance: std.AutoHashMapUnmanaged(InstanceId, *ArrayExpressionLayouts) = .empty;
+        for (self.pending.items) |site| {
+            if (!live[site.instance.index()]) continue;
+            const fact = self.nodes.items[self.values.get(site).?.index()];
+            const layout: ?types_mod.ArrayStorage = if (fact.ready) switch (fact.modes) {
+                @intFromEnum(Mode.ordinary) => .ordinary,
+                @intFromEnum(Mode.columnar) => .columnar,
+                else => null,
+            } else null;
+            if (layout) |storage| {
+                const row = try values_by_instance.getOrPut(self.scratch, site.instance);
+                if (!row.found_existing) {
+                    row.value_ptr.* = try kept.create(ArrayExpressionLayouts);
+                    row.value_ptr.*.* = .empty;
+                    self.table.instances.items[site.instance.index()].array_value_layouts = row.value_ptr.*;
+                }
+                try row.value_ptr.*.put(kept, site.expr, storage);
+            } else switch (self.ast.exprTag(site.expr)) {
+                .conditional, .match_, .match_read, .loop_, .unwrap_else => {
+                    if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
+                    const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
+                    const message = if (fact.modes & mixed == mixed)
+                        "this control-flow join has incompatible array layouts"
+                    else
+                        "cannot establish a physical array layout for this control-flow join";
+                    try sink.addError(.t_soa_layout, self.ast.fileOfExpr(site.expr), self.ast.exprSpan(site.expr), message, "produce the same layout on every incoming path with explicit relayout where needed");
+                },
+                else => {},
+            }
+        }
+        for (self.assignments.items) |assignment| {
+            if (!live[assignment.source.instance.index()]) continue;
+            const from = self.nodes.items[assignment.from.index()];
+            const to = self.nodes.items[assignment.to.index()];
+            const settled = from.ready and to.ready and
+                (from.modes == @intFromEnum(Mode.ordinary) or from.modes == @intFromEnum(Mode.columnar)) and
+                (to.modes == @intFromEnum(Mode.ordinary) or to.modes == @intFromEnum(Mode.columnar));
+            if (settled and from.modes == to.modes) continue;
+            const expression = assignment.source.expr;
+            if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
+            const message = if (settled)
+                "this assignment changes the array's established layout"
+            else
+                "cannot establish compatible array layouts for this assignment";
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), message, "assign an array with the destination's layout or use an explicit relayout");
+        }
+        for (self.qualified_bindings.items) |binding| {
+            if (!live[binding.source.instance.index()]) continue;
+            const fact = self.nodes.items[binding.array.index()];
+            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) continue;
+            const expression = binding.source.expr;
+            if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`");
+        }
+    }
+
+    fn spreadCycleModes(self: *ArrayResultFlow, scratch: std.mem.Allocator, blocked: []const bool, work: *std.ArrayList(Fact)) !void {
+        while (work.pop()) |fact| {
+            const source = self.nodes.items[fact.index()];
+            for (source.users.items) |user| {
+                const target = &self.nodes.items[user.index()];
+                if (target.ready or blocked[user.index()]) continue;
+                const combined = target.modes | source.modes;
+                if (combined == target.modes) continue;
+                target.modes = combined;
+                try work.append(scratch, user);
+            }
+        }
+    }
+
+    fn publishReady(self: *ArrayResultFlow) !void {
+        while (self.ready.pop()) |fact| {
+            const entry = self.nodes.items[fact.index()];
+            for (entry.users.items) |id| {
+                const user = &self.nodes.items[id.index()];
+                user.modes |= entry.modes;
+                user.remaining -= 1;
+                try self.enqueue(id);
+            }
+            for (entry.calls.items) |index| {
+                const call = &self.calls.items[index];
+                call.remaining -= 1;
+                if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
+            }
+        }
+    }
+};
+
+/// Follow only published call targets and fixed body references. Both
+/// layout diagnostics and final instance compaction use this reachability.
+fn collectReachedInstances(
+    gpa: std.mem.Allocator,
+    builder: *const TableBuilder,
+    canonical: ?[]const InstanceId,
+    origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId),
+) ![]InstanceId {
+    const Walk = struct {
+        gpa: std.mem.Allocator,
+        canonical: ?[]const InstanceId,
+        seen: []bool,
+        reached: std.ArrayList(InstanceId) = .empty,
+
+        fn add(self: *@This(), id: InstanceId) !void {
+            const selected = if (self.canonical) |aliases| aliases[id.index()] else id;
+            if (self.seen[selected.index()]) return;
+            self.seen[selected.index()] = true;
+            try self.reached.append(self.gpa, selected);
+        }
+    };
+    const visited = try gpa.alloc(bool, builder.instances.items.len);
+    defer gpa.free(visited);
+    @memset(visited, false);
+    var walk: Walk = .{ .gpa = gpa, .canonical = canonical, .seen = visited };
+    errdefer walk.reached.deinit(gpa);
+    var roots = builder.roots.keyIterator();
+    while (roots.next()) |root| try walk.add(root.*);
+    var cursor: usize = 0;
+    while (cursor < walk.reached.items.len) : (cursor += 1) {
+        const owner = walk.reached.items[cursor];
+        const facts = builder.representation_facts.get(owner).?;
+        if (facts.erased_callable) |callee| try walk.add(callee);
+        var calls = facts.calls.valueIterator();
+        while (calls.next()) |callee| try walk.add(callee.*);
+        var placed_calls = facts.placed_calls.valueIterator();
+        while (placed_calls.next()) |callee| try walk.add(callee.*);
+        var protocols = facts.protocol_calls.valueIterator();
+        while (protocols.next()) |call| try walk.add(call.callee);
+        const logical = if (origins) |rows| rows.get(owner) orelse owner else owner;
+        const refs = builder.reference_ranges.items[logical.index()];
+        for (builder.reference_targets.items[refs.start..refs.end]) |callee| try walk.add(callee);
+        if (builder.release_plans.get(owner)) |plan|
+            for (plan.calls) |call| try walk.add(call.callee);
+    }
+    return walk.reached.toOwnedSlice(gpa);
+}
+
+fn settleArrayResults(
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    disposals: *const DisposalPlan,
+    sink: *Sink,
+    out: *Instantiation,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var flow: ArrayResultFlow = .{
+        .scratch = arena.allocator(),
+        .ast = &program.ast,
+        .resolution = resolution,
+        .typing = typing,
+        .table = &out.builder,
+    };
+    try flow.buildNew(&disposals.value_flow, &out.pool);
+    while (true) {
+        try flow.publishReady();
+        const index = flow.ready_calls.pop() orelse {
+            if (try flow.closeRecursiveResults()) continue;
+            break;
+        };
+        const call = flow.calls.items[index];
+        const targets = out.builder.representation_facts.get(call.site.instance).?;
+        const callee = if (call.protocol) |role|
+            &targets.protocol_calls.getPtr(.{ .expression = call.site.expr, .role = role }).?.callee
+        else
+            targets.calls.getPtr(call.site.expr).?;
+        var key = out.builder.instances.items[callee.index()].key;
+        var columns: std.ArrayList(u32) = .empty;
+        for (call.arguments) |argument| {
+            switch (flow.nodes.items[argument.fact.index()].modes) {
+                @intFromEnum(ArrayResultFlow.Mode.ordinary) => if (argument.columnar_required) {
+                    const selected = &flow.calls.items[index];
+                    selected.refused = true;
+                    if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
+                },
+                @intFromEnum(ArrayResultFlow.Mode.columnar) => try columns.append(flow.scratch, argument.ordinal),
+                else => flow.calls.items[index].refused = true,
+            }
+        }
+        flow.calls.items[index].selected = true;
+        const refused = flow.calls.items[index].refused;
+        if (!refused) {
+            key.columnar_parameters = columns.items;
+            const selected = try out.builder.intern(key, program, &out.pool);
+            callee.* = selected.id;
+            var next = flow.results.items.len;
+            while (next < out.builder.instances.items.len) : (next += 1) {
+                try discoverReporting(gpa, &program.ast, program, resolution, typing, &out.pool, &out.builder, .at(@intCast(next)), disposals, sink);
+            }
+            if (next != flow.results.items.len) try flow.buildNew(&disposals.value_flow, &out.pool);
+        }
+        if (call.protocol == null) if (flow.values.get(call.site)) |fact| {
+            flow.nodes.items[fact.index()].waiting_for_call = false;
+            if (refused) flow.seed(fact, .unresolved) else try flow.followCall(call.site, fact);
+            try flow.enqueue(fact);
+        };
+    }
+    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null);
+    const live = try flow.scratch.alloc(bool, flow.results.items.len);
+    @memset(live, false);
+    for (reached) |id| live[id.index()] = true;
+    var refused_uses: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+    try flow.publishLocalLayouts(live, sink, &refused_uses);
+    for (flow.storage_uses.items) |tracked| {
+        if (!live[tracked.instance.index()]) continue;
+        const fact = flow.nodes.items[tracked.array.index()];
+        const required = switch (tracked.use.required) {
+            .ordinary => ArrayResultFlow.Mode.ordinary,
+            .columnar => ArrayResultFlow.Mode.columnar,
+        };
+        if (fact.ready and fact.modes == @intFromEnum(required)) continue;
+        const expression = tracked.use.at;
+        if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
+        const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
+        const message = switch (tracked.use.kind) {
+            .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
+            .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
+            .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
+            .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+            .field => typecheck.array_field_layout_message,
+            .element => "an array element must match its declared array layout",
+            .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
+            .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
+            .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
+        };
+        const help = switch (tracked.use.kind) {
+            .row_slice => typecheck.columnar_row_slice_help,
+            .row_observation => typecheck.columnar_row_observation_help,
+            .row_walk => typecheck.columnar_row_walk_help,
+            .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
+            .field, .element, .variant_payload, .newtype_base, .capture => switch (required) {
+                .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
+                .columnar => "supply a columnar array or convert with `mem.to_soa`",
+                .unresolved => unreachable,
+            },
+        };
+        try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
+    }
+    for (flow.calls.items) |call| {
+        if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
+        if (call.layout_mismatch != .none) {
+            const argument = call.layout_mismatch;
+            try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument), program.ast.exprSpan(argument), "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`");
+            continue;
+        }
+        const expression = call.site.expr;
+        try sink.addError(
+            .t_soa_layout,
+            program.ast.fileOfExpr(expression),
+            program.ast.exprSpan(expression),
+            "cannot establish a physical layout for this call argument",
+            "supply an argument with a known array representation",
+        );
+    }
+    for (reached) |id| {
+        const instance = &out.builder.instances.items[id.index()];
+        const result = flow.results.items[id.index()] orelse continue;
+        const fact = flow.nodes.items[result.index()];
+        const mode = if (fact.ready) fact.modes else 0;
+        const declaration = instance.key.body;
+        if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, declaration.declaration) and
+            mode != @intFromEnum(ArrayResultFlow.Mode.columnar))
+        {
+            const written = flow.ast.declReturnRef(declaration.declaration).at;
+            try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`");
+            continue;
+        }
+        switch (mode) {
+            @intFromEnum(ArrayResultFlow.Mode.ordinary) => instance.array_result = .ordinary,
+            @intFromEnum(ArrayResultFlow.Mode.columnar) => instance.array_result = .columnar,
+            else => {
+                const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
+                try sink.addError(
+                    .t_soa_layout,
+                    program.ast.fileOfExpr(source.body),
+                    program.ast.exprSpan(source.body),
+                    "cannot establish one physical layout for this array result",
+                    "all returning paths must produce compatible layouts",
+                );
+            },
+        }
+    }
+
+    // Materialized code addresses use the structural callable ABI. Check
+    // concrete result facts as well as written qualifiers so an ordinary
+    // signature cannot erase a columnar result inferred from its body.
+    for (reached) |id| {
+        const instance = out.builder.instances.items[id.index()];
+        if (instance.key.body == .erased_entry) {
+            const range = out.builder.reference_ranges.items[id.index()];
+            for (out.builder.reference_targets.items[range.start..range.end]) |closure_id| {
+                const target = out.builder.instances.items[closure_id.index()];
+                if (target.key.body != .closure or target.array_result == .ordinary) continue;
+                const expression = typing.closureOf(target.key.body.closure).expr;
+                if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
+                try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this erased closure requires an ordinary array result", "return an ordinary array or explicitly convert its result with `mem.to_aos`");
+            }
+        }
+        const facts = out.builder.representation_facts.get(id).?;
+        var calls = facts.calls.iterator();
+        while (calls.next()) |entry| {
+            const expression = entry.key_ptr.*;
+            if (typing.call_index.functionValueOf(typing, expression) == null) continue;
+            const target = out.builder.instances.items[entry.value_ptr.index()];
+            const body = target.key.body;
+            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, body.declaration);
+            if (!written and target.key.columnar_parameters.len == 0 and target.array_result == .ordinary) continue;
+            if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
+            try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
+        }
+    }
 }
 
 /// Whether `d` is a member of something generic: an implementation with
@@ -2113,7 +3078,14 @@ fn discoverReporting(
     // Emission reads a concrete signature before it reaches the body. Settle
     // both halves here so the sealed pool already contains every handle the
     // function header names.
-    _ = try walk.through(source.returns);
+    const answer = try walk.through(source.returns);
+    if (key.body == .declaration and typecheck.qualifiedResult(ast, source.decl) and answer != .poison) {
+        builder.reaches_physical_result = true;
+        if (!try pool.prepareColumnarArray(answer)) {
+            const written = ast.declReturnRef(source.decl);
+            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+        }
+    }
     _ = try walk.through(source.signature);
     if (key.body == .closure) {
         const descriptor = typing.closureOf(key.body.closure);
@@ -2124,7 +3096,14 @@ fn discoverReporting(
         }
     }
     for (source.params) |parameter| {
-        _ = try walk.through(typing.bindingType(parameter));
+        const concrete = try walk.through(typing.bindingType(parameter));
+        const ordinal = resolution.paramIndexOf(parameter);
+        if (key.body == .declaration and typecheck.qualifiedParameter(ast, source.decl, ordinal) and
+            concrete != .poison and !try pool.prepareColumnarArray(concrete))
+        {
+            const written = ast.declParams(source.decl)[ordinal].written;
+            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+        }
     }
 
     // Entry guards contribute exactly the same concrete dependencies as
@@ -2172,8 +3151,34 @@ const Discovery = struct {
         return target.id;
     }
 
+    /// Physical layout evidence for known arguments. A parameter reads the
+    /// ABI of this instance; an annotated local reads its checked binding.
+    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) bool {
+        var at = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(at) == .marked or self.ast.exprTag(at) == .copy_)
+            at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return false;
+        const key = self.table.instances.items[self.owner.index()].key;
+        return bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) == .columnar;
+    }
+
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
-        const target = try self.table.intern(key, self.program, self.pool);
+        var formed = key;
+        var columns: std.ArrayList(u32) = .empty;
+        defer columns.deinit(self.gpa);
+        if (self.typing.columnar_bindings.count() != 0 and
+            (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration) and !self.ast.declIsExport(key.body.declaration))))
+        {
+            if (self.calls.callOf(self.typing, expression)) |normal| {
+                for (normal.args, 0..) |argument, ordinal| {
+                    const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, key.body.declaration, ordinal);
+                    if (required or (argument != .none and self.knownColumnarArgument(argument)))
+                        try columns.append(self.gpa, @intCast(ordinal));
+                }
+                formed.columnar_parameters = columns.items;
+            }
+        }
+        const target = try self.table.intern(formed, self.program, self.pool);
         const facts = self.table.representation_facts.get(self.owner).?;
         try facts.calls.put(self.gpa, expression, target.id);
     }
@@ -2208,7 +3213,7 @@ const Discovery = struct {
         // Every reached expression is emitted at its concrete type. Settling
         // it is discovery work even where the expression contributes no call
         // key of its own.
-        _ = try self.through(self.typing.exprType(id));
+        const concrete = try self.through(self.typing.exprType(id));
 
         // A checked constant contributes its retained value and concrete type,
         // with no calls or dependencies left to discover in its initializer.
@@ -2255,7 +3260,14 @@ const Discovery = struct {
             .tuple_pattern,
             => {},
 
-            .lambda => for (self.ast.lambda(id).captures) |capture| try self.expr(capture.source),
+            .lambda => for (self.ast.lambda(id).captures) |capture| {
+                try self.expr(capture.source);
+                if (capture.source == .none) continue;
+                const held = try self.through(self.typing.exprType(capture.source));
+                const receiver = self.pool.view().observedReceiver(held).receiver;
+                try self.requireArrayStorage(capture.source, .{ .ty = receiver, .array = .ordinary }, .capture);
+                if (capture.convention != .sink) try self.requireRowObservation(capture.source);
+            },
 
             .block => try self.block(id),
             .conditional => {
@@ -2317,6 +3329,10 @@ const Discovery = struct {
             else {
                 const pair = self.ast.binary(id);
                 try self.expr(pair.lhs);
+                if (self.calls.rangePlaceOf(self.typing, id) != null) {
+                    const array = try self.through(self.typing.exprType(pair.lhs));
+                    try self.requireArrayStorage(pair.lhs, .{ .ty = array, .array = .ordinary }, .row_slice);
+                }
                 const write = self.projection_write;
                 self.projection_write = false;
                 defer self.projection_write = write;
@@ -2333,7 +3349,12 @@ const Discovery = struct {
                 try self.expr(ends.lhs);
                 try self.expr(ends.rhs);
             },
-            .grouped, .negate, .not, .marked, .field, .dereference, .copy_, .borrow, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .grouped, .negate, .not, .marked, .field, .dereference, .copy_, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .borrow => {
+                const operand = self.ast.unaryOperand(id);
+                try self.expr(operand);
+                try self.requireRowObservation(operand);
+            },
             .panic_at => {
                 const operands = self.ast.binary(id);
                 try self.expr(operands.lhs);
@@ -2342,11 +3363,27 @@ const Discovery = struct {
             .variant_ref => {},
 
             .interp => for (self.ast.interpolation(id).pieces) |part| try self.expr(part),
-            .array_literal, .tuple_literal => for (self.ast.call(id).args) |part| try self.expr(part),
+            .array_literal => for (self.ast.call(id).args) |part| {
+                try self.expr(part);
+                if (self.pool.get(concrete) == .array) try self.requireArrayStorage(part, .{ .ty = self.pool.get(concrete).array.element, .array = .ordinary }, .element);
+            },
+            .tuple_literal => {
+                try self.pool.ensureFilled(concrete);
+                for (self.ast.call(id).args, 0..) |part, index| {
+                    try self.expr(part);
+                    if (self.pool.get(concrete) == .struct_) try self.requireArrayStorage(part, self.pool.view().fieldStorage(concrete, @intCast(index)), .field);
+                }
+            },
             .struct_literal => {
+                try self.pool.ensureFilled(concrete);
                 const fields = self.ast.call(id).args;
                 var i: usize = 1;
-                while (i < fields.len) : (i += 2) try self.expr(fields[i]);
+                while (i < fields.len) : (i += 2) {
+                    try self.expr(fields[i]);
+                    if (self.pool.get(concrete) != .struct_) continue;
+                    const field = self.typing.fieldSelection(self.ast.exprMain(fields[i - 1])) orelse continue;
+                    try self.requireArrayStorage(fields[i], self.pool.view().fieldStorage(concrete, field.field.index()), .field);
+                }
                 if (self.ast.structLiteralBase(id)) |base| try self.expr(base);
             },
             .unwrap_else => {
@@ -2357,6 +3394,7 @@ const Discovery = struct {
             .match_, .match_read => {
                 const match = self.ast.call(id);
                 try self.expr(match.callee);
+                if (tag == .match_read) try self.requireRowObservation(match.callee);
                 var i: usize = 1;
                 while (i < match.args.len) : (i += 2) try self.expr(match.args[i]);
             },
@@ -2476,10 +3514,49 @@ const Discovery = struct {
         }
     }
 
+    fn retainStorageUse(self: *Discovery, use: ArrayStorageUse) !void {
+        const entry = try self.table.array_storage_uses.getOrPut(self.gpa, self.owner);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(self.gpa, use);
+    }
+
+    fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
+        const row = columnarRowType(self.pool.view(), storage.ty) orelse return;
+        if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
+        try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
+    }
+
+    fn requireRowObservation(self: *Discovery, operand: ExprId) !void {
+        if (try fixedArrayRowBase(self.ast, self.typing, self.pool, self.instance, operand)) |base|
+            try self.retainStorageUse(.{ .at = self.ast.withoutGroups(operand), .array = base, .kind = .row_observation });
+    }
+
+    fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
+        for (call_row.args) |argument| {
+            if (argument == .none) continue;
+            const held = try self.through(self.typing.exprType(argument));
+            const receiver = self.pool.view().observedReceiver(held).receiver;
+            try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
+        }
+    }
+
     fn call(self: *Discovery, id: ExprId) std.mem.Allocator.Error!void {
         const call_node = self.ast.call(id);
         const normal = self.calls.callOf(self.typing, id) orelse {
             for (call_node.args) |arg| try self.expr(arg);
+            if (@import("resolve.zig").constructionOf(self.ast, self.resolution, id) != null and call_node.args.len == 1) {
+                const operand = call_node.args[0];
+                const ty = try self.through(self.typing.exprType(operand));
+                try self.requireArrayStorage(operand, .{ .ty = ty, .array = .ordinary }, .newtype_base);
+                return;
+            }
+            const variant = types_mod.variantOrdinalOf(&self.resolution.variant_ordinals, &self.typing.variant_uses, self.ast.withoutGroups(call_node.callee)) orelse return;
+            const carrier = try self.through(self.typing.exprType(id));
+            if (self.pool.get(carrier) != .enum_) return;
+            for (call_node.args, 0..) |arg, index| {
+                const ty = try self.pool.variantFieldType(carrier, variant, @intCast(index));
+                try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);
+            }
             return;
         };
         if (normal.target.calleeIsValue()) try self.expr(call_node.callee);
@@ -2488,14 +3565,35 @@ const Discovery = struct {
         }
 
         const named = switch (normal.target) {
-            .closure_recovery, .array_view, .array_length => return,
+            .closure_recovery, .array_length => return,
+            .array_view => {
+                const receiver = try self.through(normal.receiver_adjustments[0].?.receiver);
+                const row = columnarRowType(self.pool.view(), receiver) orelse return;
+                if (self.pool.get(row).struct_.ownership_policy == .copyable)
+                    try self.retainStorageUse(.{ .at = id, .array = normal.args[0], .kind = .row_slice });
+                return;
+            },
             .declared => |decl| decl,
             .closure => return self.closureReached(self.typing.exprType(call_node.callee), id),
             // A callable typed by a generic parameter reaches the closure body
             // that parameter settles to; any other callable is called
             // indirectly and names no body.
-            .generic_callable => |parameter| return self.closureReached(parameter, id),
-            .indirect, .erased => return,
+            .generic_callable => |parameter| {
+                const concrete = try self.through(parameter);
+                switch (self.pool.get(concrete)) {
+                    .closure => return self.closureReached(parameter, id),
+                    .callable => {
+                        try self.table.fixed_generic_calls.put(self.gpa, .{ .instance = self.owner, .expr = id }, {});
+                        try self.recordFixedABIArguments(normal);
+                    },
+                    else => {},
+                }
+                return;
+            },
+            .indirect, .erased => {
+                try self.recordFixedABIArguments(normal);
+                return;
+            },
         };
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
@@ -2546,13 +3644,30 @@ const Discovery = struct {
                 _ = try self.reference(.{ .body = body, .args = &.{}, .self_ty = .poison });
             return;
         }
+        if (self.raw_accesses.relayout(decl) != null) {
+            try self.prepareArrayRelayout(normal);
+            return;
+        }
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
+        if (self.ast.declIsExtern(decl) or self.ast.declIsExport(decl)) try self.recordFixedABIArguments(normal);
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
         const recorded = normal.selection.own_args;
         const args = try self.gpa.alloc(TypeId, recorded.len);
         defer self.gpa.free(args);
         for (recorded, 0..) |arg, i| args[i] = try self.through(arg);
         try self.internCalled(id, .{ .body = .{ .declaration = decl }, .args = args, .self_ty = held, .impl_args = impl_args });
+    }
+
+    /// Canonicalize the column types before sealing the concrete pool. The
+    /// primitive's generic signature cannot establish the shape of its row.
+    fn prepareArrayRelayout(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
+        const array_type = try self.through(self.typing.exprType(call_row.at));
+        if (array_type == .never or array_type == .poison) return;
+        if (!try self.pool.prepareColumnarArray(array_type)) {
+            try self.sink.addError(.t_soa_layout, self.ast.fileOfExpr(call_row.at), self.ast.exprSpan(call_row.at), "array relayout requires an owned, copyable record with a representable column layout", "use a fixed array of owned, copyable records");
+            return;
+        }
+        self.table.reaches_physical_result = true;
     }
 
     /// No predicate work exists for ordinary calls. Accepted generic arguments
@@ -2762,24 +3877,44 @@ const Discovery = struct {
         const equals = traitMemberNamed(self.ast, self.resolution, equality, "equals");
         const less = traitMemberNamed(self.ast, self.resolution, comparable, "less");
 
-        switch (tag) {
-            .eq, .ne => if (try self.implemented(equality, equals, &.{}, operand, id)) |found|
-                try self.internImplemented(found),
-            .lt, .gt => if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
-                try self.internImplemented(found),
-            .le, .ge => {
-                if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
-                    try self.internImplemented(found);
-                if (try self.implemented(equality, equals, &.{}, operand, id)) |equal|
-                    try self.internImplemented(equal);
-            },
-            else => unreachable,
+        if (tag != .eq and tag != .ne) {
+            if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
+                try self.comparisonTarget(id, .less, comparable.?, operand, found);
         }
+        if (tag != .lt and tag != .gt) {
+            if (try self.implemented(equality, equals, &.{}, operand, id)) |found|
+                try self.comparisonTarget(id, .equals, equality.?, operand, found);
+        }
+    }
+
+    fn comparisonTarget(self: *Discovery, expression: ExprId, role: ProtocolRole, trait: DeclId, operand: TypeId, found: Implemented) !void {
+        if (!ArrayResultFlow.canCarryColumnar(self.pool, operand)) return self.internImplemented(found);
+        if (self.ast.declIsExtern(found.member) or self.ast.declIsExport(found.member)) {
+            const pair = self.ast.binary(expression);
+            const storage: types_mod.StorageType = .{ .ty = operand, .array = .ordinary };
+            try self.requireArrayStorage(pair.lhs, storage, .callable_abi);
+            try self.requireArrayStorage(pair.rhs, storage, .callable_abi);
+            return self.internImplemented(found);
+        }
+        const target = try self.table.intern(.{
+            .body = .{ .declaration = found.member },
+            .args = &.{},
+            .self_ty = found.held,
+            .impl_args = found.impl_args,
+        }, self.program, self.pool);
+        const facts = self.table.representation_facts.get(self.owner).?;
+        try facts.protocol_calls.put(self.gpa, .{ .expression = expression, .role = role }, .{
+            .callee = target.id,
+            .trait = trait,
+            .receiver = operand,
+            .answers = .bool_,
+        });
     }
 
     fn walkFor(self: *Discovery, id: ExprId, tag: node.Expr.Tag, head: ExprId) std.mem.Allocator.Error!void {
         const walked = try self.through(self.typing.exprType(head));
         try self.expr(head);
+        if (tag != .for_) try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
 
         switch (self.pool.view().get(walked)) {
             // A walk whose head diverges never asks what it yields.
@@ -3479,88 +4614,33 @@ const RequestFlow = struct {
     /// follow their sealed selected targets instead of provisional defaults.
     /// Work is O(instances + reached call/reference edges), plus rebuilding the
     /// retained key index. The only instance-sized arrays belong to this pass.
-    fn publish(self: *RequestFlow, canonical: []const InstanceId) !void {
-        const builder = &self.out.builder;
+    fn publish(gpa: std.mem.Allocator, builder: *TableBuilder, canonical: []const InstanceId, origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId)) !void {
         const count = builder.instances.items.len;
         std.debug.assert(canonical.len == count);
-        const kept = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(kept);
+        const kept = try gpa.alloc(bool, count);
+        defer gpa.free(kept);
         @memset(kept, false);
-        const remap = try self.gpa.alloc(InstanceId, count);
-        defer self.gpa.free(remap);
+        const remap = try gpa.alloc(InstanceId, count);
+        defer gpa.free(remap);
         @memset(remap, .none);
-        var reached: std.ArrayList(InstanceId) = .empty;
-        defer reached.deinit(self.gpa);
-        try reached.ensureTotalCapacity(self.gpa, count);
-        var roots = builder.roots.keyIterator();
-        while (roots.next()) |root| {
-            const selected = canonical[root.index()];
-            if (remap[selected.index()] != .none) continue;
-            remap[selected.index()] = selected;
-            reached.appendAssumeCapacity(selected);
-        }
-        var cursor: usize = 0;
-        while (cursor < reached.items.len) : (cursor += 1) {
-            const owner = reached.items[cursor];
-            const facts = builder.representation_facts.get(owner).?;
-            if (facts.erased_callable) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] == .none) {
-                    remap[selected.index()] = selected;
-                    reached.appendAssumeCapacity(selected);
-                }
-            }
-            var calls = facts.calls.valueIterator();
-            while (calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            var placed_calls = facts.placed_calls.valueIterator();
-            while (placed_calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            var protocols = facts.protocol_calls.valueIterator();
-            while (protocols.next()) |protocol| {
-                const selected = canonical[protocol.callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            const logical = self.logical_origins.get(owner) orelse owner;
-            const refs = builder.reference_ranges.items[logical.index()];
-            for (builder.reference_targets.items[refs.start..refs.end]) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            if (builder.release_plans.get(owner)) |plan| for (plan.calls) |call| {
-                const selected = canonical[call.callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            };
-        }
+        const reached = try collectReachedInstances(gpa, builder, canonical, origins);
+        defer gpa.free(reached);
+        for (reached) |id| remap[id.index()] = id;
         // Stable original order keeps identity numbering deterministic. Allocate
         // every replacement before transferring ownership or mutating facts.
         var instances: std.ArrayList(Instance) = .empty;
-        errdefer instances.deinit(self.gpa);
-        try instances.ensureTotalCapacity(self.gpa, reached.items.len);
+        errdefer instances.deinit(gpa);
+        try instances.ensureTotalCapacity(gpa, reached.len);
         var keyed: Chain(.newest_first) = .empty;
-        errdefer keyed.deinit(self.gpa);
-        try keyed.reserve(self.gpa, @intCast(reached.items.len), reached.items.len);
+        errdefer keyed.deinit(gpa);
+        try keyed.reserve(gpa, @intCast(reached.len), reached.len);
         for (builder.instances.items, 0..) |instance, old| {
             if (remap[old] == .none) continue;
             std.debug.assert(canonical[old].index() == old);
             kept[old] = true;
             const id = InstanceId.at(@intCast(instances.items.len));
             remap[old] = id;
-            try keyed.note(self.gpa, instance.key.hash(), @intCast(id.index()));
+            try keyed.note(gpa, instance.key.hash(), @intCast(id.index()));
             instances.appendAssumeCapacity(instance);
         }
         // Alias remaps are needed by calls/references, but aliases do not
@@ -3569,26 +4649,26 @@ const RequestFlow = struct {
             remap[old] = remap[canonical[old].index()];
         };
         var published_facts: RepresentationMap = .empty;
-        errdefer published_facts.deinit(self.gpa);
-        try published_facts.ensureTotalCapacity(self.gpa, @intCast(reached.items.len));
+        errdefer published_facts.deinit(gpa);
+        try published_facts.ensureTotalCapacity(gpa, @intCast(reached.len));
         var published_roots: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
-        errdefer published_roots.deinit(self.gpa);
-        try published_roots.ensureTotalCapacity(self.gpa, builder.roots.count());
-        roots = builder.roots.keyIterator();
+        errdefer published_roots.deinit(gpa);
+        try published_roots.ensureTotalCapacity(gpa, builder.roots.count());
+        var roots = builder.roots.keyIterator();
         while (roots.next()) |root| published_roots.putAssumeCapacity(remap[root.index()], {});
         var published_plans: std.AutoHashMapUnmanaged(InstanceId, ClosureReleasePlan) = .empty;
         errdefer {
             var plans = published_plans.valueIterator();
-            while (plans.next()) |plan| self.gpa.free(plan.calls);
-            published_plans.deinit(self.gpa);
+            while (plans.next()) |plan| gpa.free(plan.calls);
+            published_plans.deinit(gpa);
         }
-        try published_plans.ensureTotalCapacity(self.gpa, builder.release_plans.count());
+        try published_plans.ensureTotalCapacity(gpa, builder.release_plans.count());
         var old_plans = builder.release_plans.iterator();
         while (old_plans.next()) |entry| {
             if (!kept[entry.key_ptr.index()]) continue;
             const id = remap[entry.key_ptr.index()];
             if (id == .none) continue;
-            const calls = try self.gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
+            const calls = try gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
             for (calls) |*call| {
                 call.callee = remap[call.callee.index()];
                 std.debug.assert(call.callee != .none);
@@ -3630,35 +4710,36 @@ const RequestFlow = struct {
             }
         }
         for (builder.instances.items, 0..) |instance, old| if (!kept[old]) {
-            self.gpa.free(instance.key.args);
-            self.gpa.free(instance.key.impl_args);
-            self.gpa.free(instance.key.representations);
-            self.gpa.free(instance.key.input_profiles);
-            freeRequestPaths(self.gpa, instance.key.creator_results);
-            freeRequestPaths(self.gpa, instance.key.schema_requests);
-            freeComponentRequests(self.gpa, instance.key.component_requests);
-            freeTypeRequests(self.gpa, instance.key.type_requests);
-            self.gpa.free(instance.name);
+            gpa.free(instance.key.args);
+            gpa.free(instance.key.impl_args);
+            gpa.free(instance.key.representations);
+            gpa.free(instance.key.columnar_parameters);
+            gpa.free(instance.key.input_profiles);
+            freeRequestPaths(gpa, instance.key.creator_results);
+            freeRequestPaths(gpa, instance.key.schema_requests);
+            freeComponentRequests(gpa, instance.key.component_requests);
+            freeTypeRequests(gpa, instance.key.type_requests);
+            gpa.free(instance.name);
         };
         old_facts = builder.representation_facts.iterator();
         while (old_facts.next()) |entry| if (!kept[entry.key_ptr.index()]) {
-            entry.value_ptr.*.deinit(self.gpa);
-            self.gpa.destroy(entry.value_ptr.*);
+            entry.value_ptr.*.deinit(gpa);
+            gpa.destroy(entry.value_ptr.*);
         };
         var plans = builder.release_plans.valueIterator();
-        while (plans.next()) |plan| self.gpa.free(plan.calls);
-        builder.instances.deinit(self.gpa);
-        builder.keyed.deinit(self.gpa);
-        builder.representation_facts.deinit(self.gpa);
-        builder.release_plans.deinit(self.gpa);
-        builder.roots.deinit(self.gpa);
+        while (plans.next()) |plan| gpa.free(plan.calls);
+        builder.instances.deinit(gpa);
+        builder.keyed.deinit(gpa);
+        builder.representation_facts.deinit(gpa);
+        builder.release_plans.deinit(gpa);
+        builder.roots.deinit(gpa);
         builder.instances = instances;
         builder.keyed = keyed;
         builder.representation_facts = published_facts;
         builder.release_plans = published_plans;
         builder.roots = published_roots;
-        builder.reference_targets.clearAndFree(self.gpa);
-        builder.reference_ranges.clearAndFree(self.gpa);
+        builder.reference_targets.clearAndFree(gpa);
+        builder.reference_ranges.clearAndFree(gpa);
     }
 
     fn deinit(self: *RequestFlow) void {
@@ -4749,6 +5830,9 @@ const RequestSummaries = struct {
                 if (target_key.input_profiles.len != 0) try profiles.noteBirth(target.id, owner, call_index);
                 if (target.fresh) {
                     builder.request_contexts_created += 1;
+                    const logical_target = builder.instances.items[call.logical.index()];
+                    builder.instances.items[target.id.index()].array_result = logical_target.array_result;
+                    builder.instances.items[target.id.index()].array_value_layouts = logical_target.array_value_layouts;
                     try flow.logical_origins.put(self.gpa, target.id, call.logical);
                 }
                 if (call.site == .generated) {
@@ -4944,8 +6028,14 @@ fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution
 
 fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation, receipt_allocator: ReceiptAllocator) !void {
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
-        // Logical discovery already owns the ordinary call/reference/release
-        // targets. Publish those rows without constructing request topology.
+        // Physical discovery can replace tentative targets even when no
+        // body requests SIMD. Publish those targets without a SIMD graph.
+        if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result) {
+            const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
+            defer gpa.free(identity);
+            for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
+            try RequestFlow.publish(gpa, &out.builder, identity, null);
+        }
         var facts = out.builder.representation_facts.valueIterator();
         while (facts.next()) |row| row.*.seal(null);
         return;
@@ -4972,7 +6062,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     try summaries.materialize(logical_count);
     const canonical = try summaries.closedBehaviors();
     defer gpa.free(canonical);
-    try flow.publish(canonical);
+    try RequestFlow.publish(gpa, &out.builder, canonical, &flow.logical_origins);
     if (@import("builtin").is_test) {
         out.builder.request_work = .{
             .values = flow.values.nodes.len,
@@ -5818,6 +6908,7 @@ const RequestBody = struct {
         var at = expression;
         const binding: BindingId = root: while (at != .none) switch (ast.exprTag(at)) {
             .field => {
+                if (flow.typing.placeProjection(at)) |projection| if (projection.column) return;
                 const selected = flow.typing.fieldSelection(ast.exprMain(at)) orelse return;
                 try path.append(flow.gpa, .{ .field = selected.field });
                 at = ast.unaryOperand(at);
@@ -6065,6 +7156,12 @@ const RequestBody = struct {
             },
             .field => {
                 const receiver = try self.expr(ast.unaryOperand(id));
+                if (flow.typing.placeProjection(id)) |projection| if (projection.column) {
+                    // A contiguous column starts with ordinary execution intent.
+                    // A record-field component selects a member of one row.
+                    flow.views.ordinary(result);
+                    return result;
+                };
                 if (flow.typing.fieldSelection(ast.exprMain(id))) |selection| {
                     flow.views.select(result, receiver, .{ .field = selection.field });
                     if (flow.values.by_fact.get(receiver)) |parent_value| {
@@ -11701,7 +12798,7 @@ test "simd closed behavior publication allocation failures preserve key and fact
                 var flow: RequestFlow = .{ .gpa = gpa, .program = &res.expanded, .resolution = &res.resolution, .typing = checked, .disposals = plan, .sink = diagnostics, .out = &out };
                 defer flow.deinit();
                 failing.fail_index = failing.alloc_index + failure;
-                flow.publish(canonical) catch |err| {
+                RequestFlow.publish(flow.gpa, &flow.out.builder, canonical, &flow.logical_origins) catch |err| {
                     try testing.expectEqual(error.OutOfMemory, err);
                     try testing.expect(failing.has_induced_failure);
                     try testing.expectEqual(original + 1, out.builder.instances.items.len);
@@ -12002,7 +13099,7 @@ test "simd generated erased entry equations retain lexical ports and release all
             defer gpa.free(canonical);
             for (canonical, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
             canonical[duplicate.id.index()] = target.id;
-            flow.publish(canonical) catch |err| {
+            RequestFlow.publish(flow.gpa, &flow.out.builder, canonical, &flow.logical_origins) catch |err| {
                 // Publication is transactional even for compiler-generated
                 // edges, whose caller has no source expression identity.
                 try testing.expectEqual(duplicate.id, facts.erased_callable.?);
@@ -12551,4 +13648,45 @@ test "request projection incident append allocation follows actual endpoint pair
         }
         try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
     }
+}
+
+test "columnar field preparation leaves unrelated generic parts unwritten" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: @import("../support/source.zig").Source = .{ .path = "qualified_fields.lin", .text =
+        \\pub struct Deferred[T] { item: T }
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: Float64 }
+        \\pub struct Batch { particles: @soa [Particle; 2] }
+        \\fn main() -> UInt8 { 0 }
+    };
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var checked = Sink.init(gpa);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(gpa, &source, .from(0), &checked, &names);
+    var ast = try @import("../parser/parser.zig").parse(gpa, &source, .from(0), tokens, &checked);
+    var resolved = try @import("resolve.zig").resolveTree(gpa, &ast, &checked);
+    defer resolved.deinit(gpa);
+    var typing = try typecheck.typecheckTree(gpa, &resolved, &checked);
+    defer typing.deinit(gpa);
+    try testing.expect(!checked.hasErrors());
+    const tree = &resolved.expanded.ast;
+    var lazy_decl: DeclId = .none;
+    for (0..tree.declCount()) |ordinal| {
+        const decl = DeclId.at(@intCast(ordinal));
+        if (std.mem.eql(u8, tree.tokenText(tree.declName(decl)), "Deferred")) lazy_decl = decl;
+    }
+    try testing.expect(lazy_decl != .none);
+
+    var pool = try Typing.Builder.reopen(gpa, &typing);
+    defer pool.deinit();
+    const template = pool.typeOfDecl(lazy_decl) orelse return error.MissingDeferredTemplate;
+    const parameter = pool.view().fieldType(template, 0);
+    const deferred = try pool.instantiate(template, lazy_decl, &.{parameter});
+    try testing.expect(pool.isShell(deferred));
+
+    var prepared = Sink.init(gpa);
+    try prepareQualifiedFieldColumns(&prepared, &resolved.expanded, &pool);
+    try testing.expect(!prepared.hasErrors());
+    try testing.expect(pool.isShell(deferred));
 }

@@ -1,0 +1,27 @@
+@(copyable)
+struct Particle {
+    mass: UInt64,
+}
+
+@(copyable)
+struct Batch {
+    particles: @soa [Particle; 2],
+}
+
+fn write_both(inout first: UInt64, inout second: UInt64) {
+    first = 2
+    second = 3
+}
+
+fn write(inout batches: @soa [Batch; 2], index: UInt64) {
+    write_both(&batches.particles[index][0].mass, &batches[index].particles[0].mass)
+}
+
+fn main() -> UInt8 {
+    var batches: @soa [Batch; 2] = [
+        .{ particles = [.{ mass = 1 }, .{ mass = 2 }] },
+        .{ particles = [.{ mass = 3 }, .{ mass = 4 }] },
+    ]
+    write(&batches, 1)
+    0
+}

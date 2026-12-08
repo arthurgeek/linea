@@ -1,0 +1,30 @@
+import std.bench
+import std.mem
+
+@(copyable)
+struct Sample {
+    signal: Float32,
+    id: UInt8,
+}
+
+fn scale[let count: UInt64](inout samples: [Sample; count]) {
+    for i in UInt64(0)..count {
+        samples[i].signal *= 2.0
+    }
+}
+
+fn main() -> UInt8 {
+    var initial = bench.black_box(mem.filled[Sample, 21](.{ signal = 1.25, id = 7 }))
+    initial[20].signal = Float32.from_bits(4290847557)
+    var samples: @simd @soa [Sample; 21] = mem.to_soa(initial)
+    scale(&samples)
+    for i in UInt64(0)..20 {
+        if samples[i].signal != 2.5 || samples[i].id != 7 {
+            return 1
+        }
+    }
+    if samples[20].signal.to_bits() != 2143289344 || samples[20].id != 7 {
+        return 2
+    }
+    0
+}

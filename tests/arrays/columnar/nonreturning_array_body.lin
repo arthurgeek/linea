@@ -1,0 +1,21 @@
+@(copyable)
+struct Row {
+    id: UInt8,
+}
+
+fn stop_now() -> [Row; 2] {
+    panic("stops")
+}
+
+fn select_rows(use_stop: Bool) -> UInt8 {
+    let columns: @soa [Row; 2] = [.{ id = 3 }, .{ id = 7 }]
+    if use_stop {
+        let rows = stop_now()
+        return rows[1].id
+    }
+    columns[1].id
+}
+
+fn main() -> UInt8 {
+    select_rows(false) - 7
+}

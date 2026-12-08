@@ -1,0 +1,14 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/arrays/columnar/column_observation_blocks_replacement_and_relayout.lin:13:5
+   |
+13 |     samples = replacement
+   |     ^^^^^^^ keep this place available until the last use of its observation
+14 |     if (*retained)[0] == samples[0].data {
+   |        -------------- the observation is still used here
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/arrays/columnar/column_observation_blocks_replacement_and_relayout.lin:24:27
+   |
+24 |     let rows = mem.to_aos(samples)
+   |                           ^^^^^^^ keep this place available until the last use of its observation
+25 |     if (*retained)[0] == rows[0].data {
+   |        -------------- the observation is still used here

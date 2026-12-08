@@ -884,6 +884,7 @@ pub const TypeRef = struct {
     /// leaves every reader compiling unchanged while meaning something new.
     kind: Kind = .named,
     simd: bool = false,
+    soa: bool = false,
     /// Where it begins. Every written type occupies tokens and the first is a
     /// fact about it, which `name` is not: an array names nothing, and a
     /// reader that wants a position rather than a name had nothing to point

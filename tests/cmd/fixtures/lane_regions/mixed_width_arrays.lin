@@ -1,0 +1,22 @@
+import std.bench
+import std.mem
+
+fn compute(values: [Float32; 17], charges: [UInt64; 17]) -> [Float32; 17] {
+    var result: [Float32; 17] = mem.filled(0.0)
+    for i in UInt64(0)..17 {
+        result[i] = values[i] * Float32(charges[i] + 5)
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 17] = bench.black_box(mem.filled[Float32, 17](1.25))
+    let charges = bench.black_box(mem.filled[UInt64, 17](3))
+    let result = compute(values, charges)
+    for i in UInt64(0)..17 {
+        if result[i] != 10.0 {
+            return 1
+        }
+    }
+    0
+}

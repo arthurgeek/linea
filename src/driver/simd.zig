@@ -109,10 +109,29 @@ const CostsForSelection = struct {
     paired: ?target.RegionId = null,
 };
 
-fn appendCost(regions_cost: *std.ArrayList(target.Region), cost: *Costs, count: u64) !target.RegionId {
+fn appendCost(regions_cost: *std.ArrayList(target.Region), cost: *Costs, count: u64, split_wider_vectors: bool) !target.RegionId {
     const id: target.RegionId = @enumFromInt(regions_cost.items.len);
-    try regions_cost.append(cost.gpa, .{ .id = id, .count = count, .operations = try cost.operations.toOwnedSlice(cost.gpa) });
+    try regions_cost.append(cost.gpa, .{
+        .id = id,
+        .count = count,
+        .operations = try cost.operations.toOwnedSlice(cost.gpa),
+        .split_wider_vectors = split_wider_vectors,
+    });
     return id;
+}
+
+fn canSplitWiderVectors(region: regions.Region) bool {
+    if (region.conditional or region.calls.len != 0) return false;
+    var narrowest: u64 = std.math.maxInt(u64);
+    var widest: u64 = 0;
+    for (region.accesses) |access| {
+        if (access.stride != access.bytes or access.indexed != null or access.guarded) return false;
+        narrowest = @min(narrowest, access.bytes);
+        widest = @max(widest, access.bytes);
+    }
+    // The full logical packet still uses the same commit guard and scalar
+    // replay. Only the target's legalization of its wider values changes.
+    return narrowest < widest;
 }
 
 fn addLiftedCost(cost: *Costs, plan: *const lanes.FunctionPlan, f: *const mir.Mir, id: mir.InstId) !void {
@@ -199,14 +218,39 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             var selection: vectors.Selection = .{ .function = owner, .report = report, .width = 0 };
             selection.exact_count = vectors.exactCount(module, selection);
             var body: Costs = .{ .gpa = retained };
-            for (region.accesses) |access| {
+            const group_stores = vectors.groupsAdjacentStores(function, region);
+            var paired_store: ?usize = null;
+            for (region.accesses, 0..) |access, access_index| {
                 const kind: target.NumericKind = if (function.typeOf(access.instruction).isFloat()) .float else .integer;
+                if (group_stores and access.writes) {
+                    if (paired_store == access_index) {
+                        paired_store = null;
+                        continue;
+                    }
+                    // The emitter pairs consecutive pending stores. Reads between
+                    // them still incur their own costs and retain their order.
+                    var next = access_index + 1;
+                    while (next < region.accesses.len and !region.accesses[next].writes) : (next += 1) {}
+                    if (next < region.accesses.len and vectors.adjacentStoreBase(function, access, region.accesses[next]) != null) {
+                        try body.add("affine_store_pair", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                        paired_store = next;
+                        continue;
+                    }
+                }
                 if (access.indexed != null) {
                     try body.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
                     try body.add("mul", .integer, access.indexedOffsetBits(), null, null);
                     if (access.guarded) try body.add("and", .integer, 1, null, null);
                 } else {
-                    try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                    const strided = access.record_field and access.stride != access.bytes;
+                    const operation = if (!strided)
+                        (if (access.writes) "store" else "load")
+                    else if (region.conditional)
+                        (if (access.writes) "scatter" else "gather")
+                    else
+                        (if (access.writes) "affine_store" else "affine_load");
+                    const alignment = if (access.borrowed != null) 1 else access.bytes;
+                    try body.add(operation, kind, @intCast(access.bytes * 8), @intCast(alignment), null);
                 }
             }
             for (region.blocks) |block| for (function.instsOf(block)) |id| {
@@ -263,8 +307,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 };
             };
             try alternatives.append(retained, .{
-                .ordinary = try appendCost(&costs, &body, region.count),
-                .paired = if (epilogues.len != 0) try appendCost(&costs, &paired, region.count) else null,
+                .ordinary = try appendCost(&costs, &body, region.count, canSplitWiderVectors(region)),
+                .paired = if (epilogues.len != 0) try appendCost(&costs, &paired, region.count, false) else null,
             });
             try selections.append(retained, selection);
         }
@@ -354,7 +398,15 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     }
                     result.ready = false;
                 } else {
-                    selection.width = answer.outcome.plan.vf;
+                    const plan = answer.outcome.plan;
+                    selection.width = plan.vf;
+                    for (plan.candidates) |candidate| {
+                        if (candidate.vf == plan.vf) {
+                            selection.scalar_affine = candidate.scalar_affine;
+                            selection.packet_interleave = candidate.max_interleave;
+                            break;
+                        }
+                    }
                     if (selection.report.functions == null) continue;
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
                     _ = selectPaired(module, selection, answer.outcome.plan);

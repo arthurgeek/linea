@@ -1,0 +1,326 @@
+// Run: linea run examples/soa_particles.lin
+// Benchmark: linea bench -O3 examples/soa_particles.lin
+import std.bench
+import std.mem
+
+@(copyable)
+struct Particle {
+    x: Float32,
+    velocity: Float32,
+    id: UInt8,
+    age: UInt64,
+}
+
+fn advance[let count: UInt64](inout particles: [Particle; count], dt: Float32) {
+    for i in UInt64(0)..count {
+        particles[i].x = particles[i].x + dt * particles[i].velocity
+        particles[i].age = particles[i].age + 1
+    }
+}
+
+struct Simulation {
+    particles: @soa [Particle; 2],
+    elapsed: Float64,
+}
+
+fn main() -> UInt8 {
+    var ordinary: [Particle; 2] = [
+        .{ x = 1.0, velocity = 4.0, id = 7, age = 9 },
+        .{ x = 10.0, velocity = -2.0, id = 8, age = 19 },
+    ]
+    var columnar = Simulation {
+        particles = [
+            .{ x = 1.0, velocity = 4.0, id = 7, age = 9 },
+            .{ x = 10.0, velocity = -2.0, id = 8, age = 19 },
+        ],
+        elapsed = 0.5,
+    }
+
+    advance(&ordinary, 0.5)
+    advance(&columnar.particles, 0.5)
+
+    for i in UInt64(0)..2 {
+        if ordinary[i].x != columnar.particles[i].x {
+            return 1
+        }
+        if ordinary[i].velocity != columnar.particles[i].velocity {
+            return 2
+        }
+        if ordinary[i].id != columnar.particles[i].id {
+            return 3
+        }
+        if ordinary[i].age != columnar.particles[i].age {
+            return 4
+        }
+    }
+    if ordinary[0].x != 3.0 {
+        return 5
+    }
+    if ordinary[1].x != 9.0 {
+        return 6
+    }
+    if ordinary[0].age != 10 {
+        return 7
+    }
+    if ordinary[1].age != 20 {
+        return 8
+    }
+    if columnar.elapsed != 0.5 {
+        return 9
+    }
+    var ordinary_thermal: [ThermalParticle; 2] = mem.filled(thermal_particle())
+    var columnar_thermal = mem.to_soa(copy(ordinary_thermal))
+    cool(&ordinary_thermal, 0.5)
+    cool(&columnar_thermal, 0.5)
+    integrate_position(&ordinary_thermal, 0.5)
+    integrate_position(&columnar_thermal, 0.5)
+    for i in UInt64(0)..2 {
+        if ordinary_thermal[i].temperature != 150.0 || columnar_thermal[i].temperature != 150.0 {
+            return 10
+        }
+        if ordinary_thermal[i].x != 3.0 || ordinary_thermal[i].y != 1.0 || ordinary_thermal[i].z != 3.25 {
+            return 11
+        }
+        if columnar_thermal[i].x != 3.0 || columnar_thermal[i].y != 1.0 || columnar_thermal[i].z != 3.25 {
+            return 12
+        }
+    }
+    0
+}
+
+let benchmark_count: UInt64 = 65536
+
+fn benchmark_input() -> [Particle; benchmark_count] {
+    bench.black_box(mem.filled[Particle, benchmark_count](.{ x = 1.0, velocity = 4.0, id = 7, age = 9 }))
+}
+
+// Both cases prepare their storage before timing and run the same update.
+struct OrdinaryBenchmark {
+    particles: [Particle; benchmark_count],
+}
+
+struct ColumnarBenchmark {
+    particles: @soa [Particle; benchmark_count],
+}
+
+bench "particles AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryBenchmark { particles = benchmark_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "particles SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarBenchmark { particles = mem.to_soa(benchmark_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+@(copyable)
+struct ThermalParticle {
+    x: Float32,
+    y: Float32,
+    z: Float32,
+    vx: Float32,
+    vy: Float32,
+    vz: Float32,
+    mass: Float32,
+    temperature: Float32,
+    id: UInt64,
+    age: UInt64,
+}
+
+fn cool[let count: UInt64](inout particles: [ThermalParticle; count], factor: Float32) {
+    for i in UInt64(0)..count {
+        particles[i].temperature = particles[i].temperature * factor
+    }
+}
+
+fn integrate_position[let count: UInt64](inout particles: [ThermalParticle; count], dt: Float32) {
+    for i in UInt64(0)..count {
+        particles[i].x = particles[i].x + dt * particles[i].vx
+        particles[i].y = particles[i].y + dt * particles[i].vy
+        particles[i].z = particles[i].z + dt * particles[i].vz
+    }
+}
+
+// At 48 bytes per particle, this count keeps fixed-array setup within the
+// native stack budget even when the compiler needs a temporary copy.
+let thermal_count: UInt64 = 16384
+
+fn thermal_particle() -> ThermalParticle {
+    .{ x = 1.0, y = 2.0, z = 3.0, vx = 4.0, vy = -2.0, vz = 0.5, mass = 2.0, temperature = 300.0, id = 7, age = 9 }
+}
+
+fn thermal_input() -> [ThermalParticle; thermal_count] {
+    bench.black_box(mem.filled[ThermalParticle, thermal_count](thermal_particle()))
+}
+
+struct OrdinaryThermalBenchmark {
+    particles: [ThermalParticle; thermal_count],
+}
+
+struct ColumnarThermalBenchmark {
+    particles: @soa [ThermalParticle; thermal_count],
+}
+
+// Keep temperatures at 300 or 150 even when the sampler runs different
+// numbers of invocations or restarts its index for a new batch.
+bench "temperature AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryThermalBenchmark { particles = thermal_input() }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "temperature SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "position AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = OrdinaryThermalBenchmark { particles = thermal_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "position SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = ColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+struct SimdOrdinaryBenchmark {
+    particles: @simd [Particle; benchmark_count],
+}
+
+struct SimdColumnarBenchmark {
+    particles: @simd @soa [Particle; benchmark_count],
+}
+
+struct SimdOrdinaryThermalBenchmark {
+    particles: @simd [ThermalParticle; thermal_count],
+}
+
+struct SimdColumnarThermalBenchmark {
+    particles: @simd @soa [ThermalParticle; thermal_count],
+}
+
+bench "particles SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryBenchmark { particles = benchmark_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "particles SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarBenchmark { particles = mem.to_soa(benchmark_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            advance(&state.particles, 0.5)
+            let index = iteration % benchmark_count
+            (state.particles[index].x, state.particles[index].age)
+        },
+    )
+}
+
+bench "position SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryThermalBenchmark { particles = thermal_input() }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "position SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    bench.iter(
+        inout [inout state] |iteration| {
+            integrate_position(&state.particles, 0.5)
+            let index = iteration % thermal_count
+            (state.particles[index].x, state.particles[index].y, state.particles[index].z)
+        },
+    )
+}
+
+bench "temperature SIMD AoS" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdOrdinaryThermalBenchmark { particles = thermal_input() }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}
+
+bench "temperature SIMD SoA" -> Result[bench.Measurement, mem.Oom] {
+    var state = SimdColumnarThermalBenchmark { particles = mem.to_soa(thermal_input()) }
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            cool(&state.particles, factor)
+            halve = !halve
+            state.particles[iteration % thermal_count].temperature
+        },
+    )
+}

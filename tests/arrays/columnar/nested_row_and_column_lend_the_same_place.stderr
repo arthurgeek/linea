@@ -1,0 +1,6 @@
+error[N-Aliased]: this names a place another argument mutates
+  --> tests/arrays/columnar/nested_row_and_column_lend_the_same_place.lin:17:51
+   |
+17 |     write_both(&batches.particles[index][0].mass, &batches[index].particles[0].mass)
+   |                --------------------------------- mutated by this argument
+   |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ already passed `&` here

@@ -291,7 +291,7 @@ every `fuzz:` target and keeps the inputs each clean search reached for the
 next. The optimised lanes are three jobs on three runners, side by side:
 `optimised-unit` runs the unit tests ReleaseSafe on every run, and on a
 weekly or manual run ReleaseFast too, the level `-Drelease` builds for users,
-then the guide and the library's and examples' own tests; `optimised-corpus`
+then the guide and the library's own tests; `optimised-corpus`
 runs the corpus and the examples' transcripts against a ReleaseFast compiler;
 and `optimised-soundness` runs soundness against the same, over the default
 seeds and over sixteen more: a fixed window on a pull request, and one that
@@ -344,10 +344,11 @@ inherited or not needed counts as passed only if it was skipped. A draft pull
 request is never ready. `sweep` reads a clock, so its failure is visible but
 does not block.
 
-Outside a push to `main`, `check` passes `-Dguide=false` and leaves the guide,
-the library's own tests and the examples' own tests to `optimised-unit`,
-which runs them with the Debug compiler; a push to `main` runs them in
-`check`. It also passes `-Dslow-tests=false` there and leaves the `slow:` unit
+Outside a push to `main`, `check` passes `-Dguide=false` and leaves the guide
+and the library's own tests to `optimised-unit`, which runs them with the
+Debug compiler. A push to `main` runs them in `check`. The examples' own
+tests run in `check` on every event that selects the lane. Outside a push
+to `main`, `check` also passes `-Dslow-tests=false` and leaves the `slow:` unit
 tests to `optimised-unit`, which runs every unit test under ReleaseSafe, so
 bounds, overflow and `std.debug.assert` checks and the testing allocator's
 checks still hold; a push to `main` runs them in `check`.

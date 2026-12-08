@@ -289,8 +289,10 @@ test "damage restoration isolates every variant on a reused module" {
         .call_sites = &.{},
         .param_count = 0,
         .slot_roles = &.{.value},
+        .slot_arrays = &.{.ordinary},
         .file = .from(0),
         .return_type = .u8,
+        .return_array = .ordinary,
         .signature = .u8,
     };
     var functions = [_]Mir{ function, function };

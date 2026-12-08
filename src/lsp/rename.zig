@@ -3624,3 +3624,38 @@ test "an exported constant rename follows use bindings and preserves module alia
     try testing.expect(!renamed.sink.hasErrors());
     try testing.expectEqualStrings("import origin as source\nuse source.total\nfn main() -> UInt8 { total + source.total }\n", main_after);
 }
+
+test "columnar and row-first selections share editor field identity" {
+    const gpa = testing.allocator;
+    const text =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    particles.id[0] + particles[1].id
+        \\}
+    ;
+    var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text = text }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    const file = checked.fileNamed("main.lin").?;
+    const column = at(text, std.mem.indexOf(u8, text, "particles.id").? + "particles.".len);
+    const row = at(text, std.mem.indexOf(u8, text, "particles[1].id").? + "particles[1].".len);
+    const definition = @import("definition.zig").forPosition;
+    const column_target = (try definition(gpa, testing.io, &checked, file, column, .@"utf-16", "")).?;
+    defer gpa.free(column_target.uri);
+    const row_target = (try definition(gpa, testing.io, &checked, file, row, .@"utf-16", "")).?;
+    defer gpa.free(row_target.uri);
+    try testing.expectEqualStrings(row_target.uri, column_target.uri);
+    try testing.expectEqual(row_target.range, column_target.range);
+    try testing.expectEqual(@as(u32, 1), column_target.range.start.line);
+
+    const edit = (try forPosition(gpa, testing.io, &checked, file, column, .@"utf-16", "", "serial")).?;
+    defer free(gpa, edit);
+    const applied = try applyTo(gpa, text, editsFor(edit, "main.lin"), .@"utf-16");
+    defer gpa.free(applied);
+    try testing.expect(std.mem.indexOf(u8, applied, "particles.serial[0] + particles[1].serial") != null);
+    var again = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text = applied }}, "main.lin");
+    defer again.deinit();
+    try testing.expect(!again.sink.hasErrors());
+}

@@ -2187,7 +2187,9 @@ in `linea help`; only `dump-tokens` and `dump-ast` require a Debug compiler.
 `--scope=user|all`, `--function=module.function` and `--detail=compact|full`.
 The MIR and monomorphized-source views select already materialized bodies and
 keep supporting type/static declarations. Compact names identify source
-instances; full names retain their backend identity.
+instances; full names retain their backend identity. Pass
+`dump-mir --explain-transfers` to see why lowering inserts aggregate
+snapshots or copies an explicitly requested value.
 
 `linea dump-llvm <path>` and `linea dump-asm <path>` inspect production-optimized
 LLVM and native assembly. They compile the complete Linea module before choosing

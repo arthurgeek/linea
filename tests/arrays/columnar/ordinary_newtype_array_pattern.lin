@@ -1,0 +1,18 @@
+@(copyable)
+struct Item {
+    id: UInt8,
+}
+
+type Wrapped = [Item; 2]
+
+fn inspect(rows: [Item; 2]) -> UInt8 {
+    rows[1].id
+}
+
+fn main() -> UInt8 {
+    let columnar: @soa [Item; 2] = [.{ id = 1 }, .{ id = 2 }]
+    let original: [Item; 2] = [.{ id = 3 }, .{ id = 7 }]
+    let value = Wrapped(original)
+    let Wrapped(rows) = value
+    inspect(rows) - 7 + columnar[1].id - 2
+}

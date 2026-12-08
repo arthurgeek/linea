@@ -1,0 +1,6 @@
+error[N-Aliased]: this names a place another argument mutates
+  --> tests/arrays/columnar/row_and_column_lend_the_same_place.lin:17:34
+   |
+17 |     write_both(&samples.data[0], &samples[0].data)
+   |                ---------------- mutated by this argument
+   |                                  ^^^^^^^^^^^^^^^^ already passed `&` here

@@ -1,0 +1,41 @@
+import std.mem
+
+@(copyable)
+struct Sample {
+    signal: Float32,
+    tag: UInt8,
+}
+
+fn check_bits(samples: [Sample; 3]) -> UInt8 {
+    if samples[0].signal.to_bits() != 2147483648 || samples[0].tag != 3 {
+        return 1
+    }
+    if samples[1].signal.to_bits() != 1 || samples[1].tag != 7 {
+        return 2
+    }
+    if samples[2].signal.to_bits() != 2143294004 || samples[2].tag != 9 {
+        return 3
+    }
+    0
+}
+
+fn main() -> UInt8 {
+    let input: [Sample; 3] = [
+        .{ signal = Float32.from_bits(2147483648), tag = 3 },
+        .{ signal = Float32.from_bits(1), tag = 7 },
+        .{ signal = Float32.from_bits(2143294004), tag = 9 },
+    ]
+    let columns = mem.to_soa(input)
+    let before = check_bits(columns)
+    if before != 0 {
+        return before
+    }
+    let same_columns = mem.to_soa(columns)
+    let after = check_bits(same_columns)
+    if after != 0 {
+        return after
+    }
+    let ordinary = mem.to_aos(same_columns)
+    let copied = mem.to_aos(ordinary)
+    check_bits(copied)
+}

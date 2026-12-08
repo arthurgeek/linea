@@ -1,0 +1,5 @@
+error[T-SoaLayout]: this erased closure requires an ordinary array result
+  --> tests/arrays/columnar/erased_callable_cannot_return_columnar_rows.lin:10:16
+   |
+10 |     let make = || {
+   |                ^^^^ return an ordinary array or explicitly convert its result with `mem.to_aos`

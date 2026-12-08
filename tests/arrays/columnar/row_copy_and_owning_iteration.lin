@@ -1,0 +1,33 @@
+@(copyable)
+struct Position {
+    x: UInt64,
+    y: UInt8,
+}
+
+@(copyable)
+struct Sample {
+    position: Position,
+    tag: UInt8,
+}
+
+fn main() -> UInt8 {
+    var rows: @soa [Sample; 2] = [
+        .{ position = .{ x = 11, y = 2 }, tag = 3 },
+        .{ position = .{ x = 17, y = 5 }, tag = 7 },
+    ]
+    rows[0] = copy(rows[1])
+    rows[1] = copy(rows[1])
+    if rows[0].position.x != 17 || rows[0].position.y != 5 || rows[0].tag != 7 {
+        return 1
+    }
+    if rows[1].position.x != 17 || rows[1].position.y != 5 || rows[1].tag != 7 {
+        return 2
+    }
+    for item in rows {
+        if item.position.x != 17 || item.tag != 7 {
+            return 3
+        }
+        return 0
+    }
+    4
+}
