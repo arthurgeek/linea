@@ -86,6 +86,9 @@ fn forward7(sink value: Level8) -> Level8 where carries(value) {
 }
 
 fn ordinary_root() -> Float32 {
+    if local_simd_result() != Float32(2.0) {
+        return Float32(0.0)
+    }
     let tree0 = make8()
     let tree1 = forward0(tree0)
     let tree2 = forward1(tree1)
@@ -135,8 +138,20 @@ fn shift(values: [Float32; 4]) -> [Float32; 4] {
     values + Float32(1.0)
 }
 
+fn local_simd_result() -> Float32 {
+    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    (values + Float32(1.0))[0]
+}
+
+fn scalar_from_array(values: [Float32; 4]) -> Float32 {
+    (values + Float32(1.0))[0]
+}
+
 fn requested_root() -> Float32 {
     let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    if scalar_from_array(values) != Float32(2.0) {
+        return Float32(0.0)
+    }
     shift(values)[0]
 }
 

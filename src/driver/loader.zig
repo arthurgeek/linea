@@ -20512,6 +20512,7 @@ test "request source domains bound independent ordinary roots and preserve share
         const ast = &semantics.expanded.ast;
         var ordinary: usize = 0;
         var requested: usize = 0;
+        var scalar_requested: usize = 0;
         for (module.functions, module.origins) |function, owner| {
             if (owner.decl == .none) continue;
             const name = ast.tokenText(ast.declName(owner.decl));
@@ -20520,13 +20521,22 @@ test "request source domains bound independent ordinary roots and preserve share
             for (function.call_sites) |site| {
                 const target = function.insts.items(.data)[site.call.index()].call.func;
                 const origin = module.origins[target.index()];
-                if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "shift")) continue;
+                if (origin.decl == .none) continue;
+                const target_name = ast.tokenText(ast.declName(origin.decl));
+                if (std.mem.eql(u8, target_name, "scalar_from_array")) {
+                    try testing.expect(wanted.?);
+                    try testing.expectEqual(@as(usize, 1), requestedArrayLoopCount(module.functions[target.index()]));
+                    scalar_requested += 1;
+                    continue;
+                }
+                if (!std.mem.eql(u8, target_name, "shift")) continue;
                 try testing.expectEqual(@as(usize, @intFromBool(wanted.?)), requestedArrayLoopCount(module.functions[target.index()]));
                 if (wanted.?) requested += 1 else ordinary += 1;
             }
         }
         try testing.expectEqual(@as(usize, 1), ordinary);
         try testing.expectEqual(@as(usize, 1), requested);
+        try testing.expectEqual(@as(usize, 1), scalar_requested);
         const values = instances.builder.request_work.values;
         std.debug.print("request domains known={} values={d} body_values={d}\n", .{ control == 0, values, instances.builder.request_work.body_values });
         // The fixture keeps its comparisons local so library formatting does
