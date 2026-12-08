@@ -306,6 +306,8 @@ pub fn lower(
             library,
         );
         errdefer one.deinit(gpa);
+        if (w.representations.len == 1 and w.representations[0])
+            one.boolean_reduction = @import("boolean_reduction.zig").prove(&mono.pool.view(), &one);
         try lowered.append(gpa, one);
     }
 

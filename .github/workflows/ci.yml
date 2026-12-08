@@ -281,6 +281,7 @@ jobs:
   # hangs before reaching `main`, on a C program that does nothing but return
   # a constant.
   sanitize:
+    name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})
     # A ready pull request runs this lane, and so do manual runs and the
     # weekly schedule. A push to main skips it, and so does a run where
     # `changes` finds it inherited or not needed.
@@ -297,6 +298,7 @@ jobs:
         # list and the enum disagree, so no entry can be dropped by
         # forgetting.
         sanitizer: [address, thread]
+        part: [corpus, runtime]
         # A sanitizer whose run `changes` found inherited, or not needed.
         exclude: ${{ fromJSON(needs.changes.outputs.sanitize-exclude) }}
     steps:
@@ -320,13 +322,13 @@ jobs:
       # stamp and therefore its own cache: sharing this key made both lanes miss
       # together and race to save one incomplete answer.
       - name: Restore program outcomes
+        if: matrix.part == 'corpus'
         id: outcomes_restore
         uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/outcomes
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/linea-cache
-            ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/examples/outcomes
           key: outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
@@ -338,19 +340,32 @@ jobs:
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
-      # Catch stack-switch and native lifetime failures before the longer
-      # instrumented corpus walk.
+      # Give the program cases their own runner and budget. The second runner
+      # tests the runtime, command transcripts and examples under the same sanitizer.
       - name: Runtime C tests under ${{ matrix.sanitizer }}
+        if: matrix.part == 'runtime'
         # The runtime's own C tests, built by `cc` with the sanitizer's
         # runtime linked, so the C the corpus reaches only through programs is
         # also driven directly: the task tests' threads, sessions and
         # concurrent allocation included.
         run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}
 
+      - name: Examples under ${{ matrix.sanitizer }}
+        if: matrix.part == 'runtime'
+        run: nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+
+      - name: Command transcripts under ${{ matrix.sanitizer }}
+        if: matrix.part == 'runtime'
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=transcripts -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+
       # The conformance suite's recorded outcomes live outside Zig's build
       # cache: their own key covers the emitted IR, runtime, commands and Nix
       # tool stamps, and the lane-specific cache above persists them explicitly.
       - name: Conformance suite under ${{ matrix.sanitizer }}
+        if: matrix.part == 'corpus'
         # The compiler itself runs optimised with safety checks: the Debug
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
@@ -361,7 +376,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
@@ -383,14 +398,13 @@ jobs:
           path: |
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/outcomes
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/linea-cache
-            ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/examples/outcomes
           key: ${{ steps.outcomes_restore.outputs.cache-primary-key }}
 
       - name: Keep the resource log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ github.run_attempt }}
+          name: resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ matrix.part }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/resource.log
           if-no-files-found: ignore
           retention-days: 7

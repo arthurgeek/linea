@@ -1375,6 +1375,7 @@ const HeavySteps = struct {
     scratch: []const u8,
     walkers: ?u32,
     sanitize: Sanitize,
+    conformance_part: test_roots.ConformancePart,
     programs: u32,
     seed: u64,
     update: bool,
@@ -1428,6 +1429,10 @@ const HeavySteps = struct {
         }
         run.addArg("--sanitize");
         run.addArg(@tagName(self.sanitize));
+        switch (self.conformance_part) {
+            .cases, .transcripts => run.addArgs(&.{ "--sanitized-part", @tagName(self.conformance_part) }),
+            else => {},
+        }
         // A sanitized run watches what runs: the cases that record an exit
         // status, the examples, and the transcripts that build or run a program.
         // It watches the generated code and the runtime (see `Sanitize`), every
@@ -2562,6 +2567,7 @@ pub fn build(b: *std.Build) void {
     linkTracyClient(b, compiler_module, profiling);
     // Filled in as each part it builds from is made; every heavy step below,
     // and each copy a sequential run orders, comes from it.
+    const conformance_part = b.option(test_roots.ConformancePart, "conformance-part", "Select corpus, examples, or the cases or transcripts of a sanitized corpus") orelse .all;
     var heavy: HeavySteps = .{
         .b = b,
         .compiler_module = compiler_module,
@@ -2571,6 +2577,7 @@ pub fn build(b: *std.Build) void {
         .scratch = scratch,
         .walkers = walkers,
         .sanitize = sanitize,
+        .conformance_part = conformance_part,
         .programs = programs,
         .seed = seed,
         .update = update_goldens,
@@ -3591,7 +3598,12 @@ pub fn build(b: *std.Build) void {
         .{ test_roots.Suite.fuzz, "fuzz", "Run only the compiler's fuzz entry points" },
     };
     inline for (suites) |suite| {
-        const selected = test_roots.select(.{ .suite = suite[0], .optimize = optimize, .filtered = test_filter != null });
+        const selected = test_roots.select(.{
+            .suite = suite[0],
+            .optimize = optimize,
+            .filtered = test_filter != null,
+            .conformance_part = conformance_part,
+        });
         const step = b.step(suite[1], suite[2]);
         if (selected.source) {
             step.dependOn(documentation_gates);
