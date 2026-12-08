@@ -471,6 +471,11 @@ pub fn lower(
     else
         try gpuReductionWrappers(gpa, program);
     errdefer gpa.free(gpu_map_reduce_wrappers);
+    try mono.column_layouts.collect(gpa, &pool, lowered.items);
+    try mono.column_layouts.collectStatics(gpa, &pool, statics);
+    var column_layouts = mono.column_layouts;
+    mono.column_layouts = .{};
+    errdefer column_layouts.deinit(gpa);
     const functions = try lowered.toOwnedSlice(gpa);
     // The backend retains source text only. Expanded virtual files collapse
     // through declaration origins before crossing the MIR boundary.
@@ -502,6 +507,7 @@ pub fn lower(
         .types = pool,
         .representations = representations,
         .layouts = layouts,
+        .column_layouts = column_layouts,
         .panic_message_type = if (preludeDecl(ast, resolution, "Str")) |d|
             typing.typeOfDecl(d) orelse .poison
         else
@@ -568,6 +574,7 @@ fn functionIfReached(instances: *const instantiate_mod.InstanceTable, declaratio
 
 const Mono = struct {
     gpa: std.mem.Allocator,
+    column_layouts: mir_mod.ColumnLayouts = .{},
     /// Every distinct blob of bytes the module names, and where each sits.
     ///
     /// Interned by content rather than by the expression that wrote it: a
@@ -626,6 +633,7 @@ const Mono = struct {
     }
 
     fn deinit(self: *Mono) void {
+        self.column_layouts.deinit(self.gpa);
         for (self.bytes.items) |bytes| self.gpa.free(bytes);
         self.bytes.deinit(self.gpa);
         self.bytes_at.deinit(self.gpa);
@@ -669,7 +677,8 @@ fn readStoredValue(b: *Mir.Builder, block: BlockId, typing: Typing, address: Ins
     if (layout.isAggregate()) return address;
     if (layout.size == 0)
         return b.addInst(block, .{ .tag = .constant, .result_role = .value, .ty = ty, .span = span, .data = .{ .constant = 0 } });
-    return b.addInst(block, .{ .tag = .load_indirect, .result_role = .value, .ty = ty, .span = span, .data = .{ .unary = address } });
+    const mode = b.insts.items(.array_storage)[address.index()];
+    return b.addInst(block, .{ .tag = .load_indirect, .result_role = .value, .ty = ty, .array_storage = mode, .span = span, .data = .{ .unary = address } });
 }
 
 fn lowerClosureRelease(gpa: std.mem.Allocator, ast: *const Ast, typing: *const Typing, mono: *Mono, closure_type: TypeId) !Mir {
@@ -1232,10 +1241,14 @@ fn lowerFunction(
     // for the duration of the call. Copying it in would be copying a value
     // nothing can change, which is the copy ADR 0025 reserved the right not to
     // make. A `sink` still copies: the callee owns what it was given.
+    const discovered = mono.instances.instances[instance_id.index()];
+    const key = discovered.key;
+    b.return_array = discovered.array_result;
     for (0..params.len) |i| {
         const slot_ty = mir_mod.parameterSlotType(mono.pool.erased(param_types[i]));
         const param = typing.callableParams(typing.get(source.signature).callable)[i];
-        _ = try b.addLocal(slot_ty, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
+        const storage: types_mod.StorageType = .{ .ty = slot_ty, .array = key.parameterStorage(@intCast(i)) };
+        _ = try b.addStorageLocal(storage, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
     }
 
     b.param_count = @intCast(params.len);
@@ -1664,7 +1677,12 @@ const Lowerer = struct {
             .foreign_function_addr,
             => .value,
         };
-        return self.b.addInst(self.block, .{ .tag = tag, .result_role = role, .ty = ty, .span = span, .data = data });
+        const array_storage: types_mod.ArrayStorage = switch (tag) {
+            .addr_of, .load => self.b.slot_arrays.items[data.local.index()],
+            .borrow, .observe => self.b.insts.items(.array_storage)[data.unary.index()],
+            else => .ordinary,
+        };
+        return self.b.addInst(self.block, .{ .tag = tag, .result_role = role, .ty = ty, .array_storage = array_storage, .span = span, .data = data });
     }
 
     fn blockExpr(self: *Lowerer, id: ExprId, dest: ?*Dest) std.mem.Allocator.Error!InstId {
@@ -1699,6 +1717,75 @@ const Lowerer = struct {
         return value;
     }
 
+    fn knownValueStorage(self: *Lowerer, expression: ExprId, ty: TypeId) std.mem.Allocator.Error!types_mod.ArrayStorage {
+        if (instantiate_mod.columnarRowType(self.types(), ty) == null) return .ordinary;
+        var at = self.ast.withoutGroups(expression);
+        while (true) {
+            const tag = self.ast.exprTag(at);
+            switch (tag) {
+                .borrow, .dereference, .copy_, .marked => {
+                    at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+                    continue;
+                },
+                else => {},
+            }
+            if (self.instance_id != .none) {
+                if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
+            }
+            if (self.typing.columnar_constructions.contains(at)) return .columnar;
+            // Named constants are materialized in their declared static layout.
+            if (self.typing.constantValue(self.res.targetOf(at)) != null) return .ordinary;
+            switch (tag) {
+                .array_literal, .try_ => return .ordinary,
+                .call => if (self.instance_id != .none) {
+                    if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
+                        return self.mono.instances.instances[target.index()].array_result;
+                },
+                .field => if (self.typing.placeProjection(at)) |projection| {
+                    if (projection.field) |field| {
+                        const receiver = if (projection.column) self.typing.get(projection.receiver).array.element else projection.receiver;
+                        return self.typing.fieldStorage(receiver, field.index()).array;
+                    }
+                },
+                .index => if (self.calls.projectionOf(self.typing, at) == null and
+                    self.calls.rangePlaceOf(self.typing, at) == null)
+                {
+                    const base = self.ast.binary(at).lhs;
+                    const receiver = self.types().observedReceiver(try self.typeAt(base)).receiver;
+                    const shape = self.types().get(receiver);
+                    const element = try self.typeAt(at);
+                    // Each fixed nested element preserves the layout of the
+                    // array value through which the element was projected.
+                    if (shape == .array and shape.array.element == element) {
+                        at = self.ast.withoutGroups(base);
+                        continue;
+                    }
+                },
+                .name_ref, .param_argument => {
+                    const binding = self.res.targetOf(at);
+                    if (binding != .none) switch (self.res.kindOf(binding)) {
+                        .parameter, .local, .binder => {
+                            if (self.lent.get(binding)) |address|
+                                return self.b.insts.items(.array_storage)[address.index()];
+                            const slot = self.local_of_binding[binding.index()];
+                            if (slot.index() < self.b.slot_arrays.items.len) return self.b.slot_arrays.items[slot.index()];
+                        },
+                        else => {},
+                    };
+                },
+                else => {},
+            }
+            // Synthetic and unreachable code has no instance layout to carry.
+            if (self.instance_id != .none and !self.unreached.contains(self.block)) {
+                const span = self.ast.exprSpan(expression);
+                std.debug.panic("compiler defect: missing physical array layout for {s} at byte {d}", .{
+                    @tagName(self.ast.exprTag(expression)), span.start,
+                });
+            }
+            return .ordinary;
+        }
+    }
+
     fn lowerLet(self: *Lowerer, s: StmtId) std.mem.Allocator.Error!void {
         const d = self.ast.stmtData(s);
 
@@ -1721,7 +1808,16 @@ const Lowerer = struct {
         // Taken before the initialiser is lowered, so the initialiser can be
         // given the slot to build in. Nothing it evaluates can name the slot:
         // the binding it belongs to is not in scope until this statement ends.
-        const local = try self.b.addLocal(ty, .value);
+        const storage: types_mod.StorageType = .{
+            .ty = ty,
+            .array = if (self.typing.columnar_bindings.contains(binding))
+                .columnar
+            else if (d.init != .none)
+                try self.knownValueStorage(d.init, ty)
+            else
+                .ordinary,
+        };
+        const local = try self.b.addStorageLocal(storage, .value);
         const targets = if (binding != .none and !self.ast.stmtIsMutable(s) and d.init != .none)
             try self.callableSelection(d.init, ty)
         else
@@ -1986,6 +2082,7 @@ const Lowerer = struct {
         const right = try self.expr(pair.rhs);
         if (try self.typeAt(pair.rhs) == .never) return right;
         const by = try self.supplierOf(trait, operand);
+        const order = instantiate_mod.ProtocolRole.less.comparisonArguments(tag, left, right);
         const inclusive = tag == .le or tag == .ge;
         const equality: ?Supplier = if (inclusive) try self.supplierOf(self.library.equatable, operand) else null;
         switch (by) {
@@ -1994,10 +2091,7 @@ const Lowerer = struct {
                 if (equality) |equal_by| {
                     const equal_receiver = if (self.library.equatable) |declared| self.mono.instances.selectedReceiver(declared, &.{}, operand) else operand;
                     if (equal_by == .written or equal_receiver != receiver) {
-                        return if (tag == .le)
-                            self.orderOrEquality(by, equal_by, operand, left, right, left, right, ty, span)
-                        else
-                            self.orderOrEquality(by, equal_by, operand, right, left, left, right, ty, span);
+                        return self.orderOrEquality(id, by, equal_by, operand, order, left, right, ty, span);
                     }
                 }
                 const lhs = try self.observationArgument(left, operand, receiver, false, span);
@@ -2018,12 +2112,10 @@ const Lowerer = struct {
             // equality beside an ordering keeps the order the operands were
             // written in.
             .written => return switch (tag) {
-                .eq => self.operation(by, .equals, operand, left, right, span),
-                .ne => self.negated(try self.operation(by, .equals, operand, left, right, span), span),
-                .lt => self.operation(by, .less, operand, left, right, span),
-                .gt => self.operation(by, .less, operand, right, left, span),
-                .le => self.orderOrEquality(by, equality.?, operand, left, right, left, right, ty, span),
-                .ge => self.orderOrEquality(by, equality.?, operand, right, left, left, right, ty, span),
+                .eq => self.operation(id, by, .equals, operand, left, right, span),
+                .ne => self.negated(try self.operation(id, by, .equals, operand, left, right, span), span),
+                .lt, .gt => self.operation(id, by, .less, operand, order[0], order[1], span),
+                .le, .ge => self.orderOrEquality(id, by, equality.?, operand, order, left, right, ty, span),
                 else => unreachable,
             },
         }
@@ -2050,6 +2142,7 @@ const Lowerer = struct {
     /// the same lookup twice for every comparison written.
     fn operation(
         self: *Lowerer,
+        expression: ExprId,
         by: Supplier,
         op: Operation,
         operand: TypeId,
@@ -2066,6 +2159,18 @@ const Lowerer = struct {
         const right = try self.receiverArgument(b, operand, choice, span);
         switch (by) {
             .written => |row| {
+                if (self.instance_id != .none) {
+                    const role: instantiate_mod.ProtocolRole = switch (op) {
+                        .equals => .equals,
+                        .less => .less,
+                    };
+                    // Physical layouts are fixed across all placements of a
+                    // deferred expression, so the unplaced call is sufficient
+                    // when no execution-specific instance was needed.
+                    const selected = self.mono.instances.protocolAt(self.instance_id, expression, self.placement, role) orelse
+                        self.mono.instances.protocolAt(self.instance_id, expression, null, role);
+                    if (selected) |target| return self.directCall(.bool_, span, .at(target.index()), &.{ left, right });
+                }
                 const sig = switch (op) {
                     .equals => self.library.equals,
                     .less => self.library.less,
@@ -2163,19 +2268,20 @@ const Lowerer = struct {
     /// answers false.
     fn orderOrEquality(
         self: *Lowerer,
+        expression: ExprId,
         by: Supplier,
         equality: Supplier,
         operand: TypeId,
-        first: InstId,
-        second: InstId,
+        order: [2]InstId,
         a: InstId,
         b: InstId,
         ty: TypeId,
         span: Span,
     ) std.mem.Allocator.Error!InstId {
-        const ordered = try self.operation(by, .less, operand, first, second, span);
+        const ordered = try self.operation(expression, by, .less, operand, order[0], order[1], span);
 
         return self.branchToValue(ordered, ty, span, struct {
+            expression: ExprId,
             by: Supplier,
             operand: TypeId,
             a: InstId,
@@ -2188,9 +2294,10 @@ const Lowerer = struct {
             }
 
             fn whenFalse(arms: @This(), l: *Lowerer) std.mem.Allocator.Error!InstId {
-                return l.operation(arms.by, .equals, arms.operand, arms.a, arms.b, arms.span);
+                return l.operation(arms.expression, arms.by, .equals, arms.operand, arms.a, arms.b, arms.span);
             }
         }{
+            .expression = expression,
             .by = equality,
             .operand = operand,
             .a = a,
@@ -2256,7 +2363,8 @@ const Lowerer = struct {
 
         // A slot only where there is a value to carry.
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
             .tag = .branch,
@@ -2336,6 +2444,15 @@ const Lowerer = struct {
         var place = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(place) == .copy_)
             place = self.ast.withoutGroups(self.ast.unaryOperand(place));
+        const lane = try self.typeAt(place);
+        if (!lane.isFloat() and lane.integerInfo() == null and lane != .bool_) return null;
+        // A scalar field of an indexed record inherits the request on the
+        // array even when its address lowers through a contiguous column.
+        while (self.ast.exprTag(place) == .field) {
+            const projection = self.typing.placeProjection(place) orelse return null;
+            if (projection.column or projection.observations != 0) return null;
+            place = self.ast.withoutGroups(projection.base);
+        }
         if (self.ast.exprTag(place) != .index) return null;
         const receiver = self.ast.withoutGroups(self.ast.binary(place).lhs);
         if (!self.representationMode(receiver)) return null;
@@ -2345,7 +2462,7 @@ const Lowerer = struct {
         };
         const count = self.types().arrayCount(shape.length) orelse return null;
         if (count == 0) return null;
-        return if (shape.element == .bool_ or shape.element.isFloat() or shape.element.integerInfo() != null) shape.element else null;
+        return lane;
     }
 
     /// Retain intent at the indexed access, before dependence or vector
@@ -2403,7 +2520,8 @@ const Lowerer = struct {
         const exit = try self.b.addBlock();
 
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         _ = try self.b.setTerminator(self.block, .{
             .tag = .jump,
@@ -2584,11 +2702,14 @@ const Lowerer = struct {
         if (try self.typeAt(operand) == .never) return value;
         if (!self.isAggregate(ty)) return value;
 
-        // The one blit that leaves its source owned: `copy_value` rather than
-        // the `move_value` every other transfer of an aggregate is.
-        const slot = try self.b.addLocal(ty, .value);
+        return self.snapshotAggregate(value, ty, .copy_value, span, .explicit_copy);
+    }
+
+    fn snapshotAggregate(self: *Lowerer, value: InstId, ty: TypeId, transfer: Inst.Tag, span: Span, reason: Inst.TransferReason) !InstId {
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = self.b.insts.items(.array_storage)[value.index()] };
+        const slot = try self.b.addStorageLocal(storage, .value);
         const dst = try self.emit(.addr_of, ty, span, .{ .local = slot });
-        _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
+        _ = try self.emit(transfer, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value, .transfer_reason = reason } });
         return self.loadLocal(slot, ty, span);
     }
 
@@ -2825,7 +2946,8 @@ const Lowerer = struct {
                 continue;
             }
             const value = try self.matchedValue(at, span);
-            const local = try self.b.addLocal(at.ty, .value);
+            const storage: types_mod.StorageType = .{ .ty = at.ty, .array = self.b.insts.items(.array_storage)[value.index()] };
+            const local = try self.b.addStorageLocal(storage, .value);
             self.local_of_binding[target.index()] = local;
             try self.storeLocal(local, at.ty, span, value);
         }
@@ -2873,7 +2995,18 @@ const Lowerer = struct {
     /// offset, but MIR may not erase the type transition with it.
     fn fieldAddr(self: *Lowerer, base: InstId, result_ty: TypeId, offset: u32, part: Inst.Part, span: Span) !InstId {
         const off = try self.emit(.constant, .u64, span, .{ .constant = offset });
-        return self.emit(.field_addr, result_ty, span, .{ .field = .{ .base = base, .offset = off, .part = part } });
+        const data: Inst.Data = .{ .field = .{ .base = base, .offset = off, .part = part } };
+        if (self.types().get(result_ty) == .array and part != .none) {
+            const record_ty = self.b.insts.items(.ty)[base.index()];
+            const record = self.types().get(record_ty);
+            const ordinal = @intFromEnum(part);
+            if (record == .struct_ and ordinal < record.struct_.field_count) {
+                const storage = self.types().fieldStorage(record_ty, ordinal);
+                if (storage.ty == result_ty and storage.array == .columnar)
+                    return self.b.addInst(self.block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = result_ty, .array_storage = storage.array, .span = span, .data = data });
+            }
+        }
+        return self.emit(.field_addr, result_ty, span, data);
     }
 
     /// The address of the value at position `j` of variant `k`'s payload in
@@ -3076,10 +3209,7 @@ const Lowerer = struct {
 
     fn snapshotSwizzleOperand(self: *Lowerer, value: InstId, ty: TypeId, span: Span) !InstId {
         if (self.types().get(ty) != .array) return value;
-        const result = try self.baseFor(ty, span, null);
-        if (self.carriesBytes(ty))
-            _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = result, .rhs = value } });
-        return result;
+        return self.snapshotAggregate(value, ty, .copy_value, span, .swizzle_snapshot);
     }
 
     fn writeSwizzle(self: *Lowerer, swizzle: types_mod.Swizzle, base: InstId, value: InstId, ty: TypeId, span: Span) !void {
@@ -3158,7 +3288,15 @@ const Lowerer = struct {
             return self.poison(span);
         }
 
-        const base = try self.baseFor(ty, span, dest);
+        const wants_columns = self.typing.columnar_constructions.contains(id);
+        const base = if (wants_columns and (dest == null or self.b.insts.items(.array_storage)[dest.?.at.index()] != .columnar))
+            try self.emit(.addr_of, ty, span, .{ .local = try self.b.addStorageLocal(.{ .ty = ty, .array = .columnar }, .value) })
+        else
+            try self.baseFor(ty, span, dest);
+        if (self.b.insts.items(.array_storage)[base.index()] == .columnar) {
+            try self.writeColumnarLiteral(base, ty, c.args, span);
+            return base;
+        }
         if (self.array_elisions) |elisions| if (elisions.contains(id)) return base;
 
         // The checker types an array literal as an array or as `Never`.
@@ -3170,6 +3308,48 @@ const Lowerer = struct {
             try self.writeInto(a, element, at, span);
         }
         return base;
+    }
+
+    fn noteColumnarLayout(self: *Lowerer, array: TypeId, types_view: *const Typing) std.mem.Allocator.Error!types_mod.ColumnarArrayLayout {
+        const geometry = self.mono.column_layouts.getOrNote(self.gpa, types_view, array) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidColumnarType => @panic("compiler defect: a column projection lacks a checked array layout"),
+        };
+        return geometry;
+    }
+
+    fn columnAddress(self: *Lowerer, base: InstId, array: TypeId, field: u32, span: Span) std.mem.Allocator.Error!InstId {
+        const types_view = self.types();
+        const geometry = try self.noteColumnarLayout(array, &types_view);
+        const shape = types_view.get(array).array;
+        const member = types_view.fieldType(shape.element, field);
+        const column = self.mono.pool.knownArray(member, shape.length) orelse
+            @panic("compiler defect: column array type not prepared before lowering");
+        const member_layout = geometry.columns[field];
+        const address = try self.fieldAddr(base, column, member_layout.offset, .at(field), span);
+        self.b.insts.items(.array_storage)[address.index()] = member_layout.element.array;
+        return address;
+    }
+
+    /// Evaluate every row in source order, then move its fields to their
+    /// respective column elements. The destination is the new literal's
+    /// storage and cannot be observed by an initializer.
+    fn writeColumnarLiteral(self: *Lowerer, base: InstId, array: TypeId, rows: []const ExprId, span: Span) std.mem.Allocator.Error!void {
+        const element = self.types().get(array).array.element;
+        const columns = try self.gpa.alloc(InstId, self.types().fieldCount(element));
+        defer self.gpa.free(columns);
+        for (columns, 0..) |*column, field| column.* = try self.columnAddress(base, array, @intCast(field), span);
+        for (rows, 0..) |expression, row| {
+            const value = try self.expr(expression);
+            for (columns, 0..) |column, field| {
+                const ordinal: u32 = @intCast(field);
+                const field_type = self.types().fieldType(element, ordinal);
+                if (!self.carriesBytes(field_type)) continue;
+                const source = try self.fieldAddr(value, field_type, self.types().fieldOffset(element, ordinal), .at(ordinal), span);
+                const target = try self.arrayAddressAt(column, field_type, .{ .fixed = @intCast(row) }, span);
+                try self.writeThrough(target, field_type, try self.readThrough(source, field_type, span), span);
+            }
+        }
     }
 
     /// `a[i]` becomes a bounds check and an address.
@@ -3194,9 +3374,101 @@ const Lowerer = struct {
             return self.poison(span);
         }
 
+        if (try self.columnarRow(id)) |subscript| {
+            const row = try self.baseFor(ty, span, null);
+            try self.transferColumnarRow(subscript, row, .gather, span);
+            return row;
+        }
         const addr = try self.elementAddress(id, span);
         if (addr == InstId.none) return self.poison(span);
         return self.readThrough(addr, ty, span);
+    }
+
+    const ColumnarRow = struct { array: ExprId, index: ExprId };
+    const RowTransfer = enum { gather, scatter };
+
+    fn columnarRow(self: *Lowerer, id: ExprId) std.mem.Allocator.Error!?ColumnarRow {
+        if (self.ast.exprTag(id) != .index or self.calls.rangePlaceOf(self.typing, id) != null or
+            self.calls.projectionOf(self.typing, id) != null) return null;
+        const subscript = self.ast.binary(id);
+        const array_type = try self.typeAt(subscript.lhs);
+        const array = self.types().get(array_type);
+        if (array != .array or self.types().get(array.array.element) != .struct_) return null;
+        if (try self.knownValueStorage(subscript.lhs, array_type) != .columnar) return null;
+        return .{ .array = subscript.lhs, .index = subscript.rhs };
+    }
+
+    /// A row is a value in ordinary record storage. Check its index once,
+    /// then transfer each field between that value and its physical column.
+    /// For scatter the caller has already evaluated the entire row value.
+    fn transferColumnarRow(
+        self: *Lowerer,
+        subscript: ColumnarRow,
+        row: InstId,
+        direction: RowTransfer,
+        span: Span,
+    ) std.mem.Allocator.Error!void {
+        const array_type = try self.typeAt(subscript.array);
+        const array = self.types().get(array_type).array;
+        const base = try self.expr(subscript.array);
+        const length = self.types().concreteCount(array.length);
+        const index_type = try self.typeAt(subscript.index);
+        const position = try self.arrayPosition(length, .{ .wrote = subscript.index }, index_type, span);
+        try self.transferColumnFields(base, row, position, direction, span);
+    }
+
+    fn transferColumnFields(
+        self: *Lowerer,
+        array: InstId,
+        row: InstId,
+        position: ArrayPosition,
+        direction: RowTransfer,
+        span: Span,
+    ) std.mem.Allocator.Error!void {
+        const array_type = self.b.insts.items(.ty)[array.index()];
+        const row_type = self.types().get(array_type).array.element;
+        for (0..self.types().fieldCount(row_type)) |index| {
+            const field: u32 = @intCast(index);
+            const member = self.types().fieldType(row_type, field);
+            if (!self.carriesBytes(member)) continue;
+            const column = try self.columnAddress(array, array_type, field, span);
+            const selected = try self.arrayAddressAt(column, member, position, span);
+            const offset = self.types().fieldOffset(row_type, field);
+            const row_field = try self.fieldAddr(row, member, offset, .at(field), span);
+            const from, const to = switch (direction) {
+                .gather => .{ selected, row_field },
+                .scatter => .{ row_field, selected },
+            };
+            try self.writeThrough(to, member, try self.readThrough(from, member, span), span);
+        }
+    }
+
+    /// The consuming call already evaluated its operand. Equal layouts can
+    /// transfer that value directly; different layouts move each field with
+    /// its own storage stride and leave the field's bits untouched.
+    fn relayoutArray(
+        self: *Lowerer,
+        ty: TypeId,
+        source: InstId,
+        mode: types_mod.ArrayStorage,
+        span: Span,
+    ) std.mem.Allocator.Error!InstId {
+        if (self.b.insts.items(.array_storage)[source.index()] == mode) return source;
+        const slot = try self.b.addStorageLocal(.{ .ty = ty, .array = mode }, .value);
+        const result = try self.emit(.addr_of, ty, span, .{ .local = slot });
+        const array = self.types().get(ty).array;
+        const count = self.types().concreteCount(array.length);
+        if (count == 0 or !self.carriesBytes(array.element)) return result;
+
+        const loop = try self.numericLoop(count, span);
+        _ = try self.check(loop.more, .bool_, span, .index_out_of_bounds);
+        const position: ArrayPosition = .{ .checked = loop.position };
+        const to_columns = mode == .columnar;
+        const rows, const columns = if (to_columns) .{ source, result } else .{ result, source };
+        const row = try self.arrayAddressAt(rows, array.element, position, span);
+        try self.transferColumnFields(columns, row, position, if (to_columns) .scatter else .gather, span);
+        try self.endNumericLoop(loop, span);
+        return result;
     }
 
     /// `"hello"` becomes the `Str` the library declares: the address of a blob
@@ -3480,7 +3752,8 @@ const Lowerer = struct {
 
         const exit = try self.b.addBlock();
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         var i: usize = 0;
         while (i + 1 < m.args.len) : (i += 2) {
@@ -4269,7 +4542,7 @@ const Lowerer = struct {
     fn takeWalked(self: *Lowerer, binder: ExprId, item: TypeId, carried: InstId, span: Span) std.mem.Allocator.Error!void {
         if (self.ast.walkBinderIsTuple(binder))
             return self.bindPattern(binder, self.matchedValueOf(item, carried), false, span);
-        const local = try self.b.addLocal(item, .value);
+        const local = try self.b.addStorageLocal(.{ .ty = item, .array = self.b.insts.items(.array_storage)[carried.index()] }, .value);
         const target = self.res.targetOf(binder);
         if (target != BindingId.none) self.local_of_binding[target.index()] = local;
         try self.storeLocal(local, item, span, carried);
@@ -4501,10 +4774,19 @@ const Lowerer = struct {
         // reads there cannot come apart.
         self.block = body;
         const item = try self.typeAt(f.args[0]);
-        const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(item) });
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = position, .rhs = stride } });
-        const place = try self.emit(.field_addr, item, span, .{ .field = .{ .base = base, .offset = offset } });
-        try self.takeWalked(f.args[0], item, try self.readThrough(place, item, span), span);
+        const columnar = self.b.insts.items(.array_storage)[base.index()] == .columnar;
+        // The header's true edge enters this block. Retain that predicate as
+        // the verifier's local witness for a qualified projection.
+        if (columnar) _ = try self.check(more, .bool_, span, .index_out_of_bounds);
+        const row = if (columnar and self.types().get(item) == .struct_) row: {
+            const gathered = try self.baseFor(item, span, null);
+            try self.transferColumnFields(base, gathered, .{ .checked = position }, .gather, span);
+            break :row gathered;
+        } else value: {
+            const place = try self.arrayAddressAt(base, item, .{ .checked = position }, span);
+            break :value try self.readThrough(place, item, span);
+        };
+        try self.takeWalked(f.args[0], item, row, span);
 
         try self.loops.append(self.gpa, .{
             .header = header,
@@ -4806,7 +5088,7 @@ const Lowerer = struct {
         return self.check(result, ty, checked_at, .overflow);
     }
 
-    const NumericLoop = struct { witness: mir_mod.IndexLoopId, counter: LocalId, position: InstId, header: BlockId, exit: BlockId };
+    const NumericLoop = struct { witness: mir_mod.IndexLoopId, counter: LocalId, position: InstId, more: InstId, header: BlockId, exit: BlockId };
 
     fn numericLoop(self: *Lowerer, count: u64, span: Span) !NumericLoop {
         const counter = try self.b.addLocal(.u64, .value);
@@ -4836,7 +5118,7 @@ const Lowerer = struct {
             .exit = exit,
         });
         self.block = body;
-        return .{ .witness = witness, .counter = counter, .position = position, .header = header, .exit = exit };
+        return .{ .witness = witness, .counter = counter, .position = position, .more = more, .header = header, .exit = exit };
     }
 
     fn endNumericLoop(self: *Lowerer, loop: NumericLoop, span: Span) !void {
@@ -5151,12 +5433,22 @@ const Lowerer = struct {
         // a step: `xs[0] = 9` writes where `xs[0]` reads.
         if (self.ast.isSelection(lhs)) {
             const ty = try self.typeAt(lhs);
-            const value = try self.expr(a.rhs);
-            if (try self.typeAt(a.rhs) == .never) return value;
+            const rhs = try self.expr(a.rhs);
+            const rhs_type = try self.typeAt(a.rhs);
+            if (rhs_type == .never) return rhs;
+            // Evaluating the destination can reinitialize storage the source
+            // just moved from. Move the bytes before computing that address.
+            const value = if (self.isAggregate(rhs_type) and self.assignmentNeedsSnapshot(lhs, a.rhs))
+                try self.snapshotAggregate(rhs, rhs_type, self.blitOf(a.rhs), self.ast.exprSpan(a.rhs), if (self.typing.swizzleOf(lhs) != null) .swizzle_snapshot else .assignment_snapshot)
+            else
+                rhs;
+            if (ty != .never) if (try self.columnarRow(lhs)) |subscript| {
+                try self.transferColumnarRow(subscript, value, .scatter, span);
+                return self.nothing(.unit, span);
+            };
             if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
-                const snapshot = try self.snapshotSwizzleOperand(value, ty, span);
                 const base = try self.swizzleBase(swizzle, span);
-                try self.writeSwizzle(swizzle, base, snapshot, ty, span);
+                try self.writeSwizzle(swizzle, base, value, ty, span);
                 return self.nothing(.unit, span);
             };
             const at = try self.placeAddress(lhs, span);
@@ -5192,6 +5484,26 @@ const Lowerer = struct {
         return self.nothing(.unit, span);
     }
 
+    fn assignmentNeedsSnapshot(self: *const Lowerer, lhs: ExprId, rhs: ExprId) bool {
+        // These expressions already construct a private value when lowered
+        // without an offered destination.
+        const source = self.ast.withoutGroups(rhs);
+        switch (self.ast.exprTag(source)) {
+            .copy_, .struct_literal, .array_literal, .tuple_literal, .conditional => return false,
+            .call => if (self.variantOrdinal(self.ast.withoutGroups(self.ast.call(source).callee)) != null) return false,
+            else => {},
+        }
+
+        // Named field paths only compute addresses. Evaluated projections
+        // may change the source before transfer, and a swizzle may overwrite
+        // lanes still needed by its own later stores.
+        var steps = self.ast.placeSteps(lhs);
+        while (steps.next()) |step| {
+            if (self.ast.exprTag(step) != .field or self.typing.swizzleOf(step) != null) return true;
+        }
+        return self.ast.exprTag(steps.at) != .name_ref;
+    }
+
     /// The address a path names.
     ///
     /// The base is an expression, and a value that lives in memory *is* its
@@ -5218,6 +5530,7 @@ const Lowerer = struct {
     }
 
     fn selectedAddress(self: *Lowerer, id: ExprId, span: Span) !InstId {
+        try self.requestLoopForElement(id);
         if (self.typing.swizzleOf(id)) |swizzle| {
             if (swizzle.count != 1) {
                 const ty = try self.typeAt(id);
@@ -5226,12 +5539,25 @@ const Lowerer = struct {
             return self.swizzleLaneAddress(swizzle, try self.swizzleBase(swizzle, span), swizzle.lanes[0], span);
         }
         const projection = self.typing.placeProjection(id) orelse return self.poison(span);
+        const selected = self.ast.withoutGroups(projection.base);
+        if (!projection.column and projection.observations == 0) {
+            if (projection.field) |field| if (try self.columnarRow(selected)) |subscript| {
+                const array = try self.typeAt(subscript.array);
+                const base = try self.expr(subscript.array);
+                const index_type = try self.typeAt(subscript.index);
+                if (index_type == .never) return self.expr(subscript.index);
+                const column = try self.columnAddress(base, array, field.index(), span);
+                const column_type = self.b.insts.items(.ty)[column.index()];
+                return self.arrayElementAddress(column, column_type, .{ .wrote = subscript.index }, index_type, span);
+            };
+        }
         const held = try self.typeAt(projection.base);
         const value = try self.expr(projection.base);
         if (held == .never) return value;
         const address = try self.observeLayers(value, held, projection.observations, span);
         if (projection.field) |field| {
             const receiver = try self.substituted(projection.receiver);
+            if (projection.column) return self.columnAddress(address, receiver, field.index(), span);
             const member = self.types().fieldType(receiver, field.index());
             return self.fieldAddr(address, member, self.types().fieldOffset(receiver, field.index()), .at(field.index()), span);
         }
@@ -5512,6 +5838,11 @@ const Lowerer = struct {
         return self.arrayElementAddress(base, head_ty, .{ .wrote = b.rhs }, index_ty, span);
     }
 
+    const ArrayPosition = union(enum) {
+        fixed: u32,
+        checked: InstId,
+    };
+
     /// Both authored and delegated projections use the same array bounds checks.
     fn arrayElementAddress(
         self: *Lowerer,
@@ -5521,24 +5852,50 @@ const Lowerer = struct {
         index_ty: TypeId,
         span: Span,
     ) std.mem.Allocator.Error!InstId {
-        const arr = self.types().get(array_type).array;
-        const result_ty = arr.element;
-        const stride = self.types().strideOf(result_ty);
+        const array = self.types().get(array_type).array;
+        const count = self.types().concreteCount(array.length);
+        return self.arrayAddressAt(base, array.element, try self.arrayPosition(count, position, index_ty, span), span);
+    }
+
+    fn arrayAddressAt(self: *Lowerer, base: InstId, element: TypeId, position: ArrayPosition, span: Span) std.mem.Allocator.Error!InstId {
+        const types_view = self.types();
+        const mode = self.b.insts.items(.array_storage)[base.index()];
+        const stride = switch (mode) {
+            .ordinary => types_view.strideOf(element),
+            .columnar => blk: {
+                const layout = try self.noteColumnarLayout(element, &types_view);
+                break :blk types_mod.Layout.alignUp(layout.storage.size, layout.storage.alignment);
+            },
+        };
+        const address = switch (position) {
+            .fixed => |slot| try self.fieldAddr(base, element, @intCast(stride * slot), .at(slot), span),
+            .checked => |index| blk: {
+                if (index == .none) return .none;
+                const by = try self.emit(.constant, .u64, span, .{ .constant = stride });
+                const off = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = index, .rhs = by } });
+                break :blk try self.emit(.field_addr, element, span, .{ .field = .{ .base = base, .offset = off } });
+            },
+        };
+        self.b.insts.items(.array_storage)[address.index()] = mode;
+        return address;
+    }
+
+    fn arrayPosition(self: *Lowerer, length: u32, position: Fills, index_ty: TypeId, span: Span) std.mem.Allocator.Error!ArrayPosition {
         const wrote = position.expression();
         if (self.typing.from_end != .poison and index_ty == self.typing.from_end) {
             if (wrote != .none) if (self.foldedCountBack(wrote)) |k| {
-                if (Typing.elementSlot(self.types().concreteCount(arr.length), k, true)) |slot|
-                    return self.fieldAddr(base, result_ty, @intCast(stride * slot), .at(@intCast(slot)), span);
+                if (Typing.elementSlot(length, k, true)) |slot|
+                    return .{ .fixed = @intCast(slot) };
             };
             const k = switch (position) {
                 .wrote => |expression| try self.fromEndCount(expression, span),
                 .held => |held| try self.countIn(held.value, held.ty, span),
             };
-            return self.fromEndValueAddress(k, base, result_ty, self.types().concreteCount(arr.length), stride, span);
+            return .{ .checked = try self.checkedFromEnd(k, length, span) };
         }
         if (wrote != .none) if (self.foldedIndex(wrote)) |at| {
-            if (Typing.elementSlot(self.types().concreteCount(arr.length), at, false)) |slot|
-                return self.fieldAddr(base, result_ty, @intCast(stride * slot), .at(@intCast(slot)), span);
+            if (Typing.elementSlot(length, at, false)) |slot|
+                return .{ .fixed = @intCast(slot) };
         };
         const idx = switch (position) {
             .wrote => |expression| try self.expr(expression),
@@ -5555,12 +5912,10 @@ const Lowerer = struct {
             _ = try self.check(low, .bool_, span, .index_out_of_bounds);
             address_index = try self.check(idx, .u64, span, .conversion_out_of_range);
         }
-        const count = try self.emit(.constant, .u64, span, .{ .constant = self.types().concreteCount(arr.length) });
+        const count = try self.emit(.constant, .u64, span, .{ .constant = length });
         const ok = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = address_index, .rhs = count } });
         _ = try self.check(ok, .bool_, span, .index_out_of_bounds);
-        const by = try self.emit(.constant, .u64, span, .{ .constant = stride });
-        const off = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = address_index, .rhs = by } });
-        return self.emit(.field_addr, result_ty, span, .{ .field = .{ .base = base, .offset = off } });
+        return .{ .checked = address_index };
     }
 
     fn delegatedAddress(
@@ -5607,15 +5962,7 @@ const Lowerer = struct {
     /// Reached by a count the compiler does not settle. A settled one folded to
     /// an offset above, which is what makes a settled index cost nothing at run
     /// time whichever end it counts from.
-    fn fromEndValueAddress(
-        self: *Lowerer,
-        k: InstId,
-        base: InstId,
-        result_ty: TypeId,
-        length: u32,
-        stride: u64,
-        span: Span,
-    ) std.mem.Allocator.Error!InstId {
+    fn checkedFromEnd(self: *Lowerer, k: InstId, length: u32, span: Span) std.mem.Allocator.Error!InstId {
         if (k == InstId.none) return InstId.none;
 
         const one = try self.emit(.constant, .u64, span, .{ .constant = 1 });
@@ -5626,10 +5973,7 @@ const Lowerer = struct {
         const within = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = k, .rhs = count } });
         _ = try self.check(within, .bool_, span, .index_out_of_bounds);
 
-        const at = try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = count, .rhs = k } });
-        const by = try self.emit(.constant, .u64, span, .{ .constant = stride });
-        const off = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = at, .rhs = by } });
-        return self.emit(.field_addr, result_ty, span, .{ .field = .{ .base = base, .offset = off } });
+        return self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = count, .rhs = k } });
     }
 
     /// What a count back from the end counts by.
@@ -5694,7 +6038,11 @@ const Lowerer = struct {
         callee: FunctionId,
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
-        if (ty != .never) return self.b.addCall(self.block, self.mono.callResultRole(ty), ty, span, callee, args);
+        if (ty != .never) {
+            const call = try self.b.addCall(self.block, self.mono.callResultRole(ty), ty, span, callee, args);
+            self.b.insts.items(.array_storage)[call.index()] = self.mono.instances.instances[callee.index()].array_result;
+            return call;
+        }
         _ = try self.b.setCallNoreturn(self.block, span, callee, args);
         return self.afterNoreturn(span);
     }
@@ -5726,9 +6074,8 @@ const Lowerer = struct {
         callee: SourceCallee,
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
-        // Discovery records representation specialization against the same
-        // source call for named, generated and closure bodies. All retain
-        // their ordinary array ABI and use this one target selection.
+        // Named, generated and closure bodies use the same recorded target.
+        // Its physical result layout travels with the MIR call.
         const selected = if (self.instance_id == .none) null else self.mono.instances.callAt(self.instance_id, written, self.placement);
         const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
         const call = try self.directCall(ty, span, target, args);
@@ -5964,6 +6311,8 @@ const Lowerer = struct {
             return self.checkedAccess(.byte, args.items[0..3].*, null, span);
         if (self.library.raw.floatBits(d))
             return self.emit(.bit_cast, ty, span, .{ .unary = args.items[0] });
+        if (self.library.raw.relayout(d)) |mode|
+            return self.relayoutArray(ty, args.items[0], mode, span);
 
         // Which instantiation this call reaches. The checker recorded what it
         // settled the callee's parameters to; those arguments are themselves
@@ -6541,7 +6890,7 @@ const Lowerer = struct {
                 // The decoded length, which is the blob's and not the spelling's.
                 try parts.append(gpa, .{ .offset = offset + fields.len.offset, .ty = fields.len.ty, .value = .{ .constant = @intCast(bytes.len) } });
             },
-            .aggregate => |id| try self.layOutNode(parts, id, ty, offset),
+            .aggregate => |id| try self.layOutNode(parts, id, .{ .ty = ty, .array = .ordinary }, offset),
         }
     }
 
@@ -6549,10 +6898,11 @@ const Lowerer = struct {
         self: *Lowerer,
         parts: *std.ArrayList(mir_mod.StaticPart),
         id: types_mod.constants.ConstantId,
-        ty: TypeId,
+        storage: types_mod.StorageType,
         offset: u32,
     ) std.mem.Allocator.Error!void {
         const gpa = self.mono.gpa;
+        const ty = self.types().erased(storage.ty);
         const node_value = self.typing.constant_pool.get(id);
         switch (node_value) {
             .integer => |value| return self.layOutConstant(parts, .{ .integer = value }, ty, offset),
@@ -6566,12 +6916,27 @@ const Lowerer = struct {
             .record => |fields| for (fields, plan.fields) |field, ordinal| {
                 const index = @intFromEnum(ordinal);
                 const at = offset + self.types().fieldOffset(ty, index);
-                try self.layOutNode(parts, field.value, self.types().erased(self.types().fieldType(ty, index)), at);
+                try self.layOutNode(parts, field.value, self.types().fieldStorage(ty, index), at);
             },
             .array => |values| {
-                const element = self.types().erased(self.types().get(ty).array.element);
-                const stride = self.types().strideOf(element);
-                for (values, 0..) |child, i| try self.layOutNode(parts, child, element, offset + @as(u32, @intCast(stride * i)));
+                const element = self.types().get(ty).array.element;
+                if (storage.array == .columnar) {
+                    const types_view = self.types();
+                    const geometry = try self.noteColumnarLayout(ty, &types_view);
+                    for (values, 0..) |child, row| {
+                        const fields = self.typing.constant_pool.get(child).record;
+                        const row_plan = self.typing.constant_materializations.get(.{ .value = child, .ty = element }).?;
+                        for (fields, row_plan.fields) |field, ordinal| {
+                            const column = geometry.columns[@intFromEnum(ordinal)];
+                            const at = offset + column.offset + @as(u32, @intCast(@as(u64, column.stride) * row));
+                            try self.layOutNode(parts, field.value, column.element, at);
+                        }
+                    }
+                } else {
+                    const stride = self.types().strideOf(element);
+                    for (values, 0..) |child, i|
+                        try self.layOutNode(parts, child, .{ .ty = element, .array = .ordinary }, offset + @as(u32, @intCast(stride * i)));
+                }
             },
             .variant => |variant| {
                 const ordinal = @intFromEnum(plan.variant.?);
@@ -6583,8 +6948,8 @@ const Lowerer = struct {
                 }
                 try parts.append(gpa, .{ .offset = offset, .ty = tag_type, .value = .{ .constant = ordinal } });
                 for (variant.payloads, 0..) |child, i| {
-                    const field = self.types().erased(self.types().variantFieldType(ty, ordinal, @intCast(i)));
-                    try self.layOutNode(parts, child, field, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
+                    const field = self.types().variantFieldType(ty, ordinal, @intCast(i));
+                    try self.layOutNode(parts, child, .{ .ty = field, .array = .ordinary }, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
                 }
             },
             .integer, .truth, .string, .unit => unreachable,
@@ -7194,7 +7559,17 @@ fn lowerSourceAsPrelude(gpa: std.mem.Allocator, text: []const u8) !Module {
     return lowerSourceAs(gpa, text, .own_prelude);
 }
 
-fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: enum { no_prelude, own_prelude }) !Module {
+const TestPrelude = enum { no_prelude, own_prelude };
+const TestLowering = struct {
+    module: ?Module,
+    reports: []const @import("../diagnostics/diagnostic.zig").Diagnostic,
+};
+
+fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: TestPrelude) !Module {
+    return (try lowerSourceWithReports(gpa, text, prelude)).module orelse error.SourceRejected;
+}
+
+fn lowerSourceWithReports(gpa: std.mem.Allocator, text: []const u8, prelude: TestPrelude) !TestLowering {
     const source: Source = .{ .path = "t.lin", .text = text };
     var sink = Sink.init(gpa);
     var interner: Interner = .empty;
@@ -7210,7 +7585,428 @@ fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: enum { no_pr
     var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
     defer disposals.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
-    return (try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program)) orelse error.SourceRejected;
+    const module = try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program);
+    return .{ .module = module, .reports = sink.items() };
+}
+
+test "a columnar local literal and its row field use the checked column layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn position() -> UInt64 { 1 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    particles[position()].kind + particles.kind[0]
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, f.slot_arrays[0]);
+    try testing.expectEqual(@as(u32, 32), module.slotExtentOf(f, .at(0)));
+    try testing.expectEqual(@as(usize, 1), countTag(f, .call));
+    var bounds_checks: usize = 0;
+    var constructed: [3]usize = @splat(0);
+    for (f.insts.items(.tag), 0..) |tag, i_inst| {
+        if (tag == .check and f.checkOf(.at(@intCast(i_inst))).kind == .index_out_of_bounds) bounds_checks += 1;
+        if (tag != .field_addr) continue;
+        const field = f.fieldAddrOf(.at(@intCast(i_inst)));
+        if (f.storageOf(field.base).array != .columnar) continue;
+        const index = @intFromEnum(field.part);
+        try testing.expect(index < constructed.len);
+        try testing.expectEqual(@as(i128, ([_]u32{ 0, 8, 24 })[index]), f.constantOf(field.offset));
+        constructed[index] += 1;
+    }
+    try testing.expectEqual([3]usize{ 1, 1, 3 }, constructed);
+    try testing.expectEqual(@as(usize, 1), bounds_checks);
+}
+
+test "a columnar row gathers before scattering through a second checked index" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn source() -> UInt64 { 1 }
+        \\fn target() -> UInt64 { 0 }
+        \\fn main() -> UInt8 {
+        \\    var particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    particles[target()] = copy(particles[source()])
+        \\    particles[0].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    var bounds_checks: usize = 0;
+    var dynamic_column_indices: [2]usize = @splat(0);
+    for (f.insts.items(.tag), 0..) |tag, ordinal| {
+        const id: InstId = .at(@intCast(ordinal));
+        if (tag == .check and f.checkOf(id).kind == .index_out_of_bounds) bounds_checks += 1;
+        if (tag != .field_addr) continue;
+        const element = f.fieldAddrOf(id);
+        if (f.tagOf(element.offset) != .mul or f.tagOf(element.base) != .field_addr) continue;
+        const column = f.fieldAddrOf(element.base);
+        if (f.storageOf(column.base).array != .columnar) continue;
+        try testing.expect(bounds_checks > 0 and bounds_checks <= 2);
+        dynamic_column_indices[bounds_checks - 1] += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), countTag(f, .call));
+    try testing.expectEqual(@as(usize, 2), bounds_checks);
+    try testing.expectEqual([2]usize{ 3, 3 }, dynamic_column_indices);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "a columnar owning walk gathers the current row before an early return" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    for row in particles {
+        \\        if row.id == 3 { return row.kind }
+        \\    }
+        \\    0
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "a whole columnar array copy transfers between columnar slots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    let snapshot: @soa [Particle; 2] = copy(particles)
+        \\    particles[0].kind + snapshot[1].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var copied = false;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .copy_value) continue;
+        const pair = entry.binaryOf(.at(@intCast(ordinal)));
+        const source = entry.storageOf(pair.rhs);
+        if (source.array != .columnar) continue;
+        const target = entry.storageOf(pair.lhs);
+        try testing.expectEqual(source, target);
+        try testing.expectEqual(@as(u32, 32), module.layoutOfStorage(target).size);
+        try testing.expectEqual(@as(u32, 48), module.layoutOf(target.ty).size);
+        copied = true;
+    }
+    try testing.expect(copied);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "a columnar argument specializes ordinary row-first callees" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn inspect(particles: [Particle; 2], other: [Particle; 2]) -> UInt8 {
+        \\    particles[1].kind + other[0].id
+        \\}
+        \\fn forward(particles: [Particle; 2], other: [Particle; 2]) -> UInt8 {
+        \\    inspect(particles, other)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    forward(ordinary, columnar) + forward(columnar, ordinary)
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var targets: [2]FunctionId = undefined;
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        try testing.expect(count < targets.len);
+        targets[count] = entry.callOf(.at(@intCast(index))).func;
+        count += 1;
+    }
+    try testing.expectEqual(targets.len, count);
+    try testing.expect(targets[0] != targets[1]);
+    for (targets, [_]types_mod.ArrayStorage{ .ordinary, .columnar }) |target, first| {
+        const second: types_mod.ArrayStorage = if (first == .columnar) .ordinary else .columnar;
+        const forward = module.functionOf(target);
+        try testing.expectEqual(first, forward.slotStorageOf(.at(0)).array);
+        try testing.expectEqual(second, forward.slotStorageOf(.at(1)).array);
+        try testing.expectEqual(@as(usize, 1), countTag(forward, .call));
+        for (forward.insts.items(.tag), 0..) |tag, ordinal| {
+            if (tag != .call) continue;
+            const leaf = module.functionOf(forward.callOf(.at(@intCast(ordinal))).func);
+            try testing.expectEqual(first, leaf.slotStorageOf(.at(0)).array);
+            try testing.expectEqual(second, leaf.slotStorageOf(.at(1)).array);
+        }
+    }
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar result layout through equal-sized generic identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn identity[T](sink value: T) -> T { value }
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let ordinary_result: [Particle; 2] = identity(ordinary)
+        \\    let columnar_result = identity(columnar)
+        \\    ordinary_result[0].kind + columnar_result[0].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var calls: [2]InstId = undefined;
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        try testing.expect(count < calls.len);
+        calls[count] = .at(@intCast(index));
+        count += 1;
+    }
+    try testing.expectEqual(calls.len, count);
+    const left_id = entry.callOf(calls[0]).func;
+    const right_id = entry.callOf(calls[1]).func;
+    try testing.expect(left_id != right_id);
+    const left = module.functionOf(left_id);
+    const right = module.functionOf(right_id);
+    try testing.expectEqual(left.return_type, right.return_type);
+    try testing.expectEqual(module.layoutOfStorage(left.returnStorage()).size, module.layoutOfStorage(right.returnStorage()).size);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, left.slotStorageOf(.at(0)).array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, right.slotStorageOf(.at(0)).array);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, entry.storageOf(calls[0]).array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(calls[1]).array);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, left.returnStorage().array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, right.returnStorage().array);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar result layout follows reachable returns across an ordinary call chain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose(flag: Bool, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if flag { return particles }
+        \\    let snapshot = particles
+        \\    snapshot
+        \\}
+        \\fn relay(flag: Bool, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    choose(flag, particles)
+        \\}
+        \\fn fresh(particles: [Particle; 2]) -> [Particle; 2] {
+        \\    [.{ id = particles[1].id, kind = 1 }, .{ id = 2, kind = 3 }]
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let retained: [Particle; 2] = relay(false, copy(columnar))
+        \\    let made = fresh(columnar)
+        \\    retained[0].kind + made[1].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+
+    const entry = &module.functions[module.entry.index()];
+    var results: [2]types_mod.ArrayStorage = undefined;
+    var used: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call: InstId = .at(@intCast(ordinal));
+        try testing.expect(used < results.len);
+        results[used] = entry.storageOf(call).array;
+        used += 1;
+    }
+    try testing.expectEqual(results.len, used);
+    try testing.expectEqual([2]types_mod.ArrayStorage{ .columnar, .ordinary }, results);
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar call arguments inherit layouts from earlier call results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn identity[T](sink value: T) -> T { value }
+        \\fn inspect(particles: [Particle; 2]) -> UInt8 { particles[1].kind }
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let carried = identity(identity(columnar))
+        \\    inspect(carried)
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), module.functions.len);
+
+    const entry = &module.functions[module.entry.index()];
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call: InstId = .at(@intCast(ordinal));
+        const target = module.functionOf(entry.callOf(call).func);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, target.slotStorageOf(.at(0)).array);
+        if (target.return_type != .u8)
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(call).array);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), count);
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar call layout closes a recursive result with a known base return" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn keep(depth: UInt8, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if depth == 0 { return particles }
+        \\    keep(depth - 1, particles)
+        \\}
+        \\fn inspect(particles: [Particle; 2]) -> UInt8 { particles[1].kind }
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    inspect(keep(2, columnar))
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), module.functions.len);
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "recursive array joins publish explicit layout facts for both specializations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn keep(depth: UInt8, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if depth == 0 { particles } else { keep(depth - 1, particles) }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columnar: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    let a = keep(2, ordinary)
+        \\    let b = keep(2, columnar)
+        \\    a[0].kind + b[0].kind
+        \\}
+    };
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    defer resolved.deinit(gpa);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var discovery = try instantiate(gpa, &resolved.expanded, &resolved.resolution, &typing, &disposals, &sink, .program);
+    defer discovery.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = discovery.table();
+    const tree = &resolved.expanded.ast;
+    var layouts: std.EnumSet(types_mod.ArrayStorage) = .initEmpty();
+    for (0..tree.exprCount()) |expr_index| {
+        const expr: ExprId = @enumFromInt(@as(u32, @intCast(expr_index)));
+        if (tree.exprTag(expr) != .conditional) continue;
+        for (table.instances, 0..) |_, index| {
+            const layout = table.arrayValueLayout(.at(@intCast(index)), expr) orelse continue;
+            layouts.insert(layout);
+        }
+    }
+    try testing.expect(layouts.contains(.ordinary));
+    try testing.expect(layouts.contains(.columnar));
+}
+
+test "columnar result layout refuses two reachable incompatible returns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const lowered = try lowerSourceWithReports(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose(flag: Bool, sink left: [Particle; 2], sink right: [Particle; 2]) -> [Particle; 2] {
+        \\    if flag { return left }
+        \\    right
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let ambiguous = choose(false, ordinary, columnar)
+        \\    ambiguous[0].kind
+        \\}
+    , .no_prelude);
+    try testing.expect(lowered.module == null);
+    try testing.expectEqual(@as(usize, 1), lowered.reports.len);
+    try testing.expectEqual(Code.t_soa_layout, lowered.reports[0].code.?);
+    try testing.expectEqualStrings("cannot establish one physical layout for this array result", lowered.reports[0].message);
 }
 
 test "a tuple literal writes each component through its field address" {
@@ -9278,4 +10074,852 @@ test "precondition scalar pattern binders retain their existing entry slots" {
     try testing.expectEqual(@as(usize, 1), requirements);
     var sink = Sink.init(gpa);
     try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar record field uses its physical extent and projected layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\@(copyable)
+        \\struct Batch { prefix: UInt8, particles: @soa [Particle; 2], suffix: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch {
+        \\        prefix = 1,
+        \\        particles = [.{ id = 2, mass = 3, kind = 4 }, .{ id = 5, mass = 6, kind = 7 }],
+        \\        suffix = 8,
+        \\    }
+        \\    let snapshot = copy(batch)
+        \\    batch.prefix + snapshot.particles[1].kind + snapshot.particles.id[0] + snapshot.suffix
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    const batch = f.locals[0];
+    try testing.expectEqual(@as(u32, 48), module.layoutOf(batch).size);
+    try testing.expectEqual(@as(u32, 40), module.types.fieldOffset(batch, 2));
+
+    var projected: usize = 0;
+    var first_projection: InstId = .none;
+    for (f.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .field_addr) continue;
+        const id: InstId = .at(@intCast(index));
+        const field = f.fieldAddrOf(id);
+        if (f.typeOf(field.base) != batch or field.part != Inst.Part.at(1)) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, f.storageOf(id).array);
+        try testing.expectEqual(@as(i128, 8), f.constantOf(field.offset));
+        if (first_projection == .none) first_projection = id;
+        projected += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), projected);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+
+    const modes = f.insts.items(.array_storage);
+    modes[first_projection.index()] = .ordinary;
+    var wrong_mode = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_mode));
+    try testing.expectStringEndsWith(wrong_mode.items()[0].message, "does not match its qualified record field");
+
+    const projection_data = &f.insts.items(.data)[first_projection.index()].field;
+    const named_part = projection_data.part;
+    projection_data.part = .none;
+    var unnamed = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &unnamed));
+    try testing.expectStringEndsWith(unnamed.items()[0].message, "does not match its qualified record field");
+    projection_data.part = named_part;
+    modes[first_projection.index()] = .columnar;
+
+    const offset = f.fieldAddrOf(first_projection).offset;
+    f.insts.items(.data)[offset.index()].constant = 16;
+    var wrong_offset = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_offset));
+    try testing.expectStringEndsWith(wrong_offset.items()[0].message, "does not match its qualified record field");
+}
+
+test "columnar projection verifies a nested element layout and stride" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\@(copyable)
+        \\struct Batch { particles: @soa [Particle; 2] }
+        \\fn mass(i: UInt64) -> UInt64 {
+        \\    let batches: @soa [Batch; 2] = [
+        \\        .{ particles = [.{ id = 1, mass = 22, kind = 3 }, .{ id = 4, mass = 25, kind = 6 }] },
+        \\        .{ particles = [.{ id = 7, mass = 39, kind = 8 }, .{ id = 9, mass = 42, kind = 10 }] },
+        \\    ]
+        \\    batches[i].particles[0].mass
+        \\}
+        \\fn main() -> UInt8 { if mass(1) == 39 { 0 } else { 1 } }
+    , .no_prelude);
+    defer module.deinit(gpa);
+    var baseline = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &baseline));
+
+    for (module.functions) |*f| {
+        for (f.insts.items(.tag), 0..) |tag, ordinal| {
+            if (tag != .field_addr) continue;
+            const id: InstId = .at(@intCast(ordinal));
+            if (f.storageOf(id).array != .columnar) continue;
+            const field = f.fieldAddrOf(id);
+            if (f.tagOf(field.offset) != .mul) continue;
+            const stride = f.binaryOf(field.offset).rhs;
+            try testing.expectEqual(@as(i128, 32), f.constantOf(stride));
+            f.insts.items(.data)[stride.index()].constant = 48;
+            var wrong_stride = Sink.init(gpa);
+            try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_stride));
+            try testing.expectStringEndsWith(wrong_stride.items()[0].message, "uses a different column element stride from its layout");
+
+            f.insts.items(.data)[stride.index()].constant = 32;
+            f.insts.items(.array_storage)[id.index()] = .ordinary;
+            var wrong_mode = Sink.init(gpa);
+            try testing.expect(!try @import("verify.zig").verify(gpa, &module, &wrong_mode));
+            try testing.expectStringEndsWith(wrong_mode.items()[0].message, "has no verified column element selection");
+            return;
+        }
+    }
+    return error.NoNestedColumnIndex;
+}
+
+test "columnar record field survives generic substitution and pool reopening" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\struct Batch[T, let n: UInt64] { prefix: UInt8, particles: @soa [T; n], suffix: UInt8 }
+        \\fn build() -> Batch[Particle, 2] {
+        \\    Batch[Particle, 2] {
+        \\        prefix = 1,
+        \\        particles = [.{ id = 2, mass = 3, kind = 4 }, .{ id = 5, mass = 6, kind = 7 }],
+        \\        suffix = 8,
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let batch = build()
+        \\    batch.prefix + batch.particles[1].kind + batch.suffix
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const f = &module.functions[module.entry.index()];
+    const batch = f.locals[0];
+    try testing.expectEqual(@as(u32, 48), module.layoutOf(batch).size);
+    try testing.expectEqual(@as(u32, 40), module.types.fieldOffset(batch, 2));
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, module.types.fieldStorage(batch, 1).array);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "columnar record field rejects a nonrecord generic row before lowering" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\struct Batch[T] { items: @soa [T; 2] }
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch[UInt8] { items = [1, 2] }
+        \\    batch.items[0]
+        \\}
+    , .no_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+}
+
+test "columnar formal requires the physical layout declared by the callee" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn first[let n: UInt64](particles: @soa [Particle; n]) -> UInt8 {
+        \\    particles.id[0]
+        \\}
+    ;
+    const allowed = declarations ++ "\n" ++
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 1] = [.{ id = 2, mass = 3, kind = 4 }]
+        \\    first(particles)
+        \\}
+    ;
+    var module = try lowerSourceAs(gpa, allowed, .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    try testing.expectEqual(@as(usize, 1), countTag(entry, .call));
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call = entry.callOf(.at(@intCast(ordinal)));
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, module.functionOf(call.func).slotStorageOf(.at(0)).array);
+    }
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+
+    const refused = declarations ++ "\n" ++
+        \\fn main() -> UInt8 {
+        \\    let particles: [Particle; 1] = [.{ id = 2, mass = 3, kind = 4 }]
+        \\    first(particles)
+        \\}
+    ;
+    const rejection = try lowerSourceWithReports(gpa, refused, .no_prelude);
+    try testing.expect(rejection.module == null);
+    try testing.expectEqual(@as(usize, 1), rejection.reports.len);
+    try testing.expectEqual(.t_soa_layout, rejection.reports[0].code);
+    try testing.expectEqualStrings("this parameter requires a columnar array", rejection.reports[0].message);
+}
+
+test "columnar result constructs directly and rejects an ordinary returned local" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+    ;
+    var module = try lowerSourceAs(gpa, declarations ++ "\n" ++
+        \\fn make(early: Bool, left: Bool) -> @soa [Particle; 2] {
+        \\    let seed = || -> [Particle; 1] { [.{ id = 1, mass = 2, kind = 3 }] }
+        \\    let ordinary = seed()
+        \\    if early { return [.{ id = ordinary[0].id, mass = 2, kind = 3 }, .{ id = 4, mass = 5, kind = 6 }] }
+        \\    if left { [.{ id = 7, mass = 8, kind = 9 }, .{ id = 10, mass = 11, kind = 12 }] }
+        \\    else { [.{ id = 13, mass = 14, kind = 15 }, .{ id = 16, mass = 17, kind = 18 }] }
+        \\}
+        \\fn main() -> UInt8 { make(false, true)[1].kind }
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var calls: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const id: InstId = .at(@intCast(ordinal));
+        const callee = module.functionOf(entry.callOf(id).func);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(id).array);
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, callee.returnStorage().array);
+        for (callee.insts.items(.tag), 0..) |inner_tag, j| {
+            if (inner_tag != .ret) continue;
+            const answer = callee.unaryOf(.at(@intCast(j)));
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, callee.storageOf(answer).array);
+        }
+        calls += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), calls);
+    var ordinary_results: usize = 0;
+    for (module.functions) |function| {
+        const result = switch (module.types.get(function.return_type)) {
+            .array => |array| array,
+            else => continue,
+        };
+        if (module.types.concreteCount(result.length) != 1) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.ordinary, function.returnStorage().array);
+        ordinary_results += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ordinary_results);
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+
+    const refused = try lowerSourceWithReports(gpa, declarations ++ "\n" ++
+        \\fn make() -> @soa [Particle; 1] {
+        \\    let ordinary = [Particle { id = 1, mass = 2, kind = 3 }]
+        \\    ordinary
+        \\}
+        \\fn main() -> UInt8 { make()[0].id }
+    , .no_prelude);
+    try testing.expect(refused.module == null);
+    try testing.expectEqual(@as(usize, 1), refused.reports.len);
+    try testing.expectEqual(.t_soa_layout, refused.reports[0].code);
+    try testing.expectEqualStrings("this result requires a columnar array on every returning path", refused.reports[0].message);
+}
+
+test "columnar callable argument cannot cross an ordinary indirect ABI through a helper" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn first(particles: [Particle; 2]) -> UInt8 { particles[0].id }
+        \\fn apply(callback: fn(read particles: [Particle; 2]) -> UInt8, particles: [Particle; 2]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    apply(first, particles)
+        \\}
+    , .no_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar array cannot cross this callable ABI", result.reports[0].message);
+}
+
+test "columnar callable signature cannot be erased into an ordinary function value" {
+    const cases = [_][]const u8{
+        \\fn first(particles: @soa [Particle; 2]) -> UInt8 { particles[0].id }
+        \\fn main() -> UInt8 {
+        \\    let callback = first
+        \\    callback([Particle { id = 1, kind = 2 }, .{ id = 3, kind = 4 }])
+        \\}
+        ,
+        \\fn make() -> [Particle; 2] {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    particles
+        \\}
+        \\fn choose() -> fn() -> [Particle; 2] { make }
+        \\fn main() -> UInt8 {
+        \\    let callback = choose()
+        \\    callback()[0].id
+        \\}
+        ,
+    };
+    for (cases) |body| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .no_prelude);
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings("this function value requires a columnar callable ABI", result.reports[0].message);
+    }
+}
+
+test "columnar callable specialization preserves an ordinary captureless lambda" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn apply[F: fn(read particles: [Particle; 2]) -> UInt8](callback: F, particles: [Particle; 2]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    apply(|particles: [Particle; 2]| particles[0].id, particles)
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    var specialized: usize = 0;
+    for (module.functions) |function| {
+        if (function.param_count != 1 or function.slotStorageOf(.at(0)).array != .columnar) continue;
+        try testing.expectEqual(@as(usize, 0), countTag(&function, .call_indirect));
+        specialized += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), specialized);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+}
+
+test "columnar callable MIR rejects an equal-width address or indirect argument with a changed layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSource(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn first(particles: [Particle; 1]) -> UInt8 { particles[0].id }
+        \\fn apply(callback: fn(read particles: [Particle; 1]) -> UInt8, particles: [Particle; 1]) -> UInt8 {
+        \\    callback(particles)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles = [Particle { id = 5, kind = 6 }]
+        \\    apply(first, particles)
+        \\}
+    );
+    defer module.deinit(gpa);
+    const verify = @import("verify.zig").verify;
+    var baseline = Sink.init(gpa);
+    try testing.expect(try verify(gpa, &module, &baseline));
+
+    var address_target: ?FunctionId = null;
+    var indirect_owner: ?FunctionId = null;
+    var indirect_argument: InstId = .none;
+    for (module.functions, 0..) |*function, ordinal| {
+        for (function.insts.items(.tag), 0..) |tag, i| {
+            const id: InstId = .at(@intCast(i));
+            switch (tag) {
+                .function_addr => address_target = function.functionOf(id),
+                .call_indirect => {
+                    indirect_owner = .at(@intCast(ordinal));
+                    indirect_argument = function.indirectCallOf(id).args[0];
+                },
+                else => {},
+            }
+        }
+    }
+
+    const addressed = &module.functions[(address_target orelse return error.MissingFunctionAddress).index()];
+    const owner = &module.functions[(indirect_owner orelse return error.MissingIndirectCall).index()];
+    const array = addressed.locals[0];
+    try testing.expectEqual(module.types.storageLayout(.{ .ty = array, .array = .ordinary }), module.types.storageLayout(.{ .ty = array, .array = .columnar }));
+
+    @constCast(addressed.slot_arrays)[0] = .columnar;
+    module.column_layouts.deinit(gpa);
+    module.column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions);
+    var incorrect_address = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &incorrect_address));
+    var refused_address = false;
+    for (incorrect_address.items()) |said|
+        refused_address = refused_address or std.mem.endsWith(u8, said.message, "code pointer cannot erase a columnar function ABI");
+    try testing.expect(refused_address);
+    @constCast(addressed.slot_arrays)[0] = .ordinary;
+
+    const slot = owner.localOf(indirect_argument);
+    @constCast(owner.slot_arrays)[slot.index()] = .columnar;
+    owner.insts.items(.array_storage)[indirect_argument.index()] = .columnar;
+    module.column_layouts.deinit(gpa);
+    module.column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions);
+    var incorrect_argument = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &incorrect_argument));
+    var refused_argument = false;
+    for (incorrect_argument.items()) |said|
+        refused_argument = refused_argument or std.mem.endsWith(u8, said.message, "managed argument 0 does not have ordinary callable layout");
+    try testing.expect(refused_argument);
+}
+
+test "columnar local join preserves an agreed layout across conditional and loop storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose() -> Bool { true }
+        \\fn forward(sink rows: [Particle; 2]) -> [Particle; 2] { rows }
+        \\fn main() -> UInt8 {
+        \\    let left: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let right: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    var joined: [Particle; 2] = if choose() { forward(left) } else { forward(right) }
+        \\    let before = joined[0].id
+        \\    let replacement: @soa [Particle; 2] =
+        \\        if choose() { [.{ id = 9, kind = 10 }, .{ id = 11, kind = 12 }] }
+        \\        else { [.{ id = 13, kind = 14 }, .{ id = 15, kind = 16 }] }
+        \\    joined = replacement
+        \\    let carried = loop { break joined }
+        \\    before + carried[1].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var slots: usize = 0;
+    for (entry.locals, entry.slot_arrays) |ty, mode| {
+        if (module.types.get(ty) != .array) continue;
+        const row = module.types.get(ty).array.element;
+        if (module.types.get(row) != .struct_) continue;
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, mode);
+        slots += 1;
+    }
+    try testing.expect(slots >= 6);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+}
+
+test "columnar local join rejects incompatible layouts before lowering" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose() -> Bool { true }
+        \\fn main() -> UInt8 {
+        \\    let left: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let right: [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    let joined = if choose() { left } else { right }
+        \\    joined[1].kind
+        \\}
+    , .no_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("this control-flow join has incompatible array layouts", result.reports[0].message);
+}
+
+test "columnar assignment refuses a layout change for an established local or field" {
+    const cases = [_][]const u8{
+        \\fn main() -> UInt8 {
+        \\    var rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+        \\    let before = rows[0].id
+        \\    let ordinary = [Particle { id = 3, kind = 4 }]
+        \\    rows = ordinary
+        \\    before + rows[0].kind
+        \\}
+        ,
+        \\struct Batch { rows: @soa [Particle; 1] }
+        \\fn main() -> UInt8 {
+        \\    var batch = Batch { rows = [.{ id = 1, kind = 2 }] }
+        \\    let before = batch.rows[0].id
+        \\    let ordinary = [Particle { id = 3, kind = 4 }]
+        \\    batch.rows = ordinary
+        \\    before + batch.rows[0].kind
+        \\}
+        ,
+    };
+    for (cases) |body| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .no_prelude);
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings("this assignment changes the array's established layout", result.reports[0].message);
+    }
+}
+
+test "columnar aggregate construction checks fixed field and variant payload layouts" {
+    const cases = [_]struct { body: []const u8, message: []const u8 }{
+        .{
+            .body =
+            \\struct Batch { rows: [Particle; 1] }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    let batch = Batch { rows = rows }
+            \\    batch.rows[0].id
+            \\}
+            ,
+            .message = "this field initializer does not match its declared array layout",
+        },
+        .{
+            .body =
+            \\struct Batch { rows: @soa [Particle; 1] }
+            \\fn main() -> UInt8 {
+            \\    let rows = [Particle { id = 1, kind = 2 }]
+            \\    let batch = Batch { rows = rows }
+            \\    batch.rows[0].id
+            \\}
+            ,
+            .message = "this field initializer does not match its declared array layout",
+        },
+        .{
+            .body =
+            \\enum Option[T] { None, Some(T) }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    let wrapped: Option[[Particle; 1]] = .Some(rows)
+            \\    match wrapped { Some(value) => value[0].id, None => 0 }
+            \\}
+            ,
+            .message = "a columnar array cannot be stored in an ordinary variant payload",
+        },
+        .{
+            .body =
+            \\enum Result[T, E] { Ok(T), Err(E) }
+            \\fn make(sink rows: [Particle; 1]) -> Result[[Particle; 1], UInt8] { .Ok(rows) }
+            \\fn main() -> UInt8 {
+            \\    let rows: @soa [Particle; 1] = [.{ id = 1, kind = 2 }]
+            \\    match make(rows) { Ok(value) => value[0].id, Err(code) => code }
+            \\}
+            ,
+            .message = "a columnar array cannot be stored in an ordinary variant payload",
+        },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.mem.concat(gpa, u8, &.{
+            "@(copyable)\nstruct Particle { id: UInt8, kind: UInt8 }\n", case.body,
+        });
+        const result = try lowerSourceWithReports(gpa, source, .no_prelude);
+        errdefer for (result.reports) |said| std.debug.print("aggregate layout: {s}\n", .{said.message});
+        try testing.expect(result.module == null);
+        try testing.expectEqual(@as(usize, 1), result.reports.len);
+        try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+        try testing.expectEqualStrings(case.message, result.reports[0].message);
+    }
+}
+
+test "columnar aggregate construction preserves qualified fields and ordinary payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\struct Batch { rows: @soa [Particle; 2] }
+        \\enum Option[T] { None, Some(T) }
+        \\fn choose() -> Bool { true }
+        \\fn unpack(sink value: Option[[Particle; 2]]) -> [Particle; 2] {
+        \\    match value {
+        \\        Some(rows) => rows,
+        \\        None => [.{ id = 0, kind = 0 }, .{ id = 0, kind = 0 }],
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let batch = Batch { rows = if choose() {
+        \\        [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    } else {
+        \\        [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    } }
+        \\    let wrapped: Option[[Particle; 2]] = .Some([.{ id = 9, kind = 10 }, .{ id = 11, kind = 12 }])
+        \\    let ordinary = unpack(wrapped)
+        \\    ordinary[0].id + batch.rows[1].kind
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var saw_qualified_field = false;
+    var saw_ordinary_result = false;
+    for (entry.locals, entry.slot_arrays) |ty, storage| {
+        switch (module.types.get(ty)) {
+            .struct_ => {
+                if (module.types.fieldCount(ty) == 1 and module.types.fieldStorage(ty, 0).array == .columnar)
+                    saw_qualified_field = true;
+            },
+            .array => if (storage == .ordinary) {
+                saw_ordinary_result = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_qualified_field);
+    try testing.expect(saw_ordinary_result);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+}
+
+test "columnar array cannot be wrapped implicitly by a value-producing walk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\enum Option[T] { None, Some(T) }
+        \\fn main() -> UInt8 {
+        \\    let picks: [UInt8; 1] = [1]
+        \\    let selected: Option[[Particle; 2]] = for pick in picks {
+        \\        if pick != 0 {
+        \\            let rows: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\            break rows
+        \\        }
+        \\    }
+        \\    match selected { Some(rows) => rows[0].id, None => 0 }
+        \\}
+    , .own_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar array cannot be stored in an ordinary variant payload", result.reports[0].message);
+}
+
+test "columnar specialization refuses whole-row argument observations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try lowerSourceWithReports(arena.allocator(),
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn inspect(row: Particle) -> UInt8 { row.id }
+        \\fn first(rows: [Particle; 2]) -> UInt8 { inspect(rows[0]) }
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    first(ordinary) + first(columns)
+        \\}
+    , .no_prelude);
+    try testing.expect(result.module == null);
+    try testing.expectEqual(@as(usize, 1), result.reports.len);
+    try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+    try testing.expectEqualStrings("a columnar row has no contiguous address", result.reports[0].message);
+}
+
+test "columnar specialization keeps lending boundaries distinct from owned rows" {
+    const cases = [_]struct { body: []const u8, message: ?[]const u8 }{
+        .{
+            .body = "let row = borrow rows[0]\n    row.id",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "rows[0].inspect()",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "match read rows[0] { Particle { id: id, kind: _ } => id }",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "let callback = read [read row = rows[0]] || row.id\n    callback()",
+            .message = "a columnar row has no contiguous address",
+        },
+        .{
+            .body = "var total = UInt8(0)\n    for read row in rows { total = total + row.id }\n    total",
+            .message = "a columnar array cannot lend whole rows during iteration",
+        },
+        .{
+            .body = "let row = copy(rows[0])\n    row.inspect()",
+            .message = null,
+        },
+        .{
+            .body = "let id = borrow rows[0].id\n    *id",
+            .message = null,
+        },
+    };
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\impl Particle {
+        \\    pub fn inspect(self: Self) -> UInt8 { self.id }
+        \\}
+        \\fn first(rows: [Particle; 2]) -> UInt8 {
+        \\
+    ;
+    const entry =
+        \\
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ id = 5, kind = 6 }, .{ id = 7, kind = 8 }]
+        \\    first(ordinary) + first(columns)
+        \\}
+    ;
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source = try std.fmt.allocPrint(gpa, "{s}    {s}{s}", .{ declarations, case.body, entry });
+        errdefer std.debug.print("row observation case: {s}\n", .{case.body});
+        const result = try lowerSourceWithReports(gpa, source, .no_prelude);
+        errdefer for (result.reports) |said| std.debug.print("row observation: {s}\n", .{said.message});
+        if (case.message) |message| {
+            try testing.expect(result.module == null);
+            try testing.expectEqual(@as(usize, 1), result.reports.len);
+            try testing.expectEqual(.t_soa_layout, result.reports[0].code);
+            try testing.expectEqualStrings(message, result.reports[0].message);
+        } else {
+            var module = result.module orelse return error.SourceRejected;
+            defer module.deinit(gpa);
+            var verified = Sink.init(gpa);
+            try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
+        }
+    }
+}
+
+test "columnar explicit array observation retains its physical projection" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn retain(rows: borrow [Particle; 2]) -> borrow [Particle; 2] where carries(rows) { copy(rows) }
+        \\fn first(rows: borrow [Particle; 2]) -> UInt8 { (*rows)[1].id }
+        \\fn main() -> UInt8 {
+        \\    let columns: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let seen = retain(borrow columns)
+        \\    first(seen)
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var projected: ?struct { target: *Mir, observation: InstId } = null;
+    var calls: usize = 0;
+    for (0..entry.insts.len) |index| {
+        const id = InstId.at(@intCast(index));
+        if (entry.tagOf(id) != .call) continue;
+        const target = &module.functions[entry.callOf(id).func.index()];
+        try testing.expectEqual(types_mod.ArrayStorage.columnar, target.slotStorageOf(.at(0)).array);
+        if (calls == 0) {
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, target.returnStorage().array);
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(id).array);
+        }
+        calls += 1;
+        for (0..target.insts.len) |step| {
+            const field = InstId.at(@intCast(step));
+            if (target.tagOf(field) != .field_addr) continue;
+            const base = target.fieldAddrOf(field).base;
+            if (target.tagOf(base) != .observe or target.storageOf(base).array != .columnar) continue;
+            if (module.types.get(target.typeOf(field)) != .array) continue;
+            projected = .{ .target = target, .observation = base };
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), calls);
+    const column = projected orelse return error.MissingObservedColumn;
+
+    const verify = @import("verify.zig").verify;
+    var baseline = Sink.init(gpa);
+    try testing.expect(try verify(gpa, &module, &baseline));
+
+    column.target.insts.items(.array_storage)[column.observation.index()] = .ordinary;
+    var altered = Sink.init(gpa);
+    try testing.expect(!try verify(gpa, &module, &altered));
+    for (altered.items()) |report|
+        if (std.mem.endsWith(u8, report.message, "changes physical layout through an observation")) return;
+    return error.MissingObservationLayoutDiagnostic;
+}
+
+test "columnar comparison specializes both logical operands independently" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\trait Equatable { fn equals(self: Self, other: Self) -> Bool }
+        \\trait Comparable { fn less(self: Self, other: Self) -> Bool }
+        \\@(copyable)
+        \\struct Particle { active: Bool, kind: UInt8 }
+        \\impl Equatable for [Particle; 2] {
+        \\    fn equals(self: Self, other: Self) -> Bool {
+        \\        self[0].active && other[1].active
+        \\    }
+        \\}
+        \\impl Comparable for [Particle; 2] {
+        \\    fn less(self: Self, other: Self) -> Bool {
+        \\        !self[0].active && other[0].active
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
+        \\    var scheduled = false
+        \\    {
+        \\        defer {
+        \\            scheduled = ordinary == columns
+        \\        }
+        \\    }
+        \\    if scheduled && ordinary == columns && columns == ordinary && ordinary >= columns && columns <= ordinary { 0 } else { 1 }
+        \\}
+    , .own_prelude);
+    defer module.deinit(gpa);
+
+    const entry = &module.functions[module.entry.index()];
+    const layouts = [_][2]types_mod.ArrayStorage{
+        .{ .ordinary, .columnar }, // deferred ordinary == columns
+        .{ .ordinary, .columnar }, // ordinary == columns
+        .{ .columnar, .ordinary }, // columns == ordinary
+        .{ .columnar, .ordinary }, // less for ordinary >= columns
+        .{ .ordinary, .columnar }, // equality for ordinary >= columns
+        .{ .columnar, .ordinary }, // less for columns <= ordinary
+        .{ .columnar, .ordinary }, // equality for columns <= ordinary
+    };
+    var calls: usize = 0;
+    for (0..entry.insts.len) |i| {
+        const id = InstId.at(@intCast(i));
+        if (entry.tagOf(id) != .call) continue;
+        const call = entry.callOf(id);
+        const target = module.functionOf(call.func);
+        if (target.param_count != 2) continue;
+        try testing.expect(calls < layouts.len);
+        for (layouts[calls], call.args, 0..) |mode, arg, ordinal| {
+            try testing.expectEqual(mode, entry.storageOf(arg).array);
+            try testing.expectEqual(mode, target.slotStorageOf(.at(@intCast(ordinal))).array);
+        }
+        calls += 1;
+    }
+    try testing.expectEqual(layouts.len, calls);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &verified));
 }

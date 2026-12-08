@@ -1,0 +1,26 @@
+@(copyable)
+struct Particle {
+    id: UInt8,
+    mass: UInt64,
+    tag: UInt8,
+}
+
+@(copyable)
+struct Batch {
+    particles: @soa [Particle; 2],
+    epoch: UInt64,
+}
+
+fn main() -> UInt8 {
+    let batches: @soa [Batch; 2] = [
+        .{ particles = [.{ id = 1, mass = 22, tag = 3 }, .{ id = 4, mass = 25, tag = 6 }], epoch = 100 },
+        .{ particles = [.{ id = 7, mass = 39, tag = 8 }, .{ id = 9, mass = 42, tag = 10 }], epoch = 200 },
+    ]
+    if batches[1].particles[0].mass != 39 || batches[1].epoch != 200 {
+        return 1
+    }
+    if batches.particles[1][0].mass != 39 || batches.particles[1].mass[0] != 39 {
+        return 2
+    }
+    0
+}

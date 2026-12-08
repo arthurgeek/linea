@@ -1,0 +1,51 @@
+import std.bench
+import std.mem
+
+@(copyable)
+struct Sample {
+    first: Float32,
+    second: Float32,
+    input: Float32,
+    computed: Float32,
+    id: UInt64,
+}
+
+fn update(inout samples: [Sample; 11]) {
+    for i in UInt64(0)..11 {
+        samples[i].second = samples[i].input * 2.0
+        samples[i].first = samples[i].second
+        samples[i].computed = samples[i].first
+        samples[i].first = samples[i].input
+        samples[i].second = samples[i].first
+    }
+}
+
+fn main() -> UInt8 {
+    let inputs = [UInt32(4290847557), 2147483648, 1, 2139095041, 1065353216, 4290847557, 2147483648, 1, 2139095041, 1065353216, 4290847557]
+    let computed = [UInt32(2143289344), 2147483648, 2, 2143289344, 1073741824, 2143289344, 2147483648, 2, 2143289344, 1073741824, 2143289344]
+    var seed: [Sample; 11] = mem.filled(.{ first = 3.0, second = -7.0, input = 0.0, computed = 0.0, id = 17 })
+    for i in UInt64(0)..11 {
+        seed[i].input = Float32.from_bits(inputs[i])
+    }
+    var ordinary = bench.black_box(copy(seed))
+    var packed: @simd [Sample; 11] = bench.black_box(copy(seed))
+    var columns: @simd @soa [Sample; 11] = mem.to_soa(bench.black_box(seed))
+    update(&ordinary)
+    update(&packed)
+    update(&columns)
+    for i in UInt64(0)..11 {
+        if ordinary[i].first.to_bits() != inputs[i] || ordinary[i].second.to_bits() != inputs[i] || ordinary[i].computed.to_bits() != computed[i] {
+            return 1
+        }
+        if packed[i].first.to_bits() != inputs[i] || packed[i].second.to_bits() != inputs[i] || packed[i].computed.to_bits() != computed[i] {
+            return 2
+        }
+        if columns[i].first.to_bits() != inputs[i] || columns[i].second.to_bits() != inputs[i] || columns[i].computed.to_bits() != computed[i] {
+            return 3
+        }
+        if packed[i].input.to_bits() != inputs[i] || columns[i].input.to_bits() != inputs[i] || packed[i].id != 17 || columns[i].id != 17 {
+            return 4
+        }
+    }
+    0
+}

@@ -20,9 +20,31 @@ pub const Selection = struct {
     width: u32,
     stages: ?Stages = null,
     interleave_divergent: bool = false,
+    scalar_affine: bool = false,
+    packet_interleave: u32 = 1,
     exact_count: ?ExactCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
+
+fn packetUnrollCount(selection: *const Selection, packets: u64) u32 {
+    const region = selection.report.outcome.accepted;
+    if (selection.packet_interleave < 2 or packets < 2 or region.runtime_bound != null or
+        region.conditional or region.requiresReplay() or selection.stages != null or
+        region.calls.len != 0 or region.accesses.len != 2) return 1;
+
+    // Limit forced unrolling to a contiguous load/store pair. More streams,
+    // indexed addressing and guarded slices need their own cost estimates.
+    const load, const store = if (region.accesses[0].writes)
+        .{ region.accesses[1], region.accesses[0] }
+    else
+        .{ region.accesses[0], region.accesses[1] };
+    if (load.writes or !store.writes) return 1;
+    for ([_]regions.Access{ load, store }) |access| {
+        if (access.stride != access.bytes or access.borrowed != null or
+            access.indexed != null or access.guarded) return 1;
+    }
+    return @intCast(@min(packets, selection.packet_interleave, std.math.maxInt(i32)));
+}
 
 pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
     if (!supportsInterleaving(module, selection)) return false;
@@ -574,7 +596,7 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
         try w.writeAll(" : !llvm.ptr to i64\n");
         const disjoint = try guardDisjoint(&operations, output, .{
             .start = address,
-            .size = try guardConstant(&operations, module.layoutOf(callee.locals[i]).size),
+            .size = try guardConstant(&operations, module.layoutOfStorage(callee.slotStorageOf(.at(@intCast(i)))).size),
         });
         condition = try joinGuard(&operations, condition, disjoint);
     }
@@ -658,6 +680,21 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                 } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
                 continue;
             }
+            if (access.record_field) {
+                const field = regions.fixedRecordField(module, f, access.address) orelse return .{ .row = row, .reason = .access };
+                if (access.storage != field.storage or access.stride != field.stride or
+                    access.record_column != field.column or
+                    access.origin != .mutable_parameter or access.indexed != null or
+                    f.typeOf(access.instruction) != f.typeOf(access.address) or
+                    access.bytes != module.layoutOf(f.typeOf(access.instruction)).size or
+                    access.extent != module.layoutOfStorage(f.slotStorageOf(access.storage)).size or
+                    !selection.report.matchesRecordOffset(region, field, access))
+                    return .{ .row = row, .reason = .access };
+                if (access.writes) {
+                    if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
+                } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+                continue;
+            }
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
             const uniform = access.uniformRead(f);
@@ -736,15 +773,118 @@ fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u
     try vector.checkedGather(operations, base.text(), values[indexed.index.index()].?, values[indexed.check.index()].?, mask, result, access.bytes, access.indexedOffsetBits(), storage_type);
 }
 
-fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
+fn affineLaneAddress(w: *std.Io.Writer, header: u32, access: regions.Access, lane: usize) std.Io.Writer.Error!void {
+    const id = access.instruction.index();
+    try w.print("    %l{d}_lane_delta{d}_{d} = arith.constant {d} : i64\n", .{ header, id, lane, @as(i128, @intCast(lane)) * access.stride });
+    try w.print("    %l{d}_lane_pointer{d}_{d} = llvm.getelementptr %l{d}_pointer{d}[%l{d}_lane_delta{d}_{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{
+        header, id, lane, header, id, header, id, lane,
+    });
+}
+
+fn loadAffinePacket(operations: *vector.Operations, header: u32, access: regions.Access, result: vector.Value, storage_type: []const u8) std.Io.Writer.Error!void {
+    const id = access.instruction.index();
+    var scalar_buffer: [40]u8 = undefined;
+    const scalar_type = try accessType(&scalar_buffer, null, result, access.bytes);
+    var assembled = operations.fresh(result.ty, .varying);
+    try operations.w.print("    {s} = llvm.mlir.undef : {s}\n", .{ assembled.text(), storage_type });
+    for (0..operations.width) |lane| {
+        try affineLaneAddress(operations.w, header, access, lane);
+        const element = operations.fresh(result.ty, .uniform);
+        try operations.w.print("    {s} = llvm.load %l{d}_lane_pointer{d}_{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{
+            element.text(), header, id, lane, access.bytes, scalar_type,
+        });
+        const combined = if (lane + 1 == operations.width) result else operations.fresh(result.ty, .varying);
+        try operations.w.print("    {s} = vector.insert {s}, {s}[{d}] : {s} into {s}\n", .{
+            combined.text(), element.text(), assembled.text(), lane, scalar_type, storage_type,
+        });
+        assembled = combined;
+    }
+}
+
+pub fn adjacentStoreBase(f: *const mir.Mir, first: regions.Access, second: regions.Access) ?regions.Access {
+    const ty = f.typeOf(first.instruction);
+    if (!ty.isFloat() or ty != f.typeOf(second.instruction) or first.bytes != second.bytes) return null;
+    const lower, const upper = if (first.offset < second.offset) .{ first, second } else .{ second, first };
+    if (upper.offset - lower.offset != lower.bytes or
+        @divFloor(lower.offset, lower.stride) != @divFloor(upper.offset, upper.stride)) return null;
+    return lower;
+}
+
+pub fn groupsAdjacentStores(f: *const mir.Mir, region: regions.Region) bool {
+    if (region.conditional or region.requiresReplay() or region.calls.len != 0 or region.accesses.len < 2) return false;
+    const first = region.accesses[0];
+    var previous: ?regions.Access = null;
+    var pair = false;
+    for (region.accesses) |access| {
+        // These are verified scalar fields of one AoS record array.
+        // Different offsets therefore name disjoint fields. Reads of staged
+        // fields continue to use the packet's most recent written value.
+        if (!access.record_field or access.record_column != null or access.storage != first.storage or
+            access.stride != first.stride or access.stride == access.bytes or
+            access.borrowed != null or access.guarded or access.indexed != null) return false;
+        if (!access.writes) continue;
+        if (previous) |prior| pair = pair or adjacentStoreBase(f, prior, access) != null;
+        previous = access;
+    }
+    return pair;
+}
+
+fn storeAdjacentFields(w: *std.Io.Writer, header: u32, base: regions.Access, lower: vector.Value, upper: vector.Value, width: u32) std.Io.Writer.Error!void {
+    var packet_buffer: [40]u8 = undefined;
+    var pair_buffer: [40]u8 = undefined;
+    const packet_type = try accessType(&packet_buffer, width, lower, base.bytes);
+    const pair_type = try accessType(&pair_buffer, 2, lower, base.bytes);
+    const id = base.instruction.index();
+    for (0..width) |lane| {
+        try affineLaneAddress(w, header, base, lane);
+        try w.print("    %l{d}_lane_pair{d}_{d} = vector.shuffle {s}, {s} [{d}, {d}] : {s}, {s}\n", .{
+            header, id, lane, lower.text(), upper.text(), lane, lane + width, packet_type, packet_type,
+        });
+        try w.print("    llvm.store %l{d}_lane_pair{d}_{d}, %l{d}_lane_pointer{d}_{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{
+            header, id, lane, header, id, lane, base.bytes, pair_type,
+        });
+    }
+}
+
+fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8, scalar_affine: bool) std.Io.Writer.Error!void {
     var buffer: [40]u8 = undefined;
     const ty = try accessType(&buffer, width, stored.value, access.bytes);
     const alignment = if (access.borrowed != null) 1 else access.bytes;
+    if (access.record_field and access.stride != access.bytes) {
+        const id = access.instruction.index();
+        if (scalar_affine) {
+            std.debug.assert(stored.mask == null);
+            var scalar_buffer: [40]u8 = undefined;
+            const scalar_type = try accessType(&scalar_buffer, null, stored.value, access.bytes);
+            for (0..width) |lane| {
+                try affineLaneAddress(w, header, access, lane);
+                try w.print("    %l{d}_lane_store{d}_{d} = vector.extract {s}[{d}] : {s} from {s}\n", .{
+                    header, id, lane, stored.value.text(), lane, scalar_type, ty,
+                });
+                try w.print("    llvm.store %l{d}_lane_store{d}_{d}, %l{d}_lane_pointer{d}_{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{
+                    header, id, lane, header, id, lane, alignment, scalar_type,
+                });
+            }
+            return;
+        }
+        const mask = try stridedMask(w, header, id, stored.mask, mask_type);
+        try w.print("    \"llvm.intr.masked.scatter\"({s}, %l{d}_pointers{d}, {s}) {{alignment = {d} : i32}} : ({s}, vector<{d}x!llvm.ptr>, {s}) -> ()\n", .{
+            stored.value.text(), header, id, mask.text(), alignment, ty, width, mask_type,
+        });
+        return;
+    }
     if (stored.mask) |mask| {
         try w.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), mask.text(), alignment, ty, mask_type });
     } else {
         try w.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), alignment, ty });
     }
+}
+
+fn stridedMask(w: *std.Io.Writer, header: u32, id: usize, mask: ?vector.Value, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
+    if (mask) |active| return active;
+    const all = vector.Value.named("%l{d}_strided_live{d}", .{ header, id }, .bool_, .varying);
+    try w.print("    {s} = arith.constant dense<true> : {s}\n", .{ all.text(), mask_type });
+    return all;
 }
 
 fn selectStored(operations: *vector.Operations, mask: vector.Value, written: vector.Value, prior: vector.Value, storage_type: []const u8, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
@@ -924,7 +1064,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
     var interval = runtime;
     var all_fit: ?vector.Value = null;
     var borrowed_writes = false;
-    for (accesses) |access| borrowed_writes = borrowed_writes or access.origin == .mutable_parameter;
+    for (accesses) |access| borrowed_writes = borrowed_writes or (access.origin == .mutable_parameter and access.borrowed != null);
     const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) accesses.len else 0);
     defer gpa.free(ranges);
     @memset(ranges, null);
@@ -1024,7 +1164,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
         }
     }
     if (borrowed_writes) for (accesses, ranges) |writer, range| {
-        if (writer.origin != .mutable_parameter) continue;
+        if (writer.origin != .mutable_parameter or writer.borrowed == null) continue;
         for (accesses, ranges, descriptors) |other, other_range, descriptor| {
             if (descriptor) |metadata| {
                 const disjoint = try guardDisjoint(operations, range.?, metadata);
@@ -1078,7 +1218,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
     defer gpa.free(loaded_slots);
     @memset(loaded_slots, false);
-    for (region.accesses) |access| if (access.origin == .readonly_parameter and access.borrowed == null and !loaded_slots[access.storage.index()]) {
+    for (region.accesses) |access| if ((access.origin == .readonly_parameter or access.record_field) and access.borrowed == null and !loaded_slots[access.storage.index()]) {
         loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
@@ -1108,6 +1248,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     // Every packet contains at least two elements, so the unsigned
     // quotient fits in a positive i64 or is zero.
     const replay = region.requiresReplay();
+    const scalar_affine = selection.scalar_affine and !region.conditional and !selection.interleave_divergent;
+    const group_stores = scalar_affine and groupsAdjacentStores(f, region);
     const reduction = returnedReduction(context.module, f, selection, width);
     const merge_stores = reduction != null or canMergeStores(region);
     if (replay) {
@@ -1138,8 +1280,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     defer gpa.free(masks);
     @memset(masks, null);
     var mask_buffer: [40]u8 = undefined;
+    const mask_shape: Value = .{ .len = 0, .ty = .bool_, .role = .varying };
+    const mask_type = operations.valueType(&mask_buffer, mask_shape);
     const all = if (region.conditional) operations.fresh(.bool_, .varying) else null;
-    const mask_type = if (all) |mask| operations.valueType(&mask_buffer, mask) else "";
     if (all) |mask| {
         try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), mask_type });
         masks[region.header.index()] = mask;
@@ -1186,12 +1329,21 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
                     if (access.borrowed != null) {
                         try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
-                    } else if (access.origin == .readonly_parameter) {
+                    } else if (access.origin == .readonly_parameter or access.record_field) {
                         try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
                     } else {
                         try context.writeValue(f.fieldAddrOf(access.address).base);
                     }
                     try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
+                    if (access.record_field and access.stride != access.bytes and !scalar_affine) {
+                        try writer.print("    %l{d}_deltas{d} = arith.constant dense<[", .{ n, id.index() });
+                        for (0..width) |lane| {
+                            if (lane != 0) try writer.writeAll(", ");
+                            try writer.print("{d}", .{@as(i128, @intCast(lane)) * access.stride});
+                        }
+                        try writer.print("]> : vector<{d}xi64>\n", .{width});
+                        try writer.print("    %l{d}_pointers{d} = llvm.getelementptr %l{d}_pointer{d}[%l{d}_deltas{d}] : (!llvm.ptr, vector<{d}xi64>) -> vector<{d}x!llvm.ptr>, i8\n", .{ n, id.index(), n, id.index(), n, id.index(), width, width });
+                    }
                 }
                 const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
                 var result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
@@ -1210,14 +1362,14 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         break :converted temporary_store;
                     } else value;
                     const store: StagedValue = .{ .value = stored, .mask = mask };
-                    if (replay or merge_stores) {
+                    if (replay or group_stores or merge_stores) {
                         // Verified unit-stride, aligned accesses to the same
                         // array can overlap in one iteration only at one cell.
-                        if (replay or !cells.contains(access.cell()))
+                        if (!merge_stores or !cells.contains(access.cell()))
                             try pending.append(gpa, .{ .access = ordinal, .store = store });
                         try stageStore(gpa, &operations, &cells, access.cell(), store, storage_type, mask_type);
                     } else {
-                        try storePacket(writer, n, access, store, width, mask_type);
+                        try storePacket(writer, n, access, store, width, mask_type, scalar_affine);
                     }
                 } else {
                     const forwarded = cells.get(access.cell());
@@ -1235,7 +1387,17 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         }
                         var source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
                         source.integer_bits = result.integer_bits;
-                        if (memory_mask) |guard| {
+                        if (access.record_field and access.stride != access.bytes and scalar_affine) {
+                            std.debug.assert(memory_mask == null);
+                            try loadAffinePacket(&operations, n, access, source, storage_type);
+                        } else if (access.record_field and access.stride != access.bytes) {
+                            const guard = try stridedMask(writer, n, id.index(), memory_mask, mask_type);
+                            const passthrough = operations.fresh(result.ty, .varying);
+                            try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
+                            try writer.print("    {s} = llvm.intr.masked.gather %l{d}_pointers{d}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
+                                source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, width, mask_type, storage_type, storage_type,
+                            });
+                        } else if (memory_mask) |guard| {
                             const passthrough = operations.fresh(result.ty, .varying);
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
                             try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
@@ -1350,6 +1512,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };
                         },
                     };
+                    operations.observe_float_bits = context.canonicalizesArithmetic(id);
                     const bits = vector.integerComparisonBits(f, id) orelse 64;
                     for (&operands) |*operand| if (operand.*) |input| {
                         operand.* = try operations.resizeInteger(input, bits);
@@ -1387,7 +1550,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     if (replay) {
         std.debug.assert(next_check == region.checked.len);
         try openPacketCommit(&operations, n, failed.?);
-        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type);
+        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type, scalar_affine);
         try writer.writeAll("      scf.yield\n    }\n");
         try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : i64\n", .{n});
         try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : i64\n", .{n});
@@ -1404,11 +1567,33 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             try writer.print("    %l{0d}_covered = arith.cmpi eq, %l{0d}_packets, %l{0d}_full_packets : i64\n    cf.cond_br %l{0d}_covered, ^l{0d}_fused_return, ^l{0d}_fused_scalar\n  ^l{0d}_fused_return:\n    func.return %l{0d}_folded : i1\n  ^l{0d}_fused_scalar:\n", .{n});
             return;
         }
-        if (merge_stores) for (pending.items) |entry| {
+        var next_store: usize = 0;
+        while (next_store < pending.items.len) : (next_store += 1) {
+            const entry = pending.items[next_store];
             const access = region.accesses[entry.access];
-            try storePacket(writer, n, access, cells.get(access.cell()).?, width, mask_type);
-        };
-        try writer.writeAll("      scf.yield\n    }\n");
+            if (merge_stores) {
+                try storePacket(writer, n, access, cells.get(access.cell()).?, width, mask_type, scalar_affine);
+                continue;
+            }
+            if (next_store + 1 < pending.items.len) {
+                const following = pending.items[next_store + 1];
+                const other = region.accesses[following.access];
+                if (adjacentStoreBase(f, access, other)) |base| {
+                    const lower, const upper = if (base.instruction == access.instruction)
+                        .{ entry.store.value, following.store.value }
+                    else
+                        .{ following.store.value, entry.store.value };
+                    try storeAdjacentFields(writer, n, base, lower, upper, width);
+                    next_store += 1;
+                    continue;
+                }
+            }
+            try storePacket(writer, n, access, entry.store, width, mask_type, scalar_affine);
+        }
+        try writer.writeAll("      scf.yield\n    }");
+        const unroll = packetUnrollCount(selection, packets);
+        if (unroll > 1) try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
+        try writer.writeByte('\n');
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (dynamic_count != null) {
             try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
