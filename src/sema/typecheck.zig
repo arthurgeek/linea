@@ -8972,6 +8972,14 @@ const Checker = struct {
         };
     }
 
+    fn columnarCollectionRowRefusal(self: *const Checker, row: TypeId) ?[]const u8 {
+        if (!self.columnarRowCandidate(row)) return "a columnar collection requires an owned, copyable struct row";
+        if (self.builder.get(row) == .struct_ and
+            self.builder.view().columnarRecordExtent(row, 1, std.math.maxInt(u64)) == null)
+            return "this collection's row fields have no representable column layout";
+        return null;
+    }
+
     fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
         const shape = self.builder.get(array).array;
@@ -9015,13 +9023,7 @@ const Checker = struct {
         try self.noteRefused(ref.at);
         const message = if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection|
             if (ref.soa)
-                if (!self.columnarRowCandidate(collection.row))
-                    "a columnar collection requires an owned, copyable struct row"
-                else if (self.builder.get(collection.row) == .struct_ and
-                    self.builder.view().columnarRecordExtent(collection.row, 1, std.math.maxInt(u64)) == null)
-                    "this collection's row fields have no representable column layout"
-                else
-                    "this collection type use has no verified columnar representation"
+                self.columnarCollectionRowRefusal(collection.row) orelse "this collection type use has no verified columnar representation"
             else
                 "this collection type use has no verified SIMD execution contract"
         else if (ref.soa)
@@ -18602,13 +18604,31 @@ const Checker = struct {
         const d = self.ast.stmtData(s);
         const b = self.res.bindingOf(s);
 
-        const annotated: ?Expected = if (!d.annotation.wasWritten()) null else blk: {
+        var vector_context: ?node.TypeRef = null;
+        var annotated: ?Expected = if (!d.annotation.wasWritten()) null else blk: {
             // An annotation that names nothing, or that the parser could not
             // read, was reported where it is written, and it still gives the
             // initialiser its context: poison, so a literal that needs a type
             // is not reported as lacking one, and nothing in the value is
             // held against a type nobody knows.
-            const ty = try self.bindingTypeCountingLiteral(d.annotation, d.init, b != .none and d.pattern == .none);
+            const local = b != .none and d.pattern == .none;
+            const written = self.ast.withoutTypeGroups(d.annotation);
+            const direct_call = d.init != .none and self.ast.exprTag(self.ast.withoutGroups(d.init)) == .call;
+            const ty = if (local and direct_call and written.soa and !written.simd and
+                (written.kind == .named or written.kind == .selection))
+            vector: {
+                try self.noteRepresentationSource(self.generic, written);
+                var logical_ref = written;
+                logical_ref.soa = false;
+                const logical = try self.typeOfRef(logical_ref);
+                if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
+                    if (collection.kind == .vec and self.columnarCollectionRowRefusal(collection.row) == null) {
+                        vector_context = written;
+                        break :vector logical;
+                    }
+                }
+                break :vector try self.checkWrittenCollectionQualification(written, logical);
+            } else try self.bindingTypeCountingLiteral(d.annotation, d.init, local);
             break :blk .{
                 .ty = ty,
                 .at = self.locOfWritten(d.annotation),
@@ -18628,6 +18648,21 @@ const Checker = struct {
             TypeId.poison
         else
             try self.check(d.init, annotated);
+        if (vector_context) |written| {
+            // Settle the logical call first so type inference can read the
+            // row and allocator from the written annotation. MIR formation
+            // for the qualified result remains gated.
+            if (t != .poison and !self.refusedBefore(written.at)) {
+                const call = self.call_of[self.ast.withoutGroups(d.init).index()];
+                const contextual = call != no_call and self.raw_accesses.contextualVectorConstructor(self.calls.items[call].target);
+                try self.noteRefused(written.at);
+                try self.reportAtToken(.t_soa_layout, written.at, if (contextual)
+                    "this vector constructor has no verified columnar representation"
+                else
+                    "this call cannot take its vector layout from the binding", "use ordinary vector storage", null);
+            }
+            annotated.?.ty = .poison;
+        }
         if (d.pattern != ExprId.none) {
             try self.noteRefusedBinders(d.pattern, d.init);
         } else if (b != BindingId.none and d.init != ExprId.none and try self.fromRefusedCall(d.init)) {

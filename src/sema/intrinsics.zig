@@ -200,6 +200,8 @@ pub const RawAccesses = struct {
     /// `mem.Vec`, whose `storage` and `len` are the bytes it owns and how many
     /// of its slots are live, which `slot_place` and its release trust.
     vec: DeclId = .none,
+    vec_new: DeclId = .none,
+    vec_new_in: DeclId = .none,
     /// `mem.Kept`, the addresses that own a task body kept in bytes.
     kept: DeclId = .none,
     /// `mem.vector_from_buffer` and `mem.vector_into_buffer`, which make a
@@ -444,6 +446,8 @@ pub const RawAccesses = struct {
             .registered_minted_test = testIn(program, ast, "task", "\"a minted key names what it was minted for\""),
             .registered_names_test = testIn(program, ast, "task", "\"a copied key names the same registration\""),
             .vec = structIn(program, ast, "mem", "Vec"),
+            .vec_new = memberOf(program, ast, "mem", "Vec", "new"),
+            .vec_new_in = memberOf(program, ast, "mem", "Vec", "new_in"),
             .kept = structIn(program, ast, "mem", "Kept"),
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
@@ -620,6 +624,13 @@ pub const RawAccesses = struct {
         const arguments = pool.argsOf(origin);
         const arity: usize = if (kind == .vec) 2 else 1;
         return if (arguments.len == arity) .{ .kind = kind, .row = arguments[0] } else null;
+    }
+
+    pub fn contextualVectorConstructor(self: RawAccesses, target: types_mod.CallTarget) bool {
+        return switch (target) {
+            .declared => |decl| decl != .none and (decl == self.vec_new or decl == self.vec_new_in),
+            else => false,
+        };
     }
 
     /// Admit the task body's role from checked symbolic signatures, once per

@@ -47,7 +47,8 @@
 - [x] Add frontend cases for both annotation orders, qualified collection syntax, and a lookalike user type whose qualifier must survive to a diagnostic. Run them before and after implementing syntax retention and the typing gate.
 - [x] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
 - [x] Test resolved collection identities, a user-defined lookalike, invalid scalar rows, and a record row that reaches the representation gate. Resolve the actual collection and row argument before qualification checks.
-- [ ] Add a user-defined ordinary result assigned directly to qualified storage. Implement contextual formation and exercise this case when the physical ABI can be verified.
+- [x] Type resolved calls in a directly qualified local against the written row and allocator. Identify `Vec.new` and `Vec.new_in` as contextual candidates and diagnose the ordinary user-defined result in the constructor transcript.
+- [ ] Implement physical contextual formation for local and return annotations. Replace the temporary constructor refusal with positive run cases when the physical ABI can be verified.
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 
