@@ -6822,14 +6822,18 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
 }
 
 test "columnar descriptor results preserve the layout of an incoming observation" {
-    try checkColumnarDescriptorObservation(.columnar_range);
+    try checkColumnarDescriptorObservation(.columnar_range, false);
 }
 
 test "columnar vector descriptor results preserve the layout of an incoming observation" {
-    try checkColumnarDescriptorObservation(.columnar_vec);
+    try checkColumnarDescriptorObservation(.columnar_vec, false);
 }
 
-fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage) !void {
+test "columnar Result observation preserves the referent layout across direct calls" {
+    try checkColumnarDescriptorObservation(.columnar_range, true);
+}
+
+fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -6860,7 +6864,12 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage) !void {
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
-    try nameColumnarCollection(&h.module.types, gpa, Harness.big, mode);
+    if (sum) {
+        try nameColumnarResult(&h.module.types, gpa);
+        @constCast(h.module.types.pool)[observation.index()].borrow.referent = Harness.either;
+    } else {
+        try nameColumnarCollection(&h.module.types, gpa, Harness.big, mode);
+    }
     try testing.expect(h.module.types.storageLayout(.{ .ty = observation, .array = mode }) != null);
     for (functions[1..3]) |*function| {
         @constCast(function.slot_arrays)[0] = mode;

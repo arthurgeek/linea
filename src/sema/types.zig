@@ -10136,6 +10136,10 @@ pub const Typing = struct {
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
         if (storage.array.isGrowableColumnar()) {
+            if (storage.ty.index() < self.pool.len and self.get(storage.ty) == .borrow) {
+                if (self.growableColumnarMode(storage.ty) != storage.array) return null;
+                return self.layoutOf(storage.ty);
+            }
             if (self.columnarCollectionStorageLayout(storage)) |layout| return layout;
             return if (self.columnarSumLayout(storage)) |sum| sum.layout else null;
         }
@@ -10150,12 +10154,7 @@ pub const Typing = struct {
     }
 
     fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
-        if (ty.index() >= self.pool.len) return null;
-        const logical = switch (self.get(ty)) {
-            .borrow => |borrow| borrow.referent,
-            else => ty,
-        };
-        if (logical.index() >= self.pool.len) return null;
+        const logical = self.columnarReferent(ty) orelse return null;
         const collection = self.collectionOf(logical) orelse return null;
 
         // An ABI exists once the instantiated row has settled storage
@@ -10172,8 +10171,18 @@ pub const Typing = struct {
     /// representation of each value.
     pub fn growableColumnarMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
         if (self.columnarCollectionMode(ty)) |mode| return mode;
-        const payload = self.columnarSumSuccess(ty) orelse return null;
+        const logical = self.columnarReferent(ty) orelse return null;
+        const payload = self.columnarSumSuccess(logical) orelse return null;
         return self.columnarCollectionMode(payload.ty);
+    }
+
+    fn columnarReferent(self: *const Typing, ty: TypeId) ?TypeId {
+        if (ty.index() >= self.pool.len) return null;
+        const referent = switch (self.get(ty)) {
+            .borrow => |borrow| borrow.referent,
+            else => ty,
+        };
+        return if (referent.index() < self.pool.len) referent else null;
     }
 
     pub const ColumnarSumLayout = struct {
@@ -18097,6 +18106,7 @@ test "canonical Option and Result lay out columnar collection payloads" {
     const option_template = try builder.addEnum("Option", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
     builder.setVariantFields(option_template, 1, try builder.addFields(&.{.{ .name = "", .ty = option_payload }}), 1);
     const option = try builder.instantiate(option_template, option_declaration, &.{view});
+    const observed_option = try builder.borrowOf(option);
     const result_payload = try builder.addParameter("T", result_declaration.index(), 0, .unrestricted, &.{});
     const error_payload = try builder.addParameter("E", result_declaration.index(), 1, .unrestricted, &.{});
     const result_template = try builder.addEnum("Result", .copyable, &.{ .{ .name = "Ok" }, .{ .name = "Err" } });
@@ -18122,6 +18132,10 @@ test "canonical Option and Result lay out columnar collection payloads" {
         }
         try testing.expect(pool.growableColumnarMode(unrelated) == null);
         try testing.expect(pool.growableColumnarMode(row) == null);
+        const observed_storage: StorageType = .{ .ty = observed_option, .array = .columnar_range };
+        try testing.expectEqual(@as(?ArrayStorage, .columnar_range), pool.growableColumnarMode(observed_option));
+        try testing.expectEqual(pool.layoutOf(observed_option), pool.storageLayout(observed_storage).?);
+        try testing.expect(pool.storageLayout(.{ .ty = observed_option, .array = .columnar_vec }) == null);
         try testing.expectEqual(@as(u32, 24), pool.layoutOf(option).size);
         const option_storage: StorageType = .{ .ty = option, .array = .columnar_range };
         const option_layout = pool.columnarSumLayout(option_storage).?;
