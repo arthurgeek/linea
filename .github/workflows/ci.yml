@@ -748,12 +748,9 @@ jobs:
   #
   # It asserts a ratio across a doubling rather than a duration: about two is
   # linear, about four is quadratic, and a slow runner divides out of both
-  # sides. Nothing else runs in this job, and a failure names a dimension.
-  sweep:
-    # A ready pull request, manual runs and the weekly schedule run it beside
-    # the other lanes. No other lane waits for it and `merge-ready` does not
-    # read it: it times passes against a clock, and a slow shared runner can
-    # fail it without a regression. A failure stays visible on the run.
+  # sides. Build the runner separately so compilation uses none of the
+  # measurement job's time budget.
+  sweep-build:
     needs: changes
     if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
@@ -778,8 +775,49 @@ jobs:
         shell: bash
         run: nix develop --command zig build conformance-runner -Drelease 2>&1 | tee "$RUNNER_TEMP/sweep-build.log"
 
+      - name: Pass the release runner to the measurement job
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-runner
+          path: zig-out/bin/conformance
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Keep sweep build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-build-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sweep-build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  sweep:
+    # The advisory result stays visible. No required lane depends on it.
+    needs: [changes, sweep-build]
+    if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sweep-runner
+          path: zig-out/bin
+
+      - name: Make the runner executable
+        run: chmod +x zig-out/bin/conformance
+
       - name: What each input dimension costs
-        continue-on-error: true
         shell: bash
         run: |
           read_optional() {
@@ -821,7 +859,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sweep-diagnostics-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/sweep*.log
+          path: ${{ runner.temp }}/sweep.log
           if-no-files-found: warn
           retention-days: 30
 
