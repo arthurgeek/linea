@@ -1768,6 +1768,10 @@ const BorrowContainment = struct {
         address: DeclId,
         carried: DeclId,
         closure_entry: DeclId,
+        buffer: DeclId,
+        endpoint: DeclId,
+        closure: DeclId,
+        foreign_views: [3]DeclId,
 
         fn of(source: anytype) Certified {
             if (@TypeOf(source) == *Typing.Builder) return .{
@@ -1776,11 +1780,72 @@ const BorrowContainment = struct {
                 .address = source.certified_address,
                 .carried = source.certified_carried,
                 .closure_entry = source.certified_closure_entry,
+                .buffer = source.certified_buffer,
+                .endpoint = source.certified_endpoint,
+                .closure = source.certified_closure,
+                .foreign_views = .{ source.certified_foreign_bytes, source.certified_c_text, source.certified_c_text_list },
             };
             const raw = source.raw_accesses;
-            return .{ .storage = raw.storage, .slice = raw.slice, .address = raw.address, .carried = raw.carried, .closure_entry = raw.closure_entry_type };
+            return .{
+                .storage = raw.storage,
+                .slice = raw.slice,
+                .address = raw.address,
+                .carried = raw.carried,
+                .closure_entry = raw.closure_entry_type,
+                .buffer = raw.buffer,
+                .endpoint = raw.endpoint,
+                .closure = raw.closure,
+                .foreign_views = raw.foreignViews(),
+            };
         }
     };
+
+    /// The immediate reason for containment, before walking any parts.
+    /// An open builder and a settled typing use the same seed rules.
+    fn isSeed(source: anytype, ty: TypeId, mode: Mode) bool {
+        const shape = source.get(ty);
+        const closures = if (@TypeOf(source) == *Typing.Builder) source.closure_descriptors else source.closures;
+        switch (mode) {
+            .writers => return switch (shape) {
+                .closure, .callable, .parameter, .open_type => true,
+                else => false,
+            },
+            .unshareable => return switch (shape) {
+                .parameter => |p| !(p.shareable or p.integer),
+                .open_type => true,
+                .closure => |closure| closure.closure.index() >= closures.len or
+                    closures[closure.closure.index()].invocation == .inout or
+                    closures[closure.closure.index()].lends,
+                .struct_ => |record| record.unshareable,
+                .enum_ => |sum| sum.unshareable,
+                .newtype => |nominal| nominal.unshareable or nominal.foreign,
+                else => false,
+            },
+            .connected => switch (shape) {
+                .parameter => |p| return !(p.isolated or p.integer),
+                .open_type => return true,
+                .callable => return false,
+                .closure => |closure| return closure.closure.index() >= closures.len,
+                else => {},
+            },
+            .raw_carriers => switch (shape) {
+                .borrow => return true,
+                // Owned and integer bounds exclude borrowed storage.
+                .parameter => |p| return !(p.owned or p.integer),
+                else => {},
+            },
+        }
+        const declaration = source.declOfType(ty) orelse return false;
+        if (declaration == .none) return false;
+        const certified = Certified.of(source);
+        if (mode == .connected) return declaration == certified.endpoint or declaration == certified.closure;
+        // An address or view carries the backing dependency it was made from.
+        if (declaration == certified.slice or declaration == certified.buffer or declaration == certified.address) return true;
+        for (certified.foreign_views) |view| {
+            if (declaration == view) return true;
+        }
+        return declaration == certified.storage and source.instanceOf(ty) == null;
+    }
 
     /// Every part `ty` holds whose dependencies `ty` holds too, in `mode`,
     /// handed to `visit.child(step, part)`. The containment table is built
@@ -1959,17 +2024,8 @@ const BorrowContainment = struct {
         }
         if (self.recorded.items[at] == .parts) return;
         self.recorded.items[at] = .parts;
-        const view = builder.view();
         try eachChild(builder, ty, mode, Edges{ .containment = self, .builder = builder, .owner = ty, .mode = mode });
-        switch (mode) {
-            .writers => switch (builder.get(ty)) {
-                .closure, .callable, .parameter, .open_type => try self.mark(gpa, ty),
-                else => {},
-            },
-            .unshareable => if (view.unshareableSeed(ty)) try self.mark(gpa, ty),
-            .connected => if (view.connectedSeed(ty)) try self.mark(gpa, ty),
-            .raw_carriers => if (view.directDependencySeed(ty)) try self.mark(gpa, ty),
-        }
+        if (isSeed(builder, ty, mode)) try self.mark(gpa, ty);
     }
 };
 
@@ -2046,19 +2102,7 @@ fn WitnessSearch(comptime Source: type) type {
 
         /// Whether `ty` itself explains the answer.
         fn isSeed(search: *const Search, ty: TypeId) bool {
-            if (open) {
-                const view = search.source.view();
-                return seedIn(&view, search.mode, ty);
-            }
-            return seedIn(search.source, search.mode, ty);
-        }
-
-        fn seedIn(typing: *const Typing, mode: BorrowContainment.Mode, ty: TypeId) bool {
-            return switch (mode) {
-                .unshareable => typing.unshareableSeed(ty),
-                .connected => typing.connectedSeed(ty),
-                else => typing.directDependencySeed(ty),
-            };
+            return BorrowContainment.isSeed(search.source, ty, search.mode);
         }
 
         /// The seed reached from `ty`, with `steps` holding the path to it.
@@ -8309,7 +8353,11 @@ pub const Typing = struct {
     /// message uses wherever one is to hand. `TypeId.nameOf` answers for the
     /// builtins alone, and says `<compound>` for anything else.
     pub fn nameOf(self: *const Typing, t: TypeId) []const u8 {
-        return switch (self.get(t)) {
+        return spellingOf(self.get(t), t);
+    }
+
+    fn spellingOf(entry: Type, t: TypeId) []const u8 {
+        return switch (entry) {
             .enum_ => |e| e.name,
             .struct_ => |x| x.name,
             .newtype => |n| n.name,
@@ -8866,8 +8914,12 @@ pub const Typing = struct {
     ///
     /// **Bound:** the seven arities a tuple may have.
     pub fn isTupleDecl(self: *const Typing, decl: DeclId) bool {
+        return containsTupleDecl(&self.tuple_decls, decl);
+    }
+
+    fn containsTupleDecl(tuple_decls: []const DeclId, decl: DeclId) bool {
         if (decl == DeclId.none) return false;
-        for (self.tuple_decls) |tuple| if (tuple == decl) return true;
+        for (tuple_decls) |tuple| if (tuple == decl) return true;
         return false;
     }
 
@@ -9054,26 +9106,31 @@ pub const Typing = struct {
     /// Nominal identity and generic representation are checked together. The
     /// template parameters distinguish storage order even for square matrices.
     pub fn matrixInfo(self: *const Typing, t: TypeId) ?MatrixInfo {
-        const instance = self.instanceOf(t) orelse return null;
-        if (self.matrix_decl == .none or instance.decl != self.matrix_decl) return null;
-        const args = self.argsOf(instance);
+        return matrixInfoIn(self, t);
+    }
+
+    fn matrixInfoIn(pool: anytype, t: TypeId) ?MatrixInfo {
+        if (pool.matrix_decl == .none) return null;
+        const instance = pool.instanceOf(t) orelse return null;
+        if (instance.decl != pool.matrix_decl) return null;
+        const args = pool.argsOf(instance);
         if (args.len != 3) return null;
-        const structure = switch (self.get(instance.template)) {
+        const structure = switch (pool.get(instance.template)) {
             .struct_ => |value| value,
             else => return null,
         };
         if (structure.field_count != 1) return null;
-        const outer = switch (self.get(self.fields.items(.ty)[structure.first_field])) {
+        const outer = switch (pool.get(pool.fields.items(.ty)[structure.first_field])) {
             .array => |value| value,
             else => return null,
         };
-        const inner = switch (self.get(outer.element)) {
+        const inner = switch (pool.get(outer.element)) {
             .array => |value| value,
             else => return null,
         };
-        const element = self.get(inner.element);
-        const first = self.get(outer.length);
-        const second = self.get(inner.length);
+        const element = pool.get(inner.element);
+        const first = pool.get(outer.length);
+        const second = pool.get(inner.length);
         if (element != .parameter or first != .parameter or second != .parameter) return null;
         for ([_]Type{ element, first, second }) |part|
             if (part.parameter.owner != instance.decl.index()) return null;
@@ -9402,18 +9459,7 @@ pub const Typing = struct {
     /// family, all of which is shareable. A function value names a function
     /// and holds nothing, so it is shareable.
     pub fn unshareableSeed(self: *const Typing, t: TypeId) bool {
-        return switch (self.get(t)) {
-            .parameter => |p| !(p.shareable or p.integer),
-            .open_type => true,
-            .callable => false,
-            .closure => |closure| closure.closure.index() >= self.closures.len or
-                self.closureOf(closure.closure).invocation == .inout or
-                self.closureOf(closure.closure).lends,
-            .struct_ => |record| record.unshareable,
-            .enum_ => |sum| sum.unshareable,
-            .newtype => |nominal| nominal.unshareable or nominal.foreign,
-            else => false,
-        };
+        return BorrowContainment.isSeed(self, t, .unshareable);
     }
 
     /// Whether `t` is a handle to an object C holds that its declaration does
@@ -9433,37 +9479,11 @@ pub const Typing = struct {
     /// bounds promise neither `Isolated` nor the integer family. A function
     /// value names a function and holds nothing, so it is isolated.
     pub fn connectedSeed(self: *const Typing, t: TypeId) bool {
-        switch (self.get(t)) {
-            .parameter => |p| return !(p.isolated or p.integer),
-            .open_type => return true,
-            .callable => return false,
-            .closure => |closure| return closure.closure.index() >= self.closures.len,
-            else => {},
-        }
-        const declaration = self.declOfType(t) orelse return false;
-        return declaration != .none and
-            (declaration == self.raw_accesses.endpoint or declaration == self.raw_accesses.closure);
+        return BorrowContainment.isSeed(self, t, .connected);
     }
 
     fn directDependencySeed(self: *const Typing, t: TypeId) bool {
-        switch (self.get(t)) {
-            .borrow => return true,
-            // An instantiation may supply any type, so a parameter carries
-            // unless its bounds admit only types that carry nothing: `Owned`,
-            // or the integer family, all of which are Owned.
-            .parameter => |p| return !(p.owned or p.integer),
-            else => {},
-        }
-        const declaration = self.declOfType(t) orelse return false;
-        if (self.raw_accesses.slice != .none and declaration == self.raw_accesses.slice) return true;
-        for (self.raw_accesses.foreignViews()) |view| {
-            if (view != .none and declaration == view) return true;
-        }
-        if (self.raw_accesses.buffer != .none and declaration == self.raw_accesses.buffer) return true;
-        // An address is made from a buffer or a slice and carries what its
-        // source carries, so it lives no longer than what owns its bytes.
-        if (self.raw_accesses.address != .none and declaration == self.raw_accesses.address) return true;
-        return self.raw_accesses.storage != .none and declaration == self.raw_accesses.storage and self.instanceOf(t) == null;
+        return BorrowContainment.isSeed(self, t, .raw_carriers);
     }
 
     /// Whether a value of `t` may hold storage of its own, a buffer somewhere
@@ -10969,8 +10989,7 @@ pub const Typing = struct {
         }
 
         pub fn matrixInfo(self: *const Builder, t: TypeId) ?Typing.MatrixInfo {
-            const typing = self.view();
-            return typing.matrixInfo(t);
+            return matrixInfoIn(self, t);
         }
 
         /// The declaration a type came from, as `Typing.declOfType` answers it.
@@ -11472,7 +11491,7 @@ pub const Typing = struct {
 
         /// `Typing.isTupleDecl`, asked of a pool still being built.
         pub fn isTupleDecl(self: *const Builder, decl: DeclId) bool {
-            return self.view().isTupleDecl(decl);
+            return containsTupleDecl(&self.tuple_decls, decl);
         }
 
         test "a builder answers which declarations are tuples as its view does" {
@@ -14267,7 +14286,7 @@ pub const Typing = struct {
 
         /// How a type is spelled in a diagnostic, using the pool as it stands.
         pub fn nameOf(self: *const Builder, t: TypeId) []const u8 {
-            return self.view().nameOf(t);
+            return spellingOf(self.get(t), t);
         }
 
         /// What a parameter of the pool is interned under: the declaration
