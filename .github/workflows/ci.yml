@@ -506,11 +506,10 @@ jobs:
           trap 'kill "$follower" 2>/dev/null || true' EXIT
           nice -n 10 nix develop --command zig build test-unit --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
-      # These run with the Debug compiler, as they do in `check` on main,
-      # because a trap in an optimised compiler is a silent miscompile instead.
-      # Both use the same Debug compiler build.
+      # Use the same safety-checked optimization mode as the unit tests.
+      # Two walkers bound concurrent compiler memory for the HTTP examples.
       - name: The guide's programs print what it shows
-        run: nix develop --command zig build guide -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+        run: nix develop --command zig build guide --release=safe -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case
