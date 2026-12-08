@@ -3339,6 +3339,7 @@ pub fn build(b: *std.Build) void {
     sweep_step.dependOn(&run_sweep.step);
 
     const run_examples = heavy.examples(conformance);
+    const conformance_part = b.option(test_roots.ConformancePart, "conformance-part", "Run both conformance walks or select just corpus or examples") orelse .all;
 
     // `zig build conformance -- <path>` walks that directory, case or
     // transcript alone, as the runner does when pointed at it: its cases,
@@ -3591,7 +3592,12 @@ pub fn build(b: *std.Build) void {
         .{ test_roots.Suite.fuzz, "fuzz", "Run only the compiler's fuzz entry points" },
     };
     inline for (suites) |suite| {
-        const selected = test_roots.select(.{ .suite = suite[0], .optimize = optimize, .filtered = test_filter != null });
+        const selected = test_roots.select(.{
+            .suite = suite[0],
+            .optimize = optimize,
+            .filtered = test_filter != null,
+            .conformance_part = conformance_part,
+        });
         const step = b.step(suite[1], suite[2]);
         if (selected.source) {
             step.dependOn(documentation_gates);
