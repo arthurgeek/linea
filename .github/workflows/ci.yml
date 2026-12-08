@@ -342,9 +342,10 @@ jobs:
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
-      # Each sanitizer qualifies corpus cases, runtime and examples, and command
-      # transcripts on separate runners. Library-test transcripts can take
-      # several minutes even after the example suite has finished.
+      # Keep native runtime tests and the corpus on separate runners. Examples
+      # and command transcripts share the same compiler, checked runtime and
+      # scratch directory. Run examples first to warm the checked libraries
+      # before the serial transcript walk.
       - name: Runtime C tests under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
         # The runtime's own C tests, built by `cc` with the sanitizer's
@@ -354,7 +355,7 @@ jobs:
         run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Examples under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
+        if: matrix.part == 'transcripts'
         # A cold runner can run out of memory when two large examples compile together.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!

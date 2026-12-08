@@ -401,10 +401,11 @@ programs; the corpus-wide frontend and editor properties stay with the
 unsanitized walk. A case recording the runtime's stack overflow report is not
 run under a sanitizer: the sanitized runtime installs no fault handler and
 leaves that fault to the sanitizer, which reports it in its own words.
-CI uses separate runners for corpus cases, native runtime tests and examples,
-and command transcripts. Sanitized transcripts run serially because their
-native compilations can each hold several gigabytes. All three jobs must pass
-to qualify that sanitizer.
+CI uses separate runners for corpus cases, native runtime tests, and examples
+with command transcripts. Examples run first in the transcript job so both
+steps reuse the compiler, checked runtime and scratch directory. Sanitized
+transcripts run serially because their native compilations can each hold
+several gigabytes. All three jobs must pass to qualify that sanitizer.
 
 `-Dopt-levels=true` builds every corpus case that runs at every optimisation
 level and holds it to the same exit and output. Pass it locally when changing

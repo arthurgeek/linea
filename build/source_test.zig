@@ -157,7 +157,11 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     const transcripts = try stepText(sanitize, "Command transcripts under ${{ matrix.sanitizer }}");
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(runtime, "if:"));
-    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(examples, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(examples, "if:"));
+    try testing.expect(std.mem.indexOf(u8, sanitize, examples).? < std.mem.indexOf(u8, sanitize, transcripts).?);
+    const scratch = "-Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\"";
+    try testing.expect(std.mem.indexOf(u8, examples, scratch) != null);
+    try testing.expect(std.mem.indexOf(u8, transcripts, scratch) != null);
     try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(transcripts, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
