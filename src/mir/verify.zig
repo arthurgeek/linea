@@ -6611,6 +6611,14 @@ fn nameColumnarResult(types: *types_mod.Typing, gpa: std.mem.Allocator) !void {
 }
 
 test "columnar Result formation and direct call preserve a checked payload" {
+    try checkColumnarResultReturn(.at(0), .columnar_range);
+}
+
+test "columnar Result Err keeps ordinary payload storage across a direct call" {
+    try checkColumnarResultReturn(.at(1), .ordinary);
+}
+
+fn checkColumnarResultReturn(variant: mir_mod.Inst.Variant, payload_storage: types_mod.ArrayStorage) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -6623,10 +6631,10 @@ test "columnar Result formation and direct call preserve a checked payload" {
     const entry = try b.addBlock();
     const source = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .local = parameter } });
     const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = slot } });
-    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = 0 } });
+    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = variant.index() } });
     _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .binary = .{ .lhs = base, .rhs = tag } } });
     const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
-    const payload = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(0), .variant = .at(0) } } });
+    const payload = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(0), .variant = variant } } });
     _ = try b.addInst(entry, .{ .tag = .copy_value, .ty = Harness.big, .span = Span.empty, .data = .{ .binary = .{ .lhs = payload, .rhs = source } } });
     _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = base } });
 
@@ -6648,11 +6656,14 @@ test "columnar Result formation and direct call preserve a checked payload" {
     try nameColumnarResult(&h.module.types, gpa);
     const function = &functions[1];
     function.return_array = .columnar_range;
-    for ([_]LocalId{ parameter, slot }) |local| @constCast(function.slot_arrays)[local.index()] = .columnar_range;
-    for ([_]InstId{ source, base, payload }) |inst| function.insts.items(.array_storage)[inst.index()] = .columnar_range;
+    @constCast(function.slot_arrays)[slot.index()] = .columnar_range;
+    function.insts.items(.array_storage)[base.index()] = .columnar_range;
+    @constCast(function.slot_arrays)[parameter.index()] = payload_storage;
+    for ([_]InstId{ source, payload }) |inst| function.insts.items(.array_storage)[inst.index()] = payload_storage;
     functions[2].return_array = .columnar_range;
-    @constCast(functions[2].slot_arrays)[relay_parameter.index()] = .columnar_range;
-    for ([_]InstId{ relay_input, call }) |inst| functions[2].insts.items(.array_storage)[inst.index()] = .columnar_range;
+    @constCast(functions[2].slot_arrays)[relay_parameter.index()] = payload_storage;
+    functions[2].insts.items(.array_storage)[relay_input.index()] = payload_storage;
+    functions[2].insts.items(.array_storage)[call.index()] = .columnar_range;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
@@ -6663,8 +6674,9 @@ test "columnar Result formation and direct call preserve a checked payload" {
     try expectSaid(lost_result.said, "call result uses a different physical layout from its target");
     functions[2].insts.items(.array_storage)[call.index()] = .columnar_range;
 
-    @constCast(function.slot_arrays)[parameter.index()] = .ordinary;
-    function.insts.items(.array_storage)[source.index()] = .ordinary;
+    const wrong_storage: types_mod.ArrayStorage = if (payload_storage == .ordinary) .columnar_range else .ordinary;
+    @constCast(function.slot_arrays)[parameter.index()] = wrong_storage;
+    function.insts.items(.array_storage)[source.index()] = wrong_storage;
     const incompatible = try h.run();
     try testing.expect(!incompatible.ok);
     try expectSaid(incompatible.said, "copies between incompatible physical layouts");
