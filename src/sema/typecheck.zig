@@ -8962,6 +8962,14 @@ const Checker = struct {
 
     const ArrayStorageSite = enum { local, field, signature, other };
 
+    fn columnarRowCandidate(self: *const Checker, element: TypeId) bool {
+        return switch (self.builder.get(element)) {
+            .struct_ => |row| row.ownership_policy == .copyable,
+            .parameter => true,
+            else => false,
+        };
+    }
+
     fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
         const shape = self.builder.get(array).array;
@@ -8971,11 +8979,7 @@ const Checker = struct {
         // Generic fields and signatures can still have open row types here.
         // A concrete local has filled row types and can settle its layout.
         const row = self.builder.get(element);
-        var candidate = switch (row) {
-            .struct_ => |shape_row| shape_row.ownership_policy == .copyable,
-            .parameter => true,
-            else => false,
-        };
+        var candidate = self.columnarRowCandidate(element);
         if (candidate and site == .local and row == .struct_) {
             candidate = (try self.builder.capabilityOfWithin(self.generic, element)) == .copyable and
                 !try self.builder.mayCarryDependencies(element);
@@ -9004,6 +9008,38 @@ const Checker = struct {
         return array;
     }
 
+    fn checkWrittenCollectionQualification(self: *Checker, ref: node.TypeRef, logical: TypeId) !TypeId {
+        if (logical == .poison or self.refusedBefore(ref.at)) return .poison;
+        try self.noteRefused(ref.at);
+        const message = if (self.collectionElement(logical)) |element|
+            if (ref.soa)
+                if (!self.columnarRowCandidate(element))
+                    "a columnar collection requires an owned, copyable struct row"
+                else
+                    "this collection type use has no verified columnar representation"
+            else
+                "this collection type use has no verified SIMD execution contract"
+        else if (ref.soa)
+            "SoA qualification requires a fixed array or std.mem Vec, Slice, or View"
+        else
+            "SIMD qualification requires a fixed array or std.mem Vec, Slice, or View";
+        try self.reportAtToken(if (ref.soa) .t_soa_layout else .t_simd_execution, ref.at, message, "use a qualified fixed array", null);
+        return .poison;
+    }
+
+    fn collectionElement(self: *const Checker, logical: TypeId) ?TypeId {
+        const origin = self.builder.instanceOf(logical) orelse return null;
+        if (origin.decl == .none) return null;
+        const count: usize = if (origin.decl == self.raw_accesses.vec)
+            2
+        else if (origin.decl == self.raw_accesses.slice or origin.decl == self.raw_accesses.view)
+            1
+        else
+            return null;
+        const arguments = self.builder.argsOf(origin);
+        return if (arguments.len == count) arguments[0] else null;
+    }
+
     fn typeOfRefOf(
         self: *Checker,
         m: ModuleId,
@@ -9014,15 +9050,11 @@ const Checker = struct {
         // execution contracts reach MIR, a named type cannot lower under
         // its ordinary representation with either request discarded.
         if ((ref.kind == .named or ref.kind == .selection) and (ref.soa or ref.simd)) {
-            if (!self.refusedBefore(ref.at)) {
-                try self.noteRefused(ref.at);
-                if (ref.soa) {
-                    try self.reportAtToken(.t_soa_layout, ref.at, "this collection type use has no verified columnar representation", "use a qualified fixed array", null);
-                } else {
-                    try self.reportAtToken(.t_simd_execution, ref.at, "this collection type use has no verified SIMD execution contract", "use a qualified fixed array", null);
-                }
-            }
-            return .poison;
+            var unqualified = ref;
+            unqualified.soa = false;
+            unqualified.simd = false;
+            const logical = try self.typeOfRefOf(m, owner, unqualified);
+            return self.checkWrittenCollectionQualification(ref, logical);
         }
         try self.noteRepresentationSource(owner, ref);
         switch (ref.kind) {

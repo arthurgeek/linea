@@ -45,8 +45,8 @@
 
 - [x] Add frontend cases for both annotation orders, qualified collection syntax, and a lookalike user type whose qualifier must survive to a diagnostic. Run them before and after implementing syntax retention and the typing gate.
 - [x] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
-- [ ] Add declaration-identity tests for known qualification sites, lookalikes, invalid row types, and a user-defined ordinary result assigned directly to qualified storage.
-- [ ] Implement declaration-identity checks and contextual formation, then exercise the new cases and the existing fixed-array cases.
+- [x] Test resolved collection identities, a user-defined lookalike, invalid scalar rows, and a record row that reaches the representation gate. Resolve the actual collection and row argument before qualification checks.
+- [ ] Add a user-defined ordinary result assigned directly to qualified storage. Implement contextual formation and exercise this case when the physical ABI can be verified.
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 
