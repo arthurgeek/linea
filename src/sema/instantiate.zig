@@ -1920,8 +1920,8 @@ fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key
 }
 
 /// Physical result layout is a union of reachable layout origins.
-/// Edges connect checked values and already selected calls. Three bits
-/// can enter any node, so propagation does not rewalk source or call bodies.
+/// Edges connect checked values and already selected calls. A fixed number
+/// of modes can enter each node, so propagation does not rewalk source or call bodies.
 /// A record array or a reference to it can transport a columnar layout.
 /// Nested arrays can carry complete columnar elements.
 pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
@@ -1929,6 +1929,22 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
     if (types.get(referent) != .array) return null;
     while (types.get(referent) == .array) referent = types.get(referent).array.element;
     return if (types.get(referent) == .struct_) referent else null;
+}
+
+test "columnar representation facts preserve distinct growable modes" {
+    const owned = @intFromEnum(ArrayResultFlow.Mode.forStorage(.columnar_vec));
+    const borrowed = @intFromEnum(ArrayResultFlow.Mode.forStorage(.columnar_range));
+    const unknown = @intFromEnum(ArrayResultFlow.Mode.unresolved);
+    const owned_fact: ArrayResultFlow.Node = .{ .modes = owned, .ready = true };
+    const borrowed_fact: ArrayResultFlow.Node = .{ .modes = borrowed, .ready = true };
+    const mixed: ArrayResultFlow.Node = .{ .modes = owned | borrowed, .ready = true };
+    const unsettled: ArrayResultFlow.Node = .{ .modes = owned };
+    const partial: ArrayResultFlow.Node = .{ .modes = owned | unknown, .ready = true };
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_vec, owned_fact.storage().?);
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_range, borrowed_fact.storage().?);
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), mixed.storage());
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), unsettled.storage());
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), partial.storage());
 }
 
 const ArrayResultFlow = struct {
@@ -1939,17 +1955,43 @@ const ArrayResultFlow = struct {
             return @intFromEnum(self);
         }
     };
-    const Mode = enum(u3) { ordinary = 1, columnar = 2, unresolved = 4 };
+    const Mode = enum(u5) {
+        ordinary = 1,
+        columnar = 2,
+        columnar_range = 4,
+        columnar_vec = 8,
+        unresolved = 16,
+
+        fn forStorage(layout: types_mod.ArrayStorage) Mode {
+            return switch (layout) {
+                .ordinary => .ordinary,
+                .columnar => .columnar,
+                .columnar_range => .columnar_range,
+                .columnar_vec => .columnar_vec,
+            };
+        }
+    };
     const Value = InstanceExpression;
     const Binding = struct { instance: InstanceId, binding: BindingId };
     const Node = struct {
-        modes: u3 = 0,
+        modes: u5 = 0,
         remaining: usize = 0,
         built: bool = false,
         ready: bool = false,
         waiting_for_call: bool = false,
         users: std.ArrayList(Fact) = .empty,
         calls: std.ArrayList(usize) = .empty,
+
+        fn storage(self: Node) ?types_mod.ArrayStorage {
+            if (!self.ready) return null;
+            return switch (self.modes) {
+                @intFromEnum(Mode.ordinary) => .ordinary,
+                @intFromEnum(Mode.columnar) => .columnar,
+                @intFromEnum(Mode.columnar_range) => .columnar_range,
+                @intFromEnum(Mode.columnar_vec) => .columnar_vec,
+                else => null,
+            };
+        }
     };
     const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
@@ -2034,11 +2076,7 @@ const ArrayResultFlow = struct {
 
     fn modeOfBinding(self: *const ArrayResultFlow, instance: InstanceId, binding: BindingId) ?Mode {
         const key = self.table.instances.items[instance.index()].key;
-        return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
-            .ordinary => .ordinary,
-            .columnar => .columnar,
-            .columnar_range, .columnar_vec => .unresolved,
-        };
+        return Mode.forStorage(bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null);
     }
 
     fn recordBody(
@@ -2218,7 +2256,7 @@ const ArrayResultFlow = struct {
                     };
                     const receiver = if (projection.column) self.typing.get(projection.receiver).array.element else projection.receiver;
                     const storage = self.typing.fieldStorage(receiver, member.index()).array;
-                    self.seed(fact, if (storage == .columnar) .columnar else .ordinary);
+                    self.seed(fact, Mode.forStorage(storage));
                 },
                 .index => {
                     const base = self.ast.binary(item.expr).lhs;
@@ -2243,7 +2281,7 @@ const ArrayResultFlow = struct {
                             else
                                 raw.relayout(call.target.declared);
                             if (result_mode) |mode| {
-                                self.seed(fact, if (mode == .columnar) .columnar else .ordinary);
+                                self.seed(fact, Mode.forStorage(mode));
                                 continue;
                             }
                         }
@@ -2434,12 +2472,7 @@ const ArrayResultFlow = struct {
         for (self.pending.items) |site| {
             if (!live[site.instance.index()]) continue;
             const fact = self.nodes.items[self.values.get(site).?.index()];
-            const layout: ?types_mod.ArrayStorage = if (fact.ready) switch (fact.modes) {
-                @intFromEnum(Mode.ordinary) => .ordinary,
-                @intFromEnum(Mode.columnar) => .columnar,
-                else => null,
-            } else null;
-            if (layout) |storage| {
+            if (fact.storage()) |storage| {
                 const row = try values_by_instance.getOrPut(self.scratch, site.instance);
                 if (!row.found_existing) {
                     row.value_ptr.* = try kept.create(ArrayExpressionLayouts);
@@ -2450,8 +2483,8 @@ const ArrayResultFlow = struct {
             } else switch (self.ast.exprTag(site.expr)) {
                 .conditional, .match_, .match_read, .loop_, .unwrap_else => {
                     if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
-                    const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
-                    const message = if (fact.modes & mixed == mixed)
+                    const concrete_modes = fact.modes & ~@intFromEnum(Mode.unresolved);
+                    const message = if (@popCount(concrete_modes) > 1)
                         "this control-flow join has incompatible array layouts"
                     else
                         "cannot establish a physical array layout for this control-flow join";
@@ -2462,12 +2495,10 @@ const ArrayResultFlow = struct {
         }
         for (self.assignments.items) |assignment| {
             if (!live[assignment.source.instance.index()]) continue;
-            const from = self.nodes.items[assignment.from.index()];
-            const to = self.nodes.items[assignment.to.index()];
-            const settled = from.ready and to.ready and
-                (from.modes == @intFromEnum(Mode.ordinary) or from.modes == @intFromEnum(Mode.columnar)) and
-                (to.modes == @intFromEnum(Mode.ordinary) or to.modes == @intFromEnum(Mode.columnar));
-            if (settled and from.modes == to.modes) continue;
+            const from = self.nodes.items[assignment.from.index()].storage();
+            const to = self.nodes.items[assignment.to.index()].storage();
+            const settled = from != null and to != null;
+            if (settled and from == to) continue;
             const expression = assignment.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
             const message = if (settled)
@@ -2479,7 +2510,7 @@ const ArrayResultFlow = struct {
         for (self.qualified_bindings.items) |binding| {
             if (!live[binding.source.instance.index()]) continue;
             const fact = self.nodes.items[binding.array.index()];
-            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) continue;
+            if (fact.storage() == .columnar) continue;
             const expression = binding.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`");
@@ -2600,14 +2631,16 @@ fn settleArrayResults(
         var key = out.builder.instances.items[callee.index()].key;
         var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
         for (call.arguments) |argument| {
-            switch (flow.nodes.items[argument.fact.index()].modes) {
-                @intFromEnum(ArrayResultFlow.Mode.ordinary) => if (argument.columnar_required) {
-                    const selected = &flow.calls.items[index];
-                    selected.refused = true;
-                    if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
-                },
-                @intFromEnum(ArrayResultFlow.Mode.columnar) => try layouts.append(flow.scratch, .{ .ordinal = argument.ordinal, .storage = .columnar }),
-                else => flow.calls.items[index].refused = true,
+            const selected = &flow.calls.items[index];
+            const storage = flow.nodes.items[argument.fact.index()].storage() orelse {
+                selected.refused = true;
+                continue;
+            };
+            if (argument.columnar_required and storage != .columnar) {
+                selected.refused = true;
+                if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
+            } else if (storage != .ordinary) {
+                try layouts.append(flow.scratch, .{ .ordinal = argument.ordinal, .storage = storage });
             }
         }
         flow.calls.items[index].selected = true;
@@ -2637,14 +2670,7 @@ fn settleArrayResults(
     for (flow.storage_uses.items) |tracked| {
         if (!live[tracked.instance.index()]) continue;
         const fact = flow.nodes.items[tracked.array.index()];
-        const required: ?ArrayResultFlow.Mode = switch (tracked.use.required) {
-            .ordinary => ArrayResultFlow.Mode.ordinary,
-            .columnar => ArrayResultFlow.Mode.columnar,
-            .columnar_range, .columnar_vec => null,
-        };
-        if (required) |mode| {
-            if (fact.ready and fact.modes == @intFromEnum(mode)) continue;
-        }
+        if (fact.storage() == tracked.use.required) continue;
         const expression = tracked.use.at;
         if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
@@ -2693,28 +2719,26 @@ fn settleArrayResults(
         const instance = &out.builder.instances.items[id.index()];
         const result = flow.results.items[id.index()] orelse continue;
         const fact = flow.nodes.items[result.index()];
-        const mode = if (fact.ready) fact.modes else 0;
+        const storage = fact.storage();
         const declaration = instance.key.body;
         if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, declaration.declaration) and
-            mode != @intFromEnum(ArrayResultFlow.Mode.columnar))
+            storage != .columnar)
         {
             const written = flow.ast.declReturnRef(declaration.declaration).at;
             try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`");
             continue;
         }
-        switch (mode) {
-            @intFromEnum(ArrayResultFlow.Mode.ordinary) => instance.array_result = .ordinary,
-            @intFromEnum(ArrayResultFlow.Mode.columnar) => instance.array_result = .columnar,
-            else => {
-                const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
-                try sink.addError(
-                    .t_soa_layout,
-                    program.ast.fileOfExpr(source.body),
-                    program.ast.exprSpan(source.body),
-                    "cannot establish one physical layout for this array result",
-                    "all returning paths must produce compatible layouts",
-                );
-            },
+        if (storage) |layout| {
+            instance.array_result = layout;
+        } else {
+            const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
+            try sink.addError(
+                .t_soa_layout,
+                program.ast.fileOfExpr(source.body),
+                program.ast.exprSpan(source.body),
+                "cannot establish one physical layout for this array result",
+                "all returning paths must produce compatible layouts",
+            );
         }
     }
 
