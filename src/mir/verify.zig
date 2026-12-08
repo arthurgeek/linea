@@ -6646,10 +6646,21 @@ fn checkColumnarResultReturn(variant: mir_mod.Inst.Variant, payload_storage: typ
     const relay_entry = try relay.addBlock();
     const relay_input = try relay.addInst(relay_entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .local = relay_parameter } });
     const call = try relay.addCall(relay_entry, .managed_address, Harness.either, Span.empty, .at(1), &.{relay_input});
-    _ = try relay.setTerminator(relay_entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
+    const forwarded = try relay.addCall(relay_entry, .managed_address, Harness.either, Span.empty, .at(3), &.{call});
+    _ = try relay.setTerminator(relay_entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = forwarded } });
 
-    const functions = try gpa.realloc(try behindTheEntry(gpa, try b.finish(entry, .from(0))), 3);
+    var identity = Builder.init(gpa);
+    defer identity.deinit();
+    identity.param_count = 1;
+    identity.return_type = Harness.either;
+    const identity_parameter = try identity.addLocal(Harness.either, .managed_address);
+    const identity_entry = try identity.addBlock();
+    const identity_input = try identity.addInst(identity_entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = identity_parameter } });
+    _ = try identity.setTerminator(identity_entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = identity_input } });
+
+    const functions = try gpa.realloc(try behindTheEntry(gpa, try b.finish(entry, .from(0))), 4);
     functions[2] = try relay.finish(relay_entry, .from(0));
+    functions[3] = try identity.finish(identity_entry, .from(0));
     var h = try Harness.init(gpa, functions);
     defer h.deinit();
     try testing.expect((try h.run()).ok);
@@ -6663,7 +6674,10 @@ fn checkColumnarResultReturn(variant: mir_mod.Inst.Variant, payload_storage: typ
     functions[2].return_array = .columnar_range;
     @constCast(functions[2].slot_arrays)[relay_parameter.index()] = payload_storage;
     functions[2].insts.items(.array_storage)[relay_input.index()] = payload_storage;
-    functions[2].insts.items(.array_storage)[call.index()] = .columnar_range;
+    for ([_]InstId{ call, forwarded }) |result| functions[2].insts.items(.array_storage)[result.index()] = .columnar_range;
+    functions[3].return_array = .columnar_range;
+    @constCast(functions[3].slot_arrays)[identity_parameter.index()] = .columnar_range;
+    functions[3].insts.items(.array_storage)[identity_input.index()] = .columnar_range;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
@@ -6673,6 +6687,14 @@ fn checkColumnarResultReturn(variant: mir_mod.Inst.Variant, payload_storage: typ
     try testing.expect(!lost_result.ok);
     try expectSaid(lost_result.said, "call result uses a different physical layout from its target");
     functions[2].insts.items(.array_storage)[call.index()] = .columnar_range;
+
+    @constCast(functions[3].slot_arrays)[identity_parameter.index()] = .ordinary;
+    functions[3].insts.items(.array_storage)[identity_input.index()] = .ordinary;
+    const lost_argument = try h.run();
+    try testing.expect(!lost_argument.ok);
+    try expectSaid(lost_argument.said, "passes managed address argument 0 with a different physical layout");
+    @constCast(functions[3].slot_arrays)[identity_parameter.index()] = .columnar_range;
+    functions[3].insts.items(.array_storage)[identity_input.index()] = .columnar_range;
 
     const wrong_storage: types_mod.ArrayStorage = if (payload_storage == .ordinary) .columnar_range else .ordinary;
     @constCast(function.slot_arrays)[parameter.index()] = wrong_storage;
