@@ -6494,20 +6494,33 @@ test "a byte copy refuses unequal layouts for the same array type and size" {
     try expectSaid(mutated.said, "copies between incompatible physical layouts");
 }
 
-fn nameColumnarView(types: *types_mod.Typing, gpa: std.mem.Allocator, descriptor: TypeId) !void {
+fn nameColumnarCollection(types: *types_mod.Typing, gpa: std.mem.Allocator, descriptor: TypeId, mode: types_mod.ArrayStorage) !void {
     const declaration: node.DeclId = .at(0);
     const instance_of = try gpa.alloc(u32, types.pool.len);
     @memset(instance_of, types_mod.Typing.not_an_instance);
     instance_of[descriptor.index()] = 0;
     types.instance_of = instance_of;
-    types.instances = try gpa.dupe(types_mod.Instance, &.{.{ .decl = declaration, .first_arg = 0, .arg_count = 1, .ty = descriptor, .template = descriptor }});
-    types.instance_args = try gpa.dupe(TypeId, &.{Harness.particle});
-    types.raw_accesses.view = declaration;
+    const arguments: []const TypeId = if (mode == .columnar_vec) &.{ Harness.particle, .u8 } else &.{Harness.particle};
+    types.instances = try gpa.dupe(types_mod.Instance, &.{.{ .decl = declaration, .first_arg = 0, .arg_count = @intCast(arguments.len), .ty = descriptor, .template = descriptor }});
+    types.instance_args = try gpa.dupe(TypeId, arguments);
+    switch (mode) {
+        .columnar_range => types.raw_accesses.view = declaration,
+        .columnar_vec => types.raw_accesses.vec = declaration,
+        else => unreachable,
+    }
     @constCast(types.capabilities)[Harness.particle.index()] = .copyable;
     @constCast(types.dependency_containment)[Harness.particle.index()] = false;
 }
 
 test "columnar descriptor transport verifies an exact direct call layout" {
+    try checkColumnarDescriptorCall(.columnar_range);
+}
+
+test "columnar vector descriptor transport verifies an exact direct call layout" {
+    try checkColumnarDescriptorCall(.columnar_vec);
+}
+
+fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -6536,11 +6549,12 @@ test "columnar descriptor transport verifies an exact direct call layout" {
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
-    try nameColumnarView(&h.module.types, gpa, descriptor);
+    try nameColumnarCollection(&h.module.types, gpa, descriptor, mode);
+    try testing.expect(h.module.types.storageLayout(.{ .ty = descriptor, .array = mode }) != null);
 
-    @constCast(functions[1].slot_arrays)[slot.index()] = .columnar_range;
-    functions[1].insts.items(.array_storage)[input.index()] = .columnar_range;
-    @constCast(functions[2].slot_arrays)[0] = .columnar_range;
+    @constCast(functions[1].slot_arrays)[slot.index()] = mode;
+    functions[1].insts.items(.array_storage)[input.index()] = mode;
+    @constCast(functions[2].slot_arrays)[0] = mode;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
@@ -6550,7 +6564,7 @@ test "columnar descriptor transport verifies an exact direct call layout" {
     try testing.expect(!mismatch.ok);
     try expectSaid(mismatch.said, "passes managed address argument 0 with a different physical layout");
 
-    @constCast(functions[2].slot_arrays)[0] = .columnar_range;
+    @constCast(functions[2].slot_arrays)[0] = mode;
     h.module.exported_as = try gpa.dupe([]const u8, &.{ "", "", try gpa.dupe(u8, "expose_range") });
     const exported = try h.run();
     try testing.expect(!exported.ok);
@@ -6588,7 +6602,7 @@ test "columnar descriptor results preserve the layout of an incoming observation
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
-    try nameColumnarView(&h.module.types, gpa, Harness.big);
+    try nameColumnarCollection(&h.module.types, gpa, Harness.big, .columnar_range);
     for (functions[1..3]) |*function| {
         @constCast(function.slot_arrays)[0] = .columnar_range;
         function.return_array = .columnar_range;
