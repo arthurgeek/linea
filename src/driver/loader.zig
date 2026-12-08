@@ -10687,20 +10687,22 @@ test "simd indexed ancestry has output sized work on ordinary source" {
             defer arena.deinit();
             const gpa = arena.allocator();
             var text: std.ArrayList(u8) = .empty;
+            // Vary the number of bodies while keeping their signature and
+            // type pool shape fixed. Type interning has its own work gates.
+            try text.appendSlice(gpa, "struct Holder { values: [UInt8; 2] }\n");
             for (0..count) |i| try text.print(gpa,
-                \\struct Holder{d} {{ values: [UInt8; 2] }}
-                \\fn inspect{d}(holder: borrow Holder{d}) -> UInt8 {{
+                \\fn inspect{d}(holder: borrow Holder) -> UInt8 {{
                 \\    let doubled = holder.values + holder.values
                 \\    doubled[0]
                 \\}}
                 \\
-            , .{ i, i, i });
+            , .{i});
             try text.appendSlice(gpa, "fn main() -> UInt8 {\n");
             for (0..count) |i| try text.print(gpa,
-                \\    let holder{d} = Holder{d} {{ values = [0, 1] }}
+                \\    let holder{d} = Holder {{ values = [0, 1] }}
                 \\    let _answer{d} = inspect{d}(borrow holder{d})
                 \\
-            , .{ i, i, i, i, i });
+            , .{ i, i, i, i });
             try text.appendSlice(gpa, "    0\n}\n");
             var sink = Sink.init(gpa);
             var table: FileTable = .empty;
