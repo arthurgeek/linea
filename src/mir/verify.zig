@@ -6670,6 +6670,43 @@ test "columnar Result formation and direct call preserve a checked payload" {
     try expectSaid(incompatible.said, "copies between incompatible physical layouts");
 }
 
+test "columnar Option None returns through the qualified result buffer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.return_type = Harness.either;
+    const slot = try b.addLocal(Harness.either, .value);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = slot } });
+    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .binary = .{ .lhs = base, .rhs = tag } } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = base } });
+
+    const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    const types = &h.module.types;
+    try nameColumnarResult(types, gpa);
+    types.sum_declarations = .{ .option = types.sum_declarations.result };
+    @constCast(types.instances)[1].arg_count = 1;
+    const first_variant = types.get(Harness.either).enum_.first_variant;
+    @constCast(types.variants.items(.name))[first_variant..][0..2].* = .{ "None", "Some" };
+    @constCast(types.variants.items(.field_count))[first_variant] = 0;
+
+    const function = &functions[1];
+    function.return_array = .columnar_range;
+    @constCast(function.slot_arrays)[slot.index()] = .columnar_range;
+    function.insts.items(.array_storage)[base.index()] = .columnar_range;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted.ok);
+    const layout = types.columnarSumLayout(function.returnStorage()).?;
+    try testing.expect(layout.layout.size > h.module.layoutOf(function.return_type).size);
+    try testing.expectEqual(@as(u32, 1), layout.variant);
+}
+
 fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
