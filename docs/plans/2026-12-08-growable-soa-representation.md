@@ -61,6 +61,7 @@
 - [x] Share checked column byte-window arithmetic with fixed range verification. Bound the full column by its allocation and then derive the selected subrange's byte offset and extent.
 - [x] Define the target layout and physical identity of the borrowed row descriptor. Verify that its layout is incompatible with ordinary storage of the same size and that MIR rejects descriptors until a verified formation path exists.
 - [x] Preserve the canonical collection declarations across finished and reopened type pools. Use their identity to check which logical types can carry the borrowed descriptor.
+- [x] Use one checked layout query in MIR and lowering for the canonical collection kind and settled row capabilities. Verify that primitive, linear and dependency-carrying rows cannot use a growable columnar layout, including after reopening the type pool.
 - [x] Give columnar `Vec` a distinct storage identity while using the library header's physical layout, including allocator-specific size and alignment. Keep descriptor formation gated until its construction and provenance rules are available.
 - [x] Include the storage mode as well as the formal ordinal in callable instance keys and symbols. Keep SIMD requests independent and preserve the existing fixed-array spelling.
 - [x] Preserve owned and borrowed columnar modes as distinct facts through storage settlement. Publish a mode only when all known origins agree and no origin remains unresolved.

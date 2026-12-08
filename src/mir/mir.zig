@@ -775,13 +775,8 @@ pub const ColumnLayouts = struct {
     }
 
     fn isColumnarRange(typing: *const types_mod.Typing, ty: TypeId) bool {
-        if (ty.index() >= typing.pool.len) return false;
-        const collection = typing.collectionOf(ty) orelse return false;
-        const row = collection.row;
-        return collection.kind != .vec and row.index() < typing.pool.len and
-            row.index() < typing.capabilities.len and row.index() < typing.dependency_containment.len and
-            typing.get(row) == .struct_ and typing.capabilityOf(row) == .copyable and
-            !typing.mayCarryDependencies(row);
+        return typing.storageLayout(.{ .ty = ty, .array = .columnar_range }) != null and
+            typing.get(ty) != .borrow;
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {

@@ -10118,16 +10118,25 @@ pub const Typing = struct {
     }
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
-        self.readsParts(storage.ty);
         if (storage.array.isGrowableColumnar()) {
+            if (storage.ty.index() >= self.pool.len) return null;
             const logical = switch (self.get(storage.ty)) {
                 .borrow => |borrow| borrow.referent,
                 else => storage.ty,
             };
+            if (logical.index() >= self.pool.len) return null;
             const collection = self.collectionOf(logical) orelse return null;
             const required: ArrayStorage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
             if (storage.array != required) return null;
+
+            // An ABI exists once the instantiated row has settled storage
+            // capabilities. A view of an open pool may lack those facts.
+            const row = collection.row;
+            if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
+                row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
+                self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
         }
+        self.readsParts(storage.ty);
         return self.arrangement().storageLayout(storage);
     }
 
@@ -17912,6 +17921,13 @@ test "growable storage identity survives a reopened type pool" {
     const unrelated_template = try builder.addStruct("View", .copyable, &.{.{ .name = "field", .ty = unrelated_parameter }});
     const view = try builder.instantiate(template, library_decl, &.{row});
     const unrelated = try builder.instantiate(unrelated_template, unrelated_decl, &.{row});
+    const scalar_rows = try builder.instantiate(template, library_decl, &.{.u8});
+    const linear_row = try builder.addStruct("LinearRow", .linear, &.{});
+    const linear_rows = try builder.instantiate(template, library_decl, &.{linear_row});
+    const borrowed_field = try builder.borrowOf(.u8);
+    const dependent_row = try builder.addStruct("DependentRow", .copyable, &.{.{ .name = "held", .ty = borrowed_field }});
+    const dependent_rows = try builder.instantiate(template, library_decl, &.{dependent_row});
+    const borrowed_view = try builder.borrowOf(view);
     try builder.ensureFilled(view);
     try builder.ensureFilled(unrelated);
     try builder.setExprCount(0);
@@ -17919,6 +17935,7 @@ test "growable storage identity survives a reopened type pool" {
     defer typing.deinit(gpa);
     var reopened = try Typing.Builder.reopen(gpa, &typing);
     defer reopened.deinit();
+    try reopened.seal();
     for ([_]Typing{ typing, reopened.view() }) |pool| {
         const collection = pool.collectionOf(view).?;
         try testing.expectEqual(Typing.Collection.Kind.view, collection.kind);
@@ -17926,6 +17943,10 @@ test "growable storage identity survives a reopened type pool" {
         try testing.expect(pool.collectionOf(unrelated) == null);
         try testing.expectEqual(pool.columnarRangeLayout().storage, pool.storageLayout(.{ .ty = view, .array = .columnar_range }).?);
         try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
+        try testing.expectEqual(pool.layoutOf(borrowed_view), pool.storageLayout(.{ .ty = borrowed_view, .array = .columnar_range }).?);
+        try testing.expect(pool.storageLayout(.{ .ty = scalar_rows, .array = .columnar_range }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = linear_rows, .array = .columnar_range }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = dependent_rows, .array = .columnar_range }) == null);
     }
 }
 
@@ -17949,6 +17970,8 @@ test "columnar Vec keeps the allocator layout and a distinct storage identity" {
     const wide = try builder.instantiate(template, declaration, &.{ row, wide_allocator });
     try builder.ensureFilled(small);
     try builder.ensureFilled(wide);
+    _ = try builder.capabilityOf(row);
+    _ = try builder.mayCarryDependencies(row);
     const pool = builder.view();
     try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
     for ([_]TypeId{ small, wide }) |logical| {

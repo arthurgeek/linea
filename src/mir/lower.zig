@@ -602,16 +602,17 @@ const Mono = struct {
     }
 
     fn storageLayout(self: *Mono, storage: types_mod.StorageType) std.mem.Allocator.Error!types_mod.Layout {
-        if (storage.array == .ordinary or self.pool.get(storage.ty) == .borrow) return self.pool.layoutOf(storage.ty);
+        if (storage.array == .ordinary) return self.pool.layoutOf(storage.ty);
         const typing = self.pool.view();
-        if (storage.array == .columnar) {
-            const fixed = self.column_layouts.getOrNote(self.gpa, &typing, storage.ty) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidColumnarType => @panic("compiler defect: missing fixed columnar ABI layout"),
-            };
-            return fixed.storage;
+        if (storage.array.isGrowableColumnar()) {
+            return typing.storageLayout(storage) orelse @panic("compiler defect: missing growable columnar ABI layout");
         }
-        return typing.storageLayout(storage) orelse @panic("compiler defect: missing growable columnar ABI layout");
+        if (self.pool.get(storage.ty) == .borrow) return self.pool.layoutOf(storage.ty);
+        const fixed = self.column_layouts.getOrNote(self.gpa, &typing, storage.ty) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidColumnarType => @panic("compiler defect: missing fixed columnar ABI layout"),
+        };
+        return fixed.storage;
     }
 
     /// Where a run of bytes sits in the pool, adding it if it is new.
