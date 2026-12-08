@@ -116,7 +116,11 @@ fn rangeLast(head: u96) u32 {
 fn headsOverlap(a: u96, b: u96) bool {
     if (a == b) return true;
     if (!isElement(a) or !isElement(b)) return false;
-    return a == element or b == element or (rangeFirst(a) <= rangeLast(b) and rangeFirst(b) <= rangeLast(a));
+    return elementRows(a).overlaps(elementRows(b));
+}
+fn elementRows(head: u96) types.RecordArrayPlace.Rows {
+    if (head == element) return .unknown_index;
+    return .{ .range = .{ .first = rangeFirst(head), .last = rangeLast(head) } };
 }
 fn isElement(head: u96) bool {
     return head == element or head >= indexed_element;
@@ -471,7 +475,13 @@ const Store = struct {
         var remaining = path_id;
         while (remaining != .root) {
             const step = self.path(remaining);
-            if (step.head == observed or (stop_at_element and (isElement(step.head) or step.head == opaque_projection))) break;
+            if (step.head == observed or (stop_at_element and step.head == opaque_projection)) break;
+            if (stop_at_element and isElement(step.head)) {
+                // An indexed record field and the same element of its column
+                // have one path. Keep the row selector when the next step
+                // names that field, so a sibling-field write stays disjoint.
+                if (step.tail == .root or self.path(step.tail).head > std.math.maxInt(u32)) break;
+            }
             try heads.append(self.gpa, step.head);
             remaining = step.tail;
         }
@@ -612,6 +622,10 @@ const Store = struct {
             at = item.next;
         }
         return result;
+    }
+
+    fn columnPath(self: *Store, field: u96, rows: u96, tail: PathId) !PathId {
+        return self.prepend(rows, try self.prepend(field, tail));
     }
 
     fn overlaps(self: *const Store, a: PathId, b: PathId) bool {
@@ -1272,6 +1286,16 @@ const Analysis = struct {
                 steps.at = step;
                 break;
             }
+            if (types.ColumnPlace.of(self.ast, &self.typing.place_projections, step)) |column| {
+                const rows = if (column.subscript == .none)
+                    element
+                else
+                    self.arrayElementHead(column.receiver, self.knownIndex(self.ast.binary(column.subscript).rhs, substitution));
+                path = try self.store.columnPath(@intFromEnum(column.field), rows, path);
+                for (0..column.observations) |_| path = try self.store.prepend(observed, path);
+                steps.at = column.base;
+                continue;
+            }
             if (self.typing.carried_places.contains(step) and self.ast.exprTag(step) == .index) carried_source = self.ast.binary(step).lhs;
             if (self.typing.call_index.projectionOf(self.typing, step)) |expansion| {
                 path = try self.store.concat(try self.expansionPath(expansion, if (self.ast.exprTag(step) == .index) self.knownIndex(self.ast.binary(step).rhs, substitution) else null), path);
@@ -1373,8 +1397,8 @@ const Analysis = struct {
             return self.projectedOrigins(origins, cut.prefix);
         };
         if (root == .none) return .empty;
-        // An indexed observation depends on its containing storage; an unknown
-        // element cannot establish disjointness from a later update.
+        // A bare indexed observation depends on its containing storage.
+        // A named record field retains the row or range it selects.
         return self.store.intern(&.{.{ .origin = .{ .place = .{ .root = root, .path = cut.prefix } } }});
     }
 
@@ -4334,6 +4358,22 @@ test "a set of many fields over one owner has one owner, and the invalidated one
     const mixed = try store.intern(&facts);
     try std.testing.expectEqualSlices(BindingId, &.{ @enumFromInt(1), @enumFromInt(2) }, try store.ownersOf(mixed, false));
     try std.testing.expectEqualSlices(BindingId, &.{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) }, try store.ownersOf(mixed, true));
+}
+
+test "column place paths identify row-first access and protect dynamic indices" {
+    var store: Store = .{ .gpa = std.testing.allocator };
+    defer store.deinit();
+    const x = 7;
+    const y = 8;
+    const nested = try store.prepend(9, .root);
+    const row_first = try store.prepend(elementHead(1), try store.prepend(x, nested));
+    const column_first = try store.columnPath(x, elementHead(1), nested);
+    try std.testing.expectEqual(row_first, column_first);
+    try std.testing.expect(store.overlaps(column_first, try store.columnPath(x, element, .root)));
+    try std.testing.expect(!store.overlaps(column_first, try store.columnPath(y, element, .root)));
+    try std.testing.expect(!store.overlaps(column_first, try store.columnPath(x, elementHead(0), nested)));
+    try std.testing.expect(store.overlaps(try store.prepend(elementHead(1), .root), try store.columnPath(y, element, .root)));
+    try std.testing.expect(store.overlaps(.root, column_first));
 }
 
 test "dependency joins retain only replacements shared by all predecessors" {

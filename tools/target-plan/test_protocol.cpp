@@ -61,7 +61,7 @@ static Object probe(StringRef triple, ArrayRef<StringRef> flags) {
 }
 static Object op(unsigned id, StringRef name, Array deps = {}, StringRef kind = "float", unsigned bits = 32) {
   Object result{{"id", id}, {"op", name}, {"kind", kind}, {"bits", bits}, {"deps", std::move(deps)}};
-  if (name == "load" || name == "store" || name == "gather") result["alignment"] = 4;
+  if (name == "load" || name == "store" || name == "gather" || name == "scatter" || name == "affine_load" || name == "affine_store" || name == "affine_store_pair") result["alignment"] = 4;
   return result;
 }
 static Object request(const Object &target) {
@@ -69,7 +69,7 @@ static Object request(const Object &target) {
   ops.push_back(op(1, "load")); ops.push_back(op(2, "broadcast"));
   ops.push_back(op(3, "add", Array{1, 2})); ops.push_back(op(4, "lt", Array{3}));
   ops.push_back(op(5, "select", Array{4, 3})); ops.push_back(op(6, "store", Array{5}));
-  return Object{{"protocol", 2}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
+  return Object{{"protocol", 3}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
                 {"target", json::Value(Object(target))}, {"regions", Array{Object{{"id", 19}, {"count", uint64_t(65536)}, {"ops", std::move(ops)}}}}};
 }
 static json::Value invoke(StringRef payload, int expected) {
@@ -93,6 +93,15 @@ int main(int argc, char **argv) {
   const auto x86 = probe("x86_64-unknown-linux-gnu", {"-march=x86-64", "-mavx2"});
   ++cases;
   for (StringRef malformed : {"{", "[]", "{}"}) check(status(invoke(malformed, 2), "protocol_error"), "malformed input");
+  ++cases;
+  auto oldRequest = request(arm);
+  oldRequest["protocol"] = 2;
+  const auto oldResult = invoke(oldRequest, 2);
+  const auto *oldReply = oldResult.getAsObject();
+  check(oldReply && status(oldResult, "protocol_error") &&
+            oldReply->getInteger("protocol") == 3 &&
+            oldReply->getString("reason") == "unsupported_version",
+        "previous protocol request is refused before planning");
   ++cases;
   for (unsigned mutation = 0; mutation < 5; ++mutation) {
     auto q = request(arm); auto &region = (*q.getArray("regions"))[0];
@@ -118,6 +127,7 @@ int main(int argc, char **argv) {
     auto q = request(*target); auto result = invoke(q);
     if (!check(status(result, "ok"), "cross-target plan accepted")) continue;
     auto *o = result.getAsObject();
+    check(o->getInteger("protocol") == 3, "current wire protocol");
     check(o->getString("request_digest") == "caller-owned-proof-digest", "digest echo");
     auto *echoed = o->get("target");
     check(echoed && *echoed == json::Value(Object(*target)), "exact CC target echo");
@@ -208,6 +218,85 @@ int main(int argc, char **argv) {
     check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "checked gather has a target cost plan");
     (*ops)[2].getAsObject()->operator[]("alignment") = 3;
     check(status(invoke(lookup, 2), "protocol_error"), "gather alignment must be a power of two");
+  }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    auto strided = request(*target);
+    auto *ops = (*strided.getArray("regions"))[0].getAsObject()->getArray("ops");
+    *ops = Array{op(1, "gather"), op(2, "add", Array{1}), op(3, "scatter", Array{2})};
+    auto answer = invoke(strided);
+    auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+    check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "strided stores have a target cost plan");
+    (*ops)[2].getAsObject()->operator[]("alignment") = 3;
+    check(status(invoke(strided, 2), "protocol_error"), "scatter alignment must be a power of two");
+  }
+  ++cases;
+  const auto avx512 = probe("x86_64-unknown-linux-gnu", {"-march=skylake-avx512"});
+  for (const auto *target : {&arm, &avx512}) {
+    auto affine = request(*target);
+    auto *ops = (*affine.getArray("regions"))[0].getAsObject()->getArray("ops");
+    *ops = Array{op(1, "affine_load", {}, "float", 32), op(2, "add", Array{1}, "float", 32)};
+    auto answer = invoke(affine);
+    auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+    auto *plan = rows && rows->size() == 1 ? (*rows)[0].getAsObject() : nullptr;
+    auto *candidates = plan ? plan->getArray("candidates") : nullptr;
+    check(plan && status((*rows)[0], "plan") && candidates && !candidates->empty(),
+          "affine reads have target candidates");
+    if (candidates) for (const auto &candidate : *candidates) {
+      const auto scalar = candidate.getAsObject()->getBoolean("scalar_affine");
+      check(scalar && *scalar == (target == &arm),
+            "AArch64 scalarizes affine addresses while AVX-512 retains native gathers");
+    }
+  }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    auto mixed = request(*target);
+    auto &region = *(*mixed.getArray("regions"))[0].getAsObject();
+    region["ops"] = Array{op(1, "load"), op(2, "mul", Array{1}), op(3, "store", Array{2}),
+                          op(4, "load", {}, "integer", 64), op(5, "add", Array{4}, "integer", 64),
+                          op(6, "store", Array{5}, "integer", 64)};
+    region["split_wider_vectors"] = true;
+    auto answer = invoke(mixed);
+    const auto *reply = answer.getAsObject();
+    const auto *rows = reply ? reply->getArray("regions") : nullptr;
+    if (!check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "mixed-width plan accepted")) continue;
+    const auto *candidates = (*rows)[0].getAsObject()->getArray("candidates");
+    const auto bits = reply->getInteger("fixed_register_bits");
+    if (!check(candidates && !candidates->empty() && bits, "mixed-width target candidates")) continue;
+    check(candidates->back().getAsObject()->getInteger("vf") == *bits / 32,
+          "wider memory values may use two vectors at the narrower native width");
+    region["split_wider_vectors"] = "true";
+    check(status(invoke(mixed, 2), "protocol_error"), "split vector request must be Boolean");
+    region.erase("split_wider_vectors");
+    answer = invoke(mixed);
+    reply = answer.getAsObject();
+    rows = reply ? reply->getArray("regions") : nullptr;
+    if (!check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "ordinary mixed-width plan accepted")) continue;
+    candidates = (*rows)[0].getAsObject()->getArray("candidates");
+    check(candidates && !candidates->empty() && candidates->back().getAsObject()->getInteger("vf") == *bits / 64,
+          "ordinary planning caps packets at the widest operation");
+  }
+  ++cases;
+  const auto m1 = probe("aarch64-apple-macosx14.0.0", {"-mcpu=apple-m1"});
+  auto grouped = request(m1);
+  auto &group = *(*grouped.getArray("regions"))[0].getAsObject();
+  group["ops"] = Array{op(1, "affine_store_pair"), op(2, "affine_store")};
+  auto groupedResult = invoke(grouped);
+  const auto *groupedReply = groupedResult.getAsObject();
+  const auto *groupedRows = groupedReply ? groupedReply->getArray("regions") : nullptr;
+  if (check(groupedRows && groupedRows->size() == 1 && status((*groupedRows)[0], "plan"),
+            "adjacent float stores have a target cost plan")) {
+    const auto *groupedPlan = (*groupedRows)[0].getAsObject();
+    const auto *width = groupedPlan->getObject("vf");
+    check(width && width->getInteger("minimum_lanes") == 2,
+          "two-lane native shuffles are cheaper per row than four-lane subvector shuffles");
+    group["ops"] = Array{op(1, "affine_store"), op(2, "affine_store"), op(3, "affine_store")};
+    auto separate = invoke(grouped);
+    const auto *separateRows = separate.getAsObject()->getArray("regions");
+    check(separateRows && separateRows->size() == 1 &&
+          (*separateRows)[0].getAsObject()->getObject("scalar_cost") &&
+          *(*separateRows)[0].getAsObject()->getObject("scalar_cost") == *groupedPlan->getObject("scalar_cost"),
+          "the scalar reference still costs both stores");
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;

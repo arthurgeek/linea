@@ -210,10 +210,11 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     // optimised lane; `optimised-unit` runs every unit test, unfiltered and
     // with safety checks, on every other event, and a pull request cannot
     // merge without it. A weekly or manual run also runs them ReleaseFast.
+    const check = try workflowJob(workflow, "check");
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, " -Dslow-tests="));
     try testing.expectEqualStrings(
         "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
-        try onlyLineWith(try workflowJob(workflow, "check"), "zig build test "),
+        try onlyLineWith(check, "zig build test "),
     );
     const unit = try workflowJob(workflow, "optimised-unit");
     // The whole step, so a step-level `if:` or `continue-on-error:` cannot
@@ -245,10 +246,11 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\      - name: The library's own tests pass
         \\        run: nix develop --command zig build run -- test std
     , try stepText(unit, "The library's own tests pass"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, "zig build example-tests "));
     try testing.expectEqualStrings(
         \\      - name: The examples' own tests pass
-        \\        run: nix develop --command zig build example-tests -Dwalkers=2
-    , try stepText(unit, "The examples' own tests pass"));
+        \\        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
+    , try stepText(check, "The examples' own tests pass"));
     try expectPrunesCheckedLibraries(unit);
     try testing.expectEqualStrings("timeout-minutes: 75", try onlyLineWith(unit, "timeout-minutes:"));
 }

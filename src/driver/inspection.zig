@@ -45,6 +45,7 @@ pub const Request = struct {
     function: ?[]const u8 = null,
     detail: Detail = .compact,
     locations: bool = false,
+    explain_transfers: bool = false,
 
     pub fn problem(self: Request) ?[]const u8 {
         if (self.target == .host and self.stage == .spirv) return "--stage=spirv requires --target=gpu";

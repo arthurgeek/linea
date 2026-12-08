@@ -894,7 +894,11 @@ pub const Operations = struct {
             32 => "i32",
             64 => "i64",
             else => unreachable,
-        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else if (value.integer_bits == 32) "i32" else "i64";
+        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else switch (value.integer_bits) {
+            32 => "i32",
+            128 => "i128",
+            else => "i64",
+        };
         return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
     }
     pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
@@ -1104,22 +1108,64 @@ fn rangeFailure(operations: *Operations, raw: Value, target: TypeId, kind: mir.T
 }
 
 fn fullWidthFailure(operations: *Operations, tag: mir.Inst.Tag, value: Value, operands: [2]?Value) ComputationError!Value {
-    // The LLVM overflow operations produce a wrapped value and a failure bit
-    // for each lane. The packet still decides whether any failure was active.
     const lhs = try operations.promote(operands[0].?, value.role);
     const rhs = try operations.promote(operands[1].?, value.role);
+    const signed = value.ty.integerInfo().?.signed;
+    var value_buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&value_buffer, value);
+    // LLVM 21 AArch64 can disagree between packet commit and scalar replay
+    // when reducing overflow flags extracted from a vector intrinsic. Form
+    // the exact lane predicates from ordinary integer operations instead.
+    if (value.role == .varying) {
+        if (tag == .mul) return fullWidthProductFailure(operations, value, lhs, rhs, signed, ty);
+        std.debug.assert(tag == .add or tag == .sub);
+        const addition = tag == .add;
+        const w = operations.w;
+        try w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ value.text(), if (addition) "addi" else "subi", lhs.text(), rhs.text(), ty });
+        if (!signed) return integerCompare(operations, "ult", if (addition) value else lhs, if (addition) lhs else rhs);
+
+        // Signed overflow always changes the result's sign from the left
+        // operand. Addition also needs equal input signs, subtraction
+        // needs different input signs.
+        const changed = operations.fresh(value.ty, .varying);
+        const signs = operations.fresh(value.ty, .varying);
+        const overflow = operations.fresh(value.ty, .varying);
+        try w.print("    {s} = arith.xori {s}, {s} : {s}\n", .{ changed.text(), value.text(), lhs.text(), ty });
+        try w.print("    {s} = arith.xori {s}, {s} : {s}\n", .{ signs.text(), if (addition) value.text() else lhs.text(), rhs.text(), ty });
+        try w.print("    {s} = arith.andi {s}, {s} : {s}\n", .{ overflow.text(), changed.text(), signs.text(), ty });
+        return integerCompare(operations, "slt", overflow, try integerConstant(operations, value, 0));
+    }
     const flag = operations.fresh(.bool_, value.role);
     const aggregate = operations.fresh(value.ty, value.role);
-    var value_buffer: [40]u8 = undefined;
     var mask_buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&value_buffer, value);
     const mask = operations.valueType(&mask_buffer, flag);
     try operations.w.print("    {s} = \"llvm.intr.{s}{s}.with.overflow\"({s}, {s}) : ({s}, {s}) -> !llvm.struct<({s}, {s})>\n", .{
-        aggregate.text(), if (value.ty.integerInfo().?.signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
+        aggregate.text(), if (signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
     });
     try operations.w.print("    {s} = llvm.extractvalue {s}[0] : !llvm.struct<({s}, {s})>\n", .{ value.text(), aggregate.text(), ty, mask });
     try operations.w.print("    {s} = llvm.extractvalue {s}[1] : !llvm.struct<({s}, {s})>\n", .{ flag.text(), aggregate.text(), ty, mask });
     return flag;
+}
+
+fn fullWidthProductFailure(operations: *Operations, value: Value, lhs: Value, rhs: Value, signed: bool, narrow: []const u8) std.Io.Writer.Error!Value {
+    // Any two 64-bit operands have an exact product in a 128-bit lane.
+    // A truncation that cannot round-trip was outside the source range.
+    var product = operations.fresh(value.ty, .varying);
+    product.integer_bits = 128;
+    const wide_lhs = operations.fresh(value.ty, .varying);
+    const wide_rhs = operations.fresh(value.ty, .varying);
+    var round_trip = operations.fresh(value.ty, .varying);
+    round_trip.integer_bits = product.integer_bits;
+    var buffer: [40]u8 = undefined;
+    const wide = operations.valueType(&buffer, product);
+    const extend = if (signed) "extsi" else "extui";
+    const w = operations.w;
+    try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ wide_lhs.text(), extend, lhs.text(), narrow, wide });
+    try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ wide_rhs.text(), extend, rhs.text(), narrow, wide });
+    try w.print("    {s} = arith.muli {s}, {s} : {s}\n", .{ product.text(), wide_lhs.text(), wide_rhs.text(), wide });
+    try w.print("    {s} = arith.trunci {s} : {s} to {s}\n", .{ value.text(), product.text(), wide, narrow });
+    try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ round_trip.text(), extend, value.text(), narrow, wide });
+    return integerCompare(operations, "ne", product, round_trip);
 }
 
 fn integerConstant(operations: *Operations, like: Value, number: i64) std.Io.Writer.Error!Value {

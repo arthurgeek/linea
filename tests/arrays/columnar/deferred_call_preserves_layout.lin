@@ -1,0 +1,25 @@
+@(copyable)
+struct Sample {
+    x: UInt64,
+    y: UInt64,
+}
+
+fn identity[T](sink value: T) -> T {
+    value
+}
+
+fn update(inout rows: [Sample; 2]) {
+    rows[1].x = rows[0].y
+}
+
+fn main() -> UInt8 {
+    let original: @soa [Sample; 2] = [.{ x = 17, y = 31 }, .{ x = 73, y = 151 }]
+    var rows: [Sample; 2] = identity(original)
+    {
+        defer update(&rows)
+    }
+    if rows[1].x != 31 || rows[0].x != 17 || rows[1].y != 151 {
+        return 1
+    }
+    0
+}
