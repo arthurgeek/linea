@@ -621,7 +621,7 @@ module.exports = grammar({
     // `-> ()`, so it derives nothing here. `()` inside a result (`Result[(),
     // E]`, `((), ())`) is an ordinary argument or element. A projection's
     // result is never omitted and keeps `_type`.
-    _result_type: $ => choice($.simd_type, $.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, alias($.identifier, $.type_identifier)),
+    _result_type: $ => choice($.simd_type, $.soa_type, $.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, alias($.identifier, $.type_identifier)),
 
     // A selection follows its complete type base, including type arguments.
     // Right-associative so a qualified name takes the type arguments that
@@ -658,6 +658,7 @@ module.exports = grammar({
     // A representation request prefixes a type; `simd` stays an ordinary
     // identifier wherever it is not introduced by `@` in a type position.
     simd_type: $ => prec.right(seq('@', 'simd', field('type', $._type))),
+    soa_type: $ => prec.right(seq('@', 'soa', field('type', $._type))),
 
     grouped_type: $ => seq('(', $._type, ')'),
 
@@ -930,7 +931,7 @@ module.exports = grammar({
       optional(alias($.call_generic_arguments, $.type_arguments)),
     )),
     _call_type: $ => choice(alias($.call_generic_type, $.generic_type), alias($.identifier, $.type_identifier), $._type_only),
-    _type_only: $ => choice($.simd_type, $.array_type, $.callable_type, $.unit_type, alias($.call_only_generic_type, $.generic_type)),
+    _type_only: $ => choice($.simd_type, $.soa_type, $.array_type, $.callable_type, $.unit_type, alias($.call_only_generic_type, $.generic_type)),
     call_only_generic_type: $ => seq(field('name', alias($.identifier, $.type_identifier)), alias($.call_type_arguments, $.type_arguments)),
     call_generic_type: $ => seq(field('name', alias($.identifier, $.type_identifier)), alias($.call_generic_arguments, $.type_arguments)),
     call_generic_arguments: $ => seq(choice('[', postfixBracket()), commaSep1(choice($._call_listed_type, $.integer_literal, $.binary_expression)), ']'),

@@ -117,12 +117,22 @@ pub const TrapKind = enum(u8) {
 pub const Inst = struct {
     tag: Tag,
     result_role: ResultRole = .value,
+    /// Storage reached by an array value or managed address.
+    array_storage: types_mod.ArrayStorage = .ordinary,
     /// The type this instruction produces. Terminators produce nothing and
     /// carry `.unit`.
     ty: TypeId,
     /// Where it came from, so a trap can name a source location.
     span: Span,
     data: Data,
+
+    /// Provenance for aggregate transfers that lowering introduces or expands.
+    pub const TransferReason = enum(u8) {
+        unspecified,
+        explicit_copy,
+        swizzle_snapshot,
+        assignment_snapshot,
+    };
 
     pub const Tag = enum(u8) {
         // Values.
@@ -426,7 +436,11 @@ pub const Inst = struct {
         local: LocalId,
         store: struct { local: LocalId, value: InstId },
         unary: InstId,
-        binary: struct { lhs: InstId, rhs: InstId },
+        binary: struct {
+            lhs: InstId,
+            rhs: InstId,
+            transfer_reason: TransferReason = .unspecified,
+        },
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -719,6 +733,85 @@ pub const StaticPart = struct {
     };
 };
 
+/// Physical layouts reached by concrete MIR. All functions using the same
+/// logical array type in columnar storage share its field and extent facts.
+pub const ColumnLayouts = struct {
+    entries: std.AutoHashMapUnmanaged(TypeId, types_mod.ColumnarArrayLayout) = .empty,
+
+    pub fn derive(gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!ColumnLayouts {
+        var result: ColumnLayouts = .{};
+        errdefer result.deinit(gpa);
+        try result.collect(gpa, typing, functions);
+        return result;
+    }
+
+    pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        for (functions) |*f| {
+            try self.require(gpa, typing, f.returnStorage());
+            for (f.locals, f.slot_arrays) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+        }
+    }
+
+    /// Static aggregates can contain declared columnar fields even when no
+    /// function projects their addresses. Walk each owned type once for the
+    /// physical layouts needed to verify those bytes.
+    pub fn collectStatics(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, statics: []const Static) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        var pending: std.ArrayList(TypeId) = .empty;
+        defer pending.deinit(gpa);
+        var seen: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(gpa);
+        for (statics) |value| try pending.append(gpa, value.ty);
+        while (pending.pop()) |ty| {
+            if (ty.index() >= typing.pool.len or (try seen.getOrPut(gpa, ty)).found_existing) continue;
+            if (typing.get(ty) == .struct_) {
+                for (0..typing.fieldCount(ty)) |ordinal| {
+                    const storage = typing.fieldStorage(ty, @intCast(ordinal));
+                    try self.require(gpa, typing, storage);
+                }
+            }
+            var parts = typing.ownedParts(ty);
+            while (parts.next()) |part| try pending.append(gpa, part);
+        }
+    }
+
+    fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        if (storage.array != .columnar) return;
+        var referent = storage.ty;
+        while (referent.index() < typing.pool.len) {
+            const ty = typing.get(referent);
+            if (ty != .borrow) {
+                while (true) {
+                    _ = try self.getOrNote(gpa, typing, referent);
+                    const element = typing.get(referent).array.element;
+                    if (typing.get(element) != .array) return;
+                    referent = element;
+                }
+            }
+            // A checked observation type is interned after its referent.
+            // Also bound the walk when validating malformed MIR.
+            if (ty.borrow.referent.index() >= referent.index()) return error.InvalidColumnarType;
+            referent = ty.borrow.referent;
+        }
+        return error.InvalidColumnarType;
+    }
+
+    pub fn getOrNote(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, ty: TypeId) (std.mem.Allocator.Error || error{InvalidColumnarType})!types_mod.ColumnarArrayLayout {
+        if (self.entries.get(ty)) |layout| return layout;
+        if (ty.index() >= typing.pool.len) return error.InvalidColumnarType;
+        const layout = try typing.columnarArrayLayout(gpa, ty) orelse return error.InvalidColumnarType;
+        errdefer gpa.free(layout.columns);
+        try self.entries.put(gpa, ty, layout);
+        return layout;
+    }
+
+    pub fn deinit(self: *ColumnLayouts, gpa: std.mem.Allocator) void {
+        var values = self.entries.valueIterator();
+        while (values.next()) |layout| gpa.free(layout.columns);
+        self.entries.deinit(gpa);
+    }
+};
+
 pub const Module = struct {
     /// Extent of the producing compilation's retained FileId domain. This
     /// validates references, not source bytes/spans. Required for overrides;
@@ -804,6 +897,7 @@ pub const Module = struct {
     /// computation and storage boundaries. Neither consumer derives either
     /// answer from the type pool.
     layouts: []const Layout,
+    column_layouts: ColumnLayouts = .{},
     /// The exact prelude `Str` type a panic message must carry.
     panic_message_type: TypeId = .poison,
     /// The exact prelude `Location` type a panic's reported place must carry.
@@ -865,6 +959,15 @@ pub const Module = struct {
         return entryOf(Layout, self.layouts, "type", "layout", @intFromEnum(ty)).*;
     }
 
+    pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
+        // A borrow stores a word. Its layout metadata describes the object
+        // reached through that word.
+        if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
+        const layout = self.column_layouts.entries.get(storage.ty) orelse
+            std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
+        return layout.storage;
+    }
+
     pub fn representationOf(self: *const Module, ty: TypeId) TypeRepresentation {
         return self.representations.get(ty);
     }
@@ -900,7 +1003,7 @@ pub const Module = struct {
                 .enum_tag => Layout.tag_width,
                 .float => |bits| @as(u32, bits) / 8,
                 .unit, .code_pointer, .data_pointer => Layout.word,
-                .bytes => self.layoutOf(mir.locals[local.index()]).size,
+                .bytes => self.layoutOfStorage(mir.slotStorageOf(local)).size,
                 .no_value => std.debug.panic("compiler defect: a Never value cannot occupy a slot", .{}),
                 .invalid => std.debug.panic(
                     "compiler defect: slot ${d} has an invalid storage representation",
@@ -921,7 +1024,7 @@ pub const Module = struct {
                 .enum_tag => Layout.tag_width,
                 .float => |bits| @as(u32, bits) / 8,
                 .unit, .code_pointer, .data_pointer => Layout.word,
-                .bytes => self.layoutOf(mir.locals[local.index()]).alignment,
+                .bytes => self.layoutOfStorage(mir.slotStorageOf(local)).alignment,
                 .no_value => std.debug.panic("compiler defect: a Never value cannot occupy a slot", .{}),
                 .invalid => std.debug.panic(
                     "compiler defect: slot ${d} has an invalid storage representation",
@@ -1121,6 +1224,7 @@ pub const Module = struct {
         gpa.free(self.gpu_map_reduce_wrappers);
         self.representations.deinit(gpa);
         self.types.deinit(gpa);
+        self.column_layouts.deinit(gpa);
         gpa.free(self.layouts);
         self.* = undefined;
     }
@@ -1209,12 +1313,16 @@ pub const LoopRequest = struct { header: BlockId, latch: BlockId };
 /// permits a callsite inlining request, not purity, aliasing or check erasure.
 pub const LoopCall = struct { header: BlockId, latch: BlockId, call: InstId };
 
+pub const BooleanReduction = enum { all, any };
+
 pub const Mir = struct {
     /// Authored instruction files differing from an entry's normal source
     /// context, in strictly increasing instruction order.
     instruction_sources: []const InstructionSource = &.{},
     loop_requests: []const LoopRequest = &.{},
     loop_calls: []const LoopCall = &.{},
+    /// A proved read-only Boolean array reduction in a SIMD input context.
+    boolean_reduction: ?BooleanReduction = null,
     index_loops: []const IndexLoop = &.{},
     block_index_loops: []const IndexLoopId = &.{},
     insts: InstList.Slice,
@@ -1233,6 +1341,7 @@ pub const Mir = struct {
     param_count: u32,
     /// What every local's slot holds, indexed alongside `locals`.
     slot_roles: []const SlotRole,
+    slot_arrays: []const types_mod.ArrayStorage,
     /// The file the function was written in.
     ///
     /// The default source file keeps ordinary instruction spans compact.
@@ -1245,6 +1354,7 @@ pub const Mir = struct {
     /// too wide for a register is returned by a different convention and the
     /// backend has to know which one at both ends of a call.
     return_type: TypeId,
+    return_array: types_mod.ArrayStorage,
     /// The exact substituted structural callable signature of this body.
     signature: TypeId,
     /// Which call instruction each written call expression lowered to. A
@@ -1284,6 +1394,7 @@ pub const Mir = struct {
         gpa.free(self.blocks);
         gpa.free(self.locals);
         gpa.free(self.slot_roles);
+        gpa.free(self.slot_arrays);
         gpa.free(self.extra);
         self.* = undefined;
     }
@@ -1388,6 +1499,25 @@ pub const Mir = struct {
         return self.insts.items(.ty)[i.index()];
     }
 
+    pub fn storageOf(self: *const Mir, i: InstId) types_mod.StorageType {
+        return .{ .ty = self.typeOf(i), .array = self.insts.items(.array_storage)[i.index()] };
+    }
+
+    /// The layout used by a checked aggregate transfer. Verification requires
+    /// both columnar operands to agree with its logical type and layout.
+    pub fn transferStorageOf(self: *const Mir, i: InstId) types_mod.StorageType {
+        const pair = self.binaryOf(i);
+        return .{ .ty = self.typeOf(i), .array = self.storageOf(pair.lhs).array };
+    }
+
+    pub fn slotStorageOf(self: *const Mir, local: LocalId) types_mod.StorageType {
+        return .{ .ty = self.locals[local.index()], .array = self.slot_arrays[local.index()] };
+    }
+
+    pub fn returnStorage(self: *const Mir) types_mod.StorageType {
+        return .{ .ty = self.return_type, .array = self.return_array };
+    }
+
     pub fn resultRoleOf(self: *const Mir, i: InstId) ResultRole {
         return self.insts.items(.result_role)[i.index()];
     }
@@ -1469,6 +1599,13 @@ pub const Mir = struct {
         self.expectPayload(i, .binary);
         const d = self.insts.items(.data)[i.index()].binary;
         return .{ .lhs = d.lhs, .rhs = d.rhs };
+    }
+
+    pub fn transferReasonOf(self: *const Mir, i: InstId) Inst.TransferReason {
+        return switch (self.tagOf(i)) {
+            .copy_value, .move_value => self.insts.items(.data)[i.index()].binary.transfer_reason,
+            else => .unspecified,
+        };
     }
 
     pub fn fieldAddrOf(self: *const Mir, i: InstId) Inst.FieldAddr {
@@ -1684,9 +1821,11 @@ pub const Mir = struct {
         call_sites: std.ArrayList(Mir.CallSite) = .empty,
         param_count: u32 = 0,
         return_type: TypeId = .unit,
+        return_array: types_mod.ArrayStorage = .ordinary,
         signature: TypeId = .poison,
         locals: std.ArrayList(TypeId) = .empty,
         slot_roles: std.ArrayList(SlotRole) = .empty,
+        slot_arrays: std.ArrayList(types_mod.ArrayStorage) = .empty,
         /// While set, every instruction built takes this span. A body spliced in
         /// from another declaration may come from another file, and a function
         /// holds one file, so its instructions carry the site that spliced it.
@@ -1713,6 +1852,7 @@ pub const Mir = struct {
             self.call_sites.deinit(self.gpa);
             self.locals.deinit(self.gpa);
             self.slot_roles.deinit(self.gpa);
+            self.slot_arrays.deinit(self.gpa);
             self.* = undefined;
         }
 
@@ -1750,10 +1890,16 @@ pub const Mir = struct {
         }
 
         pub fn addLocal(self: *Builder, ty: TypeId, role: SlotRole) !LocalId {
+            return self.addStorageLocal(.{ .ty = ty, .array = .ordinary }, role);
+        }
+
+        pub fn addStorageLocal(self: *Builder, storage: types_mod.StorageType, role: SlotRole) !LocalId {
             const i: u32 = @intCast(self.locals.items.len);
-            try self.locals.append(self.gpa, ty);
+            try self.locals.append(self.gpa, storage.ty);
             errdefer _ = self.locals.pop();
             try self.slot_roles.append(self.gpa, role);
+            errdefer _ = self.slot_roles.pop();
+            try self.slot_arrays.append(self.gpa, storage.array);
             return LocalId.at(i);
         }
 
@@ -2010,6 +2156,9 @@ pub const Mir = struct {
             const slot_roles = try self.slot_roles.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(slot_roles);
 
+            const slot_arrays = try self.slot_arrays.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(slot_arrays);
+
             const call_sites = try self.call_sites.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(call_sites);
 
@@ -2037,7 +2186,9 @@ pub const Mir = struct {
                 .param_count = self.param_count,
                 .signature = self.signature,
                 .slot_roles = slot_roles,
+                .slot_arrays = slot_arrays,
                 .return_type = self.return_type,
+                .return_array = self.return_array,
                 .insts = insts,
                 .block_insts = block_insts,
                 .blocks = blocks,

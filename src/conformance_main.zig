@@ -16622,7 +16622,8 @@ fn isLayoutTypeName(word: []const u8) bool {
     if (word.len < 5 or word[0] != 'o') return false;
     var at: usize = 1;
     while (at < word.len and std.ascii.isDigit(word[at])) : (at += 1) {}
-    if (at == 1 or !std.mem.startsWith(u8, word[at..], "_t")) return false;
+    if (at == 1 or
+        (!std.mem.startsWith(u8, word[at..], "_t") and !std.mem.startsWith(u8, word[at..], "_c"))) return false;
     at += 2;
     const digits = at;
     while (at < word.len and std.ascii.isDigit(word[at])) : (at += 1) {}
@@ -16844,15 +16845,23 @@ test "layout oracle deduplication reports every rejected original case" {
         .scratch_dir = scratch,
     };
     var failures: std.ArrayList(Failure) = .empty;
-    try checkLayoutJobs(gpa, testing.io, settings, &.{
+    var work: Work = .{};
+    defer work.layout_storage.deinit();
+    var jobs = [_]LayoutJob{
         .{ .display_path = "first.lin", .case_ordinal = 1, .case_order = 3, .text = "struct o1_t0 { char m0; };\n_Static_assert(sizeof(struct o1_t0) == 0, \"wrong size of o1_t0\");\n" },
         .{ .display_path = "second.lin", .case_ordinal = 2, .case_order = 7, .text = "struct o2_t9 { char m0; };\n_Static_assert(sizeof(struct o2_t9) == 0, \"wrong size of o2_t9\");\n" },
-    }, &failures);
+    };
+    work.layout_jobs = .{ .items = &jobs, .capacity = jobs.len };
+    try work.retain(gpa, 0);
+    try checkLayoutJobs(gpa, testing.io, settings, work.kept_layout_jobs.items, &failures);
+    work.releaseLayoutJobs();
     try testing.expectEqual(@as(usize, 2), failures.items.len);
     try testing.expectEqualStrings("first.lin", failures.items[0].path);
     try testing.expectEqualStrings("second.lin", failures.items[1].path);
     try testing.expectEqual(@as(usize, 1), failures.items[0].case_ordinal);
     try testing.expectEqual(@as(usize, 7), failures.items[1].case_order);
+    try testing.expect(std.mem.indexOf(u8, failures.items[0].actual, "wrong size of o1_t0") != null);
+    try testing.expect(std.mem.indexOf(u8, failures.items[1].actual, "wrong size of o2_t9") != null);
 }
 
 fn checkLayoutJobs(
@@ -16865,14 +16874,15 @@ fn checkLayoutJobs(
     const dir = env.scratch_dir;
     var start: usize = 0;
     while (start < jobs.len) : (start += layout_batch_size) {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const temporary = scratch.allocator();
         const batch = jobs[start..@min(start + layout_batch_size, jobs.len)];
-        const text = try layoutBatchText(gpa, batch);
-        defer gpa.free(text);
-        const path = try std.fmt.allocPrint(gpa, "{s}/layout-batch-{d}.c", .{ dir, start / layout_batch_size });
-        defer gpa.free(path);
+        const text = try layoutBatchText(temporary, batch);
+        const path = try std.fmt.allocPrint(temporary, "{s}/layout-batch-{d}.c", .{ dir, start / layout_batch_size });
         try writeFile(io, path, text);
 
-        const failed = (try toolchain.checkC(gpa, io, path)) orelse continue;
+        const failed = (try toolchain.checkC(temporary, io, path)) orelse continue;
         if (failed.missing) return;
 
         // A failed batch is split only for attribution. Each fragment is still
@@ -16880,13 +16890,13 @@ fn checkLayoutJobs(
         // which case disagreed.
         var attributed = false;
         for (batch) |job| {
-            const said = try disagreesAboutLayout(gpa, io, env, job.display_path, job.text) orelse continue;
+            const said = try disagreesAboutLayout(temporary, io, env, job.display_path, job.text) orelse continue;
             attributed = true;
             try failures.append(gpa, .{
-                .path = job.display_path,
+                .path = try gpa.dupe(u8, job.display_path),
                 .what = "the layout table and `cc` disagree about a type",
                 .expected = "one arrangement, read two ways",
-                .actual = said,
+                .actual = try gpa.dupe(u8, said),
                 .case_ordinal = job.case_ordinal,
                 .case_order = job.case_order,
             });
@@ -16896,7 +16906,7 @@ fn checkLayoutJobs(
                 .path = "the layout oracle",
                 .what = "namespaced fragments compose into one C translation unit",
                 .expected = "a batch accepted when each fragment is accepted alone",
-                .actual = failed.output,
+                .actual = try gpa.dupe(u8, failed.output),
             });
         }
     }
@@ -16993,6 +17003,36 @@ test "canonical call index covers generated expressions" {
 /// Where recorded outcomes and build intermediates go when `--scratch` is absent.
 const default_scratch_dir = ".zig-cache/conformance-scratch";
 
+const SanitizedPart = enum {
+    all,
+    cases,
+    transcripts,
+
+    fn paths(self: SanitizedPart, gpa: std.mem.Allocator, all: []const []const u8) ![]const []const u8 {
+        if (self == .all) return all;
+        var selected: std.ArrayList([]const u8) = .empty;
+        errdefer selected.deinit(gpa);
+        for (all) |path| {
+            if (isCommandPath(path) == (self == .transcripts)) try selected.append(gpa, path);
+        }
+        return selected.toOwnedSlice(gpa);
+    }
+};
+
+test "sanitized corpus partitions every transcript from program cases" {
+    const gpa = testing.allocator;
+    const paths = &.{ "main.lin", "cmd/run.cmd", "main.exit", "nested/run.cmd", "nested/session.golden" };
+    const cases = try SanitizedPart.cases.paths(gpa, paths);
+    defer gpa.free(cases);
+    const commands = try SanitizedPart.transcripts.paths(gpa, paths);
+    defer gpa.free(commands);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "main.lin", "main.exit", "nested/session.golden" }), cases);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "cmd/run.cmd", "nested/run.cmd" }), commands);
+    try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases" }));
+    const options = try parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "transcripts", "--sanitize", "address" });
+    try testing.expectEqual(SanitizedPart.transcripts, options.sanitized_part);
+}
+
 const RunnerOptions = struct {
     update: bool = false,
     every_property: bool = false,
@@ -17002,6 +17042,7 @@ const RunnerOptions = struct {
     runtime_path: ?[]const u8 = null,
     scratch_dir: []const u8 = default_scratch_dir,
     sanitize: ?[]const u8 = null,
+    sanitized_part: SanitizedPart = .all,
     compiler_path: ?[]const u8 = null,
     enforce_floors: bool = false,
     programs: u32 = 0,
@@ -17197,6 +17238,8 @@ fn parseRunnerOptions(args: []const []const u8) !RunnerOptions {
             const none = std.mem.eql(u8, value, "none");
             options.sanitize = if (none) null else value;
             non_none_sanitizer_seen = non_none_sanitizer_seen or !none;
+        } else if (std.mem.eql(u8, args[ai], "--sanitized-part")) {
+            options.sanitized_part = std.meta.stringToEnum(SanitizedPart, try optionValue(args, &ai)) orelse return error.InvalidOptionValue;
         } else {
             // A misspelled option such as `--runtime=path` would otherwise
             // drop the setting it names and change what the run checks.
@@ -17216,6 +17259,7 @@ fn parseRunnerOptions(args: []const []const u8) !RunnerOptions {
     }
     if (options.sweep_filter != null and !options.sweep) return error.SweepFilterWithoutSweep;
     if (options.property_cases != null and !options.properties) return error.InvalidOptionValue;
+    if (options.sanitized_part != .all and (options.sanitize == null or options.enforce_floors)) return error.InvalidOptionValue;
     return options;
 }
 
@@ -17788,7 +17832,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         try propertyEntries(gpa, all_paths, one.name)
     else
         null;
-    const paths = if (selected) |entries| try selectPaths(gpa, all_paths, entries) else all_paths;
+    const selected_paths = if (selected) |entries| try selectPaths(gpa, all_paths, entries) else all_paths;
+    const paths = try options.sanitized_part.paths(gpa, selected_paths);
 
     // Where the goldens of the cases walked here sit. A corpus case's sit
     // beside it, so they are among `paths`; an example's sit in the mirror,
@@ -17944,6 +17989,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
     const walkers = walkers_wanted orelse @max(1, std.Thread.getCpuCount() catch 1);
     var work = try gpa.alloc(Work, walkers);
     for (work) |*w| w.* = .{};
+    defer for (work) |*w| w.layout_storage.deinit();
     const case_timings = try gpa.alloc(CaseTiming, walkers);
     defer gpa.free(case_timings);
     @memset(case_timings, .{});
@@ -18163,6 +18209,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         }
     }.less);
     try checkLayoutJobs(gpa, io, settings, layout_jobs.items, &failures);
+    for (work) |*one| one.releaseLayoutJobs();
+    layout_jobs.clearRetainingCapacity();
 
     // Sorted, because the walkers finish in whatever order the scheduler gave
     // them and a run's output should not depend on that. By the case's path,
@@ -22925,6 +22973,9 @@ const Work = struct {
     /// all cases can share a bounded number of C compiler processes.
     layout_jobs: std.ArrayList(LayoutJob) = .empty,
     kept_layout_jobs: std.ArrayList(LayoutJob) = .empty,
+    /// The C oracle is finished before any transcript builds a program.
+    /// Give its potentially large source fragments that shorter lifetime.
+    layout_storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     properties: std.EnumMap(Property, u32) = .{},
     passed_over: std.EnumMap(Property, u32) = .{},
     rewrites: std.EnumMap(Transform, u32) = .{},
@@ -22997,15 +23048,21 @@ const Work = struct {
         // abandoned rather than cleared.
         self.failures = .empty;
 
+        const layout_allocator = self.layout_storage.allocator();
         for (self.layout_jobs.items) |job| {
-            try self.kept_layout_jobs.append(keep, .{
-                .display_path = try keep.dupe(u8, job.display_path),
-                .text = try keep.dupe(u8, job.text),
+            try self.kept_layout_jobs.append(layout_allocator, .{
+                .display_path = try layout_allocator.dupe(u8, job.display_path),
+                .text = try layout_allocator.dupe(u8, job.text),
                 .case_ordinal = job.case_ordinal,
                 .case_order = job.case_order,
             });
         }
         self.layout_jobs = .empty;
+    }
+
+    fn releaseLayoutJobs(self: *Work) void {
+        self.kept_layout_jobs = .empty;
+        _ = self.layout_storage.reset(.free_all);
     }
 };
 

@@ -1,0 +1,17 @@
+@(copyable)
+struct Sample {
+    data: UInt64,
+    id: UInt8,
+}
+
+fn first(samples: [Sample; 2]) -> UInt8 {
+    samples.as_slice()[0].id
+}
+
+fn main() -> UInt8 {
+    let samples: @soa [Sample; 2] = [
+        .{ data = 1, id = 2 },
+        .{ data = 3, id = 4 },
+    ]
+    first(samples)
+}

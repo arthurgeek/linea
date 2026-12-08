@@ -94,6 +94,7 @@
 ; -- Types and literals ----------------------------------------------------
 (self_type) @type.builtin
 (simd_type "simd" @keyword.storage.modifier)
+(soa_type "soa" @keyword.storage.modifier)
 (array_type length: "_" @constant.builtin)
 ["true" "false"] @constant.builtin.boolean
 

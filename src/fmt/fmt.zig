@@ -2175,6 +2175,7 @@ const Printer = struct {
             },
             .array => {
                 if (ref.simd) try self.write("@simd ");
+                if (ref.soa) try self.write("@soa ");
                 try self.write("[");
                 const written = self.ast.typeArgs(ref.args);
                 if (written.len != 0) try self.writeWrittenType(written[0]);
@@ -6058,6 +6059,16 @@ test "a tuple ending in a lambda or holding a broken chain is a normal form" {
         const result = try checkProperties(gpa, text);
         try testing.expectEqualStrings(want, result.checked.formatted);
     }
+}
+
+test "soa qualified array survives canonical formatting" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(
+        arena.allocator(),
+        "alias Layout=@soa [Particle;2]\n",
+        "alias Layout = @soa [Particle; 2]\n",
+    );
 }
 
 test "attached derive environment keeps both equality sides" {

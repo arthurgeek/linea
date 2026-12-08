@@ -496,10 +496,27 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
     };
 }
 
+/// Physical storage for a fixed array, independent of its logical type.
+pub const ArrayStorage = enum { ordinary, columnar };
+
+/// A settled storage representation. A context that has no settled answer
+/// holds no descriptor. An ordinary array must be selected explicitly.
+pub const StorageType = struct {
+    ty: TypeId,
+    /// For an observation this describes the reachable array. The observation
+    /// itself retains its ordinary pointer representation.
+    array: ArrayStorage,
+
+    pub fn compatible(self: StorageType, other: StorageType) bool {
+        return self.ty == other.ty and self.array == other.array;
+    }
+};
+
 /// One named part of a structure.
 pub const Field = struct {
     name: []const u8,
     ty: TypeId,
+    layout: ArrayStorage = .ordinary,
 };
 
 pub const FieldList = std.MultiArrayList(Field);
@@ -662,6 +679,19 @@ pub const Layout = struct {
     pub const scalar: Layout = .{ .size = word, .alignment = word };
 };
 
+/// The physical storage of a fixed array whose record fields are stored
+/// by column. Column order is the record's declaration order.
+pub const ColumnarArrayLayout = struct {
+    storage: Layout,
+    columns: []const Column,
+
+    pub const Column = struct {
+        offset: u32,
+        stride: u32,
+        element: StorageType,
+    };
+};
+
 const StampedLayout = struct {
     value: Layout = .scalar,
     generation: u32 = 0,
@@ -696,6 +726,11 @@ const Arrangement = struct {
     /// means every query recomputes, which is what a typing built by hand
     /// gets.
     laid_out: []StampedLayout = &.{},
+    /// Stamped answers for qualified fields, indexed by field position. The
+    /// table is allocated only if a record declares a qualified field. Field
+    /// layout may recurse into other qualified fields, so a memo keeps shared
+    /// records from expanding once per path through the types.
+    columnar_fields: []StampedLayout = &.{},
     /// Which generation each answer was worked out in is stored beside it.
     ///
     /// Writing a part invalidates every layout, and clearing the table to say
@@ -721,16 +756,139 @@ const Arrangement = struct {
     offsets: []u32 = &.{},
 
     fn layoutOf(self: Arrangement, t: TypeId) Layout {
+        if (self.cachedLayout(t)) |cached| return cached;
+        if (self.singleOrdinaryField(t)) |field| return self.layoutOfRecordChain(t, field);
+        return self.rememberLayout(t, self.compute(t));
+    }
+
+    fn cachedLayout(self: Arrangement, t: TypeId) ?Layout {
         const at = @intFromEnum(t);
-        if (at < self.laid_out.len) {
-            const cached = self.laid_out[at];
+        if (at >= self.laid_out.len) return null;
+        const cached = self.laid_out[at];
+        return if (cached.generation == self.generation) cached.value else null;
+    }
+
+    fn rememberLayout(self: Arrangement, t: TypeId, layout: Layout) Layout {
+        if (t.index() < self.laid_out.len) {
+            self.laid_out[t.index()] = .{ .value = layout, .generation = self.generation };
+        }
+        return layout;
+    }
+
+    fn singleOrdinaryField(self: Arrangement, t: TypeId) ?TypeId {
+        const record = switch (self.pool[t.index()]) {
+            .struct_ => |record| record,
+            else => return null,
+        };
+        if (record.field_count != 1) return null;
+        const field = self.fieldStorage(record.first_field);
+        return if (field.array == .ordinary) field.ty else null;
+    }
+
+    /// An ordinary single field starts at zero. Once the innermost record
+    /// rounds that field to its alignment, every enclosing record in this
+    /// chain has the same layout. Walk the chain twice to record that answer
+    /// without using stack space proportional to the number of records.
+    fn layoutOfRecordChain(self: Arrangement, root: TypeId, first_field: TypeId) Layout {
+        var leaf = first_field;
+        const inner = while (true) {
+            if (self.cachedLayout(leaf)) |cached| break cached;
+            leaf = self.singleOrdinaryField(leaf) orelse break self.rememberLayout(leaf, self.compute(leaf));
+        };
+        const width = if (inner.too_wide) Layout.stop else Layout.alignUp(inner.size, inner.alignment);
+        const layout = Layout.recorded(width, inner.alignment, true);
+        var at = root;
+        while (at != leaf) : (at = self.singleOrdinaryField(at).?) {
+            _ = self.rememberLayout(at, layout);
+        }
+        return layout;
+    }
+
+    fn fieldStorage(self: Arrangement, index: usize) StorageType {
+        return .{ .ty = self.fields.items(.ty)[index], .array = self.fields.items(.layout)[index] };
+    }
+
+    fn storageLayout(self: Arrangement, storage: StorageType) ?Layout {
+        return switch (storage.array) {
+            .ordinary => self.layoutOf(storage.ty),
+            .columnar => self.columnarArrayLayout(storage.ty, null),
+        };
+    }
+
+    fn fieldLayout(self: Arrangement, index: usize) Layout {
+        const storage = self.fieldStorage(index);
+        if (storage.array == .ordinary or storage.ty == .poison) return self.layoutOf(storage.ty);
+        const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
+        if (entry) |cached| {
             if (cached.generation == self.generation) return cached.value;
         }
-        const made = self.compute(t);
-        if (at < self.laid_out.len) {
-            self.laid_out[at] = .{ .value = made, .generation = self.generation };
+        // A symbolic field, or an inadmissible row reported during checking,
+        // has no concrete extent. In particular the generic minimum-width
+        // probe uses Unit, which is not a row. Only a concrete column shape
+        // whose placement exceeds the target limit is oversized.
+        const layout = if (self.columnarShape(storage.ty)) |shape|
+            self.placeColumns(shape, null) orelse Layout.recorded(Layout.stop, 1, true)
+        else
+            Layout.recorded(0, 1, true);
+        if (entry) |cached| cached.* = .{ .value = layout, .generation = self.generation };
+        return layout;
+    }
+
+    const ColumnarShape = struct { count: u32, record: @FieldType(Type, "struct_") };
+
+    fn columnarShape(self: Arrangement, ty: TypeId) ?ColumnarShape {
+        const array = switch (self.pool[ty.index()]) {
+            .array => |array| array,
+            else => return null,
+        };
+        const count = arrayCountIn(self.pool, array.length) orelse return null;
+        const record = switch (self.pool[array.element.index()]) {
+            .struct_ => |record| record,
+            else => return null,
+        };
+        return .{ .count = count, .record = record };
+    }
+
+    fn columnarArrayLayout(self: Arrangement, ty: TypeId, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        const array = switch (self.pool[ty.index()]) {
+            .array => |array| array,
+            else => return null,
+        };
+        if (self.pool[array.element.index()] == .array) {
+            // A column of qualified fields holds their complete layouts one
+            // after another. The outer array has an element stride, not a
+            // separate set of transposed fields.
+            const count = arrayCountIn(self.pool, array.length) orelse return null;
+            const element = self.columnarArrayLayout(array.element, null) orelse return null;
+            const stride = Layout.alignUp(element.size, element.alignment);
+            const storage = Layout.recorded(stride *| count, element.alignment, true);
+            return if (storage.too_wide) null else storage;
         }
-        return made;
+        return self.placeColumns(self.columnarShape(ty) orelse return null, columns);
+    }
+
+    /// Arrange the record's top-level fields by column. A field's elements
+    /// keep their declared storage, including any nested qualified fields.
+    fn placeColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        var offset: u64 = 0;
+        var alignment: u32 = 1;
+        for (0..shape.record.field_count) |i| {
+            const field = self.fieldLayout(shape.record.first_field + i);
+            if (field.too_wide) return null;
+            const stride = Layout.alignUp(field.size, field.alignment);
+            const start = Layout.alignUp(offset, field.alignment);
+            const end = start +| (stride *| shape.count);
+            if (stride > Layout.max_size or end > Layout.max_size) return null;
+            if (columns) |out| out[i] = .{
+                .offset = @intCast(start),
+                .stride = @intCast(stride),
+                .element = self.fieldStorage(shape.record.first_field + i),
+            };
+            offset = end;
+            alignment = @max(alignment, field.alignment);
+        }
+        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
+        return if (storage.too_wide) null else storage;
     }
 
     /// Places a run of parts from `start`, returning the size and alignment of
@@ -740,10 +898,9 @@ const Arrangement = struct {
         var at = start;
         var alignment: u32 = 1;
 
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count]) |ty| {
-            const l = self.layoutOf(ty);
-            at = @min(Layout.alignUp(at, l.alignment) + l.size, Layout.stop);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
+            at = if (l.too_wide) Layout.stop else @min(Layout.alignUp(at, l.alignment) + l.size, Layout.stop);
             alignment = @max(alignment, l.alignment);
         }
 
@@ -766,12 +923,11 @@ const Arrangement = struct {
         }
 
         var at: u64 = start;
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count], 0..) |ty, i| {
-            const l = self.layoutOf(ty);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
             at = @min(Layout.alignUp(at, l.alignment), Layout.stop);
             if (i == want) break;
-            at = @min(at + l.size, Layout.stop);
+            at = if (l.too_wide) Layout.stop else @min(at + l.size, Layout.stop);
         }
         return @intCast(@min(at, Layout.max_size));
     }
@@ -782,12 +938,11 @@ const Arrangement = struct {
     /// wanted index -- one statement of where a part begins, not two.
     fn place(self: Arrangement, first: u32, count: u32, start: u64) void {
         var at: u64 = start;
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count], 0..) |ty, i| {
-            const l = self.layoutOf(ty);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
             at = @min(Layout.alignUp(at, l.alignment), Layout.stop);
             self.offsets[first + i] = @intCast(@min(at, Layout.max_size));
-            at = @min(at + l.size, Layout.stop);
+            at = if (l.too_wide) Layout.stop else @min(at + l.size, Layout.stop);
         }
         self.placed_at[first] = self.generation;
     }
@@ -3011,6 +3166,73 @@ pub const FieldOrdinal = enum(u32) {
     }
 };
 
+/// A rectangle in the logical storage of a fixed array of records. Row-first
+/// and column-first projections select the same rectangle before subfields
+/// inside a column element are considered.
+pub const RecordArrayPlace = struct {
+    field: ?StringId = null,
+    rows: Rows = .all,
+
+    pub const Rows = union(enum) {
+        all,
+        unknown_index,
+        range: ArrayCoverageRange,
+
+        pub fn overlaps(self: Rows, other: Rows) bool {
+            if (self != .range or other != .range) return true;
+            return self.range.first <= other.range.last and other.range.first <= self.range.last;
+        }
+
+        /// Definite coverage. A dynamic selection can conflict with an
+        /// observation but cannot prove that its storage was overwritten.
+        pub fn contains(self: Rows, other: Rows) bool {
+            if (self == .all) return true;
+            if (self != .range or other != .range) return false;
+            return self.range.first <= other.range.first and other.range.last <= self.range.last;
+        }
+    };
+
+    pub fn overlaps(self: RecordArrayPlace, other: RecordArrayPlace) bool {
+        return (self.field == null or other.field == null or self.field == other.field) and
+            self.rows.overlaps(other.rows);
+    }
+
+    pub fn contains(self: RecordArrayPlace, other: RecordArrayPlace) bool {
+        return (self.field == null or self.field == other.field) and self.rows.contains(other.rows);
+    }
+};
+
+test "record array places intersect both row and field selections" {
+    const x: StringId = @enumFromInt(8);
+    const velocity: StringId = @enumFromInt(9);
+    const row_3: RecordArrayPlace.Rows = .{ .range = .{ .first = 3, .last = 3 } };
+    const row_4: RecordArrayPlace.Rows = .{ .range = .{ .first = 4, .last = 4 } };
+    const x_column: RecordArrayPlace = .{ .field = x };
+    const v_column: RecordArrayPlace = .{ .field = velocity };
+    const x_at_3: RecordArrayPlace = .{ .field = x, .rows = row_3 };
+    const x_at_4: RecordArrayPlace = .{ .field = x, .rows = row_4 };
+    const whole_row_3: RecordArrayPlace = .{ .rows = row_3 };
+    const unknown_x: RecordArrayPlace = .{ .field = x, .rows = .unknown_index };
+    const whole: RecordArrayPlace = .{};
+
+    try testing.expect(!x_column.overlaps(v_column));
+    try testing.expect(x_column.overlaps(x_at_3));
+    try testing.expect(!x_at_3.overlaps(x_at_4));
+    try testing.expect(whole_row_3.overlaps(v_column));
+    try testing.expect(!whole_row_3.overlaps(x_at_4));
+    try testing.expect(unknown_x.overlaps(x_at_3));
+    try testing.expect(!unknown_x.overlaps(v_column));
+    try testing.expect(whole.overlaps(x_at_4));
+
+    try testing.expect(x_column.contains(x_at_3));
+    try testing.expect(whole_row_3.contains(x_at_3));
+    try testing.expect(!x_at_3.contains(x_column));
+    try testing.expect(!x_at_3.contains(unknown_x));
+    try testing.expect(!unknown_x.contains(x_at_3));
+    try testing.expect(!unknown_x.contains(unknown_x));
+    try testing.expect(whole.contains(unknown_x));
+}
+
 pub const FieldIdentity = struct {
     receiver: TypeId,
     field: FieldOrdinal,
@@ -3021,6 +3243,35 @@ pub const PlaceProjection = struct {
     observations: u32,
     receiver: TypeId,
     field: ?FieldOrdinal = null,
+    /// The selected field is a column of the receiver's fixed array.
+    column: bool = false,
+};
+
+/// A column selection consumes the field and its optional subscript together.
+/// The caller visits the row selection before the field in the logical path,
+/// regardless of their source order. A whole column names every row.
+pub const ColumnPlace = struct {
+    base: ExprId,
+    field: StringId,
+    receiver: TypeId,
+    observations: u32,
+    subscript: ExprId,
+
+    pub fn of(ast: *const @import("../syntax/ast.zig").Ast, projections: *const std.AutoHashMapUnmanaged(ExprId, PlaceProjection), expression: ExprId) ?ColumnPlace {
+        const at = ast.withoutGroups(expression);
+        const subscript = if (ast.exprTag(at) == .index) at else ExprId.none;
+        const selection = if (subscript != .none) ast.withoutGroups(ast.binary(subscript).lhs) else at;
+        if (ast.exprTag(selection) != .field) return null;
+        const projection = projections.get(selection) orelse return null;
+        if (!projection.column) return null;
+        return .{
+            .base = ast.withoutGroups(projection.base),
+            .field = ast.tokenName(ast.exprMain(selection)),
+            .receiver = projection.receiver,
+            .observations = projection.observations,
+            .subscript = subscript,
+        };
+    }
 };
 
 /// A numerical component selection. Lane numbers are coordinates in the
@@ -7342,6 +7593,9 @@ pub const Typing = struct {
     /// mismatches. Rejected selection steps have no entry.
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
+    /// Fresh storage supplied by a written columnar binding or result.
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here
@@ -7643,6 +7897,7 @@ pub const Typing = struct {
     /// What each pool entry was already laid out as. Empty means every query
     /// recomputes, which is what a typing built by hand gets.
     laid_out: []StampedLayout = &.{},
+    columnar_fields: []StampedLayout = &.{},
     /// `Arrangement.offsets` and its companions, sized with `fields`, and the
     /// generation their stamps are read against.
     offsets: []u32 = &.{},
@@ -7768,6 +8023,7 @@ pub const Typing = struct {
             .fields = self.fields,
             .variants = self.variants,
             .laid_out = self.laid_out,
+            .columnar_fields = self.columnar_fields,
             .offsets = self.offsets,
             .placed_at = self.placed_at,
             .generation = self.generation,
@@ -7908,6 +8164,8 @@ pub const Typing = struct {
         self.length_reads.deinit(gpa);
         self.selected_places.deinit(gpa);
         self.place_projections.deinit(gpa);
+        self.columnar_bindings.deinit(gpa);
+        self.columnar_constructions.deinit(gpa);
         self.swizzles.deinit(gpa);
         self.implicit_test_successes.deinit(gpa);
         self.try_conversions.deinit(gpa);
@@ -7950,6 +8208,7 @@ pub const Typing = struct {
         gpa.free(self.constant_texts);
         self.call_index.deinit(gpa);
         gpa.free(self.laid_out);
+        gpa.free(self.columnar_fields);
         gpa.free(self.offsets);
         gpa.free(self.placed_at);
         gpa.free(self.by_name);
@@ -9805,6 +10064,37 @@ pub const Typing = struct {
         return self.arrangement().layoutOf(t);
     }
 
+    pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
+        self.readsParts(storage.ty);
+        return self.arrangement().storageLayout(storage);
+    }
+
+    /// Arrange a concrete fixed array of records by column using the same
+    /// field layouts as an ordinary record. The caller owns the descriptors.
+    /// A symbolic, non-record, or oversized array has no physical answer here.
+    pub fn columnarArrayLayout(
+        self: *const Typing,
+        allocator: std.mem.Allocator,
+        array_type: TypeId,
+    ) std.mem.Allocator.Error!?ColumnarArrayLayout {
+        const array = switch (self.get(array_type)) {
+            .array => |array| array,
+            else => return null,
+        };
+        const field_count = switch (self.get(array.element)) {
+            .struct_ => self.fieldCount(array.element),
+            .array => 0,
+            else => return null,
+        };
+
+        const columns = try allocator.alloc(ColumnarArrayLayout.Column, field_count);
+        const storage = self.arrangement().columnarArrayLayout(array_type, columns) orelse {
+            allocator.free(columns);
+            return null;
+        };
+        return .{ .storage = storage, .columns = columns };
+    }
+
     /// The types a value of one type owns directly, in the order
     /// `CapabilityFacts.recordParts` links them.
     pub const OwnedParts = struct {
@@ -9893,10 +10183,13 @@ pub const Typing = struct {
     }
 
     pub fn fieldType(self: *const Typing, t: TypeId, i: u32) TypeId {
-        if (self.get(t) == .closure) return self.fieldType(self.get(t).closure.environment, i);
+        return self.fieldStorage(t, i).ty;
+    }
+
+    pub fn fieldStorage(self: *const Typing, t: TypeId, i: u32) StorageType {
+        if (self.get(t) == .closure) return self.fieldStorage(self.get(t).closure.environment, i);
         self.readsParts(t);
-        const x = self.get(t).struct_;
-        return self.fields.items(.ty)[x.first_field + i];
+        return self.arrangement().fieldStorage(self.get(t).struct_.first_field + i);
     }
 
     /// Resolves a normalized field-name ID through the same field lookup as
@@ -10484,6 +10777,7 @@ pub const Typing = struct {
         /// out as, so a new entry arrives with the type it describes; writing
         /// a part can change every type above it, so the whole table is invalidated.
         laid_out: std.ArrayList(StampedLayout) = .empty,
+        columnar_fields: std.ArrayList(StampedLayout) = .empty,
         /// Whether each pool type has an open integer anywhere inside it:
         /// 0 not yet asked, 1 no, 2 yes. A type never changes once interned,
         /// so the answer is kept for every later question.
@@ -10613,6 +10907,7 @@ pub const Typing = struct {
             for (fields, 0..) |*field, i| field.* = .{
                 .name = self.fields.items(.name)[shape.first_field + i],
                 .ty = self.fields.items(.ty)[shape.first_field + i],
+                .layout = self.fields.items(.layout)[shape.first_field + i],
             };
             var changed = false;
             if (descriptor.enclosing != .none) {
@@ -11338,8 +11633,13 @@ pub const Typing = struct {
                     const run = try self.gpa.alloc(Field, x.field_count);
                     defer self.gpa.free(run);
                     const field_names = self.fields.items(.name);
+                    const field_layouts = self.fields.items(.layout);
                     for (0..x.field_count) |k| {
-                        run[k] = .{ .name = field_names[x.first_field + k], .ty = .poison };
+                        run[k] = .{
+                            .name = field_names[x.first_field + k],
+                            .ty = .poison,
+                            .layout = field_layouts[x.first_field + k],
+                        };
                     }
                     const made = try self.addStruct(name, x.ownership_policy, run);
                     if (x.unshareable) self.markUnshareable(made);
@@ -12725,6 +13025,7 @@ pub const Typing = struct {
             const columns = self.fields.slice();
             for (fields, first_index..) |field, i| columns.items(.name)[i] = field.name;
             for (fields, first_index..) |field, i| columns.items(.ty)[i] = field.ty;
+            for (fields, first_index..) |field, i| columns.items(.layout)[i] = field.layout;
             try self.growOffsets();
             return first;
         }
@@ -12758,6 +13059,7 @@ pub const Typing = struct {
                 return;
             }
             for (self.laid_out.items) |*cached| cached.generation = 0;
+            for (self.columnar_fields.items) |*cached| cached.generation = 0;
             @memset(self.placed_at.items, 0);
             self.generation = 1;
         }
@@ -12772,6 +13074,13 @@ pub const Typing = struct {
             const from = self.placed_at.items.len;
             const want = self.fields.len;
             if (want <= from) return;
+
+            const first_unstamped = self.columnar_fields.items.len;
+            if (first_unstamped != 0 or
+                std.mem.indexOfScalar(ArrayStorage, self.fields.items(.layout)[from..want], .columnar) != null)
+            {
+                try self.columnar_fields.appendNTimes(self.gpa, .{}, want - first_unstamped);
+            }
 
             try self.offsets.resize(self.gpa, want);
             try self.placed_at.resize(self.gpa, want);
@@ -13023,6 +13332,7 @@ pub const Typing = struct {
             const columns = self.fields.slice();
             for (fields, first_index..) |field, i| columns.items(.name)[i] = field.name;
             for (fields, first_index..) |field, i| columns.items(.ty)[i] = field.ty;
+            for (fields, first_index..) |field, i| columns.items(.layout)[i] = field.layout;
             try self.growOffsets();
 
             const id: TypeId = @enumFromInt(@as(u32, @intCast(self.pool.items.len)));
@@ -13104,6 +13414,7 @@ pub const Typing = struct {
             self.awaiting.deinit(self.gpa);
             self.instance_args.deinit(self.gpa);
             self.laid_out.deinit(self.gpa);
+            self.columnar_fields.deinit(self.gpa);
             self.offsets.deinit(self.gpa);
             self.placed_at.deinit(self.gpa);
             self.by_name.deinit(self.gpa);
@@ -13306,6 +13617,34 @@ pub const Typing = struct {
         /// number of nominal types entered before its first occurrence.
         pub fn arrayOf(self: *Builder, element: TypeId, count: u32) !TypeId {
             return self.arrayOfLength(element, try self.lengthOf(count));
+        }
+
+        /// Settle the concrete requirements shared by a qualified field,
+        /// callable signature and explicit relayout.
+        pub fn prepareColumnarArray(self: *Builder, array_type: TypeId) !bool {
+            const array = switch (self.get(array_type)) {
+                .array => |array| array,
+                else => return false,
+            };
+            const row = self.get(array.element);
+            if (row != .struct_ or row.struct_.ownership_policy != .copyable or
+                !try self.mayCopy(array.element) or try self.mayCarryDependencies(array.element) or
+                self.view().storageLayout(.{ .ty = array_type, .array = .columnar }) == null) return false;
+            try self.prepareColumnArrayTypes(array_type);
+            return true;
+        }
+
+        /// Intern the ordinary column types before the pool is sealed.
+        pub fn prepareColumnArrayTypes(self: *Builder, array_type: TypeId) !void {
+            const array = self.get(array_type).array;
+            for (0..self.view().fieldCount(array.element)) |ordinal| {
+                const field = self.view().fieldType(array.element, @intCast(ordinal));
+                _ = try self.arrayOfLength(field, array.length);
+            }
+        }
+
+        pub fn knownArray(self: *const Builder, element: TypeId, length: TypeId) ?TypeId {
+            return self.interned_arrays.get(.{ .element = element, .length = length });
         }
 
         /// The array of `element` whose length is `length`: a `.length`
@@ -13916,6 +14255,7 @@ pub const Typing = struct {
                 .standin_of = self.standin_of.items,
                 .expr_types = &.{},
                 .laid_out = self.laid_out.items,
+                .columnar_fields = self.columnar_fields.items,
                 .offsets = self.offsets.items,
                 .placed_at = self.placed_at.items,
                 .generation = self.generation,
@@ -15669,6 +16009,9 @@ pub const Typing = struct {
 
             const laid_out = try self.laid_out.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(laid_out);
+
+            const columnar_fields = try self.columnar_fields.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(columnar_fields);
             // Only the checker asks which types hold an open integer.
             self.open_mentions.deinit(self.gpa);
             self.open_mentions = .empty;
@@ -15747,6 +16090,7 @@ pub const Typing = struct {
                 .owned_callable_bounds = owned_callable_bounds,
                 .binding_types = binding_types,
                 .laid_out = laid_out,
+                .columnar_fields = columnar_fields,
                 .offsets = offsets,
                 .placed_at = placed_at,
                 .generation = self.generation,
@@ -15851,6 +16195,7 @@ pub const Typing = struct {
             const field_types = t.fields.items(.ty);
             @memcpy(field_columns.items(.name), field_names);
             @memcpy(field_columns.items(.ty), field_types);
+            @memcpy(field_columns.items(.layout), t.fields.items(.layout));
             try b.callable_params.appendSlice(gpa, t.callable_params);
             try b.closure_args.appendSlice(gpa, t.closure_args);
             // Callable and closure positions share the type ID domain, but
@@ -17206,6 +17551,19 @@ test "stamped layout cache matches every pool growth path" {
     try expectLayoutCacheMatchesPool(&b);
 }
 
+test "layout of a deep ordinary single-field record chain uses bounded stack space" {
+    const stack = @import("../support/stack.zig");
+    var building = try Typing.Builder.init(testing.allocator);
+    defer building.deinit();
+    var root: TypeId = .u16;
+    for (0..45_000) |_| {
+        root = try building.addStruct("Record", .copyable, &.{.{ .name = "value", .ty = root }});
+    }
+    const layout = try stack.runWithin(3 << 20, Typing.Builder.layoutOf, .{ &building, root });
+    try testing.expectEqual(Layout{ .size = 2, .alignment = 2, .indirect = true }, layout);
+    try testing.expectEqual(building.generation, building.laid_out.items[root.index() - 30_000].generation);
+}
+
 test "reopened stamped layouts start empty" {
     const gpa = testing.allocator;
     var building = try Typing.Builder.init(gpa);
@@ -17344,6 +17702,186 @@ test "a declared type has no range, and is named from the pool" {
 
     // A builtin is still spelled the same way through the pool.
     try testing.expectEqualStrings("UInt8", typing.nameOf(.u8));
+}
+
+test "columnar layout places unequal field strides without changing the ordinary array" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    try testing.expectEqual(@as(u32, 48), typing.layoutOf(pair).size);
+    const layout = (try typing.columnarArrayLayout(gpa, pair)).?;
+    try testing.expectEqual(@as(u32, 32), layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), layout.storage.alignment);
+    try testing.expectEqual(@as(usize, 3), layout.columns.len);
+    try testing.expectEqual(@as(u32, 0), layout.columns[0].offset);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].offset);
+    try testing.expectEqual(@as(u32, 24), layout.columns[2].offset);
+    try testing.expectEqual(@as(u32, 1), layout.columns[0].stride);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].stride);
+    try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
+}
+
+test "equal-sized arrays have incompatible ordinary and columnar storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const point = try builder.addStruct("Point", .copyable, &.{
+        .{ .name = "x", .ty = .u32 },
+        .{ .name = "y", .ty = .u32 },
+    });
+    const pair = try builder.arrayOf(point, 2);
+    const ordinary: StorageType = .{ .ty = pair, .array = .ordinary };
+    const columnar: StorageType = .{ .ty = pair, .array = .columnar };
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+
+    try testing.expectEqual(ordinary.ty, columnar.ty);
+    try testing.expectEqual(typing.storageLayout(ordinary).?, typing.storageLayout(columnar).?);
+    try testing.expect(!ordinary.compatible(columnar));
+    try testing.expect(ordinary.compatible(ordinary));
+    try testing.expect(columnar.compatible(columnar));
+    try testing.expect(typing.storageLayout(.{ .ty = .u32, .array = .columnar }) == null);
+}
+
+test "columnar layout inside a record determines the following field offset" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const ordinary = try builder.addStruct("Ordinary", .copyable, &.{
+        .{ .name = "prefix", .ty = .u8 },
+        .{ .name = "particles", .ty = pair },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const columnar = try builder.addStruct("Columnar", .copyable, &.{
+        .{ .name = "prefix", .ty = .u8 },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const generic: DeclId = @enumFromInt(1);
+    const prefix = try builder.addParameter("Prefix", generic.index(), 0, .unrestricted, &.{});
+    const template = try builder.addStruct("Generic", .copyable, &.{
+        .{ .name = "prefix", .ty = prefix },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const instance = try builder.instantiate(template, generic, &.{.u64});
+    try builder.ensureFilled(instance);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    try testing.expectEqual(pair, typing.fieldType(ordinary, 1));
+    try testing.expectEqual(pair, typing.fieldType(columnar, 1));
+    try testing.expect(!typing.fieldStorage(ordinary, 1).compatible(typing.fieldStorage(columnar, 1)));
+    try testing.expectEqual(@as(u32, 56), typing.fieldOffset(ordinary, 2));
+    try testing.expectEqual(@as(u32, 64), typing.layoutOf(ordinary).size);
+    try testing.expectEqual(@as(u32, 8), typing.fieldOffset(columnar, 1));
+    try testing.expectEqual(@as(u32, 40), typing.fieldOffset(columnar, 2));
+    try testing.expectEqual(@as(u32, 48), typing.layoutOf(columnar).size);
+    try testing.expectEqual(@as(u32, 40), typing.fieldOffset(instance, 2));
+
+    var cloned = try Typing.Builder.reopen(gpa, &typing);
+    defer cloned.deinit();
+    try testing.expectEqual(@as(u32, 40), cloned.view().fieldOffset(columnar, 2));
+}
+
+test "columnar storage retains the stride of an already qualified field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "tag", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const batch = try builder.addStruct("Batch", .copyable, &.{
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "epoch", .ty = .u64 },
+    });
+    const batches = try builder.arrayOf(batch, 3);
+    const column = try builder.arrayOf(pair, 3);
+    const typing = builder.view();
+    const geometry = (try typing.columnarArrayLayout(gpa, batches)).?;
+    const particles = geometry.columns[0];
+    try testing.expectEqual(StorageType{ .ty = pair, .array = .columnar }, particles.element);
+    try testing.expectEqual(@as(u32, 32), particles.stride);
+    try testing.expectEqual(@as(u32, 96), geometry.columns[1].offset);
+
+    const sequence = (try typing.columnarArrayLayout(gpa, column)).?;
+    try testing.expectEqual(@as(usize, 0), sequence.columns.len);
+    try testing.expectEqual(@as(u32, 96), sequence.storage.size);
+    try testing.expectEqual(@as(u32, 8), sequence.storage.alignment);
+    try testing.expectEqual(@as(u32, 144), typing.layoutOf(column).size);
+}
+
+test "nested columnar fields memoize each reachable field once" {
+    const gpa = testing.allocator;
+    var b = try Typing.Builder.init(gpa);
+    defer b.deinit();
+    var row = try b.addStruct("Leaf", .copyable, &.{.{ .name = "id", .ty = .u8 }});
+    for (0..27) |_| {
+        const children = try b.arrayOf(row, 1);
+        row = try b.addStruct("Branch", .copyable, &.{
+            .{ .name = "left", .ty = children, .layout = .columnar },
+            .{ .name = "right", .ty = children, .layout = .columnar },
+        });
+    }
+
+    const view = b.view();
+    try testing.expectEqual(@as(u32, 1 << 27), view.layoutOf(row).size);
+    try testing.expectEqual(@as(usize, 54), view.columnar_fields.len - 1);
+    for (view.columnar_fields[1..]) |cached| {
+        try testing.expectEqual(view.generation, cached.generation);
+    }
+}
+
+test "columnar layout handles aligned zero strides and rejects oversized columns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const empty_words = try builder.arrayOf(.u64, 0);
+    const mixed = try builder.addStruct("Mixed", .copyable, &.{
+        .{ .name = "first", .ty = .u8 },
+        .{ .name = "empty", .ty = empty_words },
+        .{ .name = "last", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(mixed, 2);
+    const empty = try builder.arrayOf(mixed, 0);
+    const unit_record = try builder.addStruct("Empty", .copyable, &.{});
+    const empty_rows = try builder.arrayOf(unit_record, 2);
+    const large = try builder.arrayOf(mixed, std.math.maxInt(u32));
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    const layout = (try typing.columnarArrayLayout(gpa, pair)).?;
+    try testing.expectEqual(@as(u32, 16), layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].offset);
+    try testing.expectEqual(@as(u32, 0), layout.columns[1].stride);
+    try testing.expectEqual(@as(u32, 8), layout.columns[2].offset);
+    const empty_layout = (try typing.columnarArrayLayout(gpa, empty)).?;
+    try testing.expectEqual(@as(u32, 0), empty_layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), empty_layout.storage.alignment);
+    const empty_record_layout = (try typing.columnarArrayLayout(gpa, empty_rows)).?;
+    try testing.expectEqual(@as(u32, 0), empty_record_layout.storage.size);
+    try testing.expectEqual(@as(usize, 0), empty_record_layout.columns.len);
+    try testing.expect((try typing.columnarArrayLayout(gpa, large)) == null);
 }
 
 test "a field's offset satisfies its own alignment" {

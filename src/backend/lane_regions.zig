@@ -33,6 +33,8 @@ pub const Access = struct {
     };
     borrowed: ?Borrowed = null,
     indexed: ?Indexed = null,
+    record_field: bool = false,
+    record_column: ?u32 = null,
     instruction: mir.InstId,
     address: mir.InstId,
     storage: mir.LocalId,
@@ -99,6 +101,69 @@ pub const OrReduction = struct {
     contribution: mir.InstId,
 };
 
+/// Geometry of a scalar field reached through a fixed record-array argument.
+/// AoS uses an indexed row then a named field. SoA uses a named column then
+/// an indexed element. The per-lane offset is separate from the field base.
+pub const FixedRecordField = struct {
+    storage: mir.LocalId,
+    offset: mir.InstId,
+    start: u32,
+    stride: u32,
+    count: u32,
+    column: ?u32,
+
+    fn affineOffset(self: FixedRecordField, expression: Linear, first: u64, limit: u64) ?i128 {
+        if (self.count == 0 or expression.stride != self.stride or
+            @rem(expression.offset, self.stride) != 0 or
+            !expression.bounded(first, limit, @as(u64, self.count - 1) * self.stride)) return null;
+        const offset, const overflow = @addWithOverflow(expression.offset, @as(i128, self.start));
+        return if (overflow == 0) offset else null;
+    }
+};
+
+pub fn fixedRecordField(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId) ?FixedRecordField {
+    if (f.tagOf(address) != .field_addr) return null;
+    const outer = f.fieldAddrOf(address);
+    if (outer.variant != .none or f.tagOf(outer.base) != .field_addr) return null;
+    const inner = f.fieldAddrOf(outer.base);
+    if (inner.variant != .none or f.tagOf(inner.base) != .load) return null;
+    const storage = f.localOf(inner.base);
+    if (storage.index() >= f.param_count or f.slotRoleOf(storage) != .managed_address) return null;
+    const parameters = module.types.callableParams(module.types.get(f.signature).callable);
+    if (parameters[storage.index()].convention != .inout) return null;
+    const root = f.slotStorageOf(storage);
+    const array = switch (module.types.get(root.ty)) {
+        .array => |shape| shape,
+        else => return null,
+    };
+    if (module.types.get(array.element) != .struct_) return null;
+    const named, const indexed = if (root.array == .columnar) .{ inner, outer } else .{ outer, inner };
+    const ordinal = @intFromEnum(named.part);
+    if (ordinal >= module.types.fieldCount(array.element)) return null;
+    const field = module.types.fieldStorage(array.element, ordinal);
+    if (field.array != .ordinary or field.ty != f.typeOf(address) or !lanes.scalarValue(field.ty)) return null;
+    const start, const stride = if (root.array == .columnar) geometry: {
+        const columns = module.column_layouts.entries.get(root.ty) orelse return null;
+        const column = module.types.get(f.typeOf(outer.base));
+        if (column != .array or column.array.element != field.ty or column.array.length != array.length) return null;
+        break :geometry .{ columns.columns[ordinal].offset, columns.columns[ordinal].stride };
+    } else geometry: {
+        if (f.typeOf(outer.base) != array.element) return null;
+        break :geometry .{ module.types.fieldOffset(array.element, ordinal), module.types.strideOf(array.element) };
+    };
+    const bytes = module.layoutOf(field.ty).size;
+    if (bytes == 0 or start % bytes != 0 or stride < bytes or stride % bytes != 0 or
+        f.tagOf(named.offset) != .constant or f.typeOf(named.offset) != .u64 or f.constantOf(named.offset) != start)
+        return null;
+    return .{
+        .storage = storage,
+        .offset = indexed.offset,
+        .start = start,
+        .stride = std.math.cast(u32, stride) orelse return null,
+        .count = module.types.concreteCount(array.length),
+        .column = if (root.array == .columnar) ordinal else null,
+    };
+}
 pub const Region = struct {
     entry: ?mir.BlockId = null,
     first: u64,
@@ -137,7 +202,20 @@ pub const Report = struct {
     functions: ?lanes.Report = null,
     observation_failure: ?lanes.ObservationFailure = null,
     induction: ?induction.Report = null,
+    record_affine: ?RecordAffine = null,
     arena: std.heap.ArenaAllocator,
+
+    /// Bind the retained address description to the induction facts already
+    /// established for its MIR offset. Profitability supplies no address facts.
+    pub fn matchesRecordOffset(self: *const Report, region: Region, field: FixedRecordField, access: Access) bool {
+        const proof = self.record_affine orelse return false;
+        const limit, const overflow = @addWithOverflow(region.first, region.count);
+        if (overflow != 0 or region.first != proof.first or limit != proof.limit or region.runtime_bound != proof.runtime_bound)
+            return false;
+        const expression = proof.offsets.get(field.offset) orelse return false;
+        return (field.affineOffset(expression, proof.first, proof.limit) orelse return false) == access.offset;
+    }
+
     pub fn deinit(self: *Report) void {
         if (self.functions) |*functions| functions.deinit();
         if (self.induction) |*proof| proof.deinit();
@@ -145,7 +223,26 @@ pub const Report = struct {
         self.* = undefined;
     }
 };
-const Linear = struct { offset: i128, stride: i128 };
+const RecordAffine = struct {
+    first: u64,
+    limit: u64,
+    runtime_bound: ?mir.LocalId,
+    offsets: std.AutoHashMapUnmanaged(mir.InstId, Linear) = .empty,
+};
+const Linear = struct {
+    offset: i128,
+    stride: i128,
+
+    fn bounded(self: Linear, first: u64, limit: u64, maximum: u64) bool {
+        if (first >= limit) return true;
+        const a = @mulWithOverflow(self.stride, @as(i128, first));
+        const b = @mulWithOverflow(self.stride, @as(i128, limit - 1));
+        if (a[1] != 0 or b[1] != 0) return false;
+        const low = @addWithOverflow(@min(a[0], b[0]), self.offset);
+        const high = @addWithOverflow(@max(a[0], b[0]), self.offset);
+        return low[1] == 0 and high[1] == 0 and low[0] >= 0 and high[0] <= maximum;
+    }
+};
 const LoopStore = union(enum) { none, one: mir.InstId, multiple };
 const Prepared = struct {
     f: *const mir.Mir,
@@ -202,13 +299,7 @@ const Prepared = struct {
         };
     }
     fn bounded(self: Prepared, expression: Linear, maximum: u64) bool {
-        if (self.first >= self.limit) return true;
-        const a = @mulWithOverflow(expression.stride, @as(i128, self.first));
-        const b = @mulWithOverflow(expression.stride, @as(i128, self.limit - 1));
-        if (a[1] != 0 or b[1] != 0) return false;
-        const low = @addWithOverflow(@min(a[0], b[0]), expression.offset);
-        const high = @addWithOverflow(@max(a[0], b[0]), expression.offset);
-        return low[1] == 0 and high[1] == 0 and low[0] >= 0 and high[0] <= maximum;
+        return expression.bounded(self.first, self.limit, maximum);
     }
     /// A check may disappear only after its original predicate or range has
     /// been established for every source iteration, independent of packet width.
@@ -963,6 +1054,29 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                         continue;
                     }
+                    if (fixedRecordField(module, f, address)) |field| {
+                        const expression = prepared.linear(field.offset) orelse return refused(&report, .unsupported_access, id);
+                        const offset = field.affineOffset(expression, first, limit) orelse return refused(&report, .unsupported_access, id);
+                        if (report.record_affine == null)
+                            report.record_affine = .{ .first = first, .limit = limit, .runtime_bound = runtime_bound };
+                        try report.record_affine.?.offsets.put(retained, field.offset, expression);
+                        try accesses.append(retained, .{
+                            .instruction = id,
+                            .address = address,
+                            .storage = field.storage,
+                            .origin = .mutable_parameter,
+                            .offset = offset,
+                            .stride = field.stride,
+                            .bytes = module.layoutOf(f.typeOf(id)).size,
+                            .extent = module.layoutOfStorage(f.slotStorageOf(field.storage)).size,
+                            .writes = writes,
+                            .guarded = dominated_latches[block.index()] != latch_count,
+                            .record_field = true,
+                            .record_column = field.column,
+                        });
+                        if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
+                        continue;
+                    }
                     if (f.tagOf(address) != .field_addr) return refused(&report, .unsupported_access, id);
                     const projection = f.fieldAddrOf(address);
                     const base_tag = f.tagOf(projection.base);
@@ -1074,9 +1188,18 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     var sequential: ?Sequential = null;
     var store_dependencies: ?[]bool = null;
     for (accesses.items, 0..) |a, i| for (accesses.items[i..]) |b| {
+        // This path proves independence for fields within one verified
+        // fixed inout argument. Other incoming pointers can alias it and
+        // need a separate disjointness witness.
+        if (a.storage != b.storage and
+            ((a.record_field and b.origin != .fresh_local) or
+                (b.record_field and a.origin != .fresh_local)))
+            return refused(&report, .dependency, b.instruction);
         // Distinct private slots cannot overlap. Incoming ranges with a
         // writer have a runtime disjointness guard before packet execution.
         if (a.storage != b.storage) continue;
+        // Each affine displacement was proved inside its own column.
+        if (a.record_column != null and b.record_column != null and a.record_column != b.record_column) continue;
         if ((a.writes or b.writes) and !std.meta.eql(a.borrowed, b.borrowed))
             return refused(&report, .dependency, b.instruction);
         const dependency = affine.analyze(limit - first, .{ .offset = a.offset, .stride = a.stride, .bytes = a.bytes, .writes = a.writes }, .{ .offset = b.offset, .stride = b.stride, .bytes = b.bytes, .writes = b.writes });
@@ -1097,7 +1220,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         return report;
     }
     for (accesses.items) |access| {
-        if (access.stride != access.bytes and !access.uniformRead(f) and access.indexed == null)
+        if (access.stride != access.bytes and !access.uniformRead(f) and access.indexed == null and !access.record_field)
             return refused(&report, .unsupported_access, access.address);
     }
     var checked_calls: std.ArrayList(mir.InstId) = .empty;

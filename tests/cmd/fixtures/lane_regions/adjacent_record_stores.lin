@@ -1,0 +1,35 @@
+import std.bench
+import std.mem
+
+@(copyable)
+struct Sample {
+    first: Float32,
+    second: Float32,
+    id: UInt64,
+}
+
+fn update[let count: UInt64](inout samples: [Sample; count]) {
+    for i in UInt64(0)..count {
+        samples[i].second *= 2.0
+        samples[i].first += samples[i].second
+    }
+}
+
+fn updated(sample: Sample) -> Bool {
+    sample.first == 7.0 && sample.second == 4.0 && sample.id == 17
+}
+
+fn main() -> UInt8 {
+    var samples: @simd [Sample; 9] = bench.black_box(mem.filled[Sample, 9](.{ first = 3.0, second = 2.0, id = 17 }))
+    update(&samples)
+    if !updated(samples[0]) || !updated(samples[1]) || !updated(samples[2]) {
+        return 1
+    }
+    if !updated(samples[3]) || !updated(samples[4]) || !updated(samples[5]) {
+        return 2
+    }
+    if !updated(samples[6]) || !updated(samples[7]) || !updated(samples[8]) {
+        return 3
+    }
+    0
+}

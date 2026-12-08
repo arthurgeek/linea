@@ -1670,6 +1670,13 @@ fn emitFunction(
     link_symbols: []const []const u8,
     sources: ?*const EmissionSources,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    if (@import("boolean_reduce.zig").analyze(module, id)) |reduction| {
+        try writeInternalSignatureAs(w, module, f, id, true, options.display_names, null);
+        try writeDefinitionAttributes(w, f.return_type, options, .internal);
+        try @import("boolean_reduce.zig").emit(w, reduction);
+        try w.writeAll("  }\n");
+        return;
+    }
     if (options.region_index) |index| {
         var selections = index.of(id);
         var any = false;
@@ -1833,7 +1840,7 @@ fn emitFunctionBody(
             // the body does with it cannot be seen by the caller. Storing the
             // address instead would share one value between them.
             try w.print("    %pl{d} = arith.constant {d} : {s}\n", .{
-                i, module.layoutOf(mir.locals[i]).size, int_type,
+                i, module.layoutOfStorage(mir.slotStorageOf(.at(@intCast(i)))).size, int_type,
             });
             try w.print(
                 "    \"llvm.intr.memcpy\"(%s{d}, %a{d}, %pl{d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, {s}) -> ()\n",
@@ -1880,19 +1887,12 @@ fn emitFunctionBody(
         for (mir.instsOf(block)) |iid| {
             if (tail) |returned| if (returned.call == iid) continue;
             if (e.initializedSlot(iid) != null) continue;
-            const result_type = switch (mir.tagOf(iid)) {
-                .call => blk: {
-                    const cc = mir.callOf(iid);
-                    if (!module.returnsIndirectly(cc.func)) continue;
-                    break :blk module.functionOf(cc.func).return_type;
-                },
-                .call_indirect => blk: {
-                    if (!module.indirectReturnsByAddress(mir, iid)) continue;
-                    break :blk module.indirectSignatureOf(mir, iid).result;
-                },
+            switch (mir.tagOf(iid)) {
+                .call => if (!module.returnsIndirectly(mir.callOf(iid).func)) continue,
+                .call_indirect => if (!module.indirectReturnsByAddress(mir, iid)) continue,
                 else => continue,
-            };
-            const l = module.layoutOf(result_type);
+            }
+            const l = module.layoutOfStorage(mir.storageOf(iid));
             try w.print("    %rz{d} = arith.constant {d} : i64\n", .{ iid.index(), l.size });
             try w.print(
                 "    %rs{d} = llvm.alloca %rz{d} x i8 {{alignment = {d} : i64}} : (i64) -> !llvm.ptr\n",
@@ -2827,7 +2827,7 @@ const FunctionEmitter = struct {
                     // with the call.
                     const n = id.index();
                     try self.w.print("    %rl{d} = arith.constant {d} : {s}", .{
-                        n, self.sizeOf(mir.return_type), int_type,
+                        n, self.module.layoutOfStorage(mir.returnStorage()).size, int_type,
                     });
                     try self.here(span);
                     try self.w.writeAll("    \"llvm.intr.memcpy\"(%sret, ");
@@ -2976,7 +2976,7 @@ const FunctionEmitter = struct {
                     self.initializedSlot(p.rhs) != null) return;
                 const n = id.index();
                 try self.w.print("    %cl{d} = arith.constant {d} : {s}", .{
-                    n, self.sizeOf(mir.typeOf(id)), int_type,
+                    n, self.module.layoutOfStorage(mir.transferStorageOf(id)).size, int_type,
                 });
                 try self.here(span);
                 try self.w.writeAll("    \"llvm.intr.memcpy\"(");
@@ -3326,7 +3326,7 @@ const FunctionEmitter = struct {
         if (canonicalize) try self.canonicalNan(id, float.?, self.mir.spanOf(id));
     }
 
-    fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
+    pub fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
         if (!self.mir.typeOf(id).isFloat()) return true;
         const observations = self.float_observations orelse return true;
         return observations[id.index()] == .all;
@@ -4719,6 +4719,113 @@ test "aggregate tail calls use the final return destination only across an empty
         try testing.expectEqual(forwards, std.mem.indexOf(u8, output.written(), "func.call @lin.tail(%sret,") != null);
         try testing.expectEqual(!forwards, std.mem.indexOf(u8, output.written(), "%rs") != null);
         if (forwards) try testing.expect(std.mem.indexOf(u8, output.written(), "llvm.intr.memcpy") == null);
+    }
+}
+
+test "columnar transfers and the indirect call ABI use the physical extent" {
+    const gpa = testing.allocator;
+    var types = try types_mod.Typing.Builder.init(gpa);
+    defer types.deinit();
+    const row = try types.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const array = try types.arrayOf(row, 2);
+    const storage: types_mod.StorageType = .{ .ty = array, .array = .columnar };
+
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    builder.return_type = array;
+    builder.return_array = .columnar;
+    builder.signature = try types.internCallable(&.{.{
+        .spelling = "input",
+        .convention = .sink,
+        .ty = array,
+        .default = .absent,
+    }}, array, &.{}, .read);
+    builder.param_count = 1;
+    const input = try builder.addStorageLocal(storage, .value);
+    const result = try builder.addStorageLocal(storage, .value);
+    const block = try builder.addBlock();
+    const argument = try builder.addInst(block, .{
+        .tag = .addr_of,
+        .result_role = .managed_address,
+        .ty = array,
+        .array_storage = .columnar,
+        .span = Span.empty,
+        .data = .{ .local = input },
+    });
+    const destination = try builder.addInst(block, .{
+        .tag = .addr_of,
+        .result_role = .managed_address,
+        .ty = array,
+        .array_storage = .columnar,
+        .span = Span.empty,
+        .data = .{ .local = result },
+    });
+    const call = try builder.addCall(block, .managed_address, array, Span.empty, .at(0), &.{argument});
+    builder.insts.items(.array_storage)[call.index()] = .columnar;
+    const transfer = try builder.addInst(block, .{
+        .tag = .copy_value,
+        .ty = array,
+        .span = Span.empty,
+        .data = .{ .binary = .{ .lhs = destination, .rhs = call } },
+    });
+    // Keep work after the call so tail forwarding does not elide the
+    // return buffer and the transfers this fixture needs to inspect.
+    _ = try builder.addInst(block, .{
+        .tag = .copy_value,
+        .ty = array,
+        .span = Span.empty,
+        .data = .{ .binary = .{ .lhs = argument, .rhs = destination } },
+    });
+    const returned = try builder.setTerminator(block, .{
+        .tag = .ret,
+        .ty = .unit,
+        .span = Span.empty,
+        .data = .{ .unary = destination },
+    });
+    var mir = try builder.finish(block, .from(0));
+    defer mir.deinit(gpa);
+    var functions = [_]Mir{mir};
+    var names = [_][]const u8{"columnar_transfer"};
+    const typing = types.view();
+    const layouts = try gpa.alloc(types_mod.Layout, typing.pool.len);
+    defer gpa.free(layouts);
+    for (layouts, 0..) |*layout, ordinal| layout.* = typing.layoutOf(@enumFromInt(ordinal));
+    var columns = try mir_mod.ColumnLayouts.derive(gpa, &typing, &functions);
+    defer columns.deinit(gpa);
+    var representations = try mir_mod.deriveRepresentations(gpa, &typing, layouts);
+    defer representations.deinit(gpa);
+    const module: Module = .{
+        .functions = &functions,
+        .external = &.{false},
+        .bytes = &.{},
+        .names = &names,
+        .origins = &.{},
+        .types = typing,
+        .representations = representations,
+        .layouts = layouts,
+        .column_layouts = columns,
+        .entry = .none,
+    };
+    try testing.expectEqual(@as(u32, 48), module.layoutOf(array).size);
+    try testing.expectEqual(@as(u32, 32), module.layoutOfStorage(storage).size);
+    const source: source_mod.Source = .{ .path = "columnar.lin", .text = "copy(input)" };
+    var map = try SourceMap.init(gpa, &source);
+    defer map.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const symbols = try linkSymbols(gpa, &module, &.{});
+    defer gpa.free(symbols);
+    try emitFunction(gpa, &output.writer, &module, &mir, &map, source.path, .at(0), 0, .{}, symbols, null);
+
+    try testing.expect(std.mem.indexOf(u8, output.written(), "%pl0 = arith.constant 32 : i64") != null);
+    for ([_][]const u8{ "rz", "cl", "rl" }, [_]InstId{ call, transfer, returned }) |prefix, instruction| {
+        const expected = try std.fmt.allocPrint(gpa, "%{s}{d} = arith.constant 32 : i64", .{ prefix, instruction.index() });
+        defer gpa.free(expected);
+        try testing.expect(std.mem.indexOf(u8, output.written(), expected) != null);
     }
 }
 

@@ -35,6 +35,10 @@ pub const not_yet_generated = [_]NotYet{
         .rules = &.{.t_simd_execution},
     },
     .{
+        .why = "Fixed-array columnar layout has authored cases; generated programs do not request this storage representation.",
+        .rules = &.{.t_soa_layout},
+    },
+    .{
         .why = "Entry preconditions have authored scalar, generic, trait and runtime cases; " ++
             "no current generated part writes a `requires` clause.",
         .rules = &.{.t_precondition},

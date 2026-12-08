@@ -1,4 +1,12 @@
 const std = @import("std");
+
+pub const array_field_layout_message = "this field initializer does not match its declared array layout";
+pub const columnar_row_slice_message = "a columnar array cannot supply a contiguous row slice";
+pub const columnar_row_slice_help = "slice a column or convert the array with `mem.to_aos`";
+pub const columnar_row_observation_message = "a columnar row has no contiguous address";
+pub const columnar_row_observation_help = "observe a field or column, or copy the row into ordinary storage first";
+pub const columnar_row_walk_message = "a columnar array cannot lend whole rows during iteration";
+pub const columnar_row_walk_help = "walk the array by value or lend the elements of a column";
 const slow_tests = @import("../support/slow_tests.zig");
 const module_route = @import("../support/module_route.zig");
 const builtin = @import("builtin");
@@ -770,6 +778,8 @@ fn typecheckInternal(
     defer c.length_reads.deinit(gpa);
     defer c.selected_places.deinit(gpa);
     defer c.place_projections.deinit(gpa);
+    defer c.columnar_bindings.deinit(gpa);
+    defer c.columnar_constructions.deinit(gpa);
     defer c.swizzles.deinit(gpa);
     defer c.implicit_test_successes.deinit(gpa);
     defer c.try_conversions.deinit(gpa);
@@ -1065,7 +1075,12 @@ fn typecheckInternal(
             const run = try gpa.alloc(types_mod.Field, ast.declFields(d).len);
             defer gpa.free(run);
             for (ast.declFields(d), 0..) |f, k| {
-                run[k] = .{ .name = ast.tokenText(f.name), .ty = .poison };
+                const written = ast.withoutTypeGroups(f.written);
+                run[k] = .{
+                    .name = ast.tokenText(f.name),
+                    .ty = .poison,
+                    .layout = if (written.kind == .array and written.soa) .columnar else .ordinary,
+                };
                 if (ast.tokenName(f.name) != .none) try c.field_name_spellings.put(gpa, ast.tokenName(f.name), ast.tokenText(f.name));
             }
             type_of_decl.set(d, try c.builder.addStruct(
@@ -1612,9 +1627,12 @@ fn typecheckInternal(
         c.current = program.moduleOf(owner);
         c.generic = owner;
         c.self_at_call = if (ast.declIsSignature(owner)) try c.signatureSelfType(owner) else null;
-        for (resolution.parametersOf(owner)) |b| {
-            const p = ast.declParams(owner)[resolution.paramIndexOf(b)];
-            c.setBindingType(b, try c.typeOfRef(p.written));
+        for (resolution.parametersOf(owner)) |binding| {
+            const ordinal = resolution.paramIndexOf(binding);
+            const ty = try c.parameterType(owner, ordinal);
+            c.setBindingType(binding, ty);
+            if (ty != .poison and qualifiedParameter(ast, owner, ordinal))
+                try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
         c.generic = node.DeclId.none;
@@ -1624,9 +1642,12 @@ fn typecheckInternal(
         c.generic = plan.member;
         c.symbolic_self_owner = plan.member;
         c.self_at_call = try c.templateSelf(plan.template);
-        for (resolution.parametersOf(plan.member)) |b| {
-            const p = ast.declParams(plan.member)[resolution.paramIndexOf(b)];
-            c.setBindingType(b, try c.typeOfRef(p.written));
+        for (resolution.parametersOf(plan.member)) |binding| {
+            const ordinal = resolution.paramIndexOf(binding);
+            const ty = try c.parameterType(plan.member, ordinal);
+            c.setBindingType(binding, ty);
+            if (ty != .poison and qualifiedParameter(ast, plan.member, ordinal))
+                try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
         c.symbolic_self_owner = node.DeclId.none;
@@ -2066,6 +2087,10 @@ fn typecheckInternal(
     c.try_conversions = .empty;
     typing.place_projections = c.place_projections;
     c.place_projections = .empty;
+    typing.columnar_bindings = c.columnar_bindings;
+    c.columnar_bindings = .empty;
+    typing.columnar_constructions = c.columnar_constructions;
+    c.columnar_constructions = .empty;
     typing.swizzles = c.swizzles;
     c.swizzles = .empty;
     typing.field_names = c.field_names;
@@ -5319,6 +5344,35 @@ fn readHolders(builder: *Typing.Builder, holders: *std.AutoHashMapUnmanaged(Type
     }
 }
 
+/// Direct Linea bodies can fix array representations in their signatures.
+fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
+    return d != .none and ast.declTag(d) == .function and ast.declBody(d) != .none and
+        !ast.declIsExtern(d) and !ast.declIsExport(d);
+}
+
+pub fn qualifiedParameter(ast: *const Ast, d: DeclId, ordinal: usize) bool {
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    const params = ast.declParams(d);
+    if (ordinal >= params.len or params[ordinal].pattern != .none) return false;
+    const written = ast.withoutTypeGroups(params[ordinal].written);
+    return written.kind == .array and written.soa;
+}
+
+pub fn qualifiedResult(ast: *const Ast, d: DeclId) bool {
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    const written = ast.withoutTypeGroups(ast.declReturnRef(d));
+    return written.kind == .array and written.soa;
+}
+
+pub fn hasQualifiedArraySignature(ast: *const Ast, d: DeclId) bool {
+    if (qualifiedResult(ast, d)) return true;
+    if (!supportsQualifiedSignature(ast, d)) return false;
+    for (0..ast.declParams(d).len) |ordinal| {
+        if (qualifiedParameter(ast, d, ordinal)) return true;
+    }
+    return false;
+}
+
 fn reportOversized(sink: *Sink, file: FileId, span: Span, name: []const u8) !void {
     try sink.addErrorFmt(
         .l_size,
@@ -6456,6 +6510,8 @@ const Checker = struct {
     length_reads: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, types_mod.PlaceProjection) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, types_mod.Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
@@ -6934,7 +6990,7 @@ const Checker = struct {
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
         try self.type_application_arguments.appendSlice(gpa, saved.type_application_arguments);
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
-        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
+        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_bindings", "columnar_constructions", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
         }
         var callable_sources = saved.callable_bound_sources.iterator();
@@ -7771,6 +7827,7 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
+        if (qualifiedResult(self.ast, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -7802,7 +7859,7 @@ const Checker = struct {
                 for (0..self.partCount(d)) |k| {
                     const part: DeclaredPart = .{ .decl = d, .index = @intCast(k) };
                     self.skipped_selection = false;
-                    try self.setPart(part, try self.typeOfPart(try self.partRef(part)));
+                    try self.setPart(part, try self.typeOfPart(part, try self.partRef(part)));
                     if (self.skipped_selection) try self.unsettled_parts.put(self.gpa, part, {});
                 }
             }
@@ -7864,9 +7921,16 @@ const Checker = struct {
     /// that does not terminate or one that mints a type nothing can lay out.
     /// Breaking is not tidying: the declaration keeps the part, and every pass
     /// below here still asks for its layout.
-    fn typeOfPart(self: *Checker, ref: node.TypeRef) !TypeId {
+    fn typeOfPart(self: *Checker, part: DeclaredPart, ref: node.TypeRef) !TypeId {
         for (self.refused_parts.items) |seen| {
             if (seen == ref.at) return .poison;
+        }
+        const written = self.ast.withoutTypeGroups(ref);
+        if (self.ast.declTag(part.decl) == .struct_ and written.kind == .array and written.soa) {
+            var ordinary = written;
+            ordinary.soa = false;
+            const logical = try self.typeOfRef(ordinary);
+            return self.checkWrittenArrayStorage(written, logical, .field);
         }
         // Whole, not rebuilt from its head and its arguments. An array has no
         // head, so a `TypeRef` reassembled from those two is a named type with
@@ -8891,8 +8955,53 @@ const Checker = struct {
     /// a question already answered, and answered it differently: the mono dump
     /// declared one name and referred to the same type by another.
     fn noteRepresentationSource(self: *Checker, owner: DeclId, ref: node.TypeRef) !void {
-        if (!ref.simd) return;
-        if (self.representation_source_owners) |*owners| try owners.put(self.gpa, owner, {});
+        if (ref.simd) {
+            if (self.representation_source_owners) |*owners| try owners.put(self.gpa, owner, {});
+        }
+    }
+
+    const ArrayStorageSite = enum { local, field, signature, other };
+
+    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
+        if (!ref.soa or array == .poison) return array;
+        const shape = self.builder.get(array).array;
+        const element = shape.element;
+        if (element == .poison) return .poison;
+
+        // Generic fields and signatures can still have open row types here.
+        // A concrete local has filled row types and can settle its layout.
+        const row = self.builder.get(element);
+        var candidate = switch (row) {
+            .struct_ => |shape_row| shape_row.ownership_policy == .copyable,
+            .parameter => true,
+            else => false,
+        };
+        if (candidate and site == .local and row == .struct_) {
+            candidate = (try self.builder.capabilityOfWithin(self.generic, element)) == .copyable and
+                !try self.builder.mayCarryDependencies(element);
+        }
+        const layout = if (candidate and site == .local and row == .struct_)
+            self.builder.view().storageLayout(.{ .ty = array, .array = .columnar })
+        else
+            null;
+        if (!candidate or site == .other or (site == .local and layout == null)) {
+            if (!self.refusedBefore(ref.at)) {
+                try self.noteRefused(ref.at);
+                if (!candidate) {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
+                } else if (site == .other) {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "this type use cannot establish columnar storage", "qualify a local binding, record field, or known function parameter or result", null);
+                } else {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "this local array has no representable column layout", "use a fixed size and a concrete owned, copyable record", null);
+                }
+            }
+            return .poison;
+        }
+        // Fields and signatures settle their concrete geometry after
+        // substituting generic parameters.
+        if (site != .local) return array;
+        try self.builder.prepareColumnArrayTypes(array);
+        return array;
     }
 
     fn typeOfRefOf(
@@ -9678,7 +9787,21 @@ const Checker = struct {
     /// so has no binding, is resolved here, by its one reader.
     fn declaredParamType(self: *Checker, d: node.DeclId, index: usize) std.mem.Allocator.Error!TypeId {
         if (self.parameterBinding(d, index)) |binding| return self.binding_types.get(binding);
-        return self.typeOfRefOf(self.program.moduleOf(d), d, self.ast.declParams(d)[index].written);
+        return self.parameterType(d, index);
+    }
+
+    fn parameterType(self: *Checker, d: DeclId, index: usize) !TypeId {
+        const written = self.ast.declParams(d)[index].written;
+        const module = self.program.moduleOf(d);
+        if (!qualifiedParameter(self.ast, d, index)) return self.typeOfRefOf(module, d, written);
+        return self.typeOfQualifiedSignatureArray(module, d, written);
+    }
+
+    fn typeOfQualifiedSignatureArray(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
+        const qualified = self.ast.withoutTypeGroups(written);
+        var ordinary = qualified;
+        ordinary.soa = false;
+        return self.checkWrittenArrayStorage(qualified, try self.typeOfRefOf(module, owner, ordinary), .signature);
     }
 
     /// Returns the binding a declaration's parameter declares, or null when its
@@ -11242,7 +11365,7 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), .other);
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11250,7 +11373,7 @@ const Checker = struct {
     /// constants both read their type here, before their elements are
     /// checked. Each dimension reads only its first row; ordinary checking
     /// then verifies every row against the resulting concrete array type.
-    fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId) std.mem.Allocator.Error!TypeId {
+    fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId, local: bool) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
         try self.noteRepresentationSource(self.generic, ref);
         if (ref.kind != .array) return self.typeOfRef(ref);
@@ -11269,9 +11392,12 @@ const Checker = struct {
             ExprId.none;
         // An element type that names nothing leaves the length still read,
         // as it is wherever an array type is written.
-        const element = try self.bindingTypeCountingLiteral(arguments[0], element_initializer);
-        if (inferred) return self.builder.arrayOf(element, @intCast(items.?.len));
-        return self.arrayTypeWithElement(ref, element);
+        const element = try self.bindingTypeCountingLiteral(arguments[0], element_initializer, false);
+        const array = if (inferred)
+            try self.builder.arrayOf(element, @intCast(items.?.len))
+        else
+            try self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, array, if (local) .local else .other);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`
@@ -17403,7 +17529,12 @@ const Checker = struct {
 
             const field_name = self.ast.tokenName(self.ast.exprMain(part.label));
             const selection: types_mod.PartSelection = .{ .field = .{ .index = @intCast(field), .name = field_name } };
-            sound = sound.join(try self.checkPart(part.node, try self.builder.fieldType(of, field), at, selection, .{ .field = field_name }));
+            const storage = self.builder.view().fieldStorage(of, @intCast(field));
+            if (storage.array == .columnar and self.ast.partBinds(part.node)) {
+                const binding = self.res.targetOf(part.node);
+                if (binding != .none) try self.columnar_bindings.put(self.gpa, binding, {});
+            }
+            sound = sound.join(try self.checkPart(part.node, storage.ty, at, selection, .{ .field = field_name }));
         }
 
         // Whole-struct: every field is named exactly once. There are no
@@ -18284,6 +18415,63 @@ const Checker = struct {
         }
     }
 
+    fn isColumnarArrayPlace(self: *const Checker, value: ExprId) bool {
+        var owner = self.ast.withoutGroups(value);
+        while (self.ast.exprTag(owner) == .index) {
+            // The element of a column of qualified fields keeps the
+            // field's layout. Indexing a transposed record has no such place.
+            const base = self.ast.withoutGroups(self.ast.binary(owner).lhs);
+            const receiver = self.builder.view().observedReceiver(self.builder.exprType(base)).receiver;
+            const array = self.builder.get(receiver);
+            const selected = self.builder.exprType(owner);
+            const element = self.builder.get(selected);
+            if (array != .array or array.array.element != selected or element != .array or
+                self.builder.get(element.array.element) != .struct_) return false;
+            owner = base;
+        }
+        if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.contains(self.res.targetOf(owner));
+        const projection = self.place_projections.get(owner) orelse return false;
+        const member = projection.field orelse return false;
+        const receiver = if (projection.column) self.builder.get(projection.receiver).array.element else projection.receiver;
+        return self.builder.view().fieldStorage(receiver, member.index()).array == .columnar;
+    }
+
+    /// A relayout's result establishes storage just as a named columnar
+    /// binding does. Copying either preserves its layout.
+    fn isKnownColumnarValue(self: *const Checker, expression: ExprId) bool {
+        if (expression == .none) return false;
+        var value = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(value) == .copy_)
+            value = self.ast.withoutGroups(self.ast.unaryOperand(value));
+        if (self.isColumnarArrayPlace(value)) return true;
+        if (self.ast.exprTag(value) != .call) return false;
+        const index = self.call_of[value.index()];
+        if (index == no_call) return false;
+        const call = self.calls.items[index];
+        return call.target == .declared and call.target.declared == self.raw_accesses.to_soa;
+    }
+
+    fn isColumnarRowPlace(self: *const Checker, value: ExprId) bool {
+        const row = self.ast.withoutGroups(value);
+        if (self.ast.exprTag(row) != .index) return false;
+        const array = self.ast.binary(row).lhs;
+        if (!self.isColumnarArrayPlace(array)) return false;
+        return switch (self.builder.get(self.builder.exprType(array))) {
+            .array => |shape| self.builder.get(shape.element) == .struct_ and shape.element == self.builder.exprType(row),
+            else => false,
+        };
+    }
+
+    fn reportColumnarRowObservation(self: *Checker, row: ExprId) !void {
+        try self.sink.addError(
+            .t_soa_layout,
+            self.ast.fileOfExpr(row),
+            self.ast.exprSpan(row),
+            columnar_row_observation_message,
+            columnar_row_observation_help,
+        );
+    }
+
     /// Records that a call lends the place `value` to an `inout` parameter.
     ///
     /// A lend is a write the callee may make, so it asks of a projection
@@ -18291,6 +18479,7 @@ const Checker = struct {
     /// argument records it here, whatever is called: a declared function, a
     /// callable value or a closure.
     fn lendsWritably(self: *Checker, value: ExprId) std.mem.Allocator.Error!void {
+        if (self.isColumnarRowPlace(value)) return self.reportColumnarRowObservation(value);
         var steps = self.ast.placeSteps(value);
         while (steps.next()) |step| {
             if (self.swizzles.get(step)) |swizzle| if (swizzle.count > 1) {
@@ -18392,7 +18581,7 @@ const Checker = struct {
             // initialiser its context: poison, so a literal that needs a type
             // is not reported as lacking one, and nothing in the value is
             // held against a type nobody knows.
-            const ty = try self.bindingTypeCountingLiteral(d.annotation, d.init);
+            const ty = try self.bindingTypeCountingLiteral(d.annotation, d.init, b != .none and d.pattern == .none);
             break :blk .{
                 .ty = ty,
                 .at = self.locOfWritten(d.annotation),
@@ -18463,6 +18652,11 @@ const Checker = struct {
             // nothing more.
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
+            if (self.builder.get(bound) == .array and
+                ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
+            {
+                try self.columnar_bindings.put(self.gpa, b, {});
+            }
             const labels = if (d.annotation.wasWritten())
                 self.labelSources().ofWritten(d.annotation, bound)
             else if (d.init != ExprId.none) self.calleeLabels(d.init) else null;
@@ -18927,7 +19121,7 @@ const Checker = struct {
         const declaration = self.res.declaredBy(binding);
         const annotation = self.ast.declReturnRef(declaration);
         if (annotation.wasWritten())
-            self.setBindingType(binding, try self.bindingTypeCountingLiteral(annotation, self.ast.declInit(declaration)));
+            self.setBindingType(binding, try self.bindingTypeCountingLiteral(annotation, self.ast.declInit(declaration), false));
     }
 
     fn checkConstantOnce(self: *Checker, b: BindingId) std.mem.Allocator.Error!void {
@@ -19250,7 +19444,33 @@ const Checker = struct {
     fn checkInner(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
         const checked = try self.checkExpression(id, expected);
         if (checked == .poison and self.mismatched != id) try self.refused.put(self.gpa, id, {});
+        // A written storage context reaches fresh constructions and join
+        // slots. An established value still supplies its own layout.
+        if (self.builder.get(checked) == .array) if (expected) |want| if (self.hasColumnarConstructionContext(want)) {
+            switch (self.ast.exprTag(id)) {
+                .array_literal, .conditional, .match_, .match_read, .loop_ => try self.columnar_constructions.put(self.gpa, id, {}),
+                else => {},
+            }
+        };
         return checked;
+    }
+
+    fn hasColumnarConstructionContext(self: *const Checker, want: Expected) bool {
+        const source = want.source orelse return false;
+        return switch (source) {
+            .written => |written| self.ast.withoutTypeGroups(written.reference).soa and
+                (want.reason == .annotation or (want.reason == .return_type and
+                    qualifiedResult(self.ast, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
+            .component => |component| switch (component.part) {
+                .field => |field| storage: {
+                    const enclosing = self.builder.construction_types.items[component.construction.index()];
+                    if (self.builder.get(enclosing) != .struct_) break :storage false;
+                    break :storage self.builder.view().fieldStorage(enclosing, field.index()).array == .columnar;
+                },
+                else => false,
+            },
+            .argument => false,
+        };
     }
 
     fn checkExpression(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
@@ -21641,6 +21861,15 @@ const Checker = struct {
         // walk names each place where it lives, and that is the traversal and
         // the projection together.
         const lends = self.ast.exprTag(id) != .for_;
+        if (lends and self.isColumnarArrayPlace(f.callee)) {
+            try self.sink.addError(
+                .t_soa_layout,
+                self.ast.fileOfExpr(f.callee),
+                self.ast.exprSpan(f.callee),
+                columnar_row_walk_message,
+                columnar_row_walk_help,
+            );
+        }
         const element = if (lends)
             try self.elementLentBy(id, walked, places)
         else
@@ -24108,7 +24337,7 @@ const Checker = struct {
         if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
-        if (d == raw.array_filled) {
+        if (d == raw.array_filled or raw.relayout(d) != null) {
             if (contracts.len == 0) return true;
             const carried = contracts[0];
             return contracts.len == 1 and carried.kind == .carries and carried.destination == null and
@@ -24172,6 +24401,16 @@ const Checker = struct {
             const types = self.builder.view();
             return raw.slice != .none and types.declOfType(owner) == raw.slice and owner_args.len == 1 and owner_args[0] == row and
                 types.declOfType(result) == raw.slice and result_args.len == 1 and result_args[0] == element;
+        }
+        if (raw.relayout(d) != null) {
+            if (tps[0].kind != .type or tps[1].kind != .length or ps.len != 1 or
+                ps[0].convention != .sink or ps[0].default != .none or
+                tps[0].default.wasWritten() or tps[1].default.wasWritten() or
+                self.ast.declWherePredicates(d).len != 0) return false;
+            const element = self.param_types[d.index()][0];
+            const array = try self.builder.arrayOfLength(element, self.param_types[d.index()][1]);
+            return self.builder.get(element).parameter.requirement == .copyable and
+                result == array and try self.declaredParamType(d, 0) == array;
         }
         if (d == raw.array_filled) {
             // `array_filled[T: Copyable, let n: UInt64](value: T) -> [T; n]`.
@@ -25481,6 +25720,8 @@ const Checker = struct {
         }
         if (invocation_marked)
             return try self.report(.s_mutation, id, "an array view reads its receiver", .{}, "remove `&` from this call");
+        if (self.isKnownColumnarValue(receiver))
+            return try self.report(.t_soa_layout, id, columnar_row_slice_message, .{}, columnar_row_slice_help);
         const array = self.builder.get(adjustment.receiver).array;
         const declaration = self.raw_accesses.slice;
         const result_type = try self.builder.instantiate(self.type_of_decl.get(declaration), declaration, &.{array.element});
@@ -25488,7 +25729,7 @@ const Checker = struct {
         const contracts = [_]types_mod.CallableContract{.{ .kind = .borrows, .source = .{ .root = .{ .parameter = 0 }, .spelling = "source" } }};
         const signature = try self.builder.internCallable(&parameters, result_type, &contracts, .read);
         const observations = [_]?types_mod.ReceiverAdjustment{adjustment};
-        try self.checkStableArguments(&.{receiver}, &parameters, &observations);
+        try self.checkObservedArguments(&.{receiver}, &parameters, &observations);
         _ = try self.record(call.callee, signature);
         const result = try self.expect(id, result_type, expected);
         if (result == .poison or self.call_of[id.index()] != no_call) return result;
@@ -26063,7 +26304,7 @@ const Checker = struct {
             if (found == .never) argument_diverges = true;
         }
 
-        try self.checkStableArguments(args, params, &.{});
+        try self.checkObservedArguments(args, params, &.{});
         try self.checkExclusivity(args, ExprId.none);
 
         const result_type = if (argument_diverges)
@@ -26153,7 +26394,7 @@ const Checker = struct {
             if (found == .poison) refused = true;
             if (found == .never) argument_diverges = true;
         }
-        try self.checkStableArguments(args, params, &.{});
+        try self.checkObservedArguments(args, params, &.{});
         try self.checkExclusivity(args, ExprId.none);
 
         // The arguments may have settled open types the result names.
@@ -27843,7 +28084,7 @@ const Checker = struct {
         if (source_signature == .callable) {
             for (callable_params, self.builder.callableParams(source_signature.callable)) |*param, source_param| param.stable_address = source_param.stable_address;
         }
-        try self.checkStableArguments(args, callable_params, receiver_adjustments);
+        try self.checkObservedArguments(args, callable_params, receiver_adjustments);
         if (self.ast.declIsExtern(d)) {
             const pool = self.builder.view();
             for (args, callable_params, 0..) |a, param, j| {
@@ -27964,13 +28205,34 @@ const Checker = struct {
         return self.substituteOwnBoundType(raw, o);
     }
 
-    /// How many steps a place takes before reaching the name it is rooted at.
-    fn pathDepth(self: *const Checker, id: ExprId) u32 {
-        var n: u32 = 0;
-        var at = self.ast.withoutGroups(id);
-        while (self.placeBase(at) != ExprId.none) : (n += 1) at = self.placeBase(at);
-        return n;
-    }
+    const PlaceCursor = struct {
+        at: ExprId,
+        row: ?Step = null,
+
+        fn next(self: *PlaceCursor, checker: *const Checker) ?Step {
+            if (self.row) |row| {
+                self.row = null;
+                return row;
+            }
+            if (types_mod.ColumnPlace.of(checker.ast, &checker.place_projections, self.at)) |column| {
+                self.at = column.base;
+                self.row = .{ .element = if (column.subscript == .none) null else checker.settledElement(column.subscript) };
+                return .{ .field = column.field };
+            }
+            const base = checker.placeBase(self.at);
+            if (base == .none) return null;
+            const step = checker.placeStep(self.at) orelse return null;
+            self.at = base;
+            return step;
+        }
+
+        fn depth(self: PlaceCursor, checker: *const Checker) u32 {
+            var cursor = self;
+            var n: u32 = 0;
+            while (cursor.next(checker) != null) n += 1;
+            return n;
+        }
+    };
 
     /// The place one step inside this one, or `.none` where this is a root.
     ///
@@ -28048,24 +28310,20 @@ const Checker = struct {
     /// direction. The longer one drops its extra steps first, and what remains
     /// on each side is the prefix the rule asks about.
     fn overlaps(self: *const Checker, a: ExprId, b: ExprId) bool {
-        var x = self.ast.withoutGroups(a);
-        var y = self.ast.withoutGroups(b);
-        var dx = self.pathDepth(x);
-        var dy = self.pathDepth(y);
-        while (dx > dy) : (dx -= 1) x = self.placeBase(x);
-        while (dy > dx) : (dy -= 1) y = self.placeBase(y);
+        var x: PlaceCursor = .{ .at = self.ast.withoutGroups(a) };
+        var y: PlaceCursor = .{ .at = self.ast.withoutGroups(b) };
+        var dx = x.depth(self);
+        var dy = y.depth(self);
+        while (dx > dy) : (dx -= 1) _ = x.next(self);
+        while (dy > dx) : (dy -= 1) _ = y.next(self);
 
         while (dx > 0) : (dx -= 1) {
-            const sx = self.placeStep(x) orelse return false;
-            const sy = self.placeStep(y) orelse return false;
-            if (!sx.conflicts(sy)) return false;
-            x = self.placeBase(x);
-            y = self.placeBase(y);
+            if (!x.next(self).?.conflicts(y.next(self).?)) return false;
         }
 
-        if (self.ast.exprTag(x) != .name_ref or self.ast.exprTag(y) != .name_ref) return false;
-        const root = self.res.targetOf(x);
-        return root != BindingId.none and root == self.res.targetOf(y);
+        if (self.ast.exprTag(x.at) != .name_ref or self.ast.exprTag(y.at) != .name_ref) return false;
+        const root = self.res.targetOf(x.at);
+        return root != BindingId.none and root == self.res.targetOf(y.at);
     }
 
     /// Whether an expression names a place overlapping `marked`, anywhere
@@ -28640,13 +28898,16 @@ const Checker = struct {
         };
     }
 
-    fn checkStableArguments(self: *Checker, args: []const ExprId, params: []const types_mod.CallableParam, observations: []const ?types_mod.ReceiverAdjustment) !void {
+    fn checkObservedArguments(self: *Checker, args: []const ExprId, params: []const types_mod.CallableParam, observations: []const ?types_mod.ReceiverAdjustment) !void {
         for (args, params, 0..) |arg, param, i| {
-            if (!param.stable_address or param.convention != .read) continue;
-            if (arg == .none) continue;
+            if (param.convention != .read or arg == .none) continue;
             if (self.builder.exprType(arg) == .never) continue;
             if (i < observations.len) if (observations[i]) |adjustment| if (adjustment.observations > 0) continue;
-            try self.noteBorrowed(arg);
+            if (param.stable_address) {
+                try self.noteBorrowed(arg);
+            } else if (self.isColumnarRowPlace(arg)) {
+                try self.reportColumnarRowObservation(arg);
+            }
         }
     }
 
@@ -28698,6 +28959,7 @@ const Checker = struct {
     /// constants included, is borrowed where it lives; any other value is
     /// evaluated into a temporary that ends with its statement.
     fn noteBorrowed(self: *Checker, value: ExprId) !void {
+        if (self.isColumnarRowPlace(value)) return self.reportColumnarRowObservation(value);
         if (self.isAPlace(value)) return;
         try self.borrowed_temporaries.put(self.gpa, self.ast.withoutGroups(value), .read);
     }
@@ -28707,6 +28969,7 @@ const Checker = struct {
         const referent = try self.check(operand, null);
         if (referent == .poison) return try self.record(id, .poison);
         if (!self.isAPlace(operand)) return try self.report(.t_lend, id, "an observation requires a place", .{}, "bind the value before borrowing it");
+        if (self.isColumnarRowPlace(operand)) try self.reportColumnarRowObservation(operand);
         return self.expect(id, try self.builder.borrowOf(referent), expected);
     }
 
@@ -28974,6 +29237,22 @@ const Checker = struct {
         if (self.builder.get(of) == .array) {
             const array = self.builder.get(of).array;
             if (array.element == .poison) return self.record(id, .poison);
+            if (id != self.callee and selector == .identifier and self.isColumnarArrayPlace(base)) {
+                if (try self.builder.lookupField(array.element, name)) |field| {
+                    if (self.sealedHere(array.element)) return self.reportSealed(id, array.element, "only its own module can read its parts");
+                    const ordinal: types_mod.FieldOrdinal = @enumFromInt(field.index);
+                    try self.field_names.put(self.gpa, self.ast.exprMain(id), .{ .receiver = array.element, .field = ordinal });
+                    try self.place_projections.put(self.gpa, id, .{
+                        .base = base,
+                        .observations = adjustment.observations,
+                        .receiver = of,
+                        .field = ordinal,
+                        .column = true,
+                    });
+                    if (adjustment.observations > 0) try self.readonly_places.put(self.gpa, id, {});
+                    return self.finishSelection(id, try self.builder.arrayOfLength(field.ty, array.length), expected);
+                }
+            }
             if (self.arithmeticHolds(array.element)) {
                 if (types_mod.Swizzle.fromName(base, of, adjustment.observations, name)) |swizzle| {
                     if (self.builder.arrayCount(array.length)) |count| {
@@ -32373,6 +32652,22 @@ const Checker = struct {
             });
             if (v == .poison) poisoned = true;
             if (v == .never) diverges = true;
+            // Module constants are materialized directly into static storage
+            // and do not enter the function's layout flow. Their fields still
+            // receive only compatible arrays, including fresh literals.
+            if (self.generic != .none and self.ast.declTag(self.generic) == .constant and self.builder.get(v) == .array) {
+                const value = self.ast.withoutGroups(c.args[i + 1]);
+                const columnar = self.columnar_constructions.contains(value) or self.isKnownColumnarValue(value);
+                const required = self.builder.view().fieldStorage(want, at).array;
+                if (columnar != (required == .columnar)) {
+                    const help = switch (required) {
+                        .ordinary => "supply a fresh array literal or an existing ordinary array",
+                        .columnar => "supply a fresh array literal",
+                    };
+                    _ = try self.report(.t_soa_layout, value, array_field_layout_message, .{}, help);
+                    poisoned = true;
+                }
+            }
         }
 
         // The base is written last and checked last, against the literal's
@@ -33747,7 +34042,7 @@ const Checker = struct {
         const outer = settling.watch.hit;
         settling.watch.hit = null;
         const written = try self.partRef(part);
-        var ty = try self.typeOfPart(written);
+        var ty = try self.typeOfPart(part, written);
         const hit = settling.watch.hit;
         settling.watch.hit = outer;
         // Reported whatever a part read inside this one reported: each part
@@ -46280,6 +46575,102 @@ test "places under one root overlap by prefix, not by root" {
         \\    bump(&o.inner, copy(o).z)
         \\}
     ));
+}
+
+test "columnar place source diagnostics distinguish aliasing from disjoint rows and fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const decls =
+        \\@(copyable)
+        \\struct Particle { x: UInt8, y: UInt8 }
+        \\pub fn both(inout a: UInt8, inout b: UInt8) {
+        \\    a = 1
+        \\    b = 2
+        \\}
+        \\pub fn column_and_cell(inout column: [UInt8; 2], inout cell: UInt8) {
+        \\    column[0] = 1
+        \\    cell = 2
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var particles: @soa [Particle; 2] = [
+        \\        .{ x = 0, y = 0 }, .{ x = 0, y = 0 },
+        \\    ]
+        \\
+    ;
+    const cases = [_]struct { call: []const u8, aliases: bool }{
+        .{ .call = "both(&particles.x[0], &particles[0].x)", .aliases = true },
+        .{ .call = "both(&particles.x[1], &particles[0].x)", .aliases = false },
+        .{ .call = "both(&particles.x[0], &particles[0].y)", .aliases = false },
+        .{ .call = "both(&particles.x[0], &particles[UInt64(particles[1].y)].x)", .aliases = true },
+        .{ .call = "column_and_cell(&particles.x, &particles[UInt64(particles[1].y)].x)", .aliases = true },
+        .{ .call = "column_and_cell(&particles.x, &particles[UInt64(particles[1].y)].y)", .aliases = false },
+    };
+    for (cases) |case| {
+        var sink = Sink.init(gpa);
+        const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n    particles[0].x\n}}\n", .{ decls, case.call });
+        _ = try checkSourceInto(gpa, text, &sink);
+        var alias_count: usize = 0;
+        for (sink.items()) |diagnostic| {
+            if (diagnostic.severity != .err) continue;
+            if (diagnostic.code != .n_aliased) {
+                std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.call, diagnostic.message });
+                return error.TestUnexpectedResult;
+            }
+            alias_count += 1;
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(case.aliases)), alias_count);
+    }
+}
+
+test "a columnar row can be gathered but cannot supply a contiguous observation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { x: UInt8, y: UInt8 }
+        \\impl Particle {
+        \\    pub fn advance(inout self: Self) { self.x = 1 }
+        \\    pub fn observe(self: Self) -> borrow Self where borrows(self) { borrow self }
+        \\    pub fn inspect(self: Self) -> UInt8 { self.x }
+        \\    pub fn owned(sink self: Self) -> UInt8 { self.x }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var particles: @soa [Particle; 2] = [
+        \\        .{ x = 0, y = 0 }, .{ x = 1, y = 2 },
+        \\    ]
+        \\
+    ;
+    const cases = [_]struct { body: []const u8, wants: ?[]const u8 }{
+        .{ .body = "let row = borrow particles[0]\n    row.x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "&particles[0].advance()\n    particles[0].x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "let row = particles[0].observe()\n    row.x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "for read row in particles { let _ = row.x }\n    particles[0].x", .wants = "a columnar array cannot lend whole rows during iteration" },
+        .{ .body = "for inout row in particles { row.x = 1 }\n    particles[0].x", .wants = "a columnar array cannot lend whole rows during iteration" },
+        .{ .body = "particles[0].inspect()", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "copy(particles[0]).inspect()", .wants = null },
+        .{ .body = "let cell = borrow particles[0].x\n    *cell", .wants = null },
+        .{ .body = "let column = borrow particles.x\n    (*column)[0]", .wants = null },
+        .{ .body = "copy(particles[0]).owned()", .wants = null },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n}}\n", .{ declarations, case.body });
+        var sink = Sink.init(gpa);
+        _ = try checkSourceInto(gpa, text, &sink);
+        var observed = false;
+        for (sink.items()) |report| {
+            if (report.severity != .err) continue;
+            if (report.code == .t_soa_layout and case.wants != null and std.mem.eql(u8, report.message, case.wants.?)) {
+                observed = true;
+            } else {
+                std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.body, report.message });
+                return error.TestUnexpectedResult;
+            }
+        }
+        if (observed != (case.wants != null)) std.debug.print("missing columnar observation diagnostic in {s}\n", .{case.body});
+        try testing.expectEqual(case.wants != null, observed);
+    }
 }
 
 test "parentheses do not change which places overlap" {

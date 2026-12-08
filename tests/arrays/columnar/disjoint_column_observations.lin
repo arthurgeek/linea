@@ -1,0 +1,32 @@
+@(copyable)
+struct Sample {
+    id: UInt8,
+    payload: UInt64,
+}
+
+fn main() -> UInt8 {
+    var rows: @soa [Sample; 3] = [
+        .{ id = 7, payload = 70 },
+        .{ id = 8, payload = 80 },
+        .{ id = 9, payload = 90 },
+    ]
+    {
+        let ids = rows.id.as_slice()
+        rows[1].payload = 81
+        rows.payload[2] = 91
+        if ids[0] != 7 || ids[1] != 8 || ids[2] != 9 {
+            return 1
+        }
+    }
+
+    let first = borrow rows[0].id
+    let second = borrow rows.id[1]
+    rows[2].id = 10
+    if *first != 7 || *second != 8 {
+        return 2
+    }
+    if rows[1].payload != 81 || rows[2].payload != 91 {
+        return 3
+    }
+    0
+}

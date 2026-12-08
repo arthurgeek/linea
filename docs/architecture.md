@@ -293,6 +293,21 @@ the original scalar accumulator. The scalar loop starts at the first element
 left after all full packets. Folds with other contribution expressions use
 the ordinary packet loop.
 
+For a fixed, unconditional packet loop with one contiguous load and one
+contiguous store, the emitter passes the target's interleave limit to LLVM
+as an unroll count, bounded by the number of full packets. LLVM duplicates
+the verified packet body. The scalar cleanup still starts after the last
+full packet. Loops with checked replay use their existing commit boundary.
+
+On the scalar-affine path, a non-failing loop over fields of one ordinary
+record array can combine adjacent floating-point stores. Admission excludes
+calls, conditional execution and unproved checks. The affine dependence
+proof rejects overlapping accesses across iterations. Within one iteration,
+verified field geometry makes overlapping scalar accesses name the same cell.
+Each read of a written cell takes its latest staged value. The packet emits
+stores in source order and combines consecutive writes only when their
+distinct fields are adjacent in the same record.
+
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
 has one divergent loop. Other numerical helpers are non-iterating, and
@@ -469,6 +484,33 @@ more than one element, and instantiation, MIR, backend layout and hover
 consume the ordinary concrete type. Shape inference adds O(d) work for d
 nested array dimensions, with no table sized by the program or repeated walk
 of sibling elements.
+
+## Fixed-array storage qualification
+
+The array TypeId continues to record its element and length. A storage use
+also carries an ordinary or columnar layout. Typing records written
+qualifications, column selections, and declared record field layouts.
+The ownership pass compares a column projection and an indexed row field
+through their common logical place, including named fields of zero size.
+
+Instance discovery propagates storage through the checked ownership flow.
+It settles calls, control-flow joins, and results before publishing
+reachable function instances. Each parameter can specialize independently,
+including operands selected through a comparison trait. Ordinary pointer
+storage keeps its width when the pointer observes a columnar array.
+Discovery records both settled layouts for reachable layout-dependent
+expressions. Lowering can also read the representation of a construction,
+declared projection, selected result or already established slot directly.
+If none of those sources supplies a fact for a reachable instantiated
+record-array value, lowering reports a compiler defect.
+
+MIR records storage layouts on locals, values, and returns. Its shared
+column descriptor derives offsets and strides from the target type layout.
+The verifier checks those addresses and holds transfers to the declared
+layouts even where their byte widths are equal. MLIR emission consumes
+the verified placement and extent. Storage qualification and SIMD
+execution requests remain independent
+([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
 
 ## Literals settled by use
 
@@ -2776,10 +2818,17 @@ integer array cells. Boolean predicates use one SSA bit per lane and store
 normalized bytes. Packed loads normalize Boolean bytes and widen stored
 integers according to their signedness. Vector emission and numerical cost
 collection share the slice rooted at stores, branch predicates and checks.
+For fixed record fields the checker retains the affine expression keyed by
+its MIR offset, along with the proved iteration interval. Emission validation
+matches the retained access to that expression and checks both endpoints
+against the selected field's range before using distinct columns as disjoint.
 
 For integer addition, subtraction, multiplication and negation, packet
-arithmetic uses widened words for narrower integers and LLVM overflow operations for 64-bit
-integers. A packet with potentially failing operations stages its array
+arithmetic uses widened words for narrower integers. Packed 64-bit lanes
+check carry, borrow, signed overflow or exact product range directly.
+LLVM 21.1.8 on AArch64 can commit a store and report a different replay cursor
+when lowering a reduction of vector overflow-intrinsic flags, even if every
+input fits. A packet with potentially failing operations stages its array
 stores. Later reads of the same cell forward the latest staged value for
 each lane and read memory only for lanes with no staged value. The dependence
 proof forbids memory conflicts across iterations. The packet commits stores
@@ -3483,6 +3532,18 @@ selection use the same region lowering as user-written loops. Whole-array
 arithmetic enters that lowering through ordinary counted MIR. The GPU backend
 uses its independent device profile on the same verified MIR. Requested and
 ordinary source-loop tests can also build with both LLVM vectorizers disabled.
+Range-proven integer comparisons preserve their operand widths. The planner
+costs those same widths, while checked arithmetic and address computation keep
+their required widths. When a conditional packet can neither fail nor call
+another function, writes to the same private array cell can stay in SSA
+until packet commit. Later writes replace the affected lanes and reads use
+the staged values for lanes already written.
+
+A counted Boolean scan can reduce packed storage when its body and exits
+prove a read-only `all` or `any` operation. A producer whose only exit returns
+such a reduction of its private mask can fold complete packets directly
+from the staged predicates. An input guard failure still enters the original
+scalar producer. A loop with a scalar remainder uses the ordinary stored mask.
 The source-loop Transform schedule exposes recorded ordinary callback
 calls at `-O2` and `-O3`. Its annotations identify producer-selected sites
 for inlining and carry no purity or independence guarantee.

@@ -1,0 +1,5 @@
+error[T-SoaLayout]: a columnar array cannot supply a contiguous row slice
+ --> tests/arrays/columnar/ordinary_helper_cannot_slice_columnar_rows.lin:8:5
+  |
+8 |     samples.as_slice()[0].id
+  |     ^^^^^^^^^^^^^^^^^^ slice a column or convert the array with `mem.to_aos`

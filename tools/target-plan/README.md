@@ -35,7 +35,14 @@ without consulting the host. Deployment must pair the helper with the supported
 production compiler/toolchain; cost estimates do not certify two arbitrary LLVM
 versions have identical defaults.
 
-## Protocol 2, selection policy 1
+## Protocol 3, selection policy 1
+
+Protocol 3 requires `scalar_affine` in every candidate and carries the
+split-vector request and adjacent-store cost operation. The compiler and helper
+require matching protocol versions. The helper build identity fingerprints cost
+results for caching. It cannot substitute for the wire version when locating
+a helper on `PATH`. A mismatched pair requires refreshing both tools with
+`nix develop -c zig build` from the current checkout.
 
 One stdin JSON object produces one stdout JSON object. Unknown object fields,
 wrong versions, invalid IDs/dependencies/types and malformed alignments are
@@ -47,7 +54,7 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 ```json
 {
-  "protocol": 2,
+  "protocol": 3,
   "policy": 1,
   "request_digest": "opaque-caller-proof-fingerprint",
   "target": {"triple": "...", "layout": "...", "cpu": null, "features": null},
@@ -60,8 +67,16 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 Each region can describe different scalar types and widths. Costs cover
 arithmetic, comparisons, select, broadcast, numeric casts, and address-space0
-load/store and masked gathers with supplied power-of-two alignment. Gather
-costs use the target’s variable-mask query for vector candidates. Cast requests specify the
+load/store, masked gathers and scatters with supplied power-of-two alignment.
+The caller can describe a verified unmasked strided operation as
+`affine_load` or `affine_store`. A candidate reports `scalar_affine` when
+none of those operations has a legal native gather or scatter. In that case
+the helper costs the scalar lane loads and stores plus their vector
+inserts or extracts. `affine_store_pair` represents two verified adjacent
+floating-point fields. Scalar-affine packets cost a shuffle and a grouped
+store per row. Other plans cost the two individual stores.
+Irregular or masked accesses retain the variable-mask
+cost query. Cast requests specify the
 source width and the destination type. Integer operations describe already
 expanded primitive work. Other masked memory operations, reductions, effects,
 calls and scalable planning have no direct query. Unknown
@@ -72,6 +87,13 @@ for a requested scalar full-width fallback.
 Each region supplies its exact unsigned64 iteration count. The helper asks the
 target's fixed register width, then enumerates powers of two from the minimum
 multi-lane VF2 through the smaller of the count and register-bits/element-bits.
+The normal element width is the widest operand. For admitted straight-line
+loops over contiguous streams with different element widths, the driver can
+set `split_wider_vectors` to `true`. The width cap can then rise to the lanes
+that fit the narrowest memory element, up to twice the normal cap. LLVM costs
+the operations at each full logical width and may legalize wider values into
+multiple native registers. The emitter still checks the entire logical packet
+before committing any of its stores and replays from its first lane if needed.
 These are bounded candidates, not a claim of globally optimal widths. Each candidate costs
 the entire submitted operation list using TTI reciprocal-throughput queries.
 The selected valid candidate minimizes vector-cost/VF; ties keep the smaller VF.
