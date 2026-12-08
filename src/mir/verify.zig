@@ -2331,7 +2331,11 @@ const Function = struct {
                 try self.reportFunction("signature parameter {d} type differs from its slot", .{i});
                 return false;
             }
-            const wants_address = self.module.parameterSlotRoleOf(param) == .managed_address;
+            const role = self.module.parameterSlotRoleOf(param, self.mir.slotStorageOf(local)) orelse {
+                try self.reportFunction("signature parameter {d} has no physical storage layout", .{i});
+                return false;
+            };
+            const wants_address = role == .managed_address;
             if ((self.mir.slotRoleOf(local) == .managed_address) != wants_address) {
                 try self.reportFunction("signature parameter {d} convention differs from its slot", .{i});
                 return false;
@@ -6521,6 +6525,31 @@ test "a direct call requires the callee's physical array layout" {
     const result = try h.run();
     try testing.expect(!result.ok);
     try expectSaid(result.said, "passes managed address argument 0 with a different physical layout");
+}
+
+test "columnar direct ABI reads the physical parameter and return layouts" {
+    const gpa = testing.allocator;
+    const array = Harness.callback_array;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const layout: types_mod.StorageType = .{ .ty = array, .array = .columnar };
+    b.return_type = array;
+    b.return_array = .columnar;
+    b.param_count = 1;
+    const slot = try b.addStorageLocal(layout, .value);
+    const entry = try b.addBlock();
+    const address = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = address } });
+    var h = try Harness.init(gpa, try behindTheEntry(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const function: FunctionId = .at(1);
+
+    // Isolate which table the ABI consults. The physical array still has
+    // aggregate storage when the ordinary layout lookup says scalar.
+    @constCast(h.module.layouts)[array.index()] = Layout.scalar;
+    try testing.expect(!h.module.returnsByAddress(array));
+    try testing.expect(h.module.returnsIndirectly(function));
+    try testing.expect(h.module.arrivesByAddress(h.module.functionOf(function), 0));
 }
 
 test "an indirect return requires the declared physical array layout" {

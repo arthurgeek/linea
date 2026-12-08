@@ -601,6 +601,19 @@ const Mono = struct {
         return mir_mod.valueRole(self.pool.layoutOf(ty));
     }
 
+    fn storageLayout(self: *Mono, storage: types_mod.StorageType) std.mem.Allocator.Error!types_mod.Layout {
+        if (storage.array == .ordinary or self.pool.get(storage.ty) == .borrow) return self.pool.layoutOf(storage.ty);
+        const typing = self.pool.view();
+        if (storage.array == .columnar) {
+            const fixed = self.column_layouts.getOrNote(self.gpa, &typing, storage.ty) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidColumnarType => @panic("compiler defect: missing fixed columnar ABI layout"),
+            };
+            return fixed.storage;
+        }
+        return typing.storageLayout(storage) orelse @panic("compiler defect: missing growable columnar ABI layout");
+    }
+
     /// Where a run of bytes sits in the pool, adding it if it is new.
     ///
     /// Takes what the blob holds rather than how it was spelled, because not
@@ -1248,7 +1261,8 @@ fn lowerFunction(
         const slot_ty = mir_mod.parameterSlotType(mono.pool.erased(param_types[i]));
         const param = typing.callableParams(typing.get(source.signature).callable)[i];
         const storage: types_mod.StorageType = .{ .ty = slot_ty, .array = key.parameterStorage(@intCast(i)) };
-        _ = try b.addStorageLocal(storage, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
+        const layout = try mono.storageLayout(storage);
+        _ = try b.addStorageLocal(storage, mir_mod.parameterSlotRole(param, layout.isAggregate()));
     }
 
     b.param_count = @intCast(params.len);
@@ -6040,8 +6054,10 @@ const Lowerer = struct {
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
         if (ty != .never) {
-            const call = try self.b.addCall(self.block, self.mono.callResultRole(ty), ty, span, callee, args);
-            self.b.insts.items(.array_storage)[call.index()] = self.mono.instances.instances[callee.index()].array_result;
+            const storage: types_mod.StorageType = .{ .ty = ty, .array = self.mono.instances.instances[callee.index()].array_result };
+            const role = mir_mod.valueRole(try self.mono.storageLayout(storage));
+            const call = try self.b.addCall(self.block, role, ty, span, callee, args);
+            self.b.insts.items(.array_storage)[call.index()] = storage.array;
             return call;
         }
         _ = try self.b.setCallNoreturn(self.block, span, callee, args);

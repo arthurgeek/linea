@@ -952,13 +952,16 @@ pub const Module = struct {
     }
 
     pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
-        if (storage.array.isGrowableColumnar()) return self.types.storageLayout(storage) orelse
-            std.debug.panic("compiler defect: type {d} cannot carry a growable columnar descriptor", .{storage.ty.index()});
+        return self.findStorageLayout(storage) orelse
+            std.debug.panic("compiler defect: type {d} has no {s} storage layout", .{ storage.ty.index(), @tagName(storage.array) });
+    }
+
+    fn findStorageLayout(self: *const Module, storage: types_mod.StorageType) ?Layout {
+        if (storage.array.isGrowableColumnar()) return self.types.storageLayout(storage);
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
         if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
-        const layout = self.column_layouts.entries.get(storage.ty) orelse
-            std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
+        const layout = self.column_layouts.entries.get(storage.ty) orelse return null;
         return layout.storage;
     }
 
@@ -1073,8 +1076,9 @@ pub const Module = struct {
     /// so the check was off for exactly the parameters the emitter copies.
     pub fn arrivesByAddress(self: *const Module, f: *const Mir, i: usize) bool {
         if (i >= f.param_count) return false;
-        if (f.slotRoleOf(LocalId.at(@intCast(i))) == .managed_address) return true;
-        return self.layoutOf(f.locals[i]).isAggregate();
+        const local = LocalId.at(@intCast(i));
+        if (f.slotRoleOf(local) == .managed_address) return true;
+        return self.layoutOfStorage(f.slotStorageOf(local)).isAggregate();
     }
 
     /// Whether a function hands its result back through storage the caller
@@ -1094,13 +1098,12 @@ pub const Module = struct {
     /// takes a handle rather than a type.
     pub fn returnsIndirectly(self: *const Module, f: FunctionId) bool {
         if (f == self.entry) return false;
-        return self.returnsByAddress(self.functionOf(f).return_type);
+        return valueRole(self.layoutOfStorage(self.functionOf(f).returnStorage())) == .managed_address;
     }
 
     /// Whether a callable whose result is `result` hands it back through
-    /// storage the caller owns. A signature has no handle, so an indirect call
-    /// asks it by type; a function asks `returnsIndirectly`, which is this
-    /// with the entry point's exception.
+    /// storage the caller owns. An indirect call reads the ordinary ABI of
+    /// its signature; a direct call reads the body's physical result layout.
     pub fn returnsByAddress(self: *const Module, result: TypeId) bool {
         return valueRole(self.layoutOf(result)) == .managed_address;
     }
@@ -1113,9 +1116,10 @@ pub const Module = struct {
         return parameterArrivesByAddress(param, self.layoutOf(param.ty).isAggregate());
     }
 
-    /// The role of the slot `param` arrives in, by its declared type.
-    pub fn parameterSlotRoleOf(self: *const Module, param: types_mod.CallableParam) SlotRole {
-        return parameterSlotRole(param, self.layoutOf(param.ty).isAggregate());
+    /// The role required by a direct body's parameter and physical slot.
+    pub fn parameterSlotRoleOf(self: *const Module, param: types_mod.CallableParam, storage: types_mod.StorageType) ?SlotRole {
+        const layout = self.findStorageLayout(storage) orelse return null;
+        return parameterSlotRole(param, layout.isAggregate());
     }
 
     /// The signature an indirect call goes through: the callable type of the
