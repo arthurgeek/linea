@@ -3009,13 +3009,14 @@ const Lowerer = struct {
     fn fieldAddr(self: *Lowerer, base: InstId, result_ty: TypeId, offset: u32, part: Inst.Part, span: Span) !InstId {
         const off = try self.emit(.constant, .u64, span, .{ .constant = offset });
         const data: Inst.Data = .{ .field = .{ .base = base, .offset = off, .part = part } };
-        if (self.types().get(result_ty) == .array and part != .none) {
+        const shape = self.types().get(result_ty);
+        if ((shape == .array or shape == .struct_ or shape == .borrow) and part != .none) {
             const record_ty = self.b.insts.items(.ty)[base.index()];
             const record = self.types().get(record_ty);
             const ordinal = @intFromEnum(part);
             if (record == .struct_ and ordinal < record.struct_.field_count) {
                 const storage = self.types().fieldStorage(record_ty, ordinal);
-                if (storage.ty == result_ty and storage.array == .columnar)
+                if (storage.ty == result_ty and storage.array != .ordinary)
                     return self.b.addInst(self.block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = result_ty, .array_storage = storage.array, .span = span, .data = data });
             }
         }

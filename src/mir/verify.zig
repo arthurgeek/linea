@@ -214,12 +214,12 @@ pub fn verify(
     // projection's ordinal must not turn it into an ordinary byte offset
     // into a record whose fields can have distinct physical layouts.
     const field_layouts = module.types.fields.items(.layout);
-    if (std.mem.indexOfScalar(types_mod.ArrayStorage, field_layouts, .columnar) != null) {
+    if (!std.mem.allEqual(types_mod.ArrayStorage, field_layouts, .ordinary)) {
         qualified_records = try .initEmpty(gpa, type_count);
         for (module.types.pool, 0..) |ty, index| {
             if (ty != .struct_) continue;
             const first_field = ty.struct_.first_field;
-            if (std.mem.indexOfScalar(types_mod.ArrayStorage, field_layouts[first_field..][0..ty.struct_.field_count], .columnar) != null)
+            if (!std.mem.allEqual(types_mod.ArrayStorage, field_layouts[first_field..][0..ty.struct_.field_count], .ordinary))
                 qualified_records.set(index);
         }
     }
@@ -327,8 +327,10 @@ pub fn verify(
 ///
 /// **Bound:** one pass over each static's parts, and one member lookup per part.
 fn verifyColumnLayouts(gpa: std.mem.Allocator, module: *const Module, sink: *Sink) std.mem.Allocator.Error!bool {
-    for (module.types.fields.items(.layout)) |mode| {
-        if (mode.isGrowableColumnar()) return columnLayoutDefect(sink);
+    for (module.types.fields.items(.layout), module.types.fields.items(.ty)) |mode, ty| {
+        if (mode.isGrowableColumnar() and
+            module.types.columnarCollectionStorageLayout(.{ .ty = ty, .array = mode }) == null)
+            return columnLayoutDefect(sink);
     }
     var expected = mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -6541,6 +6543,62 @@ test "columnar descriptor transport verifies an exact direct call layout" {
 
 test "columnar vector descriptor transport verifies an exact direct call layout" {
     try checkColumnarDescriptorCall(.columnar_vec);
+}
+
+test "columnar collection fields verify the enclosing record's physical offsets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    const slot = try b.addLocal(Harness.holder, .managed_address);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.holder, .span = Span.empty, .data = .{ .local = slot } });
+    const first_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    const first = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = first_offset, .part = .at(0) } } });
+    const second_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 24 } });
+    _ = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.plain, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = second_offset, .part = .at(1) } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    const types = &h.module.types;
+    const field = types.get(Harness.holder).struct_.first_field;
+    @constCast(types.fields.items(.ty))[field] = Harness.big;
+    @constCast(h.module.layouts)[Harness.holder.index()] = types.layoutOf(Harness.holder);
+    try testing.expectEqual(@as(u32, 24), types.fieldOffset(Harness.holder, 1));
+    try testing.expect((try h.run()).ok);
+
+    try nameColumnarCollection(types, gpa, Harness.big, .columnar_range);
+    @constCast(types.fields.items(.layout))[field] = .columnar_range;
+    @constCast(h.module.layouts)[Harness.holder.index()] = types.layoutOf(Harness.holder);
+    try testing.expectEqual(@as(u32, 32), types.fieldOffset(Harness.holder, 1));
+    const function = &functions[1];
+    function.insts.items(.array_storage)[first.index()] = .columnar_range;
+    function.insts.items(.data)[second_offset.index()].constant = 32;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted.ok);
+
+    function.insts.items(.data)[second_offset.index()].constant = 24;
+    const displaced = try h.run();
+    try testing.expect(!displaced.ok);
+    try expectSaid(displaced.said, "projection does not match its qualified record field");
+    function.insts.items(.data)[second_offset.index()].constant = 32;
+
+    function.insts.items(.data)[first.index()].field.part = .none;
+    function.insts.items(.array_storage)[first.index()] = .ordinary;
+    const hidden = try h.run();
+    try testing.expect(!hidden.ok);
+    try expectSaid(hidden.said, "projection does not match its qualified record field");
+
+    @constCast(types.fields.items(.layout))[field] = .columnar_vec;
+    const incompatible_field = try h.run();
+    try testing.expect(!incompatible_field.ok);
+    try expectSaid(incompatible_field.said, "does not carry the checked layouts of its columnar storage");
 }
 
 test "columnar Result payload projections verify their representation and placement" {
