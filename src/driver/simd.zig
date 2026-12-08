@@ -366,7 +366,13 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     }
                     result.ready = false;
                 } else {
-                    selection.width = answer.outcome.plan.vf;
+                    const plan = answer.outcome.plan;
+                    selection.width = plan.vf;
+                    if (selection.report.outcome.accepted.reduction != null) for (plan.candidates) |candidate| {
+                        if (candidate.vf != plan.vf) continue;
+                        selection.or_packets = vectors.orPacketCount(selection.*, candidate.max_interleave);
+                        break;
+                    };
                     if (selection.report.functions == null) continue;
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
                     _ = selectPaired(module, selection, answer.outcome.plan);
