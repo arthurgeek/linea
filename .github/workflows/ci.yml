@@ -300,7 +300,7 @@ jobs:
         # list and the enum disagree, so no entry can be dropped by
         # forgetting.
         sanitizer: [address, thread]
-        part: [corpus, runtime]
+        part: [corpus, runtime, transcripts]
         # A sanitizer whose run `changes` found inherited, or not needed.
         exclude: ${{ fromJSON(needs.changes.outputs.sanitize-exclude) }}
     steps:
@@ -342,8 +342,9 @@ jobs:
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
-      # Give the program cases their own runner and budget. The second runner
-      # tests the runtime, command transcripts and examples under the same sanitizer.
+      # Each sanitizer qualifies corpus cases, runtime and examples, and command
+      # transcripts on separate runners. Library-test transcripts can take
+      # several minutes even after the example suite has finished.
       - name: Runtime C tests under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
         # The runtime's own C tests, built by `cc` with the sanitizer's
@@ -361,7 +362,7 @@ jobs:
           nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Command transcripts under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
+        if: matrix.part == 'transcripts'
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT

@@ -150,7 +150,7 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     const sanitize = try workflowJob(workflow, "sanitize");
     const native = "- name: Runtime C tests under ${{ matrix.sanitizer }}";
     try testing.expect(std.mem.indexOf(u8, check, native) == null);
-    try testing.expectEqualStrings("part: [corpus, runtime]", try onlyLineWith(sanitize, "part: ["));
+    try testing.expectEqualStrings("part: [corpus, runtime, transcripts]", try onlyLineWith(sanitize, "part: ["));
     try testing.expectEqualStrings("name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})", try onlyLineWith(sanitize, "name: sanitize ("));
     const runtime = try stepText(sanitize, "Runtime C tests under ${{ matrix.sanitizer }}");
     const examples = try stepText(sanitize, "Examples under ${{ matrix.sanitizer }}");
@@ -158,7 +158,7 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(runtime, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(examples, "if:"));
-    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(transcripts, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(transcripts, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
