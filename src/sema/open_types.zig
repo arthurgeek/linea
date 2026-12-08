@@ -35,6 +35,7 @@ pub const Pending = struct {
         operation,
         array_operation: struct { lane: usize, quotient: bool },
         float_literal,
+        bitwise,
     },
 };
 

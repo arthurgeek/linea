@@ -1119,7 +1119,7 @@ const Builder = struct {
             // parentheses, `let b = -a` moved `a` -- the position passed
             // straight through a node that produces a new value from one it
             // only looked at.
-            .negate, .not => try self.expr(self.ast.unaryOperand(id), .reading),
+            .bit_not, .negate, .not => try self.expr(self.ast.unaryOperand(id), .reading),
             // Counting back from an end builds a value out of a number it
             // read, so what it counts by is observed wherever the count is
             // written.
@@ -1144,7 +1144,7 @@ const Builder = struct {
             // call's arguments do. A panic reads its message after evaluating
             // its location, so evaluating that location cannot release or
             // change storage the message borrows.
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .panic_at => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .panic_at => {
                 const p = self.ast.binary(id);
                 try self.building.append(self.gpa, id);
                 defer _ = self.building.pop();
@@ -1376,7 +1376,7 @@ const Builder = struct {
             .interp => true,
             .call, .struct_literal, .array_literal, .tuple_literal, .variant_ref, .copy_, .borrow, .try_, .lambda => true,
             .range => true,
-            .int_literal, .float_literal, .str_literal, .embed, .embed_bytes, .bool_literal, .unit_literal, .negate, .not => true,
+            .int_literal, .float_literal, .str_literal, .embed, .embed_bytes, .bool_literal, .unit_literal, .bit_not, .negate, .not => true,
             // A value built from the number after the caret, which no place
             // names.
             .from_end => true,
@@ -1385,7 +1385,7 @@ const Builder = struct {
             // An index names a place rather than yielding a value: it is a
             // step in a path, so what it reaches is part of a binding.
             .index => false,
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => true,
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => true,
         };
     }
 

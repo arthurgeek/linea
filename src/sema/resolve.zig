@@ -16384,7 +16384,7 @@ const Resolver = struct {
                 try self.place(b.lhs, .assigned);
             },
 
-            .grouped, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => try self.expr(self.ast.unaryOperand(id)),
             .loop_ => try self.ordinaryLoopBody(self.ast.unaryOperand(id)),
 
             // A pattern's names are fields and binders, neither of which is a
@@ -16735,7 +16735,7 @@ const Resolver = struct {
                 }
             },
 
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or, .panic_at => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or, .panic_at => {
                 const b = self.ast.binary(id);
                 try self.expr(b.lhs);
                 try self.expr(b.rhs);
@@ -16865,7 +16865,7 @@ const Resolver = struct {
                 break :blk self.containsErr(c.cond) or self.containsErr(c.then) or
                     (c.otherwise != ExprId.none and self.containsErr(c.otherwise));
             },
-            .grouped, .negate, .not, .loop_, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.containsErr(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .not, .loop_, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.containsErr(self.ast.unaryOperand(id)),
             .break_, .return_ => blk: {
                 const value = self.ast.unaryOperand(id);
                 break :blk value != ExprId.none and self.containsErr(value);
@@ -16898,7 +16898,7 @@ const Resolver = struct {
                 }
                 break :blk false;
             },
-            .index, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => blk: {
+            .index, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => blk: {
                 const b = self.ast.binary(id);
                 break :blk self.containsErr(b.lhs) or self.containsErr(b.rhs);
             },

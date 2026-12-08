@@ -195,7 +195,7 @@ expression   ::= literal | qualified | "(" expression ")" | tuple
                | "panic" "(" expression ("," expression)? ")"
                | ("embed" | "embed_bytes") "(" string ")"
                | expression "." name
-              | "!" expression
+              | "!" expression | "~" expression
               | expression binop expression
               | expression cmpop expression
               | expression logop expression
@@ -247,7 +247,7 @@ format_spec  ::= (fill? align)? "+"? "0"? digits? ("." digits)? "?"?
 fill         ::= a character other than "{", "}", "\", a quote, a tab
                  or a line break
 align        ::= "<" | ">" | "^"
-binop        ::= "+" | "-" | "*" | "/" | "%"
+binop        ::= "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "^" | "|"
 assignop     ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
 cmpop        ::= "==" | "!=" | "<" | "<=" | ">" | ">="
 logop        ::= "&&" | "||"
@@ -526,7 +526,9 @@ modules. It uses the same default optimization level as `linea build`
 (`-O 2`), accepts an explicit level, and executes each selected case in a
 separate process, serially.
 `--filter TEXT` selects qualified names containing the text; an empty selection
-reports zero measured cases and exits successfully. An ordinary test runs
+reports zero measured cases and exits successfully. If the root loads without
+errors and declares no benchmarks, the command reports an empty selection
+without checking or building a benchmark executable. An ordinary test runs
 through `linea test`; neither command runs the other kind of case. Code in a
 benchmark's outer body runs once. `bench.iter` measures only the repeated
 callbacks, including the opaque iteration input and observed result. Setup,
@@ -542,7 +544,7 @@ contents; standard error carries the description.
 byte's only report: written after an operand, it is stepped over and the
 expression reads on as written, on its line or, where it ends its line, on a
 next line opening with an operator no expression begins with (`+`, `/`, `%`,
-a comparison or `&&`; `||` begins a lambda), since the byte may stand for an operator
+a shift, a comparison or `&&`; `||` begins a lambda), since the byte may stand for an operator
 that carried the line on; and where a parameter or a list element begins, it stands for none.
 
 **[S-String]** A string literal must close before the end of its line. This
@@ -2708,6 +2710,27 @@ type. The left operand determines the type and the right is checked against it;
 a disagreement is diagnosed at the differing operand. Enum tags, `Bool` and
 aggregates other than the numeric arrays and fixed matrices described below are
 not numeric. Unary `-e` requires a numeric scalar, numeric array or numeric matrix.
+
+Binary `&`, `^` and `|` take two values of the same concrete built-in
+unsigned integer type and produce that type. They compute AND, XOR and OR
+on corresponding bits. Prefix `~` inverts every bit of its operand's
+unsigned type. `<<` and `>>` take the same unsigned type for their value
+and shift count. They discard bits shifted out, fill empty positions with
+zero and produce zero for a count at least as large as the type's width.
+
+All binary bitwise operators evaluate their operands in source order and
+associate left to right. Integer literals take context from the result or
+another operand. From tightest to loosest, the infix levels are `* / %`,
+`+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`, and ranges.
+A prefix `^` within an index still counts from the end, and prefix `&`
+still marks an exclusive argument or invocation.
+
+Fixed arrays of unsigned integers support the same bitwise operations
+elementwise. Binary operands can be equal-length arrays or an array and
+a scalar of its element type. An `@simd` request uses the ordinary array
+representation and selects packet width for the compilation target.
+Parenthesize an OR inside a bar-delimited lambda parameter default so the
+closing bar can be read as a delimiter.
 
 A fixed array of numeric scalars supports elementwise `+`, `-`, `*`, `/` and,
 for integer elements, `%`. Two array operands have the same element type and
@@ -5211,7 +5234,7 @@ and cannot declare a requirement. Test, benchmark, lambda and written
 callable-type headers do not admit requirements. A
 predicate must be a `Bool` expression over scalar integer or Boolean parameters,
 integer counts, constants and integer properties, checked integer arithmetic,
-comparisons, and short-circuit Boolean logic. Primitive integer conversions and
+unsigned bitwise operations, comparisons, and short-circuit Boolean logic. Primitive integer conversions and
 a fixed array's length are admitted; arbitrary calls, mutation, effects and
 record scalar-field predicates are not. A fixed-array length can read a pure
 parameter or field path without admitting other operations on that aggregate.
@@ -6022,7 +6045,7 @@ A **constant expression** is:
 - a newtype construction `Name(e)` whose operand is a constant expression of the
   base type and whose newtype is Copyable
   ([ADR 0157](adr/0157-a-newtype-built-from-a-constant-is-a-constant-expression.md));
-- an arithmetic operation whose operands are both constant expressions;
+- an arithmetic or bitwise operation whose operands are constant expressions;
 - a length call `e.length()` whose receiver `e` is a constant expression whose
   value is a fixed array; its value is that array's element count;
 - a reference to an immutable binding whose initialiser is a constant

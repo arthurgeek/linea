@@ -1,0 +1,4 @@
+fn main()->UInt8{
+let masked=|value:UInt8|->UInt8{~value&15}
+masked(UInt8(3)^1<<2|4>>1)
+}

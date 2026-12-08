@@ -145,18 +145,32 @@ fn isRuntimeTrap(detail: []const u8) bool {
     return line != 0 and column != 0;
 }
 
+pub fn reportNoBenchmarks(w: *std.Io.Writer, root: []const u8, filter: []const u8) !void {
+    if (filter.len == 0) {
+        try w.print("no benchmarks in {s}\n", .{root});
+    } else {
+        try w.print("no benchmark name in {s} holds \"{f}\"\n", .{ root, std.zig.fmtString(filter) });
+    }
+    try w.writeAll("0 measured, 0 failed\n");
+    try w.flush();
+}
+
 /// Each measured case has one process and the machine to itself within
 /// this invocation. Only the library reads the clock; startup and reporting
 /// take place outside the measured callbacks.
 pub fn runBenchmarks(gpa: std.mem.Allocator, io: std.Io, binary: []const u8, all: []const Test, root: []const u8, filter: []const u8, w: *std.Io.Writer) !bool {
+    const cases = try selectCases(gpa, all, filter);
+    defer gpa.free(cases);
+    if (cases.len == 0) {
+        try reportNoBenchmarks(w, root, filter);
+        return true;
+    }
     const spawn_as = try toolchain.spawnName(gpa, binary);
     defer gpa.free(spawn_as);
     var group = try TestGroup.open(io);
     defer group.close(io);
     var measured: usize = 0;
     var failed: usize = 0;
-    const cases = try selectCases(gpa, all, filter);
-    defer gpa.free(cases);
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -176,7 +190,6 @@ pub fn runBenchmarks(gpa: std.mem.Allocator, io: std.Io, binary: []const u8, all
         try w.writeAll(result.stderr);
         try w.flush();
     }
-    if (measured + failed == 0) try w.print("no benchmark name in {s} holds \"{f}\"\n", .{ root, std.zig.fmtString(filter) });
     try w.print("{d} measured, {d} failed\n", .{ measured, failed });
     try w.flush();
     return failed == 0;

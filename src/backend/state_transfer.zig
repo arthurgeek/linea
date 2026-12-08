@@ -791,7 +791,7 @@ const Body = struct {
                 else => if (self.prefix) try self.engine.node(self.f.typeOf(instruction), .{ .boundary = .{ .site = self.site(instruction), .location = try self.rootLocation(.local, self.f.localOf(instruction).index(), self.f.typeOf(instruction)) } }) else return self.engine.reject(self.site(instruction), .missing_definition),
             },
             .load_indirect => try self.read(self.before[instruction.index()], try self.access(try self.address(self.f.unaryOf(instruction)), self.f.typeOf(instruction))),
-            .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
                 const operands = self.f.binaryOf(instruction);
                 break :binary try self.scalar(instruction, &.{ operands.lhs, operands.rhs });
             },

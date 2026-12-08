@@ -285,6 +285,14 @@ In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
 
+An admitted unsigned OR fold over one contiguous read-only array can group
+full packets when the selected width's target interleave allowance permits
+it. Each packet position has an independent accumulator. The emitter combines
+them, consumes any full packets left outside a group, then reduces once into
+the original scalar accumulator. The scalar loop starts at the first element
+left after all full packets. Folds with other contribution expressions use
+the ordinary packet loop.
+
 For a fixed, unconditional packet loop with one contiguous load and one
 contiguous store, the emitter passes the target's interleave limit to LLVM
 as an unroll count, bounded by the number of full packets. LLVM duplicates

@@ -428,6 +428,7 @@ pub fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
     if (ty.integerInfo() == null) return false;
     switch (f.tagOf(id)) {
         .neg => return f.typeOf(f.unaryOf(id)) == ty,
+        .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => return ty.isUnsignedInteger() and f.typeOf(f.binaryOf(id).lhs) == ty and f.typeOf(f.binaryOf(id).rhs) == ty,
         .add, .sub, .mul, .div, .rem => {},
         else => return false,
     }
@@ -481,6 +482,7 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
         .load => if (f.slotRoleOf(f.localOf(id)) != .value or !scalar(module, ty)) .unsupported_memory else if (ty == .unit) .unsupported_operation else null,
         .store => if (f.slotRoleOf(f.storeOf(id).local) != .value or !scalar(module, ty)) .unsupported_memory else null,
         .constant => if (!scalar(module, ty)) .unsupported_operation else null,
+        .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => null,
         .add, .sub, .mul, .div, .rem, .neg => if ((ty.isFloat() and f.tagOf(id) != .rem) or integerArithmetic(f, id)) null else .trapping_operation,
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .float_extend, .float_truncate, .int_to_float, .bit_cast, .function_addr, .call, .call_indirect, .ret, .jump, .branch => null,
         .check => if (packetCheck(f, id)) null else .trapping_operation,
@@ -532,7 +534,7 @@ fn confinedObservationInstruction(module: *const mir.Module, f: *const mir.Mir, 
         .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
         .store_raw, .benchmark_barrier, .trap, .call_noreturn, .call_indirect_noreturn => false,
         .call, .call_indirect => unreachable,
-        .constant, .bytes_addr, .source_site, .static_addr, .address_bits, .load, .store, .addr_of, .borrow, .observe, .load_indirect, .load_raw, .storage_addr, .field_addr, .add, .sub, .mul, .div, .rem, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast, .float_math, .check, .function_addr, .foreign_function_addr, .ret, .jump, .branch => true,
+        .constant, .bytes_addr, .source_site, .static_addr, .address_bits, .load, .store, .addr_of, .borrow, .observe, .load_indirect, .load_raw, .storage_addr, .field_addr, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast, .float_math, .check, .function_addr, .foreign_function_addr, .ret, .jump, .branch => true,
     };
 }
 
@@ -1160,7 +1162,7 @@ const Contexts = struct {
                     row.instructions[inst.index()] = switch (tag) {
                         .constant, .function_addr, .store => .uniform,
                         .load => sourceRole(row, plan.loads[inst.index()].?),
-                        .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
+                        .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
                             const pair = f.binaryOf(inst);
                             break :binary joined(row.instructions[pair.lhs.index()], row.instructions[pair.rhs.index()]);
                         },

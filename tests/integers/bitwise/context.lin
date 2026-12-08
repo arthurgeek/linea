@@ -1,0 +1,25 @@
+let inferred = (1 << 7) + UInt8(0)
+
+let inverted = (~0) ^ UInt8(0)
+
+let named_default: UInt8 = ~0
+
+fn through_default[F: fn(value: UInt8 = ~0) -> UInt8](callback: F) -> UInt8 {
+    callback()
+}
+
+fn through_named[F: fn(value: UInt8 = named_default) -> UInt8](callback: F) -> UInt8 {
+    callback()
+}
+
+fn defaulted(value: UInt8 = ~UInt8(0)) -> UInt8 {
+    value
+}
+
+fn main() -> UInt8 {
+    if inferred == 128 && inverted == 255 && defaulted() == 255 && through_default(defaulted) == 255 && through_named(defaulted) == 255 {
+        0
+    } else {
+        1
+    }
+}

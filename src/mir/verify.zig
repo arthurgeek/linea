@@ -1397,6 +1397,17 @@ const Function = struct {
                 // recorded result representations. A mismatched pair is
                 // refused here while the report can name the instruction.
                 switch (mir.tagOf(id)) {
+                    .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => {
+                        const ty = mir.typeOf(id);
+                        const want = self.module.resultRepresentationOf(mir, id);
+                        if (!ty.isUnsignedInteger() or !isInteger(want) or mir.typeOf(p.lhs) != ty or mir.typeOf(p.rhs) != ty or
+                            !sameResultType(self.module.resultRepresentationOf(mir, p.lhs), want) or
+                            !sameResultType(self.module.resultRepresentationOf(mir, p.rhs), want))
+                        {
+                            try self.reportInstruction(id, "%{d} requires identical unsigned integer types", .{id.index()});
+                            return false;
+                        }
+                    },
                     .add, .sub, .mul, .div, .rem => {
                         const want = self.module.resultRepresentationOf(mir, id);
                         if (!sameResultType(self.module.resultRepresentationOf(mir, p.lhs), want) or
@@ -1560,7 +1571,7 @@ const Function = struct {
                 try self.reportInstruction(id, "%{d} {s} cannot produce a code pointer", .{ id.index(), @tagName(tag) });
                 return false;
             },
-            .add, .sub, .mul, .div, .rem, .neg => if (produces_pointer) {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .neg => if (produces_pointer) {
                 try self.reportInstruction(id, "%{d} cannot apply arithmetic to a code pointer", .{id.index()});
                 return false;
             },
@@ -2412,6 +2423,11 @@ const Function = struct {
                 .source_site,
                 .address_bits,
                 .borrow,
+                .bit_and,
+                .bit_xor,
+                .bit_or,
+                .shift_left,
+                .shift_right,
                 .add,
                 .sub,
                 .mul,

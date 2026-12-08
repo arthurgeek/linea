@@ -1609,8 +1609,7 @@ fn typecheckInternal(
         const d = resolution.declaredBy(b);
         c.current = program.moduleOf(d);
         c.generic = d;
-        const annotation = ast.declReturnRef(d);
-        if (annotation.wasWritten()) c.setBindingType(b, try c.bindingTypeCountingLiteral(annotation, ast.declInit(d), false));
+        if (!c.constant_taken[b.index()]) try c.installConstantType(b);
         c.generic = node.DeclId.none;
     }
     c.constants_typed = true;
@@ -6605,6 +6604,7 @@ const Checker = struct {
     callable_default_sites: []?CallableDefaultSite,
     callable_defaults_checked: []bool,
     callable_defaults_ready: bool = false,
+    checking_width_default: bool = false,
     /// Whether every constant's written type has been read. Before that a
     /// name reaching a constant has no type, and the constant is not checked.
     constants_typed: bool = false,
@@ -9915,8 +9915,17 @@ const Checker = struct {
         const at = site.expr.index();
         if (self.callable_defaults_checked[at]) return;
         if (self.callable_defaults_ready) return self.checkCallableDefault(site);
-        if (self.callable_default_sites[at] == null) self.callable_default_sites[at] = site;
+        const requests = self.folded.width_requests;
         _ = try self.worth(site.expr);
+        // Structural callable identity needs its default value at signature
+        // construction. Check an initializer early if folding needs its type.
+        if (self.folded.width_requests != requests) {
+            const previous = self.checking_width_default;
+            self.checking_width_default = true;
+            defer self.checking_width_default = previous;
+            return self.checkCallableDefault(site);
+        }
+        if (self.callable_default_sites[at] == null) self.callable_default_sites[at] = site;
     }
 
     /// The type a parameter of `d` holds a default of when its declared type
@@ -11636,11 +11645,11 @@ const Checker = struct {
         if (expression == ExprId.none) return false;
         return switch (self.ast.exprTag(expression)) {
             .name_ref => self.lengthParameterOf(self.res.targetOf(expression)) != null,
-            .add, .sub, .mul, .div, .rem => blk: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => blk: {
                 const b = self.ast.binary(expression);
                 break :blk self.computedLengthParameter(b.lhs) or self.computedLengthParameter(b.rhs);
             },
-            .grouped, .negate => self.computedLengthParameter(self.ast.unaryOperand(expression)),
+            .grouped, .bit_not, .negate => self.computedLengthParameter(self.ast.unaryOperand(expression)),
             else => false,
         };
     }
@@ -15664,6 +15673,7 @@ const Checker = struct {
                     "the result is not representable",
                 ),
                 .array_operation => |operation| _ = try self.reportArrayOverflow(waiting.expr, t, operation.lane, operation.quotient),
+                .bitwise => _ = try self.reportBitwiseType(waiting.expr, t),
                 .float_literal => unreachable,
             }
         }
@@ -15833,6 +15843,7 @@ const Checker = struct {
             const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(literal)), bits).?;
             return rounded.refusal == null;
         }
+        if (waiting.rule == .bitwise) return t.isUnsignedInteger();
         if (waiting.rule == .array_operation and self.isSymbolicInteger(t)) return true;
         return self.integerLiteralFits(t, waiting.value);
     }
@@ -18683,7 +18694,7 @@ const Checker = struct {
         // A constant read before its written type is has nothing to be
         // checked against. It is checked once that type is read, and what it
         // is worth is folded without it.
-        if (!self.constants_typed) return;
+        if (!self.constants_typed and !self.checking_width_default) return;
         if (self.folded.isOpen(self.siteOf(b))) return self.reportRing(b);
 
         const floor = self.constant_ring.items.len;
@@ -18983,7 +18994,20 @@ const Checker = struct {
 
     /// What an expression is worth, remembered by the shared constant folder.
     fn worth(self: *Checker, id: ExprId) std.mem.Allocator.Error!constfold.Value {
-        return constfold.foldConstant(self.gpa, self.ast, self.res.nameSites(), &self.folded, id);
+        var names = self.res.nameSites();
+        names.scalar_ctx = self;
+        names.bitwise_max = bitwiseMaximum;
+        return constfold.foldConstant(self.gpa, self.ast, names, &self.folded, id);
+    }
+
+    fn bitwiseMaximum(context: *const anyopaque, id: ExprId) ?i128 {
+        const self: *Checker = @ptrCast(@alignCast(@constCast(context)));
+        const checked = self.arithmeticElement(self.builder.exprType(id));
+        const ty = switch (self.builder.get(checked)) {
+            .open_integer => |variable| self.open_types.settled(variable) orelse return null,
+            else => checked,
+        };
+        return if (ty.isUnsignedInteger()) ty.bounds().?.max else null;
     }
 
     /// Whether a folded value was admitted as a constant of a type, and where
@@ -19093,6 +19117,13 @@ const Checker = struct {
         }
     }
 
+    fn installConstantType(self: *Checker, binding: BindingId) std.mem.Allocator.Error!void {
+        const declaration = self.res.declaredBy(binding);
+        const annotation = self.ast.declReturnRef(declaration);
+        if (annotation.wasWritten())
+            self.setBindingType(binding, try self.bindingTypeCountingLiteral(annotation, self.ast.declInit(declaration), false));
+    }
+
     fn checkConstantOnce(self: *Checker, b: BindingId) std.mem.Allocator.Error!void {
         const d = self.res.declaredBy(b);
         const init_expr = self.ast.declInit(d);
@@ -19109,6 +19140,7 @@ const Checker = struct {
             self.generic = outer_generic;
         }
 
+        if (!self.constants_typed) try self.installConstantType(b);
         const annotation = self.ast.declReturnRef(d);
         const want = self.binding_types.get(b);
         // An annotation that was refused still gives the initialiser its
@@ -19316,7 +19348,7 @@ const Checker = struct {
             if (id == .none or (try self.refused_contexts.getOrPut(self.gpa, id)).found_existing) continue;
             switch (self.ast.exprTag(id)) {
                 .grouped, .negate, .copy_ => try pending.append(self.gpa, self.ast.unaryOperand(id)),
-                .add, .sub, .mul, .div, .rem => {
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => {
                     const two = self.ast.binary(id);
                     try pending.append(self.gpa, two.lhs);
                     try pending.append(self.gpa, two.rhs);
@@ -19534,6 +19566,7 @@ const Checker = struct {
             .from_end => self.checkFromEnd(id, expected),
             .logical_and, .logical_or => self.checkLogical(id, expected),
 
+            .bit_not, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => self.checkBitwise(id, expected),
             .add, .sub, .mul, .div, .rem => self.checkBinary(id, expected),
 
             .range => self.checkRange(id, expected),
@@ -20654,8 +20687,8 @@ const Checker = struct {
                         else => return false,
                     }
                 },
-                .negate, .not => try pending.append(self.gpa, .{ .left = self.ast.unaryOperand(left), .right = self.ast.unaryOperand(right) }),
-                .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
+                .bit_not, .negate, .not => try pending.append(self.gpa, .{ .left = self.ast.unaryOperand(left), .right = self.ast.unaryOperand(right) }),
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
                     const a = self.ast.binary(left);
                     const b = self.ast.binary(right);
                     try pending.appendSlice(self.gpa, &.{ .{ .left = a.lhs, .right = b.lhs }, .{ .left = a.rhs, .right = b.rhs } });
@@ -25642,7 +25675,7 @@ const Checker = struct {
         switch (self.ast.exprTag(id)) {
             .tuple_literal => for (self.ast.call(id).args) |component| try self.recordTypeWrittenAsIndex(component),
             .field, .grouped, .negate, .borrow => try self.recordTypeWrittenAsIndex(self.ast.unaryOperand(id)),
-            .index, .add, .sub, .mul, .div, .rem => {
+            .index, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => {
                 const b = self.ast.binary(id);
                 try self.recordTypeWrittenAsIndex(b.lhs);
                 try self.recordTypeWrittenAsIndex(b.rhs);
@@ -35858,6 +35891,7 @@ const Checker = struct {
             .caller_location,
             .err,
             .grouped,
+            .bit_not,
             .negate,
             .dereference,
             .not,
@@ -35865,6 +35899,11 @@ const Checker = struct {
             .field,
             .variant_ref,
             .index,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,
@@ -39596,11 +39635,11 @@ const Checker = struct {
             } else true,
 
             // Written around another expression, and say what it says.
-            .grouped, .negate, .marked, .copy_ => self.determinesItsOwnType(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .marked, .copy_ => self.determinesItsOwnType(self.ast.unaryOperand(id)),
 
             // Arithmetic over two operands is whatever the operands are, and
             // one of them naming a type is enough: `n + 1` is `n`'s type.
-            .add, .sub, .mul, .div, .rem => blk: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => blk: {
                 const p2 = self.ast.binary(id);
                 break :blk self.determinesItsOwnType(p2.lhs) or self.determinesItsOwnType(p2.rhs);
             },
@@ -42632,6 +42671,65 @@ const Checker = struct {
         return self.expect(id, result, expected);
     }
 
+    fn reportBitwiseType(self: *Checker, id: ExprId, ty: TypeId) std.mem.Allocator.Error!TypeId {
+        return self.reportAtOp(.t_operands, id, "bitwise operations are not defined for `{s}`", .{try self.typeName(ty)}, "use the same built-in unsigned integer type for each operand or array element");
+    }
+
+    fn checkBitwise(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
+        const op = self.ast.exprTag(id);
+        const unary = op == .bit_not;
+        const first, const second = if (unary) .{ self.ast.unaryOperand(id), ExprId.none } else .{ self.ast.binary(id).lhs, self.ast.binary(id).rhs };
+        const context = if (expected) |want| blk: {
+            const element = self.arithmeticElement(want.ty);
+            if (!element.isUnsignedInteger() and self.builder.get(element) != .open_integer) break :blk null;
+            var operand = want;
+            operand.elementwise_operand = true;
+            break :blk operand;
+        } else null;
+        const left = try self.check(first, context);
+        const right = if (unary) left else try self.check(second, if (left == .never) context else .{
+            .ty = left,
+            .at = .{ .file = self.ast.fileOfExpr(first), .span = self.ast.exprSpan(first) },
+            .reason = .operand,
+            .elementwise_operand = true,
+        });
+        const lhs = try self.builder.resolveOpen(left, &self.open_types);
+        const rhs = try self.builder.resolveOpen(right, &self.open_types);
+        if (lhs == .poison or rhs == .poison) return self.record(id, .poison);
+        if (lhs == .never or rhs == .never) return self.expect(id, .never, expected);
+
+        const left_array = self.builder.get(lhs) == .array;
+        const right_array = self.builder.get(rhs) == .array;
+        const left_element = if (left_array) self.builder.get(lhs).array.element else lhs;
+        const right_element = if (right_array) self.builder.get(rhs).array.element else rhs;
+        if (!try self.meet(left_element, right_element, self.literalSite(id)) or
+            (left_array and right_array and !try self.meet(lhs, rhs, self.literalSite(id))))
+            return self.reportAtOp(.t_operands, id, "bitwise operands have incompatible types", .{}, "use the same unsigned element type and array length");
+        const element = try self.builder.resolveOpen(left_element, &self.open_types);
+        switch (self.builder.get(element)) {
+            .open_integer => |v| {
+                try self.open_types.awaitRange(self.gpa, .{ .v = v, .expr = id, .value = 0, .rule = .bitwise });
+                self.foldFailed(id, if (unary) &.{first} else &.{ first, second });
+                return self.expect(id, if (right_array) rhs else lhs, expected);
+            },
+            else => if (!element.isUnsignedInteger()) return self.reportBitwiseType(id, element),
+        }
+
+        const a = try self.worth(first);
+        const b = if (unary) null else try self.worth(second);
+        const result = try self.folded.recordBitwise(self.gpa, id, op, a, b, if (element.bounds()) |range| range.max else null);
+        self.folds.set(id, .of(result));
+        return self.expect(id, if (right_array) rhs else lhs, expected);
+    }
+
+    /// The sibling operand can settle the width of a previously open bitwise
+    /// expression. Revisit its constant value after checking both operands.
+    fn integerOperandWorth(self: *Checker, id: ExprId) std.mem.Allocator.Error!?i128 {
+        const fold = self.folds.get(id);
+        if (fold == .absent) return (try self.worth(id)).number();
+        return fold.valueOf();
+    }
+
     fn checkBinary(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
         const b = self.ast.binary(id);
 
@@ -42711,8 +42809,8 @@ const Checker = struct {
             return self.expect(id, result_type, expected);
         }
 
-        if (self.folds.get(b.lhs).valueOf()) |a| {
-            if (self.folds.get(b.rhs).valueOf()) |c| {
+        if (try self.integerOperandWorth(b.lhs)) |a| {
+            if (try self.integerOperandWorth(b.rhs)) |c| {
                 const result = constfold.arithmetic(self.ast.exprTag(id), a, c);
 
                 if (result == null and c == 0) {

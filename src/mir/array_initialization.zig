@@ -225,11 +225,11 @@ const Proof = struct {
                     known.* = self.ast.exprTag(at) == .assign and self.literal(pair.rhs, 0);
                 return true;
             },
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge => {
                 const pair = self.ast.binary(at);
                 return try self.expression(pair.lhs, context) and try self.expression(pair.rhs, context);
             },
-            .negate, .not, .copy_, .field, .variant_ref => return self.expression(self.ast.unaryOperand(at), context),
+            .bit_not, .negate, .not, .copy_, .field, .variant_ref => return self.expression(self.ast.unaryOperand(at), context),
             .return_ => {
                 if (context != null) return false;
                 return self.expression(self.ast.unaryOperand(at), context);

@@ -1,0 +1,22 @@
+import std.bench
+import std.mem
+
+fn operations[let n: UInt64](values: [UInt8; n], shifts: [UInt8; n]) -> [UInt8; n] {
+    ((~values & 240) | (values << shifts)) ^ (values >> shifts)
+}
+
+fn main() -> UInt8 {
+    let input: [UInt8; 33] = mem.filled(bench.black_box(UInt8(253)))
+    var shifts: [UInt8; 33] = mem.filled(bench.black_box(UInt8(2)))
+    shifts[0] = 0
+    shifts[16] = 8
+    shifts[32] = 255
+    let qualified: @simd [UInt8; 33] = copy(input)
+    let ordinary = operations(input, shifts)
+    let explicit = operations(qualified, shifts)
+    if ordinary == explicit && explicit[0] == 0 && explicit[1] == 203 && explicit[16] == 0 && explicit[32] == 0 {
+        0
+    } else {
+        1
+    }
+}

@@ -211,6 +211,9 @@ pub const Tag = enum(u8) {
     /// container's end, which is a value the container interprets rather than
     /// an operation on the number after it.
     caret,
+    tilde,
+    less_less,
+    greater_greater,
     /// `@`, introducing a closed declaration attribute.
     at_sign,
 
@@ -347,6 +350,8 @@ pub const Tag = enum(u8) {
             .plus,
             .slash,
             .percent,
+            .less_less,
+            .greater_greater,
             .equal_equal,
             .bang_equal,
             .less,
@@ -485,6 +490,9 @@ pub const Tag = enum(u8) {
             .dot_dot_equal => "`..=`",
             .question => "`?`",
             .caret => "`^`",
+            .tilde => "`~`",
+            .less_less => "`<<`",
+            .greater_greater => "`>>`",
             .at_sign => "`@`",
             .l_paren => "`(`",
             .r_paren => "`)`",

@@ -3312,6 +3312,11 @@ const Discovery = struct {
                 try self.expr(pair.rhs);
                 try self.expr(pair.lhs);
             },
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,
@@ -3349,7 +3354,7 @@ const Discovery = struct {
                 try self.expr(ends.lhs);
                 try self.expr(ends.rhs);
             },
-            .grouped, .negate, .not, .marked, .field, .dereference, .copy_, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .not, .marked, .field, .dereference, .copy_, .panic, .from_end => try self.expr(self.ast.unaryOperand(id)),
             .borrow => {
                 const operand = self.ast.unaryOperand(id);
                 try self.expr(operand);
@@ -7047,7 +7052,7 @@ const RequestBody = struct {
             .name_ref, .param_argument => try self.read(flow.resolution.targetOf(id), result),
             .block => try self.block(id, result),
             .call => try self.call(id, result, array),
-            .add, .sub, .mul, .div, .rem, .logical_and, .logical_or, .eq, .ne, .lt, .le, .gt, .ge, .index => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .logical_and, .logical_or, .eq, .ne, .lt, .le, .gt, .ge, .index => {
                 const pair = ast.binary(id);
                 const left = try self.expr(pair.lhs);
                 const right = try self.expr(pair.rhs);
@@ -7126,7 +7131,7 @@ const RequestBody = struct {
                 try flow.views.borrowTarget(flow.gpa, result, value, target, origin);
                 try self.join(value, result);
             },
-            .grouped, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end => {
+            .grouped, .bit_not, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end => {
                 switch (ast.exprTag(id)) {
                     .grouped, .copy_ => {},
                     .marked => flow.views.physicalRecipe(result, .observation),

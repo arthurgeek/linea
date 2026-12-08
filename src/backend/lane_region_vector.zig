@@ -18,6 +18,7 @@ pub const Selection = struct {
     function: mir.FunctionId,
     report: *const regions.Report,
     width: u32,
+    or_packets: u32 = 1,
     stages: ?Stages = null,
     interleave_divergent: bool = false,
     scalar_affine: bool = false,
@@ -25,6 +26,27 @@ pub const Selection = struct {
     exact_count: ?ExactCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
+
+/// Direct loads let each OR recurrence stay in a separate native packet.
+/// More general contributions continue through the ordinary lane emitter.
+fn streamingOrAccess(region: regions.Region) ?regions.Access {
+    const fold = region.reduction orelse return null;
+    if (region.accesses.len != 1) return null;
+    const access = region.accesses[0];
+    if (access.instruction != fold.contribution or access.origin != .readonly_parameter or
+        access.writes or access.guarded or access.borrowed != null or access.indexed != null or
+        access.firstBorrowedIndex(region.first, region.count) == null) return null;
+    return access;
+}
+
+pub fn orPacketCount(selection: Selection, maximum: u32) u32 {
+    const region = selection.report.outcome.accepted;
+    if (streamingOrAccess(region) == null) return 1;
+    // Bound the number of emitted loads and live values even if a target
+    // advertises a larger interleave allowance.
+    const available = @min(region.count / selection.width, maximum, 8);
+    return if (available >= 8) 8 else if (available >= 4) 4 else if (available >= 2) 2 else 1;
+}
 
 fn packetUnrollCount(selection: *const Selection, packets: u64) u32 {
     const region = selection.report.outcome.accepted;
@@ -382,7 +404,7 @@ const InitializerEffect = union(enum) {
                 proof = .{ .counted = .at(0) };
             }
             for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-                .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
+                .constant, .load, .store, .addr_of, .field_addr, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
                 .load_indirect => if (address_bounds.privateProjectedValueSlot(f, f.unaryOf(id)) == null) return null,
                 .store_indirect => if (address_bounds.privateProjectedValueSlot(f, f.binaryOf(id).lhs) == null) return null,
                 else => return null,
@@ -720,9 +742,18 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                 if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
             } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
         }
+        if (region.reduction) |fold| {
+            if (fold.local.index() >= f.locals.len or fold.contribution.index() >= f.insts.len or
+                f.slotRoleOf(fold.local) != .value or !f.locals[fold.local.index()].isUnsignedInteger() or
+                f.typeOf(fold.contribution) != f.locals[fold.local.index()] or region.roles[fold.contribution.index()] == null or
+                region.conditional or region.requiresReplay() or selection.stages != null or selection.interleave_divergent)
+                return .{ .row = row, .reason = .shape };
+        }
         if (selection.report.functions) |*functions| {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
         } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
+        if (selection.or_packets != 1 and (region.reduction == null or orPacketCount(selection, selection.or_packets) != selection.or_packets))
+            return .{ .row = row, .reason = .shape };
         if (selection.interleave_divergent and !canInterleaveDivergent(module, selection)) return .{ .row = row, .reason = .shape };
         if (selection.exact_count != null and !std.meta.eql(selection.exact_count, exactCount(module, selection))) return .{ .row = row, .reason = .shape };
     }
@@ -1185,9 +1216,105 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
     return count;
 }
 
+fn finishOrReduction(w: *std.Io.Writer, n: u32, fold: regions.OrReduction, accumulator: []const u8, packet_type: []const u8, element_type: []const u8) std.Io.Writer.Error!void {
+    try w.print("    %l{d}_or_word = vector.reduction <or>, {s} : {s} into {s}\n", .{ n, accumulator, packet_type, element_type });
+    try w.print("    %l{d}_or_initial = llvm.load %s{d} : !llvm.ptr -> {s}\n", .{ n, fold.local.index(), element_type });
+    try w.print("    %l{0d}_or_tail = arith.ori %l{0d}_or_initial, %l{0d}_or_word : {1s}\n", .{ n, element_type });
+    try w.print("    llvm.store %l{d}_or_tail, %s{d} : {s}, !llvm.ptr\n", .{ n, fold.local.index(), element_type });
+}
+
+fn resumeLoop(context: anytype, region: regions.Region) std.Io.Writer.Error!void {
+    const value = vector.Value.named("%l{d}_cleanup", .{region.header.index()}, .u64, .uniform);
+    if (region.state_counter) |state| {
+        try context.storeLoopState(state, region.header, value.text());
+    } else {
+        try context.storeLoopCounter(region.counter.?, value.text());
+    }
+}
+
+fn emitStreamingOr(context: anytype, selection: *const Selection) std.Io.Writer.Error!void {
+    const region = selection.report.outcome.accepted;
+    const access = streamingOrAccess(region).?;
+    const fold = region.reduction.?;
+    const element = context.mir.locals[fold.local.index()];
+    const first = access.firstBorrowedIndex(region.first, region.count).?;
+    const n = region.header.index();
+    const width = selection.width;
+    const group = selection.or_packets;
+    const w = context.w;
+    var word_buffer: [8]u8 = undefined;
+    var packet_buffer: [40]u8 = undefined;
+    var word = std.Io.Writer.fixed(&word_buffer);
+    try word.print("i{d}", .{access.bytes * 8});
+    const element_type = word.buffered();
+    const packet_type = floating.shapedType(&packet_buffer, element_type, .{ .vector = width });
+
+    try w.print("    %l{d}_or_base = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index() });
+    try w.print("    %l{d}_or_start = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(first)) });
+    try w.print("    %l{0d}_or_input = llvm.getelementptr %l{0d}_or_base[%l{0d}_or_start] : (!llvm.ptr, i64) -> !llvm.ptr, {1s}\n", .{ n, element_type });
+    try w.print("    %l{0d}_first = arith.constant {1d} : i64\n    %l{0d}_width = arith.constant {2d} : i64\n", .{ n, @as(i64, @bitCast(region.first)), width });
+    if (region.runtime_bound) |bound| {
+        try w.print("    %l{0d}_or_count = arith.subi %a{1d}, %l{0d}_first : i64\n", .{ n, bound.index() });
+        try w.print("    %l{0d}_packets = arith.divui %l{0d}_or_count, %l{0d}_width : i64\n", .{n});
+    } else {
+        try w.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, region.count / width });
+    }
+    try w.print("    %l{0d}_zero = arith.constant 0 : i64\n    %l{0d}_one = arith.constant 1 : i64\n", .{n});
+    try w.print("    %l{0d}_or_step = arith.constant {1d} : i64\n    %l{0d}_or_group_mask = arith.constant {2d} : i64\n", .{ n, group, -@as(i64, group) });
+    try w.print("    %l{0d}_or_group_end = arith.andi %l{0d}_packets, %l{0d}_or_group_mask : i64\n", .{n});
+    try w.print("    %l{d}_or_zero = arith.constant dense<0> : {s}\n", .{ n, packet_type });
+    try w.print("    %l{0d}_or_group:{1d} = scf.for %l{0d}_or_group_index = %l{0d}_zero to %l{0d}_or_group_end step %l{0d}_or_step iter_args(", .{ n, group });
+    for (0..group) |packet| {
+        if (packet != 0) try w.writeAll(", ");
+        try w.print("%l{0d}_or_acc_{1d} = %l{0d}_or_zero", .{ n, packet });
+    }
+    try w.writeAll(") -> (");
+    for (0..group) |packet| {
+        if (packet != 0) try w.writeAll(", ");
+        try w.writeAll(packet_type);
+    }
+    try w.writeAll(") : i64 {\n");
+    try w.print("    %l{0d}_or_group_offset = arith.muli %l{0d}_or_group_index, %l{0d}_width : i64\n", .{n});
+    try w.print("    %l{0d}_or_group_base = llvm.getelementptr %l{0d}_or_input[%l{0d}_or_group_offset] : (!llvm.ptr, i64) -> !llvm.ptr, {1s}\n", .{ n, element_type });
+    for (0..group) |packet| {
+        try w.print("    %l{0d}_or_ptr_{1d} = llvm.getelementptr %l{0d}_or_group_base[{2d}] : (!llvm.ptr) -> !llvm.ptr, {3s}\n", .{ n, packet, packet * width, element_type });
+        try w.print("    %l{0d}_or_load_{1d} = llvm.load %l{0d}_or_ptr_{1d} {{alignment = {2d} : i64}} : !llvm.ptr -> {3s}\n", .{ n, packet, access.bytes, packet_type });
+        try w.print("    %l{0d}_or_next_{1d} = arith.ori %l{0d}_or_acc_{1d}, %l{0d}_or_load_{1d} : {2s}\n", .{ n, packet, packet_type });
+    }
+    try w.writeAll("    scf.yield ");
+    for (0..group) |packet| {
+        if (packet != 0) try w.writeAll(", ");
+        try w.print("%l{d}_or_next_{d}", .{ n, packet });
+    }
+    try w.writeAll(" : ");
+    for (0..group) |packet| {
+        if (packet != 0) try w.writeAll(", ");
+        try w.writeAll(packet_type);
+    }
+    try w.writeAll("\n    }\n");
+
+    var accumulated = vector.Value.named("%l{d}_or_group#0", .{n}, element, .varying);
+    for (1..group) |packet| {
+        const combined = vector.Value.named("%l{d}_or_combined_{d}", .{ n, packet }, element, .varying);
+        try w.print("    {s} = arith.ori {s}, %l{d}_or_group#{d} : {s}\n", .{ combined.text(), accumulated.text(), n, packet, packet_type });
+        accumulated = combined;
+    }
+    // Full packets left after grouping still run packed before the scalar tail.
+    try w.print("    %l{0d}_or_result = scf.for %l{0d}_or_packet = %l{0d}_or_group_end to %l{0d}_packets step %l{0d}_one iter_args(%l{0d}_or_acc = {1s}) -> ({2s}) : i64 {{\n", .{ n, accumulated.text(), packet_type });
+    try w.print("    %l{0d}_or_offset = arith.muli %l{0d}_or_packet, %l{0d}_width : i64\n", .{n});
+    try w.print("    %l{0d}_or_ptr = llvm.getelementptr %l{0d}_or_input[%l{0d}_or_offset] : (!llvm.ptr, i64) -> !llvm.ptr, {1s}\n", .{ n, element_type });
+    try w.print("    %l{0d}_or_load = llvm.load %l{0d}_or_ptr {{alignment = {1d} : i64}} : !llvm.ptr -> {2s}\n", .{ n, access.bytes, packet_type });
+    try w.print("    %l{0d}_or_next = arith.ori %l{0d}_or_acc, %l{0d}_or_load : {1s}\n    scf.yield %l{0d}_or_next : {1s}\n    }}\n", .{ n, packet_type });
+    const result = vector.Value.named("%l{d}_or_result", .{n}, element, .varying);
+    try finishOrReduction(w, n, fold, result.text(), packet_type, element_type);
+    try w.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
+    try resumeLoop(context, region);
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
+    if (selection.or_packets != 1) return emitStreamingOr(context, selection);
     const f = context.mir;
     const writer = context.w;
     const Value = vector.Value;
@@ -1241,6 +1368,15 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     } else {
         try writer.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, packets });
     }
+    var reduction_type_buffer: [40]u8 = undefined;
+    var reduction_word_buffer: [8]u8 = undefined;
+    const reduction_word, const reduction_type = if (region.reduction) |fold| types: {
+        const ty = f.locals[fold.local.index()];
+        var word = std.Io.Writer.fixed(&reduction_word_buffer);
+        try word.print("i{d}", .{ty.integerInfo().?.bits});
+        const text = word.buffered();
+        break :types .{ text, floating.shapedType(&reduction_type_buffer, text, .{ .vector = width }) };
+    } else .{ "", "" };
     if (selection.stages) |stages| {
         try writer.print("    %l{d}_stages = arith.constant {d} : i64\n", .{ n, stages.count });
         try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one : i64 {{\n", .{ n, n, n, n });
@@ -1259,6 +1395,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
         try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : i64, i1\n    }} do {{\n", .{n});
         try writer.print("    ^bb0(%l{0d}_packet: i64, %l{0d}_prior: i1):\n", .{n});
+    } else if (region.reduction != null) {
+        std.debug.assert(selection.stages == null);
+        try writer.print("    %l{d}_or_zero = arith.constant dense<0> : {s}\n", .{ n, reduction_type });
+        try writer.print("    %l{0d}_or_result = scf.for %l{0d}_packet = %l{0d}_zero to %l{0d}_packets step %l{0d}_one iter_args(%l{0d}_or_acc = %l{0d}_or_zero) -> ({1s}) : i64 {{\n", .{ n, reduction_type });
     } else if (reduction) |kind| {
         try writer.print("    %l{d}_identity = arith.constant {s}\n", .{ n, if (kind == .all) "true" else "false" });
         try writer.print("    %l{0d}_folded = scf.for %l{0d}_packet = %l{0d}_zero to %l{0d}_packets step %l{0d}_one iter_args(%l{0d}_fold = %l{0d}_identity) -> (i1) : i64 {{\n", .{n});
@@ -1567,33 +1707,42 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             try writer.print("    %l{0d}_covered = arith.cmpi eq, %l{0d}_packets, %l{0d}_full_packets : i64\n    cf.cond_br %l{0d}_covered, ^l{0d}_fused_return, ^l{0d}_fused_scalar\n  ^l{0d}_fused_return:\n    func.return %l{0d}_folded : i1\n  ^l{0d}_fused_scalar:\n", .{n});
             return;
         }
-        var next_store: usize = 0;
-        while (next_store < pending.items.len) : (next_store += 1) {
-            const entry = pending.items[next_store];
-            const access = region.accesses[entry.access];
-            if (merge_stores) {
-                try storePacket(writer, n, access, cells.get(access.cell()).?, width, mask_type, scalar_affine);
-                continue;
-            }
-            if (next_store + 1 < pending.items.len) {
-                const following = pending.items[next_store + 1];
-                const other = region.accesses[following.access];
-                if (adjacentStoreBase(f, access, other)) |base| {
-                    const lower, const upper = if (base.instruction == access.instruction)
-                        .{ entry.store.value, following.store.value }
-                    else
-                        .{ following.store.value, entry.store.value };
-                    try storeAdjacentFields(writer, n, base, lower, upper, width);
-                    next_store += 1;
+        if (region.reduction) |fold| {
+            const bits = f.locals[fold.local.index()].integerInfo().?.bits;
+            const contribution = try operations.resizeInteger(values[fold.contribution.index()].?, bits);
+            const word = try operations.promote(contribution, .varying);
+            try writer.print("    %l{0d}_or_next = arith.ori %l{0d}_or_acc, {1s} : {2s}\n    scf.yield %l{0d}_or_next : {2s}\n    }}\n", .{ n, word.text(), reduction_type });
+            const result = Value.named("%l{d}_or_result", .{n}, f.locals[fold.local.index()], .varying);
+            try finishOrReduction(writer, n, fold, result.text(), reduction_type, reduction_word);
+        } else {
+            var next_store: usize = 0;
+            while (next_store < pending.items.len) : (next_store += 1) {
+                const entry = pending.items[next_store];
+                const access = region.accesses[entry.access];
+                if (merge_stores) {
+                    try storePacket(writer, n, access, cells.get(access.cell()).?, width, mask_type, scalar_affine);
                     continue;
                 }
+                if (next_store + 1 < pending.items.len) {
+                    const following = pending.items[next_store + 1];
+                    const other = region.accesses[following.access];
+                    if (adjacentStoreBase(f, access, other)) |base| {
+                        const lower, const upper = if (base.instruction == access.instruction)
+                            .{ entry.store.value, following.store.value }
+                        else
+                            .{ following.store.value, entry.store.value };
+                        try storeAdjacentFields(writer, n, base, lower, upper, width);
+                        next_store += 1;
+                        continue;
+                    }
+                }
+                try storePacket(writer, n, access, entry.store, width, mask_type, scalar_affine);
             }
-            try storePacket(writer, n, access, entry.store, width, mask_type, scalar_affine);
+            try writer.writeAll("      scf.yield\n    }");
+            const unroll = packetUnrollCount(selection, packets);
+            if (unroll > 1) try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
+            try writer.writeByte('\n');
         }
-        try writer.writeAll("      scf.yield\n    }");
-        const unroll = packetUnrollCount(selection, packets);
-        if (unroll > 1) try writer.print(" {{loop_annotation = #llvm.loop_annotation<unroll = <count = {d} : i32>>}}", .{unroll});
-        try writer.writeByte('\n');
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (dynamic_count != null) {
             try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
@@ -1603,10 +1752,5 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
         }
     }
-    const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
-    if (region.state_counter) |state| {
-        try context.storeLoopState(state, region.header, value.text());
-    } else {
-        try context.storeLoopCounter(region.counter.?, value.text());
-    }
+    try resumeLoop(context, region);
 }

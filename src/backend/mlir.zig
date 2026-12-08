@@ -2670,6 +2670,18 @@ const FunctionEmitter = struct {
                 }
             },
 
+            .bit_and => try self.binaryArith(id, "andi", ""),
+            .bit_or => try self.binaryArith(id, "ori", ""),
+            .bit_xor => try self.binaryArith(id, "xori", ""),
+            .shift_left, .shift_right => {
+                const pair = self.mir.binaryOf(id);
+                const Value = @import("lane_vector.zig").Value;
+                const ty = self.mir.typeOf(id);
+                const result = Value.named("%v{d}", .{id.index()}, ty, .uniform);
+                const left = Value.named("%v{d}", .{pair.lhs.index()}, ty, .uniform);
+                const right = Value.named("%v{d}", .{pair.rhs.index()}, ty, .uniform);
+                try @import("lane_vector.zig").writeShift(self.w, self.mir.tagOf(id), ty, .scalar, computationType(self.computationOf(id)), result.text(), left.text(), right.text());
+            },
             .add => try self.binaryArith(id, "addi", "addf"),
             .sub => try self.binaryArith(id, "subi", "subf"),
             .mul => try self.multiply(id),
