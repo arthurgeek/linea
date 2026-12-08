@@ -13927,7 +13927,7 @@ test "slow: ordinary request absence scales with actual source calls without top
     }
 }
 
-test "slow: ordinary request absence keeps authored test and benchmark roots" {
+test "slow: request discovery keeps authored test and benchmark roots" {
     try slow_tests.skipUnlessRun();
     const source =
         \\import std.bench
@@ -13951,18 +13951,26 @@ test "slow: ordinary request absence keeps authored test and benchmark roots" {
         if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
         try testing.expect(!sink.hasErrors());
         try testing.expectEqual(@as(usize, 1), semantics.res.tests.len);
-        for (0..2) |control| {
+        const source_owners = semantics.typing.representationSourceOwners().?;
+        var reached_source = false;
+        for ([_]bool{ true, false }) |force_full| {
             var unknown = semantics.typing;
             unknown.representation_source_owners = null;
-            const typing = if (control == 0) &semantics.typing else &unknown;
+            const typing = if (force_full) &unknown else &semantics.typing;
             var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, typing, &semantics.disposals, &sink, purpose);
             defer instances.deinit();
             try testing.expect(!sink.hasErrors());
-            try testing.expectEqual(control != 0, instances.table().representation_graph != null);
-            if (control == 0) try testing.expectEqual(@as(usize, 0), instances.builder.request_work.values);
+            try testing.expectEqual(force_full or reached_source, instances.table().representation_graph != null);
+            if (!force_full and !reached_source) try testing.expectEqual(@as(usize, 0), instances.builder.request_work.values);
             var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, typing, &instances, &semantics.disposals, &sink, purpose);
             defer module.deinit(gpa);
             const ast = &semantics.expanded.ast;
+            // Reporting can call a qualified library body even when neither
+            // authored root requests a layout. Use the forced walk's MIR
+            // to check what the selected root reaches before testing absence.
+            if (force_full) for (module.origins) |owner| {
+                if (source_owners.contains(owner.decl)) reached_source = true;
+            };
             const expected = if (purpose == .tests) "test_value" else "bench_value";
             const omitted = if (purpose == .tests) "bench_value" else "test_value";
             var selected: usize = 0;
