@@ -9010,6 +9010,20 @@ const Checker = struct {
         owner: node.DeclId,
         ref: node.TypeRef,
     ) std.mem.Allocator.Error!TypeId {
+        // Collection syntax is retained for tooling. Until its storage and
+        // execution contracts reach MIR, a named type cannot lower under
+        // its ordinary representation with either request discarded.
+        if ((ref.kind == .named or ref.kind == .selection) and (ref.soa or ref.simd)) {
+            if (!self.refusedBefore(ref.at)) {
+                try self.noteRefused(ref.at);
+                if (ref.soa) {
+                    try self.reportAtToken(.t_soa_layout, ref.at, "this collection type use has no verified columnar representation", "use a qualified fixed array", null);
+                } else {
+                    try self.reportAtToken(.t_simd_execution, ref.at, "this collection type use has no verified SIMD execution contract", "use a qualified fixed array", null);
+                }
+            }
+            return .poison;
+        }
         try self.noteRepresentationSource(owner, ref);
         switch (ref.kind) {
             .grouped => {
@@ -46477,6 +46491,30 @@ test "places under one root overlap by prefix, not by root" {
         \\    bump(&o.inner, copy(o).z)
         \\}
     ));
+}
+
+test "a named collection cannot erase its written storage or SIMD qualification" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    for ([_]struct { qualifier: []const u8, code: Code }{
+        .{ .qualifier = "@soa", .code = .t_soa_layout },
+        .{ .qualifier = "@simd", .code = .t_simd_execution },
+        .{ .qualifier = "@soa @simd", .code = .t_soa_layout },
+    }) |case| {
+        var sink = Sink.init(gpa);
+        const text = try std.fmt.allocPrint(
+            gpa,
+            "struct Vec[T] {{ item: T }}\npub fn receive(_value: {s} Vec[UInt8]) {{}}",
+            .{case.qualifier},
+        );
+        _ = try checkSourceInto(gpa, text, &sink);
+        var qualified_errors: usize = 0;
+        for (sink.items()) |item| {
+            if (item.code == case.code) qualified_errors += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), qualified_errors);
+    }
 }
 
 test "columnar place source diagnostics distinguish aliasing from disjoint rows and fields" {

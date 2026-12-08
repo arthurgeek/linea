@@ -2124,6 +2124,8 @@ const Printer = struct {
     /// a nested type and a top-level one are the same thing -- and a formatter
     /// that dropped a form would rewrite the programmer's source.
     fn writeWrittenType(self: *Printer, ref: node.TypeRef) Error!void {
+        if (ref.simd) try self.write("@simd ");
+        if (ref.soa) try self.write("@soa ");
         switch (ref.kind) {
             // `(A, B)`, laid out by its trailing comma as a parameter list
             // is, with a comment inside breaking it one component per line.
@@ -2174,8 +2176,6 @@ const Printer = struct {
                 try self.writeTypeArgs(ref.args, ref.name);
             },
             .array => {
-                if (ref.simd) try self.write("@simd ");
-                if (ref.soa) try self.write("@soa ");
                 try self.write("[");
                 const written = self.ast.typeArgs(ref.args);
                 if (written.len != 0) try self.writeWrittenType(written[0]);
@@ -6063,6 +6063,16 @@ test "soa qualified array survives canonical formatting" {
         arena.allocator(),
         "alias Layout=@soa [Particle;2]\n",
         "alias Layout = @soa [Particle; 2]\n",
+    );
+}
+
+test "collection type qualifiers survive canonical formatting" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(
+        arena.allocator(),
+        "struct Holder{particles:@simd @soa mem.Vec[Particle]}\n",
+        "struct Holder { particles: @simd @soa mem.Vec[Particle] }\n",
     );
 }
 

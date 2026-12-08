@@ -215,6 +215,13 @@ formation, joins, transfers, calls, returns and settlement. An unresolved
 representation is an error. Size and alignment alone cannot establish
 interchangeability.
 
+`linea dump-mir` shows settled `@soa` representations on relevant
+parameters, locals and results, including those inherited through
+specialization. It identifies retained `@simd` execution requests on
+the computations they reach. The two markers can appear together
+where both facts apply. A SIMD request in MIR records intent, and
+the lowered MLIR or native output shows the execution selected for it.
+
 Support `Option` and `Result` payloads that contain a qualified
 collection or supported enclosing record. This includes `subspan()`'s
 `Some`, qualified constructor and relayout successes, and `finish()`'s
@@ -344,6 +351,9 @@ cross-backend zero-copy guarantee are separate capabilities.
   when byte size matches. Test both layouts in indirect signatures,
   qualified enclosing fields, supported variant payload paths and
   ordinary non-copyable collection controls.
+- Check `dump-mir` for ordinary, storage-only, execution-only and
+  combined cases, including inherited storage and requests after a
+  known call. The dump must derive each marker from its retained fact.
 - Verify relayout and raw-owner handoff preserve field bits and exact
   settlement. Exercise checked extent, allocation refusal, same-layout
   forwarding, reconstruction mismatches and non-power-of-two capacity.

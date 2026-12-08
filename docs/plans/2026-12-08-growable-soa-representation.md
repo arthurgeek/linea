@@ -43,16 +43,18 @@
 
 **Interface:** Resolve the qualified application to the prelude's actual Vec, Slice or View identity and retain the concrete row and allocator type arguments. Contextual formation by `Vec.new` and `new_in` publishes the selected descriptor. Keep dynamic collection syntax gated until that fact can reach verified MIR.
 
-- [ ] Add frontend cases for both annotation orders, known qualified collection sites, a lookalike user type, invalid row types, and a user-defined ordinary result assigned directly to qualified storage.
-- [ ] Run the filtered parse and sema tests to establish the missing admission. Implement syntax retention and semantic declaration-identity checks, then exercise the same cases and the existing fixed-array cases.
-- [ ] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
+- [x] Add frontend cases for both annotation orders, qualified collection syntax, and a lookalike user type whose qualifier must survive to a diagnostic. Run them before and after implementing syntax retention and the typing gate.
+- [x] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
+- [ ] Add declaration-identity tests for known qualification sites, lookalikes, invalid row types, and a user-defined ordinary result assigned directly to qualified storage.
+- [ ] Implement declaration-identity checks and contextual formation, then exercise the new cases and the existing fixed-array cases.
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 
-**Files:** `src/sema/types.zig`, `src/sema/instantiate.zig`, `src/mir/mir.zig`, `src/mir/lower.zig`, `src/mir/verify.zig`, `src/backend/mlir.zig`.
+**Files:** `src/sema/types.zig`, `src/sema/instantiate.zig`, `src/mir/mir.zig`, `src/mir/lower.zig`, `src/mir/verify.zig`, `src/mir/dump.zig`, `src/backend/mlir.zig`.
 
 **Interface:** Extend settled storage descriptors to represent a collection's ordinary or columnar ABI and the affected paths in enclosing aggregates. Publish them at reachable instance inputs and outputs. Lowering and verification consume the same descriptor for locals, transfers, payload paths and callable signatures.
 
 - [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
+- [ ] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts must appear even when the callee wrote no qualifiers.
 - [ ] Run the focused MIR tests, then implement canonical settlement, layout, reachability and ABI verification. Extend emission only for verified descriptors.
 - [ ] Run the focused MIR and representation tests, including unchanged ordinary callables and arrays. Enable the supported formation paths and commit. Continue with the numbered storage, borrowing, interoperability and qualification milestones in the spec.
