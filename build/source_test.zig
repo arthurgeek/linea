@@ -79,7 +79,7 @@ test "CI outcome snapshots preserve restore and save contracts" {
     // entries the guide reads.
     const jobs = [_]struct { name: []const u8, dirs: []const []const u8 }{
         .{ .name = "check", .dirs = &.{ "/outcomes", "/linea-cache", "/examples/outcomes", "/properties/outcomes" } },
-        .{ .name = "sanitize", .dirs = &.{ "/outcomes", "/linea-cache", "/examples/outcomes" } },
+        .{ .name = "sanitize", .dirs = &.{ "/outcomes", "/linea-cache" } },
         .{ .name = "optimised-unit", .dirs = &.{"/linea-cache"} },
         .{ .name = "optimised-corpus", .dirs = &.{ "/outcomes", "/linea-cache", "/examples/outcomes" } },
         .{ .name = "optimised-soundness", .dirs = &.{ "/linea-cache", "/soundness/outcomes" } },
@@ -143,20 +143,26 @@ fn workflowJob(workflow: []const u8, name: []const u8) ![]const u8 {
     return workflow[job_start..job_end];
 }
 
-test "CI keeps native sanitizer tests in their matrix job before the corpus" {
+test "CI splits each sanitizer's full corpus from native tests and examples" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const check = try workflowJob(workflow, "check");
     const sanitize = try workflowJob(workflow, "sanitize");
     const native = "- name: Runtime C tests under ${{ matrix.sanitizer }}";
     try testing.expect(std.mem.indexOf(u8, check, native) == null);
-    const native_at = std.mem.indexOf(u8, sanitize, native) orelse return error.NoNativeSanitizerStep;
-    const corpus_at = std.mem.indexOf(u8, sanitize, "- name: Conformance suite under ${{ matrix.sanitizer }}") orelse return error.NoSanitizedCorpusStep;
-    try testing.expect(native_at < corpus_at);
+    try testing.expectEqualStrings("part: [corpus, runtime]", try onlyLineWith(sanitize, "part: ["));
+    try testing.expectEqualStrings("name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})", try onlyLineWith(sanitize, "name: sanitize ("));
+    const runtime = try stepText(sanitize, "Runtime C tests under ${{ matrix.sanitizer }}");
+    const examples = try stepText(sanitize, "Examples under ${{ matrix.sanitizer }}");
+    const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
+    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(runtime, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(examples, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
-        try onlyLineWith(sanitize, "zig build test-native-math "),
+        try onlyLineWith(runtime, "zig build test-native-math "),
     );
+    try testing.expect(std.mem.indexOf(u8, examples, "-Dconformance-part=examples ") != null);
 }
 
 test "CI bounds sanitizer work and retains runner resource evidence" {
@@ -168,12 +174,12 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
+        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=corpus -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
     const saved = try stepText(sanitize, "Keep the resource log");
     try testing.expect(std.mem.indexOf(u8, saved, "if: always()") != null);
-    try testing.expect(std.mem.indexOf(u8, saved, "resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ github.run_attempt }}") != null);
+    try testing.expect(std.mem.indexOf(u8, saved, "resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ matrix.part }}-${{ github.run_attempt }}") != null);
     try testing.expect(std.mem.indexOf(u8, saved, "path: ${{ runner.temp }}/resource.log") != null);
 }
 
@@ -965,6 +971,7 @@ test "test suites keep compiler coverage disjoint from instrumented and fuzz run
         suite: test_roots.Suite,
         optimize: std.builtin.OptimizeMode,
         filtered: bool = false,
+        part: test_roots.ConformancePart = .all,
         want: test_roots.Selection,
     };
     const cases = [_]Case{
@@ -974,15 +981,17 @@ test "test suites keep compiler coverage disjoint from instrumented and fuzz run
         .{ .suite = .unit, .optimize = .ReleaseFast, .want = .{ .selected = .joined, .source = true, .corpus = false, .examples = false, .guide = false, .editor = false } },
         .{ .suite = .conformance, .optimize = .ReleaseFast, .want = .{ .selected = null, .source = false, .corpus = true, .examples = true, .guide = false, .editor = false } },
         .{ .suite = .conformance, .optimize = .Debug, .want = .{ .selected = null, .source = false, .corpus = true, .examples = true, .guide = false, .editor = false } },
+        .{ .suite = .conformance, .optimize = .ReleaseSafe, .part = .corpus, .want = .{ .selected = null, .source = false, .corpus = true, .examples = false, .guide = false, .editor = false } },
+        .{ .suite = .conformance, .optimize = .ReleaseSafe, .part = .examples, .want = .{ .selected = null, .source = false, .corpus = false, .examples = true, .guide = false, .editor = false } },
         .{ .suite = .fuzz, .optimize = .ReleaseSafe, .want = .{ .selected = .fuzz, .source = false, .corpus = false, .examples = false, .guide = false, .editor = false } },
     };
     for (cases) |case| {
-        const got = test_roots.select(.{ .suite = case.suite, .optimize = case.optimize, .filtered = case.filtered });
+        const got = test_roots.select(.{ .suite = case.suite, .optimize = case.optimize, .filtered = case.filtered, .conformance_part = case.part });
         try testing.expectEqualDeep(case.want, got);
         // A named scope keeps its inclusion boundary even when another target
         // in the same invocation uses the development filter.
         if (case.suite != .full) {
-            try testing.expectEqualDeep(case.want, test_roots.select(.{ .suite = case.suite, .optimize = case.optimize, .filtered = true }));
+            try testing.expectEqualDeep(case.want, test_roots.select(.{ .suite = case.suite, .optimize = case.optimize, .filtered = true, .conformance_part = case.part }));
         }
     }
 }

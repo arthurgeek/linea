@@ -77,8 +77,7 @@ dry_as_of=
 # The name GitHub gives a lane's check run.
 check_name() {
   case "$1" in
-    sanitize-address) echo "sanitize (address)" ;;
-    sanitize-thread) echo "sanitize (thread)" ;;
+    sanitize-*) echo "sanitize (${1#sanitize-}, corpus)" ;;
     fibers-x86_64) echo "fibers (ubuntu-24.04)" ;;
     fibers-aarch64) echo "fibers (ubuntu-24.04-arm)" ;;
     optimised-*) echo "optimised (${1#optimised-})" ;;
@@ -179,6 +178,13 @@ find_greens() {
       name=$(check_name "$lane")
       for suite in $(awk -F'\t' -v n="$name" -v t="$dry_as_of" \
         '$2 == n && $3 == "success" && (t == "" || $5 < t) { print $1 }' "$runs" | sort -u); do
+        # A sanitizer passes only when the same suite also passed its native
+        # runtime and examples. A green corpus alone is insufficient.
+        if [[ "$lane" == sanitize-* ]] && ! awk -F'\t' \
+          -v s="$suite" -v n="sanitize (${lane#sanitize-}, runtime)" -v t="$dry_as_of" \
+          '$1 == s && $2 == n && $3 == "success" && (t == "" || $5 < t) { ok = 1 } END { exit !ok }' "$runs"; then
+          continue
+        fi
         recorded=$(suite_base "$suite") || { : > "$greens"; return 1; }
         if [ "$recorded" = "$expected" ]; then
           echo "$lane $commit" >> "$greens"
