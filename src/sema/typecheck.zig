@@ -750,6 +750,10 @@ fn typecheckInternal(
     c.builder.certified_slice = c.raw_accesses.slice;
     c.builder.certified_vec = c.raw_accesses.vec;
     c.builder.certified_view = c.raw_accesses.view;
+    c.builder.sum_declarations = .{
+        .option = c.option_decl orelse .none,
+        .result = c.result_decl orelse .none,
+    };
     c.builder.certified_address = c.raw_accesses.address;
     c.builder.certified_carried = c.raw_accesses.carried;
     c.builder.certified_foreign_bytes = c.raw_accesses.foreign_bytes;

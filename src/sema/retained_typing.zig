@@ -73,7 +73,7 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
         "pool",             "closures",               "closure_release",             "raw_accesses", "float_math", "calls",        "recovered_call_args", "recovered_calls",
         "function_values",  "implementations",        "suppressed_generated_bodies", "projected",    "traversals", "expansions",   "range_places",        "postfix",
         "bound_admissions", "bound_admission_inputs", "named",                       "templates",    "instances",  "owned_bounds", "standins",            "tuple_decls",
-        "matrix_decl",      "kept_body_contract",
+        "matrix_decl",      "kept_body_contract",     "sum_declarations",
     })) {
         @field(result, name) = try mapValue(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{ "expr_types", "construction_types" })) {

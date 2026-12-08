@@ -1043,42 +1043,53 @@ const Arrangement = struct {
             // A length is not a type, so nothing is laid out at one.
             .length => .{ .size = 0, .alignment = 1 },
 
-            .enum_ => |e| blk: {
-                // The tag occupies a full word, which ADR 0028 chose deliberately:
-                // a payload then begins already aligned, and the tag is read by
-                // the same load a machine word uses.
-                var size: u64 = Layout.tag_width;
-                var alignment: u32 = Layout.tag_width;
-                var carries = false;
-                const variant_first_fields = self.variants.items(.first_field);
-                const variant_field_counts = self.variants.items(.field_count);
-
-                // Every variant shares one arrangement, so the whole is as wide as
-                // the widest needs and the others leave the rest unused.
-                for (e.first_variant..e.first_variant + e.variant_count) |variant_at| {
-                    const field_count = variant_field_counts[variant_at];
-                    if (field_count == 0) continue;
-                    carries = true;
-
-                    const run = self.placeRun(
-                        variant_first_fields[variant_at],
-                        field_count,
-                        Layout.tag_width,
-                    );
-                    size = @max(size, run.size);
-                    alignment = @max(alignment, run.alignment);
-                }
-
-                // A fieldless enum is a tag, and a tag is a value in a register.
-                // That is what keeps every program using one lowering exactly as
-                // it did before payloads existed.
-                break :blk Layout.recorded(Layout.alignUp(size, alignment), alignment, carries);
-            },
+            .enum_ => self.taggedLayout(t, null),
 
             // A newtype represents nothing of its own: its values are its
             // base's, byte for byte, so its layout is the base's layout.
             .newtype => |n| self.layoutOf(n.base),
         };
+    }
+
+    const SinglePayload = struct {
+        variant: u32,
+        layout: Layout,
+    };
+
+    fn taggedLayout(self: Arrangement, t: TypeId, replacement: ?SinglePayload) Layout {
+        const sum = self.pool[t.index()].enum_;
+        var size: u64 = Layout.tag_width;
+        var alignment: u32 = Layout.tag_width;
+        var carries = false;
+        const first_fields = self.variants.items(.first_field);
+        const field_counts = self.variants.items(.field_count);
+
+        // Every variant starts after the same tag and the largest extent
+        // determines the size. A fieldless enum remains a register value.
+        for (0..sum.variant_count) |ordinal| {
+            const variant = sum.first_variant + ordinal;
+            const count = field_counts[variant];
+            if (count == 0) continue;
+            carries = true;
+            if (replacement) |payload| {
+                if (payload.variant == ordinal) {
+                    std.debug.assert(count == 1);
+                    const layout = payload.layout;
+                    const end = if (layout.too_wide) Layout.stop else singlePayloadOffset(layout) + layout.size;
+                    size = @max(size, end);
+                    alignment = @max(alignment, layout.alignment);
+                    continue;
+                }
+            }
+            const run = self.placeRun(first_fields[variant], count, Layout.tag_width);
+            size = @max(size, run.size);
+            alignment = @max(alignment, run.alignment);
+        }
+        return Layout.recorded(Layout.alignUp(size, alignment), alignment, carries);
+    }
+
+    fn singlePayloadOffset(layout: Layout) u64 {
+        return Layout.alignUp(Layout.tag_width, layout.alignment);
     }
 };
 
@@ -7726,6 +7737,7 @@ pub const Typing = struct {
     open_types: ?*OpenTypes = null,
     /// Private storage declarations resolved once for this compilation.
     raw_accesses: @import("intrinsics.zig").RawAccesses = .{},
+    sum_declarations: SumDeclarations = .{},
     kept_body_contract: ?KeptBodyContract = null,
     /// The prelude's `Tuple2` through `Tuple8`, by arity, or `.none` where it
     /// publishes none. An instantiation of one is spelled `(A, B)`, and a
@@ -9080,6 +9092,11 @@ pub const Typing = struct {
         pub const Kind = enum { vec, slice, view };
     };
 
+    pub const SumDeclarations = struct {
+        option: DeclId = .none,
+        result: DeclId = .none,
+    };
+
     pub fn collectionOf(self: *const Typing, t: TypeId) ?Collection {
         return self.raw_accesses.collectionOf(self, t);
     }
@@ -10119,25 +10136,62 @@ pub const Typing = struct {
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
         if (storage.array.isGrowableColumnar()) {
-            if (storage.ty.index() >= self.pool.len) return null;
-            const logical = switch (self.get(storage.ty)) {
-                .borrow => |borrow| borrow.referent,
-                else => storage.ty,
-            };
-            if (logical.index() >= self.pool.len) return null;
-            const collection = self.collectionOf(logical) orelse return null;
-            const required: ArrayStorage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
-            if (storage.array != required) return null;
-
-            // An ABI exists once the instantiated row has settled storage
-            // capabilities. A view of an open pool may lack those facts.
-            const row = collection.row;
-            if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
-                row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
-                self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
+            if (self.columnarCollectionStorageLayout(storage)) |layout| return layout;
+            return if (self.columnarSumLayout(storage)) |sum| sum.layout else null;
         }
         self.readsParts(storage.ty);
         return self.arrangement().storageLayout(storage);
+    }
+
+    pub fn columnarCollectionStorageLayout(self: *const Typing, storage: StorageType) ?Layout {
+        if (!storage.array.isGrowableColumnar() or storage.ty.index() >= self.pool.len) return null;
+        const logical = switch (self.get(storage.ty)) {
+            .borrow => |borrow| borrow.referent,
+            else => storage.ty,
+        };
+        if (logical.index() >= self.pool.len) return null;
+        const collection = self.collectionOf(logical) orelse return null;
+        const required: ArrayStorage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
+        if (storage.array != required) return null;
+
+        // An ABI exists once the instantiated row has settled storage
+        // capabilities. A view of an open pool may lack those facts.
+        const row = collection.row;
+        if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
+            row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
+            self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
+        self.readsParts(storage.ty);
+        return self.arrangement().storageLayout(storage);
+    }
+
+    pub const ColumnarSumLayout = struct {
+        layout: Layout,
+        variant: u32,
+        payload: StorageType,
+        offset: u32,
+    };
+
+    /// A canonical Option or Result can carry one qualified success payload.
+    /// Resolve its physical placement without changing the logical enum or
+    /// the ordinary layout used by another value of that same type.
+    pub fn columnarSumLayout(self: *const Typing, storage: StorageType) ?ColumnarSumLayout {
+        if (!storage.array.isGrowableColumnar() or storage.ty.index() >= self.pool.len or self.get(storage.ty) != .enum_) return null;
+        const declaration = self.declOfType(storage.ty) orelse return null;
+        const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;
+        if (self.variantCount(storage.ty) != 2) return null;
+        const success = self.successVariantOf(storage.ty) orelse return null;
+        const failure = self.failureVariantOf(storage.ty) orelse return null;
+        if (success == failure or self.variantFieldCount(storage.ty, success) != 1 or
+            self.variantFieldCount(storage.ty, failure) != failure_fields) return null;
+
+        const payload: StorageType = .{ .ty = self.variantFieldType(storage.ty, success, 0), .array = storage.array };
+        const layout = self.columnarCollectionStorageLayout(payload) orelse return null;
+        return .{
+            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = success, .layout = layout }),
+            .variant = success,
+            .payload = payload,
+            .offset = @intCast(Arrangement.singlePayloadOffset(layout)),
+        };
     }
 
     pub fn columnarRangeLayout(self: *const Typing) ColumnarRangeLayout {
@@ -10687,6 +10741,7 @@ pub const Typing = struct {
         certified_slice: DeclId = .none,
         certified_vec: DeclId = .none,
         certified_view: DeclId = .none,
+        sum_declarations: SumDeclarations = .{},
         /// `mem.address.Address`: an instance holds what its argument may
         /// hold, since the values kept at the address are of that type.
         certified_address: DeclId = .none,
@@ -14296,6 +14351,7 @@ pub const Typing = struct {
             return .{
                 .constant_pool = self.constant_pool.*,
                 .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .sum_declarations = self.sum_declarations,
                 .tuple_decls = self.tuple_decls,
                 .matrix_decl = self.matrix_decl,
                 .implementation_selections = self.implementation_selections,
@@ -16138,6 +16194,7 @@ pub const Typing = struct {
 
             return .{
                 .constant_pool = constant_pool,
+                .sum_declarations = self.sum_declarations,
                 // The certified declarations, as `view` answers them, so a pass
                 // reading the finished pool asks what the builder answered.
                 .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
@@ -16248,6 +16305,7 @@ pub const Typing = struct {
             b.certified_buffer = t.raw_accesses.buffer;
             b.certified_slice = t.raw_accesses.slice;
             b.certified_vec = t.raw_accesses.vec;
+            b.sum_declarations = t.sum_declarations;
             b.certified_view = t.raw_accesses.view;
             b.certified_address = t.raw_accesses.address;
             b.certified_carried = t.raw_accesses.carried;
@@ -17982,6 +18040,63 @@ test "columnar Vec keeps the allocator layout and a distinct storage identity" {
         try testing.expect(pool.storageLayout(.{ .ty = logical, .array = .columnar_range }) == null);
     }
     try testing.expect(pool.storageLayout(.{ .ty = row, .array = .columnar_vec }) == null);
+}
+
+test "canonical Option and Result lay out columnar collection payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const view_declaration: DeclId = .at(0);
+    const option_declaration: DeclId = .at(1);
+    const result_declaration: DeclId = .at(2);
+    builder.certified_view = view_declaration;
+    builder.sum_declarations = .{ .option = option_declaration, .result = result_declaration };
+    const row = try builder.addStruct("Row", .copyable, &.{.{ .name = "value", .ty = .u64 }});
+    const view_template = try builder.addStruct("View", .affine, &.{ .{ .name = "at", .ty = .u64 }, .{ .name = "len", .ty = .u64 } });
+    const view = try builder.instantiate(view_template, view_declaration, &.{row});
+    const option_payload = try builder.addParameter("T", option_declaration.index(), 0, .unrestricted, &.{});
+    const option_template = try builder.addEnum("Option", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
+    builder.setVariantFields(option_template, 1, try builder.addFields(&.{.{ .name = "", .ty = option_payload }}), 1);
+    const option = try builder.instantiate(option_template, option_declaration, &.{view});
+    const result_payload = try builder.addParameter("T", result_declaration.index(), 0, .unrestricted, &.{});
+    const error_payload = try builder.addParameter("E", result_declaration.index(), 1, .unrestricted, &.{});
+    const result_template = try builder.addEnum("Result", .copyable, &.{ .{ .name = "Ok" }, .{ .name = "Err" } });
+    builder.setVariantFields(result_template, 0, try builder.addFields(&.{.{ .name = "", .ty = result_payload }}), 1);
+    builder.setVariantFields(result_template, 1, try builder.addFields(&.{.{ .name = "", .ty = error_payload }}), 1);
+    const wide_error = try builder.arrayOf(.u64, 7);
+    const result = try builder.instantiate(result_template, result_declaration, &.{ view, wide_error });
+    const small_result = try builder.instantiate(result_template, result_declaration, &.{ view, .u8 });
+    const unrelated_template = try builder.addEnum("OtherOption", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
+    builder.setVariantFields(unrelated_template, 1, try builder.addFields(&.{.{ .name = "", .ty = view }}), 1);
+    const unrelated = try builder.instantiate(unrelated_template, .at(3), &.{view});
+    _ = try builder.capabilityOf(row);
+    _ = try builder.mayCarryDependencies(row);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    try reopened.seal();
+    for ([_]Typing{ typing, reopened.view() }) |pool| {
+        try testing.expectEqual(@as(u32, 24), pool.layoutOf(option).size);
+        const option_storage: StorageType = .{ .ty = option, .array = .columnar_range };
+        const option_layout = pool.columnarSumLayout(option_storage).?;
+        try testing.expectEqual(@as(u32, 40), option_layout.layout.size);
+        try testing.expectEqual(option_layout.layout, pool.storageLayout(option_storage).?);
+        try testing.expectEqual(@as(u32, 1), option_layout.variant);
+        try testing.expectEqual(@as(u32, 8), option_layout.offset);
+        try testing.expectEqual(StorageType{ .ty = view, .array = .columnar_range }, option_layout.payload);
+        const result_layout = pool.storageLayout(.{ .ty = result, .array = .columnar_range });
+        try testing.expectEqual(@as(?u32, 64), if (result_layout) |layout| layout.size else null);
+        const small_layout = pool.columnarSumLayout(.{ .ty = small_result, .array = .columnar_range }).?;
+        try testing.expectEqual(@as(u32, 40), small_layout.layout.size);
+        try testing.expectEqual(@as(u32, 0), small_layout.variant);
+        try testing.expectEqual(@as(u32, 8), small_layout.offset);
+        try testing.expect(pool.storageLayout(.{ .ty = option, .array = .columnar_vec }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
+    }
 }
 
 test "columnar layout inside a record determines the following field offset" {

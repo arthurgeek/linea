@@ -779,7 +779,7 @@ pub const ColumnLayouts = struct {
     }
 
     fn collectionForwardingRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
-        if (!storage.array.isGrowableColumnar() or typing.storageLayout(storage) == null) return null;
+        if (typing.columnarCollectionStorageLayout(storage) == null) return null;
         return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
     }
 
