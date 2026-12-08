@@ -6779,10 +6779,13 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     var caller = Builder.init(gpa);
     defer caller.deinit();
     caller.param_count = 1;
-    const slot = try caller.addLocal(descriptor, .managed_address);
+    const slot = try caller.addLocal(descriptor, .value);
+    const local = try caller.addLocal(descriptor, .value);
     const entry = try caller.addBlock();
-    const input = try caller.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
-    const call = try caller.addCall(entry, .value, .unit, Span.empty, .at(2), &.{input});
+    const input = try caller.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
+    const destination = try caller.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = local } });
+    _ = try caller.addInst(entry, .{ .tag = .move_value, .ty = descriptor, .span = Span.empty, .data = .{ .binary = .{ .lhs = destination, .rhs = input } } });
+    const call = try caller.addCall(entry, .value, .unit, Span.empty, .at(2), &.{destination});
     _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
 
     var callee = Builder.init(gpa);
@@ -6795,7 +6798,7 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
 
     const functions = try gpa.realloc(try behindTheEntry(gpa, try caller.finish(entry, .from(0))), 3);
     functions[2] = try callee.finish(body, .from(0));
-    var h = try Harness.init(gpa, functions);
+    var h = try Harness.initShaped(gpa, functions, &.{ .{}, .{ .conventions = &.{.sink} } });
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
@@ -6803,11 +6806,21 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     try testing.expect(h.module.types.storageLayout(.{ .ty = descriptor, .array = mode }) != null);
 
     @constCast(functions[1].slot_arrays)[slot.index()] = mode;
+    @constCast(functions[1].slot_arrays)[local.index()] = mode;
     functions[1].insts.items(.array_storage)[input.index()] = mode;
+    functions[1].insts.items(.array_storage)[destination.index()] = mode;
     @constCast(functions[2].slot_arrays)[0] = mode;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
+
+    @constCast(functions[1].slot_arrays)[local.index()] = .ordinary;
+    functions[1].insts.items(.array_storage)[destination.index()] = .ordinary;
+    const incompatible_local = try h.run();
+    try testing.expect(!incompatible_local.ok);
+    try expectSaid(incompatible_local.said, "copies between incompatible physical layouts");
+    @constCast(functions[1].slot_arrays)[local.index()] = mode;
+    functions[1].insts.items(.array_storage)[destination.index()] = mode;
 
     @constCast(functions[2].slot_arrays)[0] = .ordinary;
     const mismatch = try h.run();

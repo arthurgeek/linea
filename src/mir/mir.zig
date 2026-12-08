@@ -738,16 +738,17 @@ pub const ColumnLayouts = struct {
             const result = f.returnStorage();
             if (typing.columnarSumLayout(result) == null and collectionForwardingRole(typing, result) != .value)
                 try self.require(gpa, typing, result);
-            // An existing observation can enter and return as a value.
-            // The collection descriptor itself enters by managed address.
+            // A parameter can forward an existing observation or managed
+            // address. An aggregate descriptor can also have a slot of its
+            // own, including a parameter taken by sink.
             for (f.locals, f.slot_arrays, 0..) |ty, mode, i| {
                 const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
                 const slot_role = f.slotRoleOf(.at(@intCast(i)));
-                if (i < f.param_count) if (collectionForwardingRole(typing, storage)) |role| {
-                    const expected: SlotRole = if (role == .value) .value else .managed_address;
-                    if (slot_role == expected) continue;
-                };
-                if (i >= f.param_count and slot_role == .value and typing.columnarSumLayout(storage) != null) continue;
+                if (collectionForwardingRole(typing, storage)) |role| {
+                    if (slot_role == .value and role == .managed_address) continue;
+                    const forwarded_slot: SlotRole = if (role == .value) .value else .managed_address;
+                    if (i < f.param_count and slot_role == forwarded_slot) continue;
+                }
                 try self.require(gpa, typing, storage);
             }
             for (f.insts.items(.ty), f.insts.items(.array_storage), f.insts.items(.tag), f.insts.items(.result_role)) |ty, mode, tag, role| {
@@ -761,10 +762,12 @@ pub const ColumnLayouts = struct {
                 // of a projected payload against the canonical sum layout.
                 if (tag == .field_addr and role == .managed_address and
                     typing.columnarCollectionStorageLayout(storage) != null) continue;
+                if (tag == .addr_of and role == .managed_address and
+                    collectionForwardingRole(typing, storage) == .managed_address) continue;
                 // Observing a sum reads the address already carried by its
                 // typed pointer. The verifier checks referent type and layout
                 // against the operand before the address can be used.
-                if ((tag == .addr_of or tag == .call or tag == .observe) and role == .managed_address and
+                if ((tag == .call or tag == .observe) and role == .managed_address and
                     typing.columnarSumLayout(storage) != null) continue;
                 try self.require(gpa, typing, storage);
             }
