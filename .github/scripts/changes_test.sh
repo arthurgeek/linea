@@ -82,7 +82,7 @@ git checkout -q main
 P1=$(commit src/other.zig pushed-code)
 P2=$(commit README.md pushed-docs)
 
-lanes=(check "sanitize (address)" "sanitize (thread)" "optimised (unit)" "optimised (corpus)" "optimised (soundness)" sweep fuzz-mir "fibers (ubuntu-24.04)" "fibers (ubuntu-24.04-arm)")
+lanes=(check "sanitize (address, corpus)" "sanitize (address, runtime)" "sanitize (thread, corpus)" "sanitize (thread, runtime)" "optimised (unit)" "optimised (corpus)" "optimised (soundness)" sweep fuzz-mir "fibers (ubuntu-24.04)" "fibers (ubuntu-24.04-arm)")
 
 # Records at commit $1 a run, suite $2, whose `changes` run $3 recorded the
 # annotations given after it, and in which every lane passed except those
@@ -199,9 +199,17 @@ reset
 FAILED="check" record "$C" 1 10 "pull_request $B"
 run_pr "a lane that failed at the green commit" "$D" "$merge"
 expect_lanes run inherit inherit inherit inherit
-FAILED="sanitize (thread)" record "$C" 2 20 "pull_request $B"
+FAILED="sanitize (thread, runtime)" record "$C" 2 20 "pull_request $B"
 run_pr "a lane that failed in one attempt and passed in another" "$D" "$merge"
 expect_lanes inherit inherit inherit inherit inherit
+
+# The sanitizer's two parts must have passed in the same suite.
+reset
+FAILED="sanitize (thread, runtime)" record "$C" 1 10 "pull_request $B"
+FAILED="sanitize (thread, corpus)" record "$C" 2 20 "pull_request $B"
+run_pr "sanitizer only inherits a complete matrix entry" "$D" "$merge"
+expect sanitize run
+expect sanitize-exclude '[{"sanitizer":"address"}]'
 
 # Each optimised job is a lane of its own: the one that failed reruns, and
 # the two that passed inherit.

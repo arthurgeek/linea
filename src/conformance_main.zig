@@ -17003,6 +17003,36 @@ test "canonical call index covers generated expressions" {
 /// Where recorded outcomes and build intermediates go when `--scratch` is absent.
 const default_scratch_dir = ".zig-cache/conformance-scratch";
 
+const SanitizedPart = enum {
+    all,
+    cases,
+    transcripts,
+
+    fn paths(self: SanitizedPart, gpa: std.mem.Allocator, all: []const []const u8) ![]const []const u8 {
+        if (self == .all) return all;
+        var selected: std.ArrayList([]const u8) = .empty;
+        errdefer selected.deinit(gpa);
+        for (all) |path| {
+            if (isCommandPath(path) == (self == .transcripts)) try selected.append(gpa, path);
+        }
+        return selected.toOwnedSlice(gpa);
+    }
+};
+
+test "sanitized corpus partitions every transcript from program cases" {
+    const gpa = testing.allocator;
+    const paths = &.{ "main.lin", "cmd/run.cmd", "main.exit", "nested/run.cmd", "nested/session.golden" };
+    const cases = try SanitizedPart.cases.paths(gpa, paths);
+    defer gpa.free(cases);
+    const commands = try SanitizedPart.transcripts.paths(gpa, paths);
+    defer gpa.free(commands);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "main.lin", "main.exit", "nested/session.golden" }), cases);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "cmd/run.cmd", "nested/run.cmd" }), commands);
+    try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases" }));
+    const options = try parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "transcripts", "--sanitize", "address" });
+    try testing.expectEqual(SanitizedPart.transcripts, options.sanitized_part);
+}
+
 const RunnerOptions = struct {
     update: bool = false,
     every_property: bool = false,
@@ -17012,6 +17042,7 @@ const RunnerOptions = struct {
     runtime_path: ?[]const u8 = null,
     scratch_dir: []const u8 = default_scratch_dir,
     sanitize: ?[]const u8 = null,
+    sanitized_part: SanitizedPart = .all,
     compiler_path: ?[]const u8 = null,
     enforce_floors: bool = false,
     programs: u32 = 0,
@@ -17207,6 +17238,8 @@ fn parseRunnerOptions(args: []const []const u8) !RunnerOptions {
             const none = std.mem.eql(u8, value, "none");
             options.sanitize = if (none) null else value;
             non_none_sanitizer_seen = non_none_sanitizer_seen or !none;
+        } else if (std.mem.eql(u8, args[ai], "--sanitized-part")) {
+            options.sanitized_part = std.meta.stringToEnum(SanitizedPart, try optionValue(args, &ai)) orelse return error.InvalidOptionValue;
         } else {
             // A misspelled option such as `--runtime=path` would otherwise
             // drop the setting it names and change what the run checks.
@@ -17226,6 +17259,7 @@ fn parseRunnerOptions(args: []const []const u8) !RunnerOptions {
     }
     if (options.sweep_filter != null and !options.sweep) return error.SweepFilterWithoutSweep;
     if (options.property_cases != null and !options.properties) return error.InvalidOptionValue;
+    if (options.sanitized_part != .all and (options.sanitize == null or options.enforce_floors)) return error.InvalidOptionValue;
     return options;
 }
 
@@ -17798,7 +17832,8 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         try propertyEntries(gpa, all_paths, one.name)
     else
         null;
-    const paths = if (selected) |entries| try selectPaths(gpa, all_paths, entries) else all_paths;
+    const selected_paths = if (selected) |entries| try selectPaths(gpa, all_paths, entries) else all_paths;
+    const paths = try options.sanitized_part.paths(gpa, selected_paths);
 
     // Where the goldens of the cases walked here sit. A corpus case's sit
     // beside it, so they are among `paths`; an example's sit in the mirror,

@@ -207,8 +207,14 @@ static unsigned acquired(unsigned kind, unsigned owner) {
 static void released(unsigned id, unsigned kind) {
     lock_state(); REQUIRE(id < state.next && state.objects[id].alive && state.objects[id].kind == kind);
     REQUIRE(!state.objects[id].pending); REQUIRE(!state.objects[id].mapped);
-    if (kind == MEMORY)
-        for (unsigned i = 1; i < state.next; ++i) REQUIRE(!state.objects[i].alive || state.objects[i].bound != id);
+    if (kind == MEMORY) {
+        /* Only buffer bindings refer to device memory. A command buffer
+         * records its descriptor binding independently of this check. */
+        for (unsigned i = 1; i < state.next; ++i) {
+            const struct object *buffer = &state.objects[i];
+            if (buffer->alive && buffer->kind == BUFFER) REQUIRE(buffer->bound != id);
+        }
+    }
     if (kind == DESCRIPTOR_POOL || kind == COMMAND_POOL)
         for (unsigned i = 1; i < state.next; ++i)
             if (state.objects[i].alive && state.objects[i].owner == id) { state.objects[i].alive = 0; --state.live; }

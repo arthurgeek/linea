@@ -8,6 +8,7 @@ const lanes = @import("lane_functions.zig");
 const bulk = @import("bulk.zig");
 const floating = @import("floating.zig");
 const address_bounds = @import("address_bounds.zig");
+const boolean_reduce = @import("boolean_reduce.zig");
 const Allocator = std.mem.Allocator;
 const TypeId = @import("../sema/types.zig").TypeId;
 
@@ -887,7 +888,8 @@ fn stridedMask(w: *std.Io.Writer, header: u32, id: usize, mask: ?vector.Value, m
 }
 
 fn selectStored(operations: *vector.Operations, mask: vector.Value, written: vector.Value, prior: vector.Value, storage_type: []const u8, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
-    const result = operations.fresh(written.ty, .varying);
+    var result = operations.fresh(written.ty, .varying);
+    result.integer_bits = written.integer_bits;
     try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), mask.text(), written.text(), prior.text(), mask_type, storage_type });
     return result;
 }
@@ -903,6 +905,76 @@ fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHa
     } else {
         entry.value_ptr.* = store;
     }
+}
+
+// The region proves that affine cells cannot overlap across iterations. Keep
+// conditional writes to private cells in SSA until packet end when no check
+// or call can observe settlement before then. Same-cell reads use forwarding.
+fn canMergeStores(region: regions.Region) bool {
+    if (!region.conditional or region.requiresReplay() or region.calls.len != 0) return false;
+    for (region.accesses) |access| {
+        if (access.writes and (access.origin != .fresh_local or access.borrowed != null or
+            access.indexed != null or access.stride != access.bytes)) return false;
+    }
+    return true;
+}
+
+/// The guarded vector path may return directly when it covers every element
+/// of a private mask and the scalar exit does nothing except reduce it.
+fn returnedReduction(module: *const mir.Module, f: *const mir.Mir, selection: *const Selection, width: u32) ?boolean_reduce.Kind {
+    const region = selection.report.outcome.accepted;
+    if (region.first != 0 or region.runtime_bound != null or region.count % width != 0 or
+        selection.stages != null or region.requiresReplay() or region.calls.len != 0 or f.return_type != .bool_) return null;
+
+    var mask: ?mir.LocalId = null;
+    for (region.accesses) |access| {
+        if (!access.writes) continue;
+        if (access.origin != .fresh_local or access.offset != 0 or access.stride != 1 or access.bytes != 1 or
+            access.extent != region.count or f.typeOf(access.instruction) != .bool_) return null;
+        if (mask) |prior| if (prior != access.storage) return null;
+        mask = access.storage;
+    }
+    const storage = mask orelse return null;
+    for (region.accesses) |access| if (!access.writes and access.storage == storage) return null;
+
+    var exit = region.exit;
+    if (f.instsOf(exit).len == 0 and f.tagOf(f.terminatorOf(exit)) == .jump)
+        exit = f.successorsOf(f.terminatorOf(exit))[0].?;
+    const ret = f.terminatorOf(exit);
+    if (f.tagOf(ret) != .ret) return null;
+    const result = f.unaryOf(ret);
+    if (f.tagOf(result) != .call) return null;
+    const call = f.callOf(result);
+    if (call.args.len != 1) return null;
+    const address = call.args[0];
+    if (f.tagOf(address) != .addr_of or f.localOf(address) != storage) return null;
+    var saw_call = false;
+    for (f.instsOf(exit)) |id| {
+        if (id == result) saw_call = true else if (id != address and f.tagOf(id) != .constant) return null;
+    }
+    if (!saw_call) return null;
+    return boolean_reduce.kind(module, call.func);
+}
+
+fn foldStoredMask(operations: *vector.Operations, kind: boolean_reduce.Kind, header: u32, access: regions.Access, staged: StagedValue, all: ?vector.Value, mask_type: []const u8) vector.ComputationError!void {
+    var storage_buffer: [40]u8 = undefined;
+    const storage_type = try accessType(&storage_buffer, operations.width, staged.value, 1);
+    const zero = operations.fresh(.bool_, .varying);
+    const w = operations.w;
+    try w.print("    {s} = arith.constant dense<0> : {s}\n", .{ zero.text(), storage_type });
+    // Read the initial bytes only for lanes the packet leaves untouched.
+    const bytes = if (staged.mask) |written| merged: {
+        const uncovered = try vector.combineMask(operations, "xori", written, all.?);
+        const prior = operations.fresh(.bool_, .varying);
+        try w.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = 1 : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ prior.text(), header, access.instruction.index(), uncovered.text(), zero.text(), mask_type, storage_type, storage_type });
+        break :merged try selectStored(operations, written, staged.value, prior, storage_type, mask_type);
+    } else staged.value;
+    const bits = operations.fresh(.bool_, .varying);
+    var bits_buffer: [40]u8 = undefined;
+    try w.print("    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ bits.text(), bytes.text(), zero.text(), storage_type });
+    const combine = if (kind == .all) "and" else "or";
+    try w.print("    %l{d}_packet_fold = vector.reduction <{s}>, {s} : {s} into i1\n", .{ header, combine, bits.text(), operations.valueType(&bits_buffer, bits) });
+    try w.print("    %l{0d}_next_fold = arith.{1s}i %l{0d}_fold, %l{0d}_packet_fold : i1\n", .{ header, combine });
 }
 
 /// An admitted loop can overwrite a private entry store before any read.
@@ -1178,6 +1250,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const replay = region.requiresReplay();
     const scalar_affine = selection.scalar_affine and !region.conditional and !selection.interleave_divergent;
     const group_stores = scalar_affine and groupsAdjacentStores(f, region);
+    const reduction = returnedReduction(context.module, f, selection, width);
+    const merge_stores = reduction != null or canMergeStores(region);
     if (replay) {
         try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
         try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (i64, i1) -> (i64, i1) {{\n", .{n});
@@ -1185,6 +1259,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
         try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : i64, i1\n    }} do {{\n", .{n});
         try writer.print("    ^bb0(%l{0d}_packet: i64, %l{0d}_prior: i1):\n", .{n});
+    } else if (reduction) |kind| {
+        try writer.print("    %l{d}_identity = arith.constant {s}\n", .{ n, if (kind == .all) "true" else "false" });
+        try writer.print("    %l{0d}_folded = scf.for %l{0d}_packet = %l{0d}_zero to %l{0d}_packets step %l{0d}_one iter_args(%l{0d}_fold = %l{0d}_identity) -> (i1) : i64 {{\n", .{n});
     } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one : i64 {{\n", .{ n, n, n, n });
     if (region.runtime_bound != null) try bindUniforms(context, region, values, loaded_slots);
     try writer.print("    %l{d}_relative = arith.muli %l{d}_packet, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n });
@@ -1269,24 +1346,27 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     }
                 }
                 const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
-                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
-                var value_buffer: [40]u8 = undefined;
-                const value_type = operations.valueType(&value_buffer, result);
+                var result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
+                if (result.ty.integerInfo() != null) result.integer_bits = @intCast(access.bytes * 8);
                 var storage_buffer: [40]u8 = undefined;
-                const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
+                const needs_conversion = result.ty == .bool_;
                 const storage_type = try accessType(&storage_buffer, if (role == .varying) width else null, result, access.bytes);
                 const mask = if (access.guarded) active.? else null;
                 if (access.writes) {
-                    const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
+                    const input = values[f.binaryOf(id).rhs.index()].?;
+                    const value = try operations.promote(try operations.resizeInteger(input, result.integer_bits), .varying);
                     const stored = if (needs_conversion) converted: {
                         const temporary_store = operations.fresh(result.ty, .varying);
-                        const conversion = if (result.ty == .bool_) "extui" else "trunci";
-                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ temporary_store.text(), conversion, value.text(), value_type, storage_type });
+                        var value_buffer: [40]u8 = undefined;
+                        try writer.print("    {s} = arith.extui {s} : {s} to {s}\n", .{ temporary_store.text(), value.text(), operations.valueType(&value_buffer, value), storage_type });
                         break :converted temporary_store;
                     } else value;
                     const store: StagedValue = .{ .value = stored, .mask = mask };
-                    if (replay or group_stores) {
-                        try pending.append(gpa, .{ .access = ordinal, .store = store });
+                    if (replay or group_stores or merge_stores) {
+                        // Verified unit-stride, aligned accesses to the same
+                        // array can overlap in one iteration only at one cell.
+                        if (!merge_stores or !cells.contains(access.cell()))
+                            try pending.append(gpa, .{ .access = ordinal, .store = store });
                         try stageStore(gpa, &operations, &cells, access.cell(), store, storage_type, mask_type);
                     } else {
                         try storePacket(writer, n, access, store, width, mask_type, scalar_affine);
@@ -1305,7 +1385,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             const uncovered = try vector.combineMask(&operations, "xori", written, all.?);
                             memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
-                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
+                        var source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
+                        source.integer_bits = result.integer_bits;
                         if (access.record_field and access.stride != access.bytes and scalar_affine) {
                             std.debug.assert(memory_mask == null);
                             try loadAffinePacket(&operations, n, access, source, storage_type);
@@ -1334,9 +1415,6 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         const zero = operations.fresh(result.ty, role);
                         const literal = if (role == .varying) "dense<0>" else "0";
                         try writer.print("    {s} = arith.constant {s} : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), literal, storage_type, result.text(), loaded.text(), zero.text(), storage_type });
-                    } else if (needs_conversion) {
-                        const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
-                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });
                     }
                     values[id.index()] = if (needs_conversion) result else loaded;
                 }
@@ -1386,11 +1464,13 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             switch (f.tagOf(id)) {
                 .check => {
                     const operand = f.checkOf(id).value;
-                    values[id.index()] = values[operand.index()].?;
+                    const input = values[operand.index()].?;
+                    const checked = next_check < region.checked.len and region.checked[next_check] == id;
+                    const raw = if (checked or input.ty != result.ty) try operations.resizeInteger(input, 64) else input;
+                    values[id.index()] = raw;
                     values[id.index()].?.ty = result.ty;
-                    if (next_check < region.checked.len and region.checked[next_check] == id) {
+                    if (checked) {
                         const check = f.checkOf(id);
-                        const raw = values[operand.index()].?;
                         if (selection.exact_count == null or !selection.exact_count.?.provesIndex(f, region, id)) {
                             const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
                             values[id.index()] = tested.value;
@@ -1409,7 +1489,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
                     const supplied = try gpa.alloc(Value, arguments.len);
                     defer gpa.free(supplied);
-                    for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
+                    for (arguments, supplied, callee.parameters) |argument, *value, role| {
+                        const word = try operations.resizeInteger(values[argument.index()].?, 64);
+                        value.* = try operations.promote(word, role);
+                    }
                     const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.interleave_divergent and selection.exact_count != null) .u64 else f.typeOf(id), callee.result);
                     const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
                     const invoked = if (selection.interleave_divergent)
@@ -1421,7 +1504,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);
                 },
                 else => {
-                    const operands: [2]?Value = switch (f.tagOf(id)) {
+                    var operands: [2]?Value = switch (f.tagOf(id)) {
                         .constant => .{ null, null },
                         .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
                         else => blk: {
@@ -1430,6 +1513,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         },
                     };
                     operations.observe_float_bits = context.canonicalizesArithmetic(id);
+                    const bits = vector.integerComparisonBits(f, id) orelse 64;
+                    for (&operands) |*operand| if (operand.*) |input| {
+                        operand.* = try operations.resizeInteger(input, bits);
+                    };
                     if (try vector.computation(&operations, f, id, result, operands, arithmetic_failures.getPtr(id))) |failure| {
                         std.debug.assert(region.checked[next_check] == id);
                         try vector.recordFailure(&operations, &failed, active, failure);
@@ -1471,10 +1558,23 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume#0, %l{0d}_width : i64\n", .{n});
         try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
     } else {
+        if (reduction) |kind| {
+            std.debug.assert(pending.items.len == 1);
+            const access = region.accesses[pending.items[0].access];
+            try foldStoredMask(&operations, kind, n, access, cells.get(access.cell()).?, all, mask_type);
+            try writer.print("      scf.yield %l{0d}_next_fold : i1\n    }}\n", .{n});
+            try writer.print("    %l{d}_full_packets = arith.constant {d} : i64\n", .{ n, packets });
+            try writer.print("    %l{0d}_covered = arith.cmpi eq, %l{0d}_packets, %l{0d}_full_packets : i64\n    cf.cond_br %l{0d}_covered, ^l{0d}_fused_return, ^l{0d}_fused_scalar\n  ^l{0d}_fused_return:\n    func.return %l{0d}_folded : i1\n  ^l{0d}_fused_scalar:\n", .{n});
+            return;
+        }
         var next_store: usize = 0;
         while (next_store < pending.items.len) : (next_store += 1) {
             const entry = pending.items[next_store];
             const access = region.accesses[entry.access];
+            if (merge_stores) {
+                try storePacket(writer, n, access, cells.get(access.cell()).?, width, mask_type, scalar_affine);
+                continue;
+            }
             if (next_store + 1 < pending.items.len) {
                 const following = pending.items[next_store + 1];
                 const other = region.accesses[following.access];

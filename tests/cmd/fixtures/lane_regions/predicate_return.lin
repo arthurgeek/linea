@@ -1,0 +1,39 @@
+import std.bench
+import std.mem
+import std.simd
+
+fn all_positive(input: mem.Slice[Float32]) -> Bool {
+    var mask: @simd [Bool; 8] = mem.filled(true)
+    for index in UInt64(0)..8 {
+        if input[index] <= 0.0 {
+            mask[index] = false
+        }
+    }
+    simd.all(mask)
+}
+
+fn any_outside(input: [Float32; 8]) -> Bool {
+    var mask: @simd [Bool; 8] = mem.filled(false)
+    for index in UInt64(0)..8 {
+        if input[index] > 1.0 {
+            mask[index] = true
+        } else if input[index] < -1.0 {
+            mask[index] = true
+        }
+    }
+    simd.any(mask)
+}
+
+fn main() -> UInt8 {
+    let positive = bench.black_box([Float32(0.1), 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+    let outside = bench.black_box([Float32(0.1), 0.2, 0.3, 0.4, 0.5, 0.6, -2.0, 0.8])
+    if !all_positive(positive.as_slice()) || all_positive(outside.as_slice()) || any_outside(positive) || !any_outside(outside) {
+        return 1
+    }
+    0
+}
+
+test trap "predicate fusion preserves a failed borrowed bound" {
+    let short = bench.black_box([Float32(-1.0), 0.5])
+    let _answer = all_positive(short.as_slice())
+}

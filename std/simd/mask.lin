@@ -42,19 +42,23 @@ pub fn select[T: Copyable, let n: UInt64](mask: [Bool; n], when_true: [T; n], wh
 
 // The empty mask satisfies every lane and contains no true lane.
 pub fn all[let n: UInt64](mask: [Bool; n]) -> Bool {
-    for index in UInt64(0)..n {
+    var index: UInt64 = 0
+    while index < n {
         if !mask[index] {
             return false
         }
+        index += 1
     }
     true
 }
 
 pub fn any[let n: UInt64](mask: [Bool; n]) -> Bool {
-    for index in UInt64(0)..n {
+    var index: UInt64 = 0
+    while index < n {
         if mask[index] {
             return true
         }
+        index += 1
     }
     false
 }

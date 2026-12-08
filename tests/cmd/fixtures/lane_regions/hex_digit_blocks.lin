@@ -1,0 +1,39 @@
+import std.bench
+import std.mem
+import std.text
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let input = bench.black_box("00112233445566778899abCdEfFf01234567")
+    let decoded = text.hex_decode(input).unwrap()
+    let valid = decoded.length() == 18 && decoded[10] == 171 && decoded[11] == 205 && decoded[13] == 255 && decoded[17] == 103
+    decoded.release()
+    if !valid {
+        return 1
+    }
+    let invalid = bench.black_box("0123456789aBcDeF0g23!56789abcdef000")
+    defer let arena = mem.Arena.open(mem.system(), size: 0)
+    match text.hex_decode_in(arena.handle(), invalid) {
+        Ok(bytes) => {
+            bytes.release()
+            return 2
+        },
+        Err(error) => {
+            if error != .NotADigit(17) {
+                return 3
+            }
+        },
+    }
+    match text.hex_decode_in(arena.handle(), input) {
+        Ok(bytes) => {
+            bytes.release()
+            4
+        },
+        Err(error) => if error == .Allocation(.Exhausted) {
+            0
+        } else {
+            5
+        },
+    }
+}

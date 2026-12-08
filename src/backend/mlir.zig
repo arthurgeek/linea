@@ -1670,6 +1670,13 @@ fn emitFunction(
     link_symbols: []const []const u8,
     sources: ?*const EmissionSources,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    if (@import("boolean_reduce.zig").analyze(module, id)) |reduction| {
+        try writeInternalSignatureAs(w, module, f, id, true, options.display_names, null);
+        try writeDefinitionAttributes(w, f.return_type, options, .internal);
+        try @import("boolean_reduce.zig").emit(w, reduction);
+        try w.writeAll("  }\n");
+        return;
+    }
     if (options.region_index) |index| {
         var selections = index.of(id);
         var any = false;
