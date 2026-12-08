@@ -758,7 +758,8 @@ pub const ColumnLayouts = struct {
                 // of a projected payload against the canonical sum layout.
                 if (tag == .field_addr and role == .managed_address and
                     typing.columnarCollectionStorageLayout(storage) != null) continue;
-                if (tag == .addr_of and role == .managed_address and typing.columnarSumLayout(storage) != null) continue;
+                if ((tag == .addr_of or tag == .call) and role == .managed_address and
+                    typing.columnarSumLayout(storage) != null) continue;
                 try self.require(gpa, typing, storage);
             }
         }

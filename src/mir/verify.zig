@@ -6610,7 +6610,7 @@ fn nameColumnarResult(types: *types_mod.Typing, gpa: std.mem.Allocator) !void {
     @constCast(types.variants.items(.name))[first_variant..][0..2].* = .{ "Ok", "Err" };
 }
 
-test "columnar Result formation and return preserve a checked payload" {
+test "columnar Result formation and direct call preserve a checked payload" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -6630,7 +6630,18 @@ test "columnar Result formation and return preserve a checked payload" {
     _ = try b.addInst(entry, .{ .tag = .copy_value, .ty = Harness.big, .span = Span.empty, .data = .{ .binary = .{ .lhs = payload, .rhs = source } } });
     _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = base } });
 
-    const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
+    var relay = Builder.init(gpa);
+    defer relay.deinit();
+    relay.param_count = 1;
+    relay.return_type = Harness.either;
+    const relay_parameter = try relay.addLocal(Harness.big, .managed_address);
+    const relay_entry = try relay.addBlock();
+    const relay_input = try relay.addInst(relay_entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .local = relay_parameter } });
+    const call = try relay.addCall(relay_entry, .managed_address, Harness.either, Span.empty, .at(1), &.{relay_input});
+    _ = try relay.setTerminator(relay_entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
+
+    const functions = try gpa.realloc(try behindTheEntry(gpa, try b.finish(entry, .from(0))), 3);
+    functions[2] = try relay.finish(relay_entry, .from(0));
     var h = try Harness.init(gpa, functions);
     defer h.deinit();
     try testing.expect((try h.run()).ok);
@@ -6639,9 +6650,18 @@ test "columnar Result formation and return preserve a checked payload" {
     function.return_array = .columnar_range;
     for ([_]LocalId{ parameter, slot }) |local| @constCast(function.slot_arrays)[local.index()] = .columnar_range;
     for ([_]InstId{ source, base, payload }) |inst| function.insts.items(.array_storage)[inst.index()] = .columnar_range;
+    functions[2].return_array = .columnar_range;
+    @constCast(functions[2].slot_arrays)[relay_parameter.index()] = .columnar_range;
+    for ([_]InstId{ relay_input, call }) |inst| functions[2].insts.items(.array_storage)[inst.index()] = .columnar_range;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
+
+    functions[2].insts.items(.array_storage)[call.index()] = .ordinary;
+    const lost_result = try h.run();
+    try testing.expect(!lost_result.ok);
+    try expectSaid(lost_result.said, "call result uses a different physical layout from its target");
+    functions[2].insts.items(.array_storage)[call.index()] = .columnar_range;
 
     @constCast(function.slot_arrays)[parameter.index()] = .ordinary;
     function.insts.items(.array_storage)[source.index()] = .ordinary;
