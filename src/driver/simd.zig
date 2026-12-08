@@ -52,7 +52,7 @@ const Costs = struct {
         try self.add("select", .float, bits, null, null);
     }
 
-    fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId, narrow_conversion: bool) !void {
+    fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId, narrow_conversion: bool, comparison_bits: ?u8) !void {
         const tag = f.tagOf(id);
         const ty = f.typeOf(id);
         switch (tag) {
@@ -79,7 +79,7 @@ const Costs = struct {
                     try self.add(@tagName(tag)[4..], .float, bits, null, null);
                 } else if (operand == .bool_ or operand.integerInfo() != null) {
                     const name = lane_vector.integerPredicate(tag, operand);
-                    try self.add(name, .integer, if (operand == .bool_) 1 else 64, null, null);
+                    try self.add(name, .integer, if (operand == .bool_) 1 else comparison_bits orelse 64, null, null);
                 }
             },
             .int_to_float => {
@@ -141,7 +141,7 @@ fn addLiftedCost(cost: *Costs, plan: *const lanes.FunctionPlan, f: *const mir.Mi
         try cost.add("mul", .integer, access.offset_bits, null, null);
         try cost.add("and", .integer, 1, null, null);
     } else {
-        try cost.instruction(f, id, false);
+        try cost.instruction(f, id, false, null);
     }
 }
 
@@ -258,7 +258,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 if (selection.exact_count) |count| {
                     if (count.provesComparison(function, region, id)) continue;
                 }
-                try body.instruction(function, id, if (selection.exact_count) |count| count.conversion == id else false);
+                try body.instruction(function, id, if (selection.exact_count) |count| count.conversion == id else false, lane_vector.integerComparisonBits(function, id));
             };
             for (region.checked) |id| {
                 if (function.tagOf(id) == .float_to_int) continue;

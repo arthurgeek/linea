@@ -1,0 +1,34 @@
+import std.bench
+import std.mem
+
+fn unsigned_limits(input: [UInt8; 17], limit: UInt8) -> [Bool; 17] {
+    var result: [Bool; 17] = mem.filled(false)
+    for index in UInt64(0)..17 {
+        let element = input[index]
+        result[index] = element >= limit
+    }
+    result
+}
+
+fn signed_limits(input: [Int16; 9], limit: Int16) -> [Bool; 9] {
+    var result: [Bool; 9] = mem.filled(false)
+    for index in UInt64(0)..9 {
+        let element = input[index]
+        result[index] = element < limit
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let bytes: @simd [UInt8; 17] = bench.black_box([UInt8(127), 128, 255, 0, 255, 64, 128, 1, 128, 255, 2, 127, 128, 255, 0, 128, 127])
+    let words: @simd [Int16; 9] = bench.black_box([Int16(-32768), -2, -1, 0, 32767, -2, -1, 0, -3])
+    let unsigned = unsigned_limits(bytes, bench.black_box(UInt8(128)))
+    let signed = signed_limits(words, bench.black_box(Int16(-1)))
+    let unsigned_expected: [Bool; 17] = [false, true, true, false, true, false, true, false, true, true, false, false, true, true, false, true, false]
+    let signed_expected: [Bool; 9] = [true, true, false, false, false, true, false, false, true]
+    if unsigned == unsigned_expected && signed == signed_expected {
+        0
+    } else {
+        1
+    }
+}

@@ -1,9 +1,10 @@
 Indexed, lending and counted loops preserve lane-local continue paths.
-Each lane reaches one backedge, and stores after an early continue stay masked.
+Each lane reaches one backedge. The conditional writes combine into one masked
+store per body, and an early continue preserves the value written before it.
 
   $ source="$LINEA_ROOT/tests/codegen/simd_continue_loops.lin"
   $ linea emit-mlir "$source" > continued.mlir
-  $ awk '/^  func.func.*lin[.];(indexed|lending|counted).*simd/{selected=1; bodies++} /^  }$/{selected=0} selected && /llvm[.]intr[.]masked[.]store/{stores++} END{exit !(bodies==3 && stores==6)}' continued.mlir
+  $ awk '/^  func.func.*lin[.];(indexed|lending|counted).*simd/{selected=1; stores=0; bodies++} selected && /llvm[.]intr[.]masked[.]store/{stores++} /^  }$/ && selected{if (stores != 1) wrong=1; selected=0} END{exit (bodies != 3 || wrong)}' continued.mlir
   $ mlir-opt continued.mlir -o /dev/null
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
   $ mkdir no-vectorizers; cp "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
