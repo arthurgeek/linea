@@ -11410,21 +11410,18 @@ pub const Typing = struct {
 
             const origin = self.instanceOf(ty) orelse return ty;
 
-            // Copied, not borrowed. `argsOf` is a slice into the arguments
-            // list, and the recursion below interns -- which appends to that
-            // list and may move it, leaving the loop reading through a pointer
-            // to freed memory. It survives today only because this pass is
-            // handed an arena that never releases the old buffer.
-            const inner = try self.gpa.dupe(TypeId, self.argsOf(origin));
-            defer self.gpa.free(inner);
-
-            const mapped = try self.gpa.alloc(TypeId, inner.len);
-            defer self.gpa.free(mapped);
+            var inline_args: [8]TypeId = undefined;
+            const count = origin.arg_count;
+            const mapped = if (count <= inline_args.len) inline_args[0..count] else try self.gpa.alloc(TypeId, count);
+            defer if (count > inline_args.len) self.gpa.free(mapped);
 
             var moved = false;
-            for (inner, 0..) |a, k| {
-                mapped[k] = try substitution.apply(self, a);
-                if (mapped[k] != a) moved = true;
+            for (mapped, 0..) |*replacement, index| {
+                // Recursion can grow the argument table. The instance's
+                // range stays valid, so read each argument before recursing.
+                const argument = self.argsOf(origin)[index];
+                replacement.* = try substitution.apply(self, argument);
+                moved = moved or replacement.* != argument;
             }
             if (!moved) return ty;
 
@@ -18998,9 +18995,9 @@ test "shared type DAG substitution bounds allocation work per query" {
 
     const before = counted.allocations;
     try testing.expectEqual(shared, try builder.substitute(shared, owner + 1, &.{.u8}));
-    // Each distinct node needs bounded scratch; duplicated child edges do not
-    // justify another traversal or another allocation subtree.
-    try testing.expect(counted.allocations - before < depth * 64);
+    // Two-argument nodes need no individually allocated buffers. Only the
+    // replacement key and the growing traversal memo need heap storage.
+    try testing.expect(counted.allocations - before < depth);
     const first = try builder.substitute(shared, owner, &.{.u8});
     const second = try builder.substitute(shared, owner, &.{.u16});
     try testing.expect(first != second);
