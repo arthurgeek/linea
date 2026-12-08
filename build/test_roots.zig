@@ -13,7 +13,7 @@ pub fn optimizeMode(release: std.Build.ReleaseMode, preferred: ?bool) std.builti
 
 pub const Suite = enum { full, corpus, support, unit, conformance, fuzz };
 pub const Root = enum { joined, fuzz };
-pub const ConformancePart = enum { all, corpus, examples };
+pub const ConformancePart = enum { all, corpus, cases, transcripts, examples };
 
 pub const Options = struct {
     optimize: std.builtin.OptimizeMode,
@@ -64,7 +64,7 @@ pub fn select(options: Options) Selection {
     if (options.suite == .support) selected.corpus = false;
     if (suite == .conformance) {
         selected.corpus = options.conformance_part != .examples;
-        selected.examples = options.conformance_part != .corpus;
+        selected.examples = options.conformance_part == .all or options.conformance_part == .examples;
     }
     return selected;
 }

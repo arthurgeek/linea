@@ -143,7 +143,7 @@ fn workflowJob(workflow: []const u8, name: []const u8) ![]const u8 {
     return workflow[job_start..job_end];
 }
 
-test "CI splits each sanitizer's full corpus from native tests and examples" {
+test "CI splits sanitized program cases from transcripts, native tests and examples" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const check = try workflowJob(workflow, "check");
@@ -154,15 +154,18 @@ test "CI splits each sanitizer's full corpus from native tests and examples" {
     try testing.expectEqualStrings("name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})", try onlyLineWith(sanitize, "name: sanitize ("));
     const runtime = try stepText(sanitize, "Runtime C tests under ${{ matrix.sanitizer }}");
     const examples = try stepText(sanitize, "Examples under ${{ matrix.sanitizer }}");
+    const transcripts = try stepText(sanitize, "Command transcripts under ${{ matrix.sanitizer }}");
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(runtime, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(examples, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(transcripts, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(runtime, "zig build test-native-math "),
     );
     try testing.expect(std.mem.indexOf(u8, examples, "-Dconformance-part=examples ") != null);
+    try testing.expect(std.mem.indexOf(u8, transcripts, "-Dwalkers=1 -Dconformance-part=transcripts ") != null);
 }
 
 test "CI bounds sanitizer work and retains runner resource evidence" {
@@ -174,7 +177,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=corpus -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
+        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
     const saved = try stepText(sanitize, "Keep the resource log");
