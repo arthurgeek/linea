@@ -5,6 +5,7 @@ const types_mod = @import("../sema/types.zig");
 const Typing = types_mod.Typing;
 const TypeId = types_mod.TypeId;
 const Layout = types_mod.Layout;
+const StorageType = types_mod.StorageType;
 
 /// A second reading of the layout rule, written in C and performed by `cc`.
 ///
@@ -60,6 +61,10 @@ fn typeName(buf: []u8, namespace: usize, at: usize) []const u8 {
     return std.fmt.bufPrint(buf, "struct o{d}_t{d}", .{ namespace, at }) catch unreachable;
 }
 
+fn columnarName(buf: []u8, namespace: usize, at: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "struct o{d}_c{d}", .{ namespace, at }) catch unreachable;
+}
+
 test "layout oracle type names include their case namespace" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("struct o7_t12", typeName(&buf, 7, 12));
@@ -85,6 +90,8 @@ const Emitter = struct {
     /// million million paths, and an answer read again costs nothing.
     zero_width: []Answer,
     part_expressible: []Answer,
+    columnar_expressible: []Answer,
+    columns_written: []bool,
 
     const Answer = enum(u2) { unasked, no, yes };
 
@@ -219,7 +226,7 @@ const Emitter = struct {
         switch (self.typing.get(t)) {
             .struct_ => {
                 for (0..self.typing.fieldCount(t)) |i| {
-                    if (!self.partExpressible(self.typing.fieldType(t, @intCast(i)))) return false;
+                    if (!self.storageExpressible(self.typing.fieldStorage(t, @intCast(i)))) return false;
                 }
                 return true;
             },
@@ -266,6 +273,99 @@ const Emitter = struct {
         };
     }
 
+    fn storageExpressible(self: *Emitter, storage: StorageType) bool {
+        if (storage.array == .ordinary) return self.partExpressible(storage.ty);
+        const at = storage.ty.index();
+        if (self.columnar_expressible[at] != .unasked) return self.columnar_expressible[at] == .yes;
+        const array = switch (self.typing.get(storage.ty)) {
+            .array => |shape| shape,
+            else => return false,
+        };
+        const answer = self.columnsExpressible(array.element, array.length);
+        self.columnar_expressible[at] = if (answer) .yes else .no;
+        return answer;
+    }
+
+    fn columnsExpressible(self: *Emitter, row: TypeId, length: TypeId) bool {
+        if (self.typing.isShell(row) or self.typing.get(row) != .struct_) return false;
+        const count = self.typing.arrayCount(length) orelse return false;
+        if (count == 0 or self.typing.fieldCount(row) == 0) return false;
+        for (0..self.typing.fieldCount(row)) |i| {
+            const field = self.typing.fieldStorage(row, @intCast(i));
+            // ISO C has no member that contributes alignment but no bytes.
+            // Decline the entire record wherever omitting a column could
+            // change its enclosing layout.
+            if (self.isZeroWidth(field.ty) or !self.storageExpressible(field)) return false;
+        }
+        return true;
+    }
+
+    fn needsStorage(self: *Emitter, storage: StorageType) Error!void {
+        if (storage.array == .ordinary) return self.needs(storage.ty);
+        const at = storage.ty.index();
+        if (self.columns_written[at]) return;
+        self.columns_written[at] = true;
+        const array = self.typing.get(storage.ty).array;
+        const row = array.element;
+        const count = self.typing.concreteCount(array.length);
+        for (0..self.typing.fieldCount(row)) |i|
+            try self.needsStorage(self.typing.fieldStorage(row, @intCast(i)));
+
+        var buf: [64]u8 = undefined;
+        const name = columnarName(&buf, self.namespace, at);
+        try self.out.print("{s} {{\n", .{name});
+        for (0..self.typing.fieldCount(row)) |i| {
+            try self.columnMember(self.typing.fieldStorage(row, @intCast(i)), @intCast(i), count);
+        }
+        try self.out.writeAll("};\n");
+
+        // The declarations above use only the fields and lengths. Only
+        // these assertions consult the compiler's expected physical layout.
+        const layout = (try self.typing.columnarArrayLayout(self.gpa, storage.ty)) orelse return;
+        defer self.gpa.free(layout.columns);
+        try self.out.print("_Static_assert(sizeof({s}) == {d}, \"size of columnar o{d}_t{d}\");\n", .{
+            name, layout.storage.size, self.namespace, at,
+        });
+        try self.out.print("_Static_assert(_Alignof({s}) == {d}, \"alignment of columnar o{d}_t{d}\");\n", .{
+            name, layout.storage.alignment, self.namespace, at,
+        });
+        for (layout.columns, 0..) |column, i| try self.out.print(
+            "_Static_assert(offsetof({s}, m{d}) == {d} && sizeof((({s} *)0)->m{d}[0]) == {d}, \"column {d} of o{d}_t{d}\");\n",
+            .{ name, i, column.offset, name, i, column.stride, i, self.namespace, at },
+        );
+        self.compared += 1;
+    }
+
+    fn columnMember(self: *Emitter, field: StorageType, ordinal: u32, count: u32) Error!void {
+        var buf: [64]u8 = undefined;
+        if (field.array == .columnar) {
+            try self.out.print("  {s} m{d}[{d}];\n", .{ columnarName(&buf, self.namespace, field.ty.index()), ordinal, count });
+            return;
+        }
+
+        var base = self.typing.erased(field.ty);
+        while (self.typing.get(base) == .array)
+            base = self.typing.erased(self.typing.get(base).array.element);
+        const spelled = try self.spell(base, &buf);
+        try self.out.print("  {s} m{d}[{d}]", .{ spelled.text, ordinal, count });
+        var element = self.typing.erased(field.ty);
+        while (self.typing.get(element) == .array) {
+            const array = self.typing.get(element).array;
+            try self.out.print("[{d}]", .{self.typing.concreteCount(array.length)});
+            element = self.typing.erased(array.element);
+        }
+        try self.out.writeAll(";\n");
+    }
+
+    fn recordMember(self: *Emitter, storage: StorageType, ordinal: u32) Error!void {
+        if (storage.array == .ordinary) {
+            _ = try self.member(storage.ty, ordinal);
+            return;
+        }
+        var buf: [64]u8 = undefined;
+        try self.out.print("  {s} m{d};\n", .{ columnarName(&buf, self.namespace, storage.ty.index()), ordinal });
+    }
+
     /// Emits this type's declaration and every declaration it needs first.
     ///
     /// Depth-first so a member's type is complete before the member is written,
@@ -295,12 +395,12 @@ const Emitter = struct {
         switch (self.typing.get(t)) {
             .struct_ => {
                 for (0..self.typing.fieldCount(t)) |i| {
-                    try self.needs(self.typing.fieldType(t, @intCast(i)));
+                    try self.needsStorage(self.typing.fieldStorage(t, @intCast(i)));
                 }
                 var name_buf: [64]u8 = undefined;
                 try self.out.print("{s} {{\n", .{typeName(&name_buf, self.namespace, at)});
                 for (0..self.typing.fieldCount(t)) |i| {
-                    _ = try self.member(self.typing.fieldType(t, @intCast(i)), @intCast(i));
+                    try self.recordMember(self.typing.fieldStorage(t, @intCast(i)), @intCast(i));
                 }
                 try self.out.writeAll("};\n");
                 try self.assertMeasures(at);
@@ -453,6 +553,13 @@ pub fn of(
     defer gpa.free(part_expressible);
     @memset(part_expressible, .unasked);
 
+    const columnar_expressible = try gpa.alloc(Emitter.Answer, typing.pool.len);
+    defer gpa.free(columnar_expressible);
+    @memset(columnar_expressible, .unasked);
+    const columns_written = try gpa.alloc(bool, typing.pool.len);
+    defer gpa.free(columns_written);
+    @memset(columns_written, false);
+
     var e: Emitter = .{
         .gpa = gpa,
         .typing = typing,
@@ -462,6 +569,8 @@ pub fn of(
         .namespace = namespace,
         .zero_width = zero_width,
         .part_expressible = part_expressible,
+        .columnar_expressible = columnar_expressible,
+        .columns_written = columns_written,
     };
 
     for (0..typing.pool.len) |i| {

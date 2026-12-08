@@ -224,8 +224,10 @@ test "CPU-only preparation bypasses device admission independently of tool argum
         .extra = &.{},
         .param_count = 0,
         .slot_roles = &.{},
+        .slot_arrays = &.{},
         .file = .none,
         .return_type = .poison,
+        .return_array = .ordinary,
         .signature = .poison,
         .call_sites = &.{},
     }};

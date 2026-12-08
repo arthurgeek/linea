@@ -1,0 +1,58 @@
+@(copyable)
+struct Row {
+    id: UInt8,
+    mass: UInt64,
+}
+
+@(copyable)
+struct Batch {
+    items: @soa [Row; 2],
+}
+
+@(copyable)
+struct Outer {
+    batch: Batch,
+}
+
+struct Ordinary {
+    items: [Row; 2],
+}
+
+fn inspect(items: [Row; 2]) -> UInt8 {
+    items[1].id
+}
+
+fn owned(sink batch: Batch) -> UInt8 {
+    let Batch { items } = batch
+    if inspect(items) != items.id[1] {
+        return 0
+    }
+    items[1].id
+}
+
+fn lent(wrapper: Outer) -> UInt8 {
+    let read Outer { batch: Batch { items } } = wrapper
+    if inspect(items) != items[1].id {
+        return 0
+    }
+    items.id[1]
+}
+
+fn ordinary(sink batch: Ordinary) -> UInt8 {
+    let Ordinary { items } = batch
+    inspect(items)
+}
+
+fn main() -> UInt8 {
+    let batch = Batch { items = [.{ id = 1, mass = 3 }, .{ id = 7, mass = 9 }] }
+    if owned(copy(batch)) != 7 {
+        return 1
+    }
+    if lent(Outer { batch = batch }) != 7 {
+        return 2
+    }
+    if ordinary(Ordinary { items = [.{ id = 1, mass = 3 }, .{ id = 7, mass = 9 }] }) != 7 {
+        return 3
+    }
+    0
+}

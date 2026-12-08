@@ -357,7 +357,9 @@ const source_inspection_options = [_]cli.Option{
 const native_inspection_options = source_inspection_options ++ [_]cli.Option{optLevelOption(toolchain.build_level)};
 const inspection_commands = [_]cli.Command{
     .{ .tag = .dump_expanded, .inspection = true, .name = "dump-expanded", .operand = "<path>", .help = "print generated derive files" },
-    .{ .tag = .dump_mir, .inspection = true, .name = "dump-mir", .operand = "<path>", .help = "print the code that will be generated", .options = &source_inspection_options },
+    .{ .tag = .dump_mir, .inspection = true, .name = "dump-mir", .operand = "<path>", .help = "print the code that will be generated", .options = &(source_inspection_options ++ [_]cli.Option{
+        .{ .name = "--explain-transfers", .arity = .flag, .help = "annotate aggregate snapshots and explicit copies" },
+    }) },
     .{ .tag = .dump_inferred, .inspection = true, .name = "dump-inferred", .operand = "<path>", .help = "print the source with what the checker settled written in" },
     .{ .tag = .dump_mono, .inspection = true, .name = "dump-mono", .operand = "<path>", .help = "print the program with its generics gone", .options = &source_inspection_options },
     .{
@@ -1053,6 +1055,8 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                 };
             } else if (std.mem.eql(u8, o.name, "--locations")) {
                 inspect.locations = true;
+            } else if (std.mem.eql(u8, o.name, "--explain-transfers")) {
+                inspect.explain_transfers = true;
             } else if (std.mem.eql(u8, o.name, "-o")) {
                 out_path = o.value;
             } else if (std.mem.eql(u8, o.name, "-O")) {
@@ -1399,7 +1403,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                         if (is_dump_mono) {
                             try annotated.dumpMonoSelected(gpa, stdout_w, &settled.expanded, typing, &lowered, definitions, display_names);
                         } else {
-                            try @import("../mir/dump.zig").dumpModuleSelected(stdout_w, &lowered, definitions, display_names);
+                            try @import("../mir/dump.zig").dumpModuleSelected(stdout_w, &lowered, definitions, display_names, inspect.explain_transfers);
                         }
                     }
                 }

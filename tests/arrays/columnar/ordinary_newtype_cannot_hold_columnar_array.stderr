@@ -1,0 +1,5 @@
+error[T-SoaLayout]: a columnar array cannot be stored in an ordinary newtype base
+  --> tests/arrays/columnar/ordinary_newtype_cannot_hold_columnar_array.lin:10:25
+   |
+10 |     let value = Wrapped(columnar)
+   |                         ^^^^^^^^ supply an ordinary array or convert with `mem.to_aos`

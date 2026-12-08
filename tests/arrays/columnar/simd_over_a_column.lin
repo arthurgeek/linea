@@ -1,0 +1,40 @@
+import std.mem
+
+@(copyable)
+struct Particle {
+    signal: Float32,
+    tag: UInt8,
+}
+
+fn transform(values: [Float32; 8]) -> [Float32; 8] {
+    var output: [Float32; 8] = mem.filled(0.0)
+    for index in UInt64(0)..8 {
+        output[index] = values[index] * 2.0 + 1.0
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let particles: @soa [Particle; 8] = [
+        .{ signal = 0.0, tag = 0 },
+        .{ signal = 1.0, tag = 1 },
+        .{ signal = 2.0, tag = 2 },
+        .{ signal = 3.0, tag = 3 },
+        .{ signal = 4.0, tag = 4 },
+        .{ signal = 5.0, tag = 5 },
+        .{ signal = 6.0, tag = 6 },
+        .{ signal = 7.0, tag = 7 },
+    ]
+    let scalar = transform(particles.signal)
+    let requested: @simd [Float32; 8] = copy(particles.signal)
+    let vectorized = transform(requested)
+    for index in UInt64(0)..8 {
+        if scalar[index].to_bits() != vectorized[index].to_bits() {
+            return 1
+        }
+    }
+    if vectorized[0] != 1.0 || vectorized[7] != 15.0 {
+        return 2
+    }
+    0
+}
