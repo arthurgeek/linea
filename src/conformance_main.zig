@@ -1161,11 +1161,17 @@ fn checkCommandOptimisation(
     const root = try std.Io.Dir.cwd().realPathFileAlloc(io, directory, a);
     const bin = try std.fs.path.join(a, &.{ root, "bin" });
     try std.Io.Dir.cwd().createDirPath(io, bin);
+    const path = environ.getPosix("PATH");
+    const real_cc = (try toolchain.Tool.cc.resolve(a, io, path)) orelse return error.MissingCCompiler;
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(a, &.{ bin, "cc" }),
         .flags = .{ .permissions = .executable_file },
         .data =
         \\#!/bin/sh
+        \\if [ "$#" = 8 ] && [ "$1" = -O0 ] && [ "$2" = -S ] && [ "$3" = -emit-llvm ] &&
+        \\    [ "$4" = -x ] && [ "$5" = c ] && [ "$6" = -o ] && [ "$7" = - ] && [ "$8" = - ]; then
+        \\    exec "$LINEA_REAL_CC" "$@"
+        \\fi
         \\for argument do
         \\    case "$argument" in -O*) printf '%s\n' "$argument" >&2 ;; esac
         \\done
@@ -1185,8 +1191,9 @@ fn checkCommandOptimisation(
     });
     var child_environ = try environ.createMap(a);
     defer child_environ.deinit();
+    try child_environ.put("LINEA_REAL_CC", real_cc);
     try child_environ.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{
-        bin, environ.getPosix("PATH") orelse "",
+        bin, path orelse "",
     }));
     if (runtime) |rt| try child_environ.put(toolchain.runtime_override, rt);
 
