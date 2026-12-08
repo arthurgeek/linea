@@ -73,11 +73,11 @@ pub fn dumpMir(
 
 fn dumpMirWithTransfers(w: *std.Io.Writer, module: *const Module, mir: *const Mir, explain_transfers: bool) std.Io.Writer.Error!void {
     const result = mir.returnStorage();
-    if (result.array == .columnar) try w.print("result @soa {s}\n", .{module.types.nameOf(result.ty)});
+    if (result.array != .ordinary) try w.print("result @soa {s}\n", .{module.types.nameOf(result.ty)});
     for (mir.locals, 0..) |_, i| {
         const local = mir_mod.LocalId.at(@intCast(i));
         const storage = mir.slotStorageOf(local);
-        try w.print("local ${d} {s}{s}", .{ i, if (storage.array == .columnar) "@soa " else "", module.types.nameOf(storage.ty) });
+        try w.print("local ${d} {s}{s}", .{ i, if (storage.array != .ordinary) "@soa " else "", module.types.nameOf(storage.ty) });
         try writeSlotRepresentation(w, module.slotRepresentationOf(mir, local));
         try w.writeByte('\n');
     }

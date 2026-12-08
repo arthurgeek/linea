@@ -1991,6 +1991,7 @@ const ArrayResultFlow = struct {
         return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
             .ordinary => .ordinary,
             .columnar => .columnar,
+            .columnar_range => .unresolved,
         };
     }
 
@@ -2590,11 +2591,14 @@ fn settleArrayResults(
     for (flow.storage_uses.items) |tracked| {
         if (!live[tracked.instance.index()]) continue;
         const fact = flow.nodes.items[tracked.array.index()];
-        const required = switch (tracked.use.required) {
+        const required: ?ArrayResultFlow.Mode = switch (tracked.use.required) {
             .ordinary => ArrayResultFlow.Mode.ordinary,
             .columnar => ArrayResultFlow.Mode.columnar,
+            .columnar_range => null,
         };
-        if (fact.ready and fact.modes == @intFromEnum(required)) continue;
+        if (required) |mode| {
+            if (fact.ready and fact.modes == @intFromEnum(mode)) continue;
+        }
         const expression = tracked.use.at;
         if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
@@ -2614,10 +2618,10 @@ fn settleArrayResults(
             .row_observation => typecheck.columnar_row_observation_help,
             .row_walk => typecheck.columnar_row_walk_help,
             .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
-            .field, .element, .variant_payload, .newtype_base, .capture => switch (required) {
+            .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
                 .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
-                .unresolved => unreachable,
+                .columnar_range => "supply a range borrowed from a columnar owner",
             },
         };
         try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);

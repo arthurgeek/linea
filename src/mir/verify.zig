@@ -327,6 +327,8 @@ pub fn verify(
 ///
 /// **Bound:** one pass over each static's parts, and one member lookup per part.
 fn verifyColumnLayouts(gpa: std.mem.Allocator, module: *const Module, sink: *Sink) std.mem.Allocator.Error!bool {
+    if (std.mem.indexOfScalar(types_mod.ArrayStorage, module.types.fields.items(.layout), .columnar_range) != null)
+        return columnLayoutDefect(sink);
     var expected = mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidColumnarType => return columnLayoutDefect(sink),
@@ -1906,6 +1908,7 @@ const Function = struct {
                 const element = self.module.column_layouts.entries.get(array.element) orelse return false;
                 break :blk Layout.alignUp(element.storage.size, element.storage.alignment);
             },
+            .columnar_range => return false,
         };
         if (field.part != .none) {
             const ordinal = @intFromEnum(field.part);
@@ -6464,6 +6467,24 @@ test "a byte copy refuses unequal layouts for the same array type and size" {
     const mutated = try h.run();
     try testing.expect(!mutated.ok);
     try expectSaid(mutated.said, "copies between incompatible physical layouts");
+}
+
+test "borrowed columnar row storage cannot pass the fixed column verifier" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const slot = try b.addLocal(Harness.callback_array, .value);
+    const entry = try b.addBlock();
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    try testing.expect((try h.run()).ok);
+
+    @constCast(h.module.functions[0].slot_arrays)[slot.index()] = .columnar_range;
+    const mutated = try h.run();
+    try testing.expect(!mutated.ok);
+    try expectSaid(mutated.said, "does not carry the checked layouts of its columnar storage");
 }
 
 test "a direct call requires the callee's physical array layout" {

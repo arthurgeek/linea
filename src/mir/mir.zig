@@ -764,7 +764,11 @@ pub const ColumnLayouts = struct {
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
-        if (storage.array != .columnar) return;
+        switch (storage.array) {
+            .ordinary => return,
+            .columnar => {},
+            .columnar_range => return error.InvalidColumnarType,
+        }
         var referent = storage.ty;
         while (referent.index() < typing.pool.len) {
             const ty = typing.get(referent);
@@ -951,6 +955,7 @@ pub const Module = struct {
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
         if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
+        if (storage.array == .columnar_range) return self.types.columnarRangeLayout().storage;
         const layout = self.column_layouts.entries.get(storage.ty) orelse
             std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
         return layout.storage;

@@ -492,14 +492,15 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
     };
 }
 
-/// Physical storage for a fixed array, independent of its logical type.
-pub const ArrayStorage = enum { ordinary, columnar };
+/// Physical storage of an array or a collection of rows, independent of
+/// its logical type.
+pub const ArrayStorage = enum { ordinary, columnar, columnar_range };
 
 /// A settled storage representation. A context that has no settled answer
 /// holds no descriptor. An ordinary array must be selected explicitly.
 pub const StorageType = struct {
     ty: TypeId,
-    /// For an observation this describes the reachable array. The observation
+    /// For an observation this describes the reachable object. The observation
     /// itself retains its ordinary pointer representation.
     array: ArrayStorage,
 
@@ -688,6 +689,19 @@ pub const ColumnarArrayLayout = struct {
     };
 };
 
+/// Physical payload shared by columnar slices and writable row views.
+/// The backing dependency and mutability are checked separately.
+pub const ColumnarRangeLayout = struct {
+    storage: Layout,
+    stride: u32,
+
+    pub const Field = enum { base, capacity, start, count };
+
+    pub fn offset(self: ColumnarRangeLayout, field: ColumnarRangeLayout.Field) u32 {
+        return self.stride * @intFromEnum(field);
+    }
+};
+
 const StampedLayout = struct {
     value: Layout = .scalar,
     generation: u32 = 0,
@@ -808,12 +822,24 @@ const Arrangement = struct {
         return switch (storage.array) {
             .ordinary => self.layoutOf(storage.ty),
             .columnar => self.columnarArrayLayout(storage.ty, null),
+            .columnar_range => if (self.pool[storage.ty.index()] == .borrow) self.layoutOf(storage.ty) else self.columnarRangeLayout().storage,
+        };
+    }
+
+    fn columnarRangeLayout(self: Arrangement) ColumnarRangeLayout {
+        const word = self.layoutOf(.u64);
+        const stride = Layout.alignUp(word.size, word.alignment);
+        const fields = @typeInfo(ColumnarRangeLayout.Field).@"enum".fields.len;
+        return .{
+            .storage = Layout.recorded(stride * fields, word.alignment, true),
+            .stride = @intCast(stride),
         };
     }
 
     fn fieldLayout(self: Arrangement, index: usize) Layout {
         const storage = self.fieldStorage(index);
         if (storage.array == .ordinary or storage.ty == .poison) return self.layoutOf(storage.ty);
+        if (storage.array == .columnar_range) return self.storageLayout(storage).?;
         const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
         if (entry) |cached| {
             if (cached.generation == self.generation) return cached.value;
@@ -10064,6 +10090,10 @@ pub const Typing = struct {
         return self.arrangement().storageLayout(storage);
     }
 
+    pub fn columnarRangeLayout(self: *const Typing) ColumnarRangeLayout {
+        return self.arrangement().columnarRangeLayout();
+    }
+
     /// Size and alignment of one columnar buffer for a concrete record at
     /// the supplied capacity. Buffer extents use a separate limit from the
     /// inline type layout, whose offsets are recorded with a smaller width.
@@ -17770,6 +17800,30 @@ test "equal-sized arrays have incompatible ordinary and columnar storage" {
     try testing.expect(ordinary.compatible(ordinary));
     try testing.expect(columnar.compatible(columnar));
     try testing.expect(typing.storageLayout(.{ .ty = .u32, .array = .columnar }) == null);
+}
+
+test "a borrowed columnar row descriptor has its own physical representation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const value = try builder.addStruct("FourWords", .copyable, &.{
+        .{ .name = "a", .ty = .u64 },
+        .{ .name = "b", .ty = .u64 },
+        .{ .name = "c", .ty = .u64 },
+        .{ .name = "d", .ty = .u64 },
+    });
+    const ordinary: StorageType = .{ .ty = value, .array = .ordinary };
+    const columnar: StorageType = .{ .ty = value, .array = .columnar_range };
+    const view = builder.view();
+    const descriptor = view.columnarRangeLayout();
+    try testing.expectEqual(@as(u32, 0), descriptor.offset(.base));
+    try testing.expectEqual(@as(u32, 8), descriptor.offset(.capacity));
+    try testing.expectEqual(@as(u32, 16), descriptor.offset(.start));
+    try testing.expectEqual(@as(u32, 24), descriptor.offset(.count));
+    try testing.expectEqual(view.layoutOf(value), descriptor.storage);
+    try testing.expectEqual(view.storageLayout(ordinary), view.storageLayout(columnar));
+    try testing.expect(!ordinary.compatible(columnar));
 }
 
 test "columnar layout inside a record determines the following field offset" {

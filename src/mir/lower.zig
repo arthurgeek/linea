@@ -5866,6 +5866,7 @@ const Lowerer = struct {
                 const layout = try self.noteColumnarLayout(element, &types_view);
                 break :blk types_mod.Layout.alignUp(layout.storage.size, layout.storage.alignment);
             },
+            .columnar_range => std.debug.panic("compiler defect: a borrowed row range reached fixed-array addressing", .{}),
         };
         const address = switch (position) {
             .fixed => |slot| try self.fieldAddr(base, element, @intCast(stride * slot), .at(slot), span),
