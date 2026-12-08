@@ -1794,16 +1794,19 @@ const Function = struct {
         const f = mir.fieldAddrOf(id);
         if (f.variant == .none) return true;
         const types = &self.module.types;
-        const of = types.erased(mir.typeOf(f.base));
-        const k = f.variant.index();
+        const base = mir.storageOf(f.base);
+        const placement = types.variantPlacement(base, f.variant.index(), @intFromEnum(f.part));
         const named = self.covers(mir.typeOf(f.base)) and self.covers(mir.typeOf(id)) and
-            types.get(of) == .enum_ and
-            k < types.variantCount(of) and f.part != .none and
-            @intFromEnum(f.part) < types.variantFieldCount(of, k) and
-            mir.tagOf(f.offset) == .constant and
-            mir.constantOf(f.offset) == types.variantFieldOffset(of, k, @intFromEnum(f.part)) and
-            types.erased(mir.typeOf(id)) == types.erased(types.variantFieldType(of, k, @intFromEnum(f.part)));
+            f.part != .none and placement != null and mir.tagOf(f.offset) == .constant and
+            mir.constantOf(f.offset) == placement.?.offset and
+            mir.storageOf(id).array == placement.?.storage.array and
+            types.erased(mir.typeOf(id)) == types.erased(placement.?.storage.ty) and
+            (!base.array.isGrowableColumnar() or mir.typeOf(f.offset) == .u64);
         if (named) return true;
+        if (base.array.isGrowableColumnar()) {
+            try self.reportInstruction(id, "%{d} does not match its columnar sum payload", .{id.index()});
+            return false;
+        }
         try self.reportInstruction(id, "%{d} names a variant payload the enum at its base does not hold there", .{id.index()});
         return false;
     }
@@ -2373,6 +2376,8 @@ const Function = struct {
         // Column projections have their own offset and element-stride proof.
         if (base_storage == .columnar) return true;
         if (base_storage.isGrowableColumnar()) {
+            // Named payloads have already been checked against the sum's layout.
+            if (field.variant != .none) return true;
             try self.reportInstruction(id, "%{d} requires a verified growable columnar projection", .{id.index()});
             return false;
         }
@@ -6518,6 +6523,70 @@ test "columnar descriptor transport verifies an exact direct call layout" {
 
 test "columnar vector descriptor transport verifies an exact direct call layout" {
     try checkColumnarDescriptorCall(.columnar_vec);
+}
+
+test "columnar Result payload projections verify their representation and placement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    const slot = try b.addLocal(Harness.either, .managed_address);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = slot } });
+    const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    const projection = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(0), .variant = .at(0) } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    try testing.expect((try h.run()).ok);
+
+    const types = &h.module.types;
+    try nameColumnarCollection(types, gpa, Harness.big, .columnar_range);
+    const declaration: node.DeclId = .at(1);
+    const first_argument: u32 = @intCast(types.instance_args.len);
+    const instances = try gpa.realloc(@constCast(types.instances), 2);
+    instances[1] = .{ .decl = declaration, .first_arg = first_argument, .arg_count = 2, .ty = Harness.either, .template = Harness.either };
+    types.instances = instances;
+    types.instance_args = try std.mem.concat(gpa, TypeId, &.{ types.instance_args, &.{ Harness.big, Harness.big } });
+    @constCast(types.instance_of)[Harness.either.index()] = 1;
+    types.sum_declarations.result = declaration;
+    const first_variant = types.get(Harness.either).enum_.first_variant;
+    @constCast(types.variants.items(.name))[first_variant..][0..2].* = .{ "Ok", "Err" };
+
+    @constCast(functions[1].slot_arrays)[slot.index()] = .columnar_range;
+    functions[1].insts.items(.array_storage)[base.index()] = .columnar_range;
+    functions[1].insts.items(.array_storage)[projection.index()] = .columnar_range;
+    try testing.expect((try h.run()).ok);
+
+    functions[1].insts.items(.array_storage)[projection.index()] = .ordinary;
+    const ordinary = try h.run();
+    try testing.expect(!ordinary.ok);
+    try expectSaid(ordinary.said, "does not match its columnar sum payload");
+
+    functions[1].insts.items(.array_storage)[projection.index()] = .columnar_range;
+    functions[1].insts.items(.data)[offset.index()].constant = 0;
+    const displaced = try h.run();
+    try testing.expect(!displaced.ok);
+    try expectSaid(displaced.said, "does not match its columnar sum payload");
+
+    const data = functions[1].insts.items(.data);
+    data[offset.index()].constant = 8;
+    data[projection.index()].field.variant = .at(1);
+    const wrong_variant = try h.run();
+    try testing.expect(!wrong_variant.ok);
+    try expectSaid(wrong_variant.said, "does not match its columnar sum payload");
+    functions[1].insts.items(.array_storage)[projection.index()] = .ordinary;
+    try testing.expect((try h.run()).ok);
+
+    data[projection.index()].field.variant = .none;
+    const unnamed = try h.run();
+    try testing.expect(!unnamed.ok);
+    try expectSaid(unnamed.said, "requires a verified growable columnar projection");
 }
 
 fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {

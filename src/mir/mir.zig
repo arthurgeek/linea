@@ -751,6 +751,10 @@ pub const ColumnLayouts = struct {
                 const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
                 if ((tag == .load or (tag == .call and role == .value)) and
                     collectionForwardingRole(typing, storage) == role) continue;
+                // The verifier checks the base, named variant and displacement
+                // of a projected payload against the canonical sum layout.
+                if (tag == .field_addr and role == .managed_address and
+                    typing.columnarCollectionStorageLayout(storage) != null) continue;
                 try self.require(gpa, typing, storage);
             }
         }
@@ -779,8 +783,10 @@ pub const ColumnLayouts = struct {
     }
 
     fn collectionForwardingRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
-        if (typing.columnarCollectionStorageLayout(storage) == null) return null;
-        return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
+        if (typing.columnarCollectionStorageLayout(storage) != null)
+            return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
+        if (typing.columnarSumLayout(storage) != null) return .managed_address;
+        return null;
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {

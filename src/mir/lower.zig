@@ -3027,8 +3027,17 @@ const Lowerer = struct {
     /// The address of the value at position `j` of variant `k`'s payload in
     /// the enum of type `of` at `base`, naming the variant it reads.
     fn payloadAddr(self: *Lowerer, base: InstId, of: TypeId, k: u32, j: u32, result_ty: TypeId, span: Span) !InstId {
-        const off = try self.emit(.constant, .u64, span, .{ .constant = self.types().variantFieldOffset(of, k, j) });
-        return self.emit(.field_addr, result_ty, span, .{ .field = .{ .base = base, .offset = off, .part = .at(j), .variant = .at(k) } });
+        const mode = self.b.insts.items(.array_storage)[base.index()];
+        const placement = self.types().variantPlacement(.{ .ty = of, .array = mode }, k, j).?;
+        const off = try self.emit(.constant, .u64, span, .{ .constant = placement.offset });
+        return self.b.addInst(self.block, .{
+            .tag = .field_addr,
+            .result_role = .managed_address,
+            .ty = result_ty,
+            .array_storage = placement.storage.array,
+            .span = span,
+            .data = .{ .field = .{ .base = base, .offset = off, .part = .at(j), .variant = .at(k) } },
+        });
     }
 
     fn isIndirect(self: *const Lowerer, local: LocalId) bool {

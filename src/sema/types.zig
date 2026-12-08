@@ -10171,6 +10171,25 @@ pub const Typing = struct {
         offset: u32,
     };
 
+    pub const VariantPlacement = struct {
+        storage: StorageType,
+        offset: u32,
+    };
+
+    pub fn variantPlacement(self: *const Typing, base: StorageType, variant: u32, field: u32) ?VariantPlacement {
+        if (base.ty.index() >= self.pool.len) return null;
+        const ty = self.erased(base.ty);
+        if (self.get(ty) != .enum_ or variant >= self.variantCount(ty) or field >= self.variantFieldCount(ty, variant)) return null;
+        if (base.array.isGrowableColumnar()) {
+            const sum = self.columnarSumLayout(.{ .ty = ty, .array = base.array }) orelse return null;
+            if (variant == sum.variant) return .{ .storage = sum.payload, .offset = sum.offset };
+        }
+        return .{
+            .storage = .{ .ty = self.variantFieldType(ty, variant, field), .array = .ordinary },
+            .offset = self.variantFieldOffset(ty, variant, field),
+        };
+    }
+
     /// A canonical Option or Result can carry one qualified success payload.
     /// Resolve its physical placement without changing the logical enum or
     /// the ordinary layout used by another value of that same type.
