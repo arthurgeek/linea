@@ -18481,7 +18481,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // built, so the count is what multiplies the largest one -- and a
             // run told to use one walker was still starting eight of these,
             // which is why asking for fewer walkers moved nothing.
-            const cmd_workers = @min(commands.items.len, walkers);
+            // Sanitized builds can hold several gigabytes each during native
+            // compilation. Serialize their transcripts, while leaving the
+            // separately joined corpus walk at the requested concurrency.
+            const cmd_workers = @min(commands.items.len, if (sanitize != null) 1 else walkers);
             if (cmd_workers > 0) {
                 // A transcript names the checkout as `LINEA_ROOT`; the runner
                 // runs from the checkout root.
