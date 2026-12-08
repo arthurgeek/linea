@@ -6846,6 +6846,8 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
     const caller_slot = try caller.addLocal(observation, .value);
     const entry = try caller.addBlock();
     const input = try caller.addInst(entry, .{ .tag = .load, .ty = observation, .span = Span.empty, .data = .{ .local = caller_slot } });
+    const observed_sum = if (sum) try caller.addInst(entry, .{ .tag = .observe, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .unary = input } }) else null;
+    if (observed_sum) |address| _ = try caller.addInst(entry, .{ .tag = .load_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .unary = address } });
     const call = try caller.addCall(entry, .value, observation, Span.empty, .at(2), &.{input});
     _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
 
@@ -6862,11 +6864,11 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
     functions[2] = try callee.finish(body, .from(0));
     var h = try Harness.init(gpa, functions);
     defer h.deinit();
+    if (sum) @constCast(h.module.types.pool)[observation.index()].borrow.referent = Harness.either;
     try testing.expect((try h.run()).ok);
 
     if (sum) {
         try nameColumnarResult(&h.module.types, gpa);
-        @constCast(h.module.types.pool)[observation.index()].borrow.referent = Harness.either;
     } else {
         try nameColumnarCollection(&h.module.types, gpa, Harness.big, mode);
     }
@@ -6876,10 +6878,19 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
         function.return_array = mode;
     }
     for ([_]InstId{ input, call }) |id| functions[1].insts.items(.array_storage)[id.index()] = mode;
+    if (observed_sum) |address| functions[1].insts.items(.array_storage)[address.index()] = mode;
     functions[2].insts.items(.array_storage)[result.index()] = mode;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
+
+    if (observed_sum) |address| {
+        functions[1].insts.items(.array_storage)[address.index()] = .ordinary;
+        const erased_observation = try h.run();
+        try testing.expect(!erased_observation.ok);
+        try expectSaid(erased_observation.said, "changes physical layout through an observation");
+        functions[1].insts.items(.array_storage)[address.index()] = mode;
+    }
 
     functions[1].insts.items(.array_storage)[call.index()] = .ordinary;
     const mismatch = try h.run();

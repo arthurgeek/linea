@@ -758,7 +758,10 @@ pub const ColumnLayouts = struct {
                 // of a projected payload against the canonical sum layout.
                 if (tag == .field_addr and role == .managed_address and
                     typing.columnarCollectionStorageLayout(storage) != null) continue;
-                if ((tag == .addr_of or tag == .call) and role == .managed_address and
+                // Observing a sum reads the address already carried by its
+                // typed pointer. The verifier checks referent type and layout
+                // against the operand before the address can be used.
+                if ((tag == .addr_of or tag == .call or tag == .observe) and role == .managed_address and
                     typing.columnarSumLayout(storage) != null) continue;
                 try self.require(gpa, typing, storage);
             }
