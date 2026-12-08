@@ -25,28 +25,6 @@
 #include "host_action.h"
 #include "pipe_signal.h"
 
-/* The caller lends an initialized byte slice for this call. Read only full
- * vectors. The first unproven block and any tail stay with the caller, which
- * reports the first invalid byte in order. */
-unsigned long linea_hex_digit_prefix(unsigned long at, unsigned long length) {
-    typedef unsigned char bytes16 __attribute__((vector_size(16)));
-    const unsigned char *bytes = (const unsigned char *)(uintptr_t)at;
-    unsigned long checked = 0;
-    while (length - checked >= sizeof(bytes16)) {
-        bytes16 input;
-        memcpy(&input, bytes + checked, sizeof input);
-        const bytes16 decimal = (input - (unsigned char)'0') <= (unsigned char)9;
-        const bytes16 alpha = ((input | (unsigned char)32) - (unsigned char)'a') <= (unsigned char)5;
-        const bytes16 valid = decimal | alpha;
-        uint64_t mask[2];
-        memcpy(mask, &valid, sizeof mask);
-        if ((mask[0] & mask[1]) != UINT64_MAX)
-            break;
-        checked += sizeof(bytes16);
-    }
-    return checked;
-}
-
 /* A sanitizer installs a fault handler of its own, which reports a stack
  * overflow and a wild access with more than this one can say, so a
  * sanitized runtime, which the build compiles with `LINEA_SANITIZED`

@@ -39,33 +39,6 @@ extern fn slice_flatten[T, let width: UInt64](owner: Slice[[T; width]]) -> Slice
 // compiler replaces this declaration.
 extern fn slice_address[T](view: Slice[T]) -> Address[T] where carries(view)
 
-extern fn linea_hex_digit_prefix(at: UInt64, length: UInt64) -> UInt64
-
-// Count the leading complete blocks that consist entirely of ASCII hex digits.
-internal fn hex_digit_prefix(view: Slice[UInt8]) -> UInt64 {
-    linea_hex_digit_prefix(address.raw(slice_address(view)), view.length())
-}
-
-test "hex digit prefix agrees with scalar classification in every lane" {
-    var block: [UInt8; 33] = filled(48)
-    block[32] = 0
-    for raw in UInt64(0)..256 {
-        let byte = UInt8(raw)
-        let is_digit = (48 <= byte && byte <= 57) || (65 <= byte && byte <= 70) || (97 <= byte && byte <= 102)
-        for lane in UInt64(0)..16 {
-            block[lane + 16] = byte
-            let expected: UInt64 = if is_digit {
-                32
-            } else {
-                16
-            }
-            testing.assert_eq(hex_digit_prefix(block.as_slice()), expected, "hex prefix classified a byte incorrectly")?
-            block[lane + 16] = 48
-        }
-    }
-    .Ok(())
-}
-
 // Process argument spans refer to runtime-owned immutable storage.
 extern fn argument_span(i: UInt64) -> Slice[UInt8]
 

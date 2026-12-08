@@ -250,8 +250,8 @@ pub const RawAccesses = struct {
     /// and extent to free.
     system_allocator_dispose: DeclId = .none,
     /// The free functions of `mem` that hand the runtime a buffer's or a
-    /// slice's bytes for I/O, numeric parsing and other bounded byte
-    /// operations, by their names in `runtime_byte_functions`.
+    /// slice's bytes for a file, a socket, a random source or a float parser, by their
+    /// names in `runtime_byte_functions`.
     runtime_byte_callers: [runtime_byte_functions.len]DeclId = @splat(.none),
     /// `mem.Drain`, which takes a vector's elements out of its storage.
     drain: DeclId = .none,
@@ -405,7 +405,7 @@ pub const RawAccesses = struct {
         "tls_client_config",   "tls_server_config",  "tls_client_open", "tls_receive",
         "tls_transmit",        "tls_decrypt",        "tls_encrypt",     "tls_alpn",
         "resolve_name",        "gpu_upload",         "gpu_copy_slice",  "gpu_copy_rows",
-        "submit_gpu_pipeline", "hex_digit_prefix",
+        "submit_gpu_pipeline",
     };
 
     /// Identify private storage declarations before checking their generic signatures.
