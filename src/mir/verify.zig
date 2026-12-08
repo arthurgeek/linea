@@ -652,9 +652,21 @@ const Members = struct {
     /// supposed to have been taken from.
     fn isStorageMember(self: Members, storage: types_mod.StorageType, off: u32, width: u32) std.mem.Allocator.Error!bool {
         if (storage.array == .ordinary) return self.isMember(storage.ty, off, width);
+        const types = &self.module.types;
+        if (storage.array.isGrowableColumnar()) {
+            if (types.columnarSumLayout(storage)) |sum| {
+                if (off == 0) return width == sum.layout.size or width == Layout.tag_width;
+                const payload = self.module.layoutOfStorage(sum.payload);
+                if (off == sum.offset and width == payload.size) return true;
+                // A named ordinary failure payload still uses the ordinary
+                // enum geometry. The projection verifier checks the variant.
+                return self.isMember(storage.ty, off, width);
+            }
+            const layout = types.columnarCollectionStorageLayout(storage) orelse return false;
+            return off == 0 and width == layout.size;
+        }
         const layout = self.module.column_layouts.entries.get(storage.ty) orelse return false;
         if (off == 0 and width == layout.storage.size) return true;
-        const types = &self.module.types;
         const array = types.get(storage.ty).array;
         const count = types.concreteCount(array.length);
         if (types.get(array.element) == .array) {
@@ -2993,7 +3005,7 @@ const Function = struct {
                     .load_indirect => {
                         const address = mir.unaryOf(id);
                         _ = try self.indirectAddress(id, address, false, "reads");
-                        if (mir.storageOf(address).array != mir.storageOf(id).array) {
+                        if (self.indirectStorageMode(address, mir.typeOf(id)) != mir.storageOf(id).array) {
                             try self.reportInstruction(id, "%{d} reads through an address with a different physical layout", .{id.index()});
                         }
                     },
@@ -3048,9 +3060,15 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} stores a value of a different type through an address", .{id.index()});
             return;
         }
-        const mode = if (self.mir.tagOf(id) == .store_raw) .ordinary else self.mir.storageOf(self.mir.binaryOf(id).lhs).array;
+        const mode = if (self.mir.tagOf(id) == .store_raw) .ordinary else self.indirectStorageMode(self.mir.binaryOf(id).lhs, self.mir.typeOf(id));
         if (self.mir.storageOf(value).array != mode)
             try self.reportInstruction(id, "%{d} stores a value through an address with a different physical layout", .{id.index()});
+    }
+
+    fn indirectStorageMode(self: *const Function, address: InstId, access: TypeId) types_mod.ArrayStorage {
+        const storage = self.mir.storageOf(address);
+        if (access == Layout.tag_type and self.module.types.columnarSumLayout(storage) != null) return .ordinary;
+        return storage.array;
     }
 
     fn branchCondition(self: *Function, id: InstId) std.mem.Allocator.Error!void {
@@ -6545,18 +6563,7 @@ test "columnar Result payload projections verify their representation and placem
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
-    const types = &h.module.types;
-    try nameColumnarCollection(types, gpa, Harness.big, .columnar_range);
-    const declaration: node.DeclId = .at(1);
-    const first_argument: u32 = @intCast(types.instance_args.len);
-    const instances = try gpa.realloc(@constCast(types.instances), 2);
-    instances[1] = .{ .decl = declaration, .first_arg = first_argument, .arg_count = 2, .ty = Harness.either, .template = Harness.either };
-    types.instances = instances;
-    types.instance_args = try std.mem.concat(gpa, TypeId, &.{ types.instance_args, &.{ Harness.big, Harness.big } });
-    @constCast(types.instance_of)[Harness.either.index()] = 1;
-    types.sum_declarations.result = declaration;
-    const first_variant = types.get(Harness.either).enum_.first_variant;
-    @constCast(types.variants.items(.name))[first_variant..][0..2].* = .{ "Ok", "Err" };
+    try nameColumnarResult(&h.module.types, gpa);
 
     @constCast(functions[1].slot_arrays)[slot.index()] = .columnar_range;
     functions[1].insts.items(.array_storage)[base.index()] = .columnar_range;
@@ -6587,6 +6594,60 @@ test "columnar Result payload projections verify their representation and placem
     const unnamed = try h.run();
     try testing.expect(!unnamed.ok);
     try expectSaid(unnamed.said, "requires a verified growable columnar projection");
+}
+
+fn nameColumnarResult(types: *types_mod.Typing, gpa: std.mem.Allocator) !void {
+    try nameColumnarCollection(types, gpa, Harness.big, .columnar_range);
+    const declaration: node.DeclId = .at(1);
+    const first_argument: u32 = @intCast(types.instance_args.len);
+    const instances = try gpa.realloc(@constCast(types.instances), 2);
+    instances[1] = .{ .decl = declaration, .first_arg = first_argument, .arg_count = 2, .ty = Harness.either, .template = Harness.either };
+    types.instances = instances;
+    types.instance_args = try std.mem.concat(gpa, TypeId, &.{ types.instance_args, &.{ Harness.big, Harness.big } });
+    @constCast(types.instance_of)[Harness.either.index()] = 1;
+    types.sum_declarations.result = declaration;
+    const first_variant = types.get(Harness.either).enum_.first_variant;
+    @constCast(types.variants.items(.name))[first_variant..][0..2].* = .{ "Ok", "Err" };
+}
+
+test "columnar Result formation and return preserve a checked payload" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    b.return_type = Harness.either;
+    const parameter = try b.addLocal(Harness.big, .managed_address);
+    const slot = try b.addLocal(Harness.either, .value);
+    const entry = try b.addBlock();
+    const source = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .local = parameter } });
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = slot } });
+    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .binary = .{ .lhs = base, .rhs = tag } } });
+    const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    const payload = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(0), .variant = .at(0) } } });
+    _ = try b.addInst(entry, .{ .tag = .copy_value, .ty = Harness.big, .span = Span.empty, .data = .{ .binary = .{ .lhs = payload, .rhs = source } } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = base } });
+
+    const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    try testing.expect((try h.run()).ok);
+    try nameColumnarResult(&h.module.types, gpa);
+    const function = &functions[1];
+    function.return_array = .columnar_range;
+    for ([_]LocalId{ parameter, slot }) |local| @constCast(function.slot_arrays)[local.index()] = .columnar_range;
+    for ([_]InstId{ source, base, payload }) |inst| function.insts.items(.array_storage)[inst.index()] = .columnar_range;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted.ok);
+
+    @constCast(function.slot_arrays)[parameter.index()] = .ordinary;
+    function.insts.items(.array_storage)[source.index()] = .ordinary;
+    const incompatible = try h.run();
+    try testing.expect(!incompatible.ok);
+    try expectSaid(incompatible.said, "copies between incompatible physical layouts");
 }
 
 fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
