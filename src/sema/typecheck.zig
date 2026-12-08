@@ -9015,6 +9015,9 @@ const Checker = struct {
             if (ref.soa)
                 if (!self.columnarRowCandidate(element))
                     "a columnar collection requires an owned, copyable struct row"
+                else if (self.builder.get(element) == .struct_ and
+                    self.builder.view().columnarRecordExtent(element, 1, std.math.maxInt(u64)) == null)
+                    "this collection's row fields have no representable column layout"
                 else
                     "this collection type use has no verified columnar representation"
             else

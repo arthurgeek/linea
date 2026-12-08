@@ -36,6 +36,7 @@
 - [x] Run `zig test src/support/column_layout.zig` and observe the missing placement implementation.
 - [x] Implement placement and replace the fixed-array field accumulation with the shared authority. Leave target field sizes, strides and alignment sourced from the type layout.
 - [x] Run the direct placement tests and the existing fixed-column layout tests under the pinned toolchain. Check formatting. Commit the tested change.
+- [x] Expose the same target row geometry at a supplied growable capacity and backing-byte limit. Check that the fixed and growable layouts agree at capacity two and that a capacity of `2^32` succeeds only under a suitable backing limit.
 
 ## Task 2. Resolve collection qualification sites and contextual construction
 
