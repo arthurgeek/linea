@@ -788,10 +788,8 @@ pub const ColumnLayouts = struct {
     }
 
     fn collectionForwardingRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
-        if (typing.columnarCollectionStorageLayout(storage) != null)
-            return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
-        if (typing.columnarSumLayout(storage) != null) return .managed_address;
-        return null;
+        if (!storage.array.isGrowableColumnar() or typing.growableColumnarMode(storage.ty) != storage.array) return null;
+        return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {

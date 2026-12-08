@@ -10144,15 +10144,19 @@ pub const Typing = struct {
     }
 
     pub fn columnarCollectionStorageLayout(self: *const Typing, storage: StorageType) ?Layout {
-        if (!storage.array.isGrowableColumnar() or storage.ty.index() >= self.pool.len) return null;
-        const logical = switch (self.get(storage.ty)) {
+        if (!storage.array.isGrowableColumnar() or self.columnarCollectionMode(storage.ty) != storage.array) return null;
+        self.readsParts(storage.ty);
+        return self.arrangement().storageLayout(storage);
+    }
+
+    fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
+        if (ty.index() >= self.pool.len) return null;
+        const logical = switch (self.get(ty)) {
             .borrow => |borrow| borrow.referent,
-            else => storage.ty,
+            else => ty,
         };
         if (logical.index() >= self.pool.len) return null;
         const collection = self.collectionOf(logical) orelse return null;
-        const required: ArrayStorage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
-        if (storage.array != required) return null;
 
         // An ABI exists once the instantiated row has settled storage
         // capabilities. A view of an open pool may lack those facts.
@@ -10160,8 +10164,16 @@ pub const Typing = struct {
         if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
             row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
             self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
-        self.readsParts(storage.ty);
-        return self.arrangement().storageLayout(storage);
+        return if (collection.kind == .vec) .columnar_vec else .columnar_range;
+    }
+
+    /// Which columnar descriptor this settled type can carry. A positive
+    /// result describes eligibility. A producer still establishes the actual
+    /// representation of each value.
+    pub fn growableColumnarMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
+        if (self.columnarCollectionMode(ty)) |mode| return mode;
+        const payload = self.columnarSumSuccess(ty) orelse return null;
+        return self.columnarCollectionMode(payload.ty);
     }
 
     pub const ColumnarSumLayout = struct {
@@ -10194,23 +10206,28 @@ pub const Typing = struct {
     /// Resolve its physical placement without changing the logical enum or
     /// the ordinary layout used by another value of that same type.
     pub fn columnarSumLayout(self: *const Typing, storage: StorageType) ?ColumnarSumLayout {
-        if (!storage.array.isGrowableColumnar() or storage.ty.index() >= self.pool.len or self.get(storage.ty) != .enum_) return null;
-        const declaration = self.declOfType(storage.ty) orelse return null;
-        const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;
-        if (self.variantCount(storage.ty) != 2) return null;
-        const success = self.successVariantOf(storage.ty) orelse return null;
-        const failure = self.failureVariantOf(storage.ty) orelse return null;
-        if (success == failure or self.variantFieldCount(storage.ty, success) != 1 or
-            self.variantFieldCount(storage.ty, failure) != failure_fields) return null;
-
-        const payload: StorageType = .{ .ty = self.variantFieldType(storage.ty, success, 0), .array = storage.array };
+        if (!storage.array.isGrowableColumnar()) return null;
+        const success = self.columnarSumSuccess(storage.ty) orelse return null;
+        const payload: StorageType = .{ .ty = success.ty, .array = storage.array };
         const layout = self.columnarCollectionStorageLayout(payload) orelse return null;
         return .{
-            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = success, .layout = layout }),
-            .variant = success,
+            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = success.variant, .layout = layout }),
+            .variant = success.variant,
             .payload = payload,
             .offset = @intCast(Arrangement.singlePayloadOffset(layout)),
         };
+    }
+
+    fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?struct { variant: u32, ty: TypeId } {
+        if (ty.index() >= self.pool.len or self.get(ty) != .enum_) return null;
+        const declaration = self.declOfType(ty) orelse return null;
+        const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;
+        if (self.variantCount(ty) != 2) return null;
+        const success = self.successVariantOf(ty) orelse return null;
+        const failure = self.failureVariantOf(ty) orelse return null;
+        if (success == failure or self.variantFieldCount(ty, success) != 1 or
+            self.variantFieldCount(ty, failure) != failure_fields) return null;
+        return .{ .variant = success, .ty = self.variantFieldType(ty, success, 0) };
     }
 
     pub fn columnarRangeLayout(self: *const Typing) ColumnarRangeLayout {
@@ -18052,6 +18069,7 @@ test "columnar Vec keeps the allocator layout and a distinct storage identity" {
     const pool = builder.view();
     try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
     for ([_]TypeId{ small, wide }) |logical| {
+        try testing.expectEqual(@as(?ArrayStorage, .columnar_vec), pool.growableColumnarMode(logical));
         const ordinary: StorageType = .{ .ty = logical, .array = .ordinary };
         const columnar: StorageType = .{ .ty = logical, .array = .columnar_vec };
         try testing.expect(!ordinary.compatible(columnar));
@@ -18099,6 +18117,11 @@ test "canonical Option and Result lay out columnar collection payloads" {
     defer reopened.deinit();
     try reopened.seal();
     for ([_]Typing{ typing, reopened.view() }) |pool| {
+        for ([_]TypeId{ view, option, result, small_result }) |logical| {
+            try testing.expectEqual(@as(?ArrayStorage, .columnar_range), pool.growableColumnarMode(logical));
+        }
+        try testing.expect(pool.growableColumnarMode(unrelated) == null);
+        try testing.expect(pool.growableColumnarMode(row) == null);
         try testing.expectEqual(@as(u32, 24), pool.layoutOf(option).size);
         const option_storage: StorageType = .{ .ty = option, .array = .columnar_range };
         const option_layout = pool.columnarSumLayout(option_storage).?;
