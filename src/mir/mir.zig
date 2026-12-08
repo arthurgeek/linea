@@ -736,8 +736,19 @@ pub const ColumnLayouts = struct {
     pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         for (functions) |*f| {
             try self.require(gpa, typing, f.returnStorage());
-            for (f.locals, f.slot_arrays) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
-            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            // Until MIR can establish a descriptor's backing range, only
+            // forward incoming managed addresses through known calls.
+            for (f.locals, f.slot_arrays, 0..) |ty, mode, i| {
+                if (mode == .columnar_range and i < f.param_count and
+                    f.slotRoleOf(.at(@intCast(i))) == .managed_address and
+                    isColumnarRange(typing, ty)) continue;
+                try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            }
+            for (f.insts.items(.ty), f.insts.items(.array_storage), f.insts.items(.tag), f.insts.items(.result_role)) |ty, mode, tag, role| {
+                if (mode == .columnar_range and tag == .load and role == .managed_address and
+                    isColumnarRange(typing, ty)) continue;
+                try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            }
         }
     }
 
@@ -761,6 +772,16 @@ pub const ColumnLayouts = struct {
             var parts = typing.ownedParts(ty);
             while (parts.next()) |part| try pending.append(gpa, part);
         }
+    }
+
+    fn isColumnarRange(typing: *const types_mod.Typing, ty: TypeId) bool {
+        if (ty.index() >= typing.pool.len) return false;
+        const collection = typing.collectionOf(ty) orelse return false;
+        const row = collection.row;
+        return collection.kind != .vec and row.index() < typing.pool.len and
+            row.index() < typing.capabilities.len and row.index() < typing.dependency_containment.len and
+            typing.get(row) == .struct_ and typing.capabilityOf(row) == .copyable and
+            !typing.mayCarryDependencies(row);
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {

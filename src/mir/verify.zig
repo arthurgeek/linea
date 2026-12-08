@@ -2324,6 +2324,13 @@ const Function = struct {
                 return false;
             }
             const local = LocalId.at(@intCast(i));
+            if (self.mir.slotStorageOf(local).array.isGrowableColumnar() and
+                (self.id == self.module.entry or self.module.isExternal(self.id) or
+                    self.module.exportedNameOf(self.id) != null))
+            {
+                try self.reportFunction("signature parameter {d} exposes a growable columnar layout at an external boundary", .{i});
+                return false;
+            }
             const slot_ty = mir_mod.parameterSlotType(self.module.types.erased(param.ty));
             if (slot_ty != self.mir.locals[i]) {
                 try self.reportFunction("signature parameter {d} type differs from its slot", .{i});
@@ -6479,6 +6486,66 @@ test "a byte copy refuses unequal layouts for the same array type and size" {
     const mutated = try h.run();
     try testing.expect(!mutated.ok);
     try expectSaid(mutated.said, "copies between incompatible physical layouts");
+}
+
+test "columnar descriptor transport verifies an exact direct call layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const descriptor = Harness.big;
+
+    var caller = Builder.init(gpa);
+    defer caller.deinit();
+    caller.param_count = 1;
+    const slot = try caller.addLocal(descriptor, .managed_address);
+    const entry = try caller.addBlock();
+    const input = try caller.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
+    const call = try caller.addCall(entry, .value, .unit, Span.empty, .at(2), &.{input});
+    _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
+
+    var callee = Builder.init(gpa);
+    defer callee.deinit();
+    callee.param_count = 1;
+    _ = try callee.addLocal(descriptor, .managed_address);
+    const body = try callee.addBlock();
+    const unit = try callee.addInst(body, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try callee.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    const functions = try gpa.realloc(try behindTheEntry(gpa, try caller.finish(entry, .from(0))), 3);
+    functions[2] = try callee.finish(body, .from(0));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    try testing.expect((try h.run()).ok);
+
+    const types = &h.module.types;
+    const declaration: node.DeclId = .at(0);
+    const instance_of = try gpa.alloc(u32, types.pool.len);
+    @memset(instance_of, types_mod.Typing.not_an_instance);
+    instance_of[descriptor.index()] = 0;
+    types.instance_of = instance_of;
+    types.instances = try gpa.dupe(types_mod.Instance, &.{.{ .decl = declaration, .first_arg = 0, .arg_count = 1, .ty = descriptor, .template = descriptor }});
+    types.instance_args = try gpa.dupe(TypeId, &.{Harness.particle});
+    types.raw_accesses.view = declaration;
+    @constCast(types.capabilities)[Harness.particle.index()] = .copyable;
+    @constCast(types.dependency_containment)[Harness.particle.index()] = false;
+
+    @constCast(functions[1].slot_arrays)[slot.index()] = .columnar_range;
+    functions[1].insts.items(.array_storage)[input.index()] = .columnar_range;
+    @constCast(functions[2].slot_arrays)[0] = .columnar_range;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted.ok);
+
+    @constCast(functions[2].slot_arrays)[0] = .ordinary;
+    const mismatch = try h.run();
+    try testing.expect(!mismatch.ok);
+    try expectSaid(mismatch.said, "passes managed address argument 0 with a different physical layout");
+
+    @constCast(functions[2].slot_arrays)[0] = .columnar_range;
+    h.module.exported_as = try gpa.dupe([]const u8, &.{ "", "", try gpa.dupe(u8, "expose_range") });
+    const exported = try h.run();
+    try testing.expect(!exported.ok);
+    try expectSaid(exported.said, "exposes a growable columnar layout at an external boundary");
 }
 
 test "growable columnar storage cannot pass the fixed column verifier" {
