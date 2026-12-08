@@ -955,6 +955,13 @@ const Gen = struct {
 
         try self.tupleFunctions(&out.writer);
         try self.typedBindings(&out.writer);
+        try out.writer.writeAll(
+            \\fn _bitwise(_left: UInt8, _right: UInt8, _shift: UInt8) -> UInt8 {
+            \\    ((~_left & _right) | (_left << _shift)) ^ (_right >> _shift)
+            \\}
+            \\
+            \\
+        );
 
         try out.writer.writeAll("fn main() -> UInt8 ");
         self.scope.clear();
@@ -1605,6 +1612,25 @@ const Gen = struct {
         try w.print("let _typed_held: UInt8 = 1 / (if _typed_answer == {d} {{ 1 }} else {{ 0 }});\n", .{self.typed_answer});
     }
 
+    fn bitwiseGroup(self: *Gen, w: *std.Io.Writer, at: u32) Error!void {
+        // Keep the existing sequence of generation choices. Counts on both
+        // sides of the width exercise zero-fill and the defined large shift.
+        var choices: Choices = .{ .bytes = self.choices.bytes, .at = self.choices.bytes.len -| 3 };
+        const left: u8 = @intCast(choices.below(256));
+        const right: u8 = @intCast(choices.below(256));
+        const count = choices.below(16);
+        var shifted_left: u8 = 0;
+        var shifted_right: u8 = 0;
+        if (count < 8) {
+            const shift: u3 = @intCast(count);
+            shifted_left = left << shift;
+            shifted_right = right >> shift;
+        }
+        const answer = ((~left & right) | shifted_left) ^ shifted_right;
+        try indent(w, at);
+        try w.print("let _checked_bits: UInt8 = 1 / (if _bitwise({d}, {d}, {d}) == {d} {{ 1 }} else {{ 0 }});\n", .{ left, right, count, answer });
+    }
+
     fn itemType(self: *Gen) ItemType {
         return if (self.choices.odds(2)) .u8_ else .bool_;
     }
@@ -2057,6 +2083,7 @@ const Gen = struct {
         defer self.scope.shrinkTo(mark);
 
         try w.writeAll("{\n");
+        if (is_entry) try self.bitwiseGroup(w, 1);
 
         // Once here for certain, so the linear type and the two functions
         // over it are named by something. `main` is the one body sure to

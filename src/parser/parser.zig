@@ -12306,7 +12306,10 @@ test "read capture alias initializers parse nested arrays and lambdas" {
         "fn nested() -> UInt8 { [part = [item][0], callback = [item] || item] || callback() + part }",
     );
     try testing.expectEqual(@as(u32, 0), parsed.errors);
-    const malformed = try parseProgramText(arena.allocator(), "fn malformed() -> UInt8 { [item + 1] |value| value }");
+    const bitwise = try parseProgramText(arena.allocator(), "fn bitwise() -> UInt8 { [item + 1] |value| value }");
+    try testing.expectEqual(@as(u32, 0), bitwise.errors);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bitwise.dump, " bit_or tokens "));
+    const malformed = try parseProgramText(arena.allocator(), "fn malformed() -> UInt8 { read [item + 1] |value| value }");
     try testing.expect(malformed.errors > 0);
 }
 
