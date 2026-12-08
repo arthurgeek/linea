@@ -16,3 +16,20 @@ and positions on either side of a packet or group boundary.
   $ for packets in 1 2 4 8; do test "$(grep -Ec 'vector.reduction <or>.*vector<[0-9]+xi8> into i8' "fold-$packets.mlir")" = 1 || exit; done
   $ for packets in 1 2 4 8; do LINEA_TEST_PACKETS=$packets linea run --check-storage -O3 "$source" || exit; done
   $ LINEA_TEST_PACKETS=8 linea run --check-storage -O0 "$source"
+
+The runtime bound must trap before a grouped or scalar read can exceed the
+extent. The SIMD call reports the same precondition as the ordinary call.
+
+  $ awk '/^fn flags/ { exit }; { print }' "$source" > bounds.lin
+  $ printf '%s\n' 'import std.bench' 'fn main() -> UInt8 {' '    let input: [UInt8; 1025] = mem.filled(0)' '    let qualified: borrow @simd [UInt8; 1025] = borrow input' '    fold(*qualified, bench.black_box(UInt64(1026)), 4)' '}' >> bounds.lin
+  $ sed 's/@simd //' bounds.lin > ordinary.lin
+  $ for opt in 0 3; do
+  >     for mode in bounds ordinary; do
+  >         if LINEA_TEST_PACKETS=4 sh -c 'linea run --check-storage "$1" "$2.lin" > "$2.out" 2> "$2.err"; exit "$?"' sh "-O$opt" "$mode" 2>/dev/null; then
+  >             echo "$mode accepted an out-of-range input"; exit 1
+  >         fi
+  >     done
+  >     grep -q 'precondition failed' bounds.err || exit 1
+  >     sed 's/bounds[.]lin/ordinary.lin/g' bounds.err > normalized.err
+  >     cmp ordinary.err normalized.err || exit 1
+  > done
