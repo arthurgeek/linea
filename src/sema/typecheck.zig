@@ -11397,7 +11397,7 @@ const Checker = struct {
             // This unnamed length is replaced at each binding. It has no
             // declared owner, so substituting the alias's named arguments
             // leaves it alone.
-            const context_owner = std.math.maxInt(u32) - 1;
+            const context_owner = @intFromEnum(DeclId.none);
             const length = self.builder.internedParameter(context_owner, 0) orelse new: {
                 const parameter = try self.builder.addParameter("_", context_owner, 0, .unrestricted, &.{});
                 self.builder.pool.items[parameter.index()].parameter.length = true;
