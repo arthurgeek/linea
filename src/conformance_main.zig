@@ -16622,7 +16622,8 @@ fn isLayoutTypeName(word: []const u8) bool {
     if (word.len < 5 or word[0] != 'o') return false;
     var at: usize = 1;
     while (at < word.len and std.ascii.isDigit(word[at])) : (at += 1) {}
-    if (at == 1 or !std.mem.startsWith(u8, word[at..], "_t")) return false;
+    if (at == 1 or
+        (!std.mem.startsWith(u8, word[at..], "_t") and !std.mem.startsWith(u8, word[at..], "_c"))) return false;
     at += 2;
     const digits = at;
     while (at < word.len and std.ascii.isDigit(word[at])) : (at += 1) {}

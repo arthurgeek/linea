@@ -1,0 +1,32 @@
+@(copyable)
+struct Sample {
+    data: UInt64,
+    id: UInt8,
+}
+
+fn replace(inout rows: [Sample; 2]) -> Bool {
+    var source = Sample { data = 2, id = 3 }
+    rows[{
+        source = Sample { data = 5, id = 7 }
+        UInt64(0)
+    }] = source
+    source.data == 5 && source.id == 7 && rows[0].data == 2 && rows[0].id == 3
+}
+
+fn main() -> UInt8 {
+    var columnar: @soa [Sample; 2] = [
+        .{ data = 0, id = 0 },
+        .{ data = 1, id = 1 },
+    ]
+    if !replace(&columnar) {
+        return 1
+    }
+    var ordinary: [Sample; 2] = [
+        .{ data = 0, id = 0 },
+        .{ data = 1, id = 1 },
+    ]
+    if !replace(&ordinary) {
+        return 2
+    }
+    0
+}

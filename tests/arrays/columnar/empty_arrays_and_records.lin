@@ -1,0 +1,24 @@
+import std.mem
+
+@(copyable)
+struct Empty {}
+
+@(copyable)
+struct Row {
+    data: UInt64,
+}
+
+fn main() -> UInt8 {
+    let empty_records: @soa [Empty; 2] = [.{}, .{}]
+    let records = mem.to_aos(empty_records)
+    if records.length() != 2 {
+        return 1
+    }
+    let none: [Row; 0] = []
+    let none_columns = mem.to_soa(none)
+    let none_rows = mem.to_aos(none_columns)
+    if none_rows.length() != 0 {
+        return 2
+    }
+    0
+}

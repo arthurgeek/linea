@@ -1,0 +1,41 @@
+import std.bench
+import std.mem
+
+@(copyable)
+struct Sample {
+    signal: Float32,
+    delta: Float32,
+    age: UInt64,
+}
+
+fn advance[let count: UInt64](inout values: [Sample; count]) {
+    for i in UInt64(0)..count {
+        values[i].signal = values[i].signal * values[i].delta + values[i].delta
+        values[i].age += 1
+    }
+}
+
+fn main() -> UInt8 {
+    var seed = bench.black_box(mem.filled[Sample, 33](.{ signal = 5.0, delta = -1.0, age = 9 }))
+    seed[1].signal = Float32.from_bits(4290847557)
+    var ordinary: @simd [Sample; 33] = copy(seed)
+    var columnar: @simd @soa [Sample; 33] = mem.to_soa(seed)
+    advance(&ordinary)
+    advance(&columnar)
+    if ordinary[0].signal != -6.0 || ordinary[15].signal != -6.0 || ordinary[32].signal != -6.0 {
+        return 1
+    }
+    if columnar[0].signal != -6.0 || columnar[15].signal != -6.0 || columnar[32].signal != -6.0 {
+        return 2
+    }
+    if ordinary[0].age != 10 || ordinary[15].age != 10 || ordinary[32].age != 10 {
+        return 3
+    }
+    if columnar[0].age != 10 || columnar[15].age != 10 || columnar[32].age != 10 {
+        return 4
+    }
+    if ordinary[1].signal.to_bits() != 2143289344 || columnar[1].signal.to_bits() != 2143289344 {
+        return 5
+    }
+    0
+}

@@ -185,12 +185,9 @@ jobs:
       # about 4.7 minutes in a Debug runner and 42 seconds in a ReleaseSafe
       # one. The compiler under test and the unit tests stay Debug.
       #
-      # On a pull request the guide, the library's own tests and the examples'
-      # own tests are left to `optimised-unit`, which runs beside this one; a
-      # push to main runs them here. So are the unit tests named `slow:`
-      # (`-Dslow-tests=false`), each ten seconds or more in a Debug binary and
-      # together most of its run: `optimised-unit` runs every unit test, those
-      # included, under ReleaseSafe.
+      # On a pull request `optimised-unit` runs the guide, the library's own
+      # tests and the unit tests named `slow:`, which take ten seconds or more
+      # each in a Debug binary. A push to main runs those here.
       - name: Unit tests and conformance suite
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
@@ -225,9 +222,10 @@ jobs:
       # tests the runs report. It fails when any root fails, when a run ends
       # without a count, when the runs report no test at all, when a `.lin` file
       # lies outside every root's reach, and when examples/ holds a symlink.
+      # Run the whole example walk here on every event. On PR #219 the
+      # optimised unit lane reached this walk with only six minutes left.
       - name: The examples' own tests pass
-        if: ${{ github.event_name == 'push' }}
-        run: nix develop --command zig build example-tests -Dwalkers=1
+        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
 
       # A failed assertion or golden comparison still leaves completed program
       # outcomes. The runner checks their content and toolchain keys on reuse.
@@ -422,24 +420,18 @@ jobs:
   # finds one inherited or not needed.
 
   # The unit tests, and what `check` leaves to this lane outside a push to
-  # main: the guide's programs, the library's own tests and the examples' own
-  # tests. Everything that reads the Markdown a gate reads runs here -- the
-  # documentation gates and the tests that read the semantics are part of
-  # `test-unit`, and the guide compiles the chapters -- so an edit to the
-  # guide, the decision index or the semantics reruns this job and `check`,
-  # and the other two keep their pass.
+  # main: the guide's programs and the library's own tests. `test-unit`
+  # covers the documentation gates and tests that read the semantics.
+  # Edits to the guide, decision index or semantics rerun this job and
+  # `check`, and the other two optimised lanes keep their pass.
   optimised-unit:
     name: optimised (unit)
     needs: changes
     if: ${{ needs.changes.outputs.optimised-unit == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # On the four-vCPU runner in November 2026 the ReleaseSafe unit tests took
-    # 17 minutes, their compile included, and the guide, the library's tests
-    # and the examples' tests 8.5 more, the Debug compiler's compile included:
-    # about 27 minutes on a pull request, and about 45 on a weekly or manual
-    # run, whose ReleaseFast unit tests took 18.5. Only the guide reads a
-    # cache, the checked-library entries, so a cold run takes about as long
-    # as a warm one; the bound is there for a stall.
+    # On PR #219 the ReleaseSafe unit tests took about 47 minutes including
+    # compilation. The guide and library tests took about 22 minutes more.
+    # The example walk runs in `check`, which has time for it in the same run.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -507,7 +499,7 @@ jobs:
 
       # These run with the Debug compiler, as they do in `check` on main,
       # because a trap in an optimised compiler is a silent miscompile instead.
-      # The three build one Debug compiler between them.
+      # Both use the same Debug compiler build.
       - name: The guide's programs print what it shows
         run: nix develop --command zig build guide -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
@@ -522,24 +514,6 @@ jobs:
       # its own behalf.
       - name: The library's own tests pass
         run: nix develop --command zig build run -- test std
-
-      # The examples', for the same reason and against the same hole: the suite
-      # runs one of these as a case and compares its transcript, so a run that
-      # stopped passing can be accepted into the golden.
-      #
-      # Every root beneath examples/, rather than a list of them, because a list
-      # is a second place to remember: an example gaining a test and not gaining
-      # a line here is one nothing runs, and nothing would say so. A root is each
-      # examples/*.lin, each examples/*/ and each deeper directory holding a
-      # linea.json, since `linea test` on an application runs the application's
-      # tests alone and a library nested under it needs a run of its own.
-      #
-      # `zig build example-tests` runs `linea test` on each root and counts the
-      # tests the runs report. It fails when any root fails, when a run ends
-      # without a count, when the runs report no test at all, when a `.lin` file
-      # lies outside every root's reach, and when examples/ holds a symlink.
-      - name: The examples' own tests pass
-        run: nix develop --command zig build example-tests -Dwalkers=2
 
       # The checked-library entries the guide read, kept as the corpus job
       # keeps its own.

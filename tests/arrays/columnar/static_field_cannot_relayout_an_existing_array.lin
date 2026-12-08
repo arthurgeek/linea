@@ -1,0 +1,19 @@
+@(copyable)
+struct Row {
+    id: UInt8,
+    mass: UInt64,
+    tag: UInt8,
+}
+
+@(copyable)
+struct Batch {
+    items: @soa [Row; 2],
+}
+
+let rows: [Row; 2] = [.{ id = 1, mass = 3, tag = 5 }, .{ id = 7, mass = 9, tag = 11 }]
+
+let batch: Batch = .{ items = rows }
+
+fn main() -> UInt8 {
+    batch.items[1].id - 7
+}

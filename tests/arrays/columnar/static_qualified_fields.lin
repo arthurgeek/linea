@@ -1,0 +1,55 @@
+@(copyable)
+struct Narrow {
+    id: UInt8,
+    tag: UInt8,
+}
+
+@(copyable)
+struct Wide {
+    id: UInt8,
+    mass: UInt64,
+    tag: UInt8,
+}
+
+@(copyable)
+struct Batch {
+    narrow: @soa [Narrow; 2],
+    wide: @soa [Wide; 2],
+    epoch: UInt64,
+}
+
+let batch: Batch = .{
+    narrow = [.{ id = 1, tag = 3 }, .{ id = 7, tag = 9 }],
+    wide = [.{ id = 11, mass = 13, tag = 15 }, .{ id = 17, mass = 19, tag = 21 }],
+    epoch = 23,
+}
+
+@(copyable)
+struct Unopened {
+    rows: @soa [Wide; 1],
+    code: UInt8,
+}
+
+let unopened: Unopened = .{ rows = [.{ id = 25, mass = 27, tag = 29 }], code = 31 }
+
+let second: Batch = batch
+
+fn code(value: Unopened) -> UInt8 {
+    value.code
+}
+
+fn main() -> UInt8 {
+    if batch.narrow[1].id != 7 || batch.narrow[0].tag != 3 {
+        return 1
+    }
+    if batch.wide[1].mass != 19 || batch.wide[0].tag != 15 || batch.epoch != 23 {
+        return 2
+    }
+    if code(unopened) != 31 {
+        return 3
+    }
+    if second.narrow[1].id != 7 || second.wide[1].mass != 19 || second.epoch != 23 {
+        return 4
+    }
+    0
+}
