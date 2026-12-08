@@ -6847,8 +6847,11 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
     const entry = try caller.addBlock();
     const input = try caller.addInst(entry, .{ .tag = .load, .ty = observation, .span = Span.empty, .data = .{ .local = caller_slot } });
     const observed_sum = if (sum) try caller.addInst(entry, .{ .tag = .observe, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .unary = input } }) else null;
-    if (observed_sum) |address| _ = try caller.addInst(entry, .{ .tag = .load_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .unary = address } });
-    const call = try caller.addCall(entry, .value, observation, Span.empty, .at(2), &.{input});
+    const forwarded = if (observed_sum) |address| blk: {
+        _ = try caller.addInst(entry, .{ .tag = .load_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .unary = address } });
+        break :blk try caller.addInst(entry, .{ .tag = .borrow, .ty = observation, .span = Span.empty, .data = .{ .unary = address } });
+    } else input;
+    const call = try caller.addCall(entry, .value, observation, Span.empty, .at(2), &.{forwarded});
     _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
 
     var callee = Builder.init(gpa);
@@ -6877,7 +6880,7 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
         @constCast(function.slot_arrays)[0] = mode;
         function.return_array = mode;
     }
-    for ([_]InstId{ input, call }) |id| functions[1].insts.items(.array_storage)[id.index()] = mode;
+    for ([_]InstId{ input, forwarded, call }) |id| functions[1].insts.items(.array_storage)[id.index()] = mode;
     if (observed_sum) |address| functions[1].insts.items(.array_storage)[address.index()] = mode;
     functions[2].insts.items(.array_storage)[result.index()] = mode;
     const accepted = try h.run();
@@ -6890,6 +6893,12 @@ fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage, sum: bool) !
         try testing.expect(!erased_observation.ok);
         try expectSaid(erased_observation.said, "changes physical layout through an observation");
         functions[1].insts.items(.array_storage)[address.index()] = mode;
+
+        functions[1].insts.items(.array_storage)[forwarded.index()] = .ordinary;
+        const erased_reborrow = try h.run();
+        try testing.expect(!erased_reborrow.ok);
+        try expectSaid(erased_reborrow.said, "changes physical layout through an observation");
+        functions[1].insts.items(.array_storage)[forwarded.index()] = mode;
     }
 
     functions[1].insts.items(.array_storage)[call.index()] = .ordinary;

@@ -752,7 +752,10 @@ pub const ColumnLayouts = struct {
             }
             for (f.insts.items(.ty), f.insts.items(.array_storage), f.insts.items(.tag), f.insts.items(.result_role)) |ty, mode, tag, role| {
                 const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
-                if ((tag == .load or (tag == .call and role == .value)) and
+                // A borrow of a verified address carries that address and
+                // its checked referent layout through the value ABI.
+                const forwards_observation = (tag == .call or tag == .borrow) and role == .value;
+                if ((tag == .load or forwards_observation) and
                     collectionForwardingRole(typing, storage) == role) continue;
                 // The verifier checks the base, named variant and displacement
                 // of a projected payload against the canonical sum layout.
