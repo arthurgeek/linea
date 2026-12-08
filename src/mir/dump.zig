@@ -72,12 +72,20 @@ pub fn dumpMir(
 }
 
 fn dumpMirWithTransfers(w: *std.Io.Writer, module: *const Module, mir: *const Mir, explain_transfers: bool) std.Io.Writer.Error!void {
-    for (mir.locals, 0..) |ty, i| {
+    const result = mir.returnStorage();
+    if (result.array == .columnar) try w.print("result @soa {s}\n", .{module.types.nameOf(result.ty)});
+    for (mir.locals, 0..) |_, i| {
         const local = mir_mod.LocalId.at(@intCast(i));
-        try w.print("local ${d} {s}", .{ i, module.types.nameOf(ty) });
+        const storage = mir.slotStorageOf(local);
+        try w.print("local ${d} {s}{s}", .{ i, if (storage.array == .columnar) "@soa " else "", module.types.nameOf(storage.ty) });
         try writeSlotRepresentation(w, module.slotRepresentationOf(mir, local));
         try w.writeByte('\n');
     }
+
+    for (mir.loop_requests) |request| {
+        try w.print("@simd loop @{d} latch @{d}\n", .{ request.header.index(), request.latch.index() });
+    }
+    if (mir.boolean_reduction) |reduction| try w.print("@simd boolean reduction {s}\n", .{@tagName(reduction)});
 
     for (0..mir.blockCount()) |i| {
         const b = BlockId.at(@intCast(i));
@@ -266,7 +274,10 @@ fn dumpToString(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     var typing = try typecheckTree(gpa, &res, &sink);
     var disposals = try checkOwnershipTree(gpa, &res, &typing, &sink);
     defer disposals.deinit(gpa);
-    const mir = (try lowerTree(gpa, &res, &typing, &disposals, &sink, .program)) orelse return error.SourceRejected;
+    const mir = (try lowerTree(gpa, &res, &typing, &disposals, &sink, .program)) orelse {
+        for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+        return error.SourceRejected;
+    };
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     try dumpModule(&out.writer, &mir);
@@ -305,6 +316,47 @@ test "a binding is shown as a local, a store and a load" {
         \\  ret %2
         \\
     , got);
+}
+
+test "MIR dump exposes independent inherited storage layouts and execution requests" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    for ([_]struct { qualifier: []const u8, columnar: bool, simd: bool }{
+        .{ .qualifier = "", .columnar = false, .simd = false },
+        .{ .qualifier = "@soa ", .columnar = true, .simd = false },
+        .{ .qualifier = "@simd ", .columnar = false, .simd = true },
+        .{ .qualifier = "@simd @soa ", .columnar = true, .simd = true },
+    }) |case| {
+        const text = try std.fmt.allocPrint(gpa,
+            \\@(copyable)
+            \\struct Sample {{ signal: Float32, id: UInt8 }}
+            \\fn scale(inout rows: [Sample; 4]) {{
+            \\    var i = UInt64(0)
+            \\    while i < 4 {{
+            \\        rows[i].signal *= 2.0
+            \\        i += 1
+            \\    }}
+            \\}}
+            \\fn result(sink rows: [Sample; 4]) -> [Sample; 4] {{ rows }}
+            \\fn main() -> UInt8 {{
+            \\    var rows: {s}[Sample; 4] = [
+            \\        .{{ signal = 1.0, id = 0 }}, .{{ signal = 2.0, id = 0 }},
+            \\        .{{ signal = 3.0, id = 0 }}, .{{ signal = 4.0, id = 0 }},
+            \\    ]
+            \\    scale(&rows)
+            \\    let answer = result(rows)
+            \\    answer[0].id
+            \\}}
+        , .{case.qualifier});
+        const dump = try dumpToString(gpa, text);
+        const scale_start = std.mem.indexOf(u8, dump, "function ;scale") orelse return error.MissingScale;
+        const scale_end = std.mem.indexOfPos(u8, dump, scale_start + 1, "\nfunction ") orelse dump.len;
+        const scale = dump[scale_start..scale_end];
+        try testing.expectEqual(case.columnar, std.mem.indexOf(u8, scale, "local $0 @soa ") != null);
+        try testing.expectEqual(case.simd, std.mem.indexOf(u8, scale, "@simd loop ") != null);
+        try testing.expectEqual(case.columnar, std.mem.indexOf(u8, dump, "\nresult @soa ") != null);
+    }
 }
 
 test "callable operations put their semantic type after their operands" {

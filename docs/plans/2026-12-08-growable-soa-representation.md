@@ -55,6 +55,7 @@
 **Interface:** Extend settled storage descriptors to represent a collection's ordinary or columnar ABI and the affected paths in enclosing aggregates. Publish them at reachable instance inputs and outputs. Lowering and verification consume the same descriptor for locals, transfers, payload paths and callable signatures.
 
 - [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
-- [ ] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts must appear even when the callee wrote no qualifiers.
+- [x] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined fixed-array cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts appear even when the callee wrote no qualifiers.
+- [ ] Extend the MIR inspection tests to growable descriptors as the new representation and execution facts reach lowering.
 - [ ] Run the focused MIR tests, then implement canonical settlement, layout, reachability and ABI verification. Extend emission only for verified descriptors.
 - [ ] Run the focused MIR and representation tests, including unchanged ordinary callables and arrays. Enable the supported formation paths and commit. Continue with the numbered storage, borrowing, interoperability and qualification milestones in the spec.
