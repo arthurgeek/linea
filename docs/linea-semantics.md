@@ -526,7 +526,9 @@ modules. It uses the same default optimization level as `linea build`
 (`-O 2`), accepts an explicit level, and executes each selected case in a
 separate process, serially.
 `--filter TEXT` selects qualified names containing the text; an empty selection
-reports zero measured cases and exits successfully. An ordinary test runs
+reports zero measured cases and exits successfully. If the root loads without
+errors and declares no benchmarks, the command reports an empty selection
+without checking or building a benchmark executable. An ordinary test runs
 through `linea test`; neither command runs the other kind of case. Code in a
 benchmark's outer body runs once. `bench.iter` measures only the repeated
 callbacks, including the opaque iteration input and observed result. Setup,

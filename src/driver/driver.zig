@@ -1288,6 +1288,13 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
         return if (named_std) exit_usage else exit_io;
     };
     if (inspection_roots) purpose = explicit_purpose orelse inspection.defaultPurpose(&program);
+    // Discovery can finish after parsing when no benchmark body could run.
+    if (cmd.tag == .bench and !sink.hasErrors() and inspection.defaultCasePurpose(&program) != .benchmarks) {
+        var stdout: Out = .{};
+        try runner.reportNoBenchmarks(stdout.open(io, std.Io.File.stdout()), file_path, filter);
+        try report.emit(&table, &sink);
+        return exit_ok;
+    }
     const ast = program.ast;
 
     // A library has nothing to run: it declares no entry point, and [M-Entry]
