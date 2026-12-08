@@ -170,7 +170,14 @@ test "a hex error displays its reason" {
 // do not decode.
 pub fn hex_decode_in[A: Allocator](allocator: A, digits: Str) -> Result[Vec[UInt8, A], HexError] where carries(.Ok: allocator) {
     let text = digits.as_bytes()
-    for at in 0..text.length() {
+    let checked = if text.length() >= 16 {
+        mem.hex_digit_prefix(text)
+    } else {
+        UInt64(0)
+    }
+    // The first block that is not all digits and the final partial block
+    // use the same scan, so the first bad digit takes precedence.
+    for at in checked..text.length() {
         if hex_digit_value(text[at]).is_none() {
             return .Err(.NotADigit(at))
         }
