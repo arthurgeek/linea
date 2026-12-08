@@ -1,4 +1,5 @@
 const std = @import("std");
+const column_layout = @import("../support/column_layout.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
 
@@ -865,25 +866,19 @@ const Arrangement = struct {
     /// Arrange the record's top-level fields by column. A field's elements
     /// keep their declared storage, including any nested qualified fields.
     fn placeColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
-        var offset: u64 = 0;
-        var alignment: u32 = 1;
+        var placement: column_layout.Placement = .{ .count = shape.count, .limit = Layout.max_size };
         for (0..shape.record.field_count) |i| {
             const field = self.fieldLayout(shape.record.first_field + i);
             if (field.too_wide) return null;
-            const stride = Layout.alignUp(field.size, field.alignment);
-            const start = Layout.alignUp(offset, field.alignment);
-            const end = start +| (stride *| shape.count);
-            if (stride > Layout.max_size or end > Layout.max_size) return null;
+            const column = placement.append(field.size, field.alignment) orelse return null;
             if (columns) |out| out[i] = .{
-                .offset = @intCast(start),
-                .stride = @intCast(stride),
+                .offset = @intCast(column.offset),
+                .stride = @intCast(column.stride),
                 .element = self.fieldStorage(shape.record.first_field + i),
             };
-            offset = end;
-            alignment = @max(alignment, field.alignment);
         }
-        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
-        return if (storage.too_wide) null else storage;
+        const extent = placement.extent() orelse return null;
+        return Layout.recorded(extent.size, extent.alignment, true);
     }
 
     /// Places a run of parts from `start`, returning the size and alignment of

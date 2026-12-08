@@ -1,0 +1,58 @@
+# Growable SoA Representation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Establish checked column geometry and verified physical transport for qualified growable collection descriptors.
+
+**Architecture:** Share the fixed-array column placement rules with runtime-capacity layouts. Keep each concrete collection representation and its enclosing aggregate or callable layout independent of the logical type and execution request.
+
+**Tech Stack:** Zig 0.16.0, Linea, Nix, MIR and MLIR.
+
+**Spec:** [Growable SoA design](../specs/2026-12-08-growable-soa-design.md).
+
+## Global constraints
+
+- Preserve the fixed-array contract and ordinary Vec, Slice and View ABI.
+- Qualify existing collection types by resolved library declaration identity.
+- Require a settled physical representation at every admitted storage boundary.
+- Leave runtime dispatch, hidden relayout and temporary row loans outside the representation machinery.
+- Borrowing, owning collection operations, explicit relayout, raw ownership transfer, SIMD and GPU integration keep the remaining milestones and exit evidence in the spec.
+
+## Review focus
+
+- An empty column with a stricter alignment still sets the next placement and final alignment.
+- Capacity can exceed the fixed-layout offset width while still fitting a runtime allocation's extent.
+- An equal-sized descriptor with the wrong physical kind fails compatibility and verification.
+- Match, unwrap, a generic forwarder and a fixed indirect signature preserve the affected payload and return-buffer representation.
+- Contextual construction applies to resolved collection construction and diagnoses an ordinary user function assigned directly to a columnar place.
+
+## Task 1. Checked placement for fixed and runtime column extents
+
+**Files:** `src/support/column_layout.zig`, `src/sema/types.zig`, `docs/architecture.md`.
+
+**Interface:** `Placement` consumes capacity and a byte limit as `u64`. `append(size: u32, alignment: u32)` returns a column's offset and stride or refuses placement. `extent()` returns the final padded size and aggregate alignment or refuses tail padding. Fixed placement uses `Layout.max_size`.
+
+- [x] Add a test with capacity three and fields `(1, 1)`, `(0, 8)`, `(4, 4)`. Expect offsets 0, 8 and 8, strides 1, 0 and 4, and extent 24 aligned to 8. Expect refusal when multiplication, inter-column alignment rounding, final alignment rounding, or the supplied limit would fail. Verify a failed append preserves the previous placement.
+- [x] Run `zig test src/support/column_layout.zig` and observe the missing placement implementation.
+- [x] Implement placement and replace the fixed-array field accumulation with the shared authority. Leave target field sizes, strides and alignment sourced from the type layout.
+- [x] Run the direct placement tests and the existing fixed-column layout tests under the pinned toolchain. Check formatting. Commit the tested change.
+
+## Task 2. Resolve collection qualification sites and contextual construction
+
+**Files:** `src/parser/parser.zig`, `src/sema/intrinsics.zig`, `src/sema/typecheck.zig`, `src/sema/instantiate.zig`, formatter and Tree-sitter tests.
+
+**Interface:** Resolve the qualified application to the prelude's actual Vec, Slice or View identity and retain the concrete row and allocator type arguments. Contextual formation by `Vec.new` and `new_in` publishes the selected descriptor. Keep dynamic collection syntax gated until that fact can reach verified MIR.
+
+- [ ] Add frontend cases for both annotation orders, known qualified collection sites, a lookalike user type, invalid row types, and a user-defined ordinary result assigned directly to qualified storage.
+- [ ] Run the filtered parse and sema tests to establish the missing admission. Implement syntax retention and semantic declaration-identity checks, then exercise the same cases and the existing fixed-array cases.
+- [ ] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
+
+## Task 3. Carry collection representations into aggregate and callable ABI
+
+**Files:** `src/sema/types.zig`, `src/sema/instantiate.zig`, `src/mir/mir.zig`, `src/mir/lower.zig`, `src/mir/verify.zig`, `src/backend/mlir.zig`.
+
+**Interface:** Extend settled storage descriptors to represent a collection's ordinary or columnar ABI and the affected paths in enclosing aggregates. Publish them at reachable instance inputs and outputs. Lowering and verification consume the same descriptor for locals, transfers, payload paths and callable signatures.
+
+- [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
+- [ ] Run the focused MIR tests, then implement canonical settlement, layout, reachability and ABI verification. Extend emission only for verified descriptors.
+- [ ] Run the focused MIR and representation tests, including unchanged ordinary callables and arrays. Enable the supported formation paths and commit. Continue with the numbered storage, borrowing, interoperability and qualification milestones in the spec.
