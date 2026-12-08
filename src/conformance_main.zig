@@ -18563,6 +18563,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                             defer zone.end();
                             zone.setText(items[at].display_path);
                             zone.setValue(at);
+                            if (sanitize_ != null) std.debug.print("conformance: running sanitized transcript {s}\n", .{items[at].display_path});
                             checkTranscript(per_command.allocator(), io_, &w.failures, compiler_, environ_, runtime_, sanitize_, root_, scratch_, items[at], update_) catch |err| {
                                 std.debug.print("conformance: {s}: {s}\n", .{ items[at].display_path, @errorName(err) });
                                 std.process.exit(1);
