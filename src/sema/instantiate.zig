@@ -941,9 +941,9 @@ pub const InstanceKey = struct {
     /// Canonical parameter/component order for this concrete logical body.
     /// These bits belong to positions, never to the shared logical TypeIds.
     representations: []const bool = &.{},
-    /// Sorted formal positions with columnar storage. Logical substitutions
-    /// still identify their array types; the position supplies the ABI mode.
-    columnar_parameters: []const u32 = &.{},
+    /// Non-ordinary storage at formal positions, sorted by ordinal. The
+    /// logical substitutions do not identify these physical conventions.
+    parameter_layouts: []const ParameterLayout = &.{},
     component_requests: []const ComponentRequest = &.{},
     type_requests: []const TypeRequest = &.{},
     input_profiles: []const RequestProfileId = &.{},
@@ -954,13 +954,26 @@ pub const InstanceKey = struct {
     self_ty: TypeId,
     impl_args: []const TypeId = &.{},
 
-    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
-        const Order = struct {
-            fn compare(wanted: u32, present: u32) std.math.Order {
-                return std.math.order(wanted, present);
+    const ParameterLayout = struct {
+        ordinal: u32,
+        storage: types_mod.ArrayStorage,
+
+        fn compare(wanted: u32, present: ParameterLayout) std.math.Order {
+            return std.math.order(wanted, present.ordinal);
+        }
+
+        fn same(left: []const ParameterLayout, right: []const ParameterLayout) bool {
+            if (left.len != right.len) return false;
+            for (left, right) |a, b| {
+                if (a.ordinal != b.ordinal or a.storage != b.storage) return false;
             }
-        };
-        return if (std.sort.binarySearch(u32, self.columnar_parameters, ordinal, Order.compare) != null) .columnar else .ordinary;
+            return true;
+        }
+    };
+
+    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
+        const index = std.sort.binarySearch(ParameterLayout, self.parameter_layouts, ordinal, ParameterLayout.compare) orelse return .ordinary;
+        return self.parameter_layouts[index].storage;
     }
 
     /// SIMD requests supplement the body, substitutions and physical ABI
@@ -968,7 +981,7 @@ pub const InstanceKey = struct {
     /// request settlement until explicitly classified here.
     pub fn hasSuppliedRepresentationInputs(self: InstanceKey) bool {
         inline for (@typeInfo(InstanceKey).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "columnar_parameters")) continue;
+            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "parameter_layouts")) continue;
             switch (@typeInfo(field.type)) {
                 .pointer => |pointer| {
                     if (comptime pointer.size == .slice) {
@@ -1011,8 +1024,8 @@ pub const InstanceKey = struct {
             const byte: u8 = @intFromBool(mode);
             h.update(&.{byte});
         }
-        h.update(std.mem.asBytes(&self.columnar_parameters.len));
-        h.update(std.mem.sliceAsBytes(self.columnar_parameters));
+        h.update(std.mem.asBytes(&self.parameter_layouts.len));
+        for (self.parameter_layouts) |layout| std.hash.autoHash(&h, layout);
         h.update(std.mem.asBytes(&self.component_requests.len));
         for (self.component_requests) |request| {
             h.update(std.mem.asBytes(&request.parameter));
@@ -1042,12 +1055,39 @@ pub const InstanceKey = struct {
             std.mem.eql(TypeId, self.args, other.args) and
             std.mem.eql(TypeId, self.impl_args, other.impl_args) and
             std.mem.eql(bool, self.representations, other.representations) and
-            std.mem.eql(u32, self.columnar_parameters, other.columnar_parameters) and
+            ParameterLayout.same(self.parameter_layouts, other.parameter_layouts) and
             componentRequestsEqual(self.component_requests, other.component_requests) and
             typeRequestsEqual(self.type_requests, other.type_requests) and
             std.mem.eql(RequestProfileId, self.input_profiles, other.input_profiles) and creatorResultsEqual(self.creator_results, other.creator_results) and schemaRequestsEqual(self.schema_requests, other.schema_requests);
     }
 };
+
+test "callable instance keys distinguish all columnar parameter layouts" {
+    const base: InstanceKey = .{ .body = .{ .declaration = .at(0) }, .args = &.{}, .self_ty = .poison };
+    var fixed = base;
+    fixed.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar }};
+    var borrowed = base;
+    borrowed.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar_range }};
+    var owned = base;
+    owned.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar_vec }};
+    var mixed = base;
+    mixed.parameter_layouts = &.{
+        .{ .ordinal = 0, .storage = .columnar_range },
+        .{ .ordinal = 2, .storage = .columnar_vec },
+        .{ .ordinal = 9, .storage = .columnar },
+    };
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_range, mixed.parameterStorage(0));
+    try std.testing.expectEqual(types_mod.ArrayStorage.ordinary, mixed.parameterStorage(1));
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_vec, mixed.parameterStorage(2));
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar, mixed.parameterStorage(9));
+    try std.testing.expect(!mixed.hasSuppliedRepresentationInputs());
+    for ([_]InstanceKey{ fixed, borrowed, owned }, 0..) |left, index| {
+        for ([_]InstanceKey{ fixed, borrowed, owned }, 0..) |right, other| {
+            try std.testing.expectEqual(index == other, left.eql(right));
+            try std.testing.expectEqual(index == other, left.hash() == right.hash());
+        }
+    }
+}
 
 /// Each `extern` declaration repeating an earlier one's symbol, and that
 /// earlier declaration, as the checker settled them.
@@ -1498,7 +1538,7 @@ pub const TableBuilder = struct {
             self.gpa.free(i.key.args);
             self.gpa.free(i.key.impl_args);
             self.gpa.free(i.key.representations);
-            self.gpa.free(i.key.columnar_parameters);
+            self.gpa.free(i.key.parameter_layouts);
             self.gpa.free(i.key.input_profiles);
             freeRequestPaths(self.gpa, i.key.creator_results);
             freeRequestPaths(self.gpa, i.key.schema_requests);
@@ -1544,7 +1584,7 @@ pub const TableBuilder = struct {
         // specialize; their unknown derived modes do not enter identity.
         if (key.body == .declaration and program.ast.declIsExtern(key.body.declaration)) {
             key.representations = &.{};
-            std.debug.assert(key.columnar_parameters.len == 0);
+            std.debug.assert(key.parameter_layouts.len == 0);
             key.component_requests = &.{};
             key.type_requests = &.{};
             key.input_profiles = &.{};
@@ -1567,8 +1607,8 @@ pub const TableBuilder = struct {
         errdefer self.gpa.free(owned_impl);
         const owned_modes = try self.gpa.dupe(bool, key.representations);
         errdefer self.gpa.free(owned_modes);
-        const owned_columns = try self.gpa.dupe(u32, key.columnar_parameters);
-        errdefer self.gpa.free(owned_columns);
+        const owned_layouts = try self.gpa.dupe(InstanceKey.ParameterLayout, key.parameter_layouts);
+        errdefer self.gpa.free(owned_layouts);
         const owned_schema_requests = try copyRequestPaths(SchemaRequest, self.gpa, key.schema_requests);
         errdefer freeRequestPaths(self.gpa, owned_schema_requests);
         const owned_creator_results = try copyRequestPaths(CreatorResultRequest, self.gpa, key.creator_results);
@@ -1593,15 +1633,21 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
-        if (owned_columns.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+        if (owned_layouts.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
             var profile_name: std.ArrayList(u8) = .empty;
             defer profile_name.deinit(self.gpa);
             try profile_name.appendSlice(self.gpa, name);
-            if (owned_columns.len != 0) {
+            if (owned_layouts.len != 0) {
                 try profile_name.appendSlice(self.gpa, "!soa[");
-                for (owned_columns, 0..) |parameter, ordinal| {
-                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
-                    try profile_name.print(self.gpa, "{d}", .{parameter});
+                for (owned_layouts, 0..) |layout, i| {
+                    if (i != 0) try profile_name.append(self.gpa, ',');
+                    const suffix = switch (layout.storage) {
+                        .ordinary => unreachable,
+                        .columnar => "",
+                        .columnar_range => ".range",
+                        .columnar_vec => ".vec",
+                    };
+                    try profile_name.print(self.gpa, "{d}{s}", .{ layout.ordinal, suffix });
                 }
                 try profile_name.append(self.gpa, ']');
             }
@@ -1624,7 +1670,7 @@ pub const TableBuilder = struct {
         }
         const claimed: u32 = @intCast(self.instances.items.len);
         try self.instances.append(self.gpa, .{
-            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .columnar_parameters = owned_columns, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
+            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .parameter_layouts = owned_layouts, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
             .name = name,
         });
         errdefer _ = self.instances.pop();
@@ -2552,7 +2598,7 @@ fn settleArrayResults(
         else
             targets.calls.getPtr(call.site.expr).?;
         var key = out.builder.instances.items[callee.index()].key;
-        var columns: std.ArrayList(u32) = .empty;
+        var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
         for (call.arguments) |argument| {
             switch (flow.nodes.items[argument.fact.index()].modes) {
                 @intFromEnum(ArrayResultFlow.Mode.ordinary) => if (argument.columnar_required) {
@@ -2560,14 +2606,14 @@ fn settleArrayResults(
                     selected.refused = true;
                     if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
                 },
-                @intFromEnum(ArrayResultFlow.Mode.columnar) => try columns.append(flow.scratch, argument.ordinal),
+                @intFromEnum(ArrayResultFlow.Mode.columnar) => try layouts.append(flow.scratch, .{ .ordinal = argument.ordinal, .storage = .columnar }),
                 else => flow.calls.items[index].refused = true,
             }
         }
         flow.calls.items[index].selected = true;
         const refused = flow.calls.items[index].refused;
         if (!refused) {
-            key.columnar_parameters = columns.items;
+            key.parameter_layouts = layouts.items;
             const selected = try out.builder.intern(key, program, &out.pool);
             callee.* = selected.id;
             var next = flow.results.items.len;
@@ -2695,7 +2741,7 @@ fn settleArrayResults(
             const target = out.builder.instances.items[entry.value_ptr.index()];
             const body = target.key.body;
             const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, body.declaration);
-            if (!written and target.key.columnar_parameters.len == 0 and target.array_result == .ordinary) continue;
+            if (!written and target.key.parameter_layouts.len == 0 and target.array_result == .ordinary) continue;
             if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
         }
@@ -3169,8 +3215,8 @@ const Discovery = struct {
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
         var formed = key;
-        var columns: std.ArrayList(u32) = .empty;
-        defer columns.deinit(self.gpa);
+        var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
+        defer layouts.deinit(self.gpa);
         if (self.typing.columnar_bindings.count() != 0 and
             (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration) and !self.ast.declIsExport(key.body.declaration))))
         {
@@ -3178,9 +3224,9 @@ const Discovery = struct {
                 for (normal.args, 0..) |argument, ordinal| {
                     const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, key.body.declaration, ordinal);
                     if (required or (argument != .none and self.knownColumnarArgument(argument)))
-                        try columns.append(self.gpa, @intCast(ordinal));
+                        try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = .columnar });
                 }
-                formed.columnar_parameters = columns.items;
+                formed.parameter_layouts = layouts.items;
             }
         }
         const target = try self.table.intern(formed, self.program, self.pool);
@@ -4718,7 +4764,7 @@ const RequestFlow = struct {
             gpa.free(instance.key.args);
             gpa.free(instance.key.impl_args);
             gpa.free(instance.key.representations);
-            gpa.free(instance.key.columnar_parameters);
+            gpa.free(instance.key.parameter_layouts);
             gpa.free(instance.key.input_profiles);
             freeRequestPaths(gpa, instance.key.creator_results);
             freeRequestPaths(gpa, instance.key.schema_requests);
