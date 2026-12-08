@@ -129,6 +129,9 @@ pub const Names = struct {
     /// this certification; untyped resolution does not guess their supplier.
     scalar_operation: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?ScalarOperation = null,
 
+    /// The all-ones value of the unsigned type settled for a bitwise expression.
+    bitwise_max: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?i128 = null,
+
     /// A checked primitive conversion at this call expression, after the
     /// caller's existing type substitution. Unchecked callers leave it absent.
     scalar_conversion: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?Range = null,
@@ -309,6 +312,8 @@ pub const Memo = struct {
 
     /// What each expression the run has folded is worth.
     exprs: std.AutoHashMapUnmanaged(ExprId, Value) = .empty,
+    /// A typed caller can revisit expressions after a width has settled.
+    width_requests: usize = 0,
     /// The sites whose initialisers are waiting on one another, outermost
     /// first. A chain is followed by pushing onto this rather than by calling
     /// deeper, so its length is bounded by what a program can allocate and not
@@ -325,6 +330,7 @@ pub const Memo = struct {
         /// Being worked out. A name reaching it has come back around.
         open,
         settled: Value,
+        awaiting_width,
     };
 
     pub fn takeTexts(self: *Memo, gpa: std.mem.Allocator) ![][]const u8 {
@@ -406,6 +412,10 @@ pub const Memo = struct {
         try self.exprs.put(gpa, id, .not_constant);
     }
 
+    pub fn recordBitwise(self: *Memo, gpa: std.mem.Allocator, id: ExprId, op: node.Expr.Tag, lhs: Value, rhs: ?Value, max: ?i128) !Value {
+        return self.note(gpa, id, try bitwiseValue(gpa, &self.pool, op, lhs, rhs, max));
+    }
+
     fn note(self: *Memo, gpa: std.mem.Allocator, id: ExprId, v: Value) !Value {
         try self.exprs.put(gpa, id, v);
         return v;
@@ -435,11 +445,16 @@ pub fn foldConstant(
 
     var at = id;
     while (true) {
+        const requests = memo.width_requests;
         switch (try step(gpa, ast, names, memo, at)) {
             .done => |v| {
                 if (memo.waiting.items.len == floor) return v;
                 const site = memo.waiting.pop().?;
-                try memo.settle(gpa, site, v);
+                if (memo.width_requests != requests) {
+                    try memo.sites.put(gpa, site.key(), .awaiting_width);
+                } else {
+                    try memo.settle(gpa, site, v);
+                }
                 at = if (memo.waiting.items.len == floor)
                     id
                 else
@@ -463,6 +478,19 @@ const Step = union(enum) {
 };
 
 fn step(
+    gpa: std.mem.Allocator,
+    ast: *const Ast,
+    names: Names,
+    memo: *Memo,
+    id: ExprId,
+) std.mem.Allocator.Error!Step {
+    const requests = memo.width_requests;
+    const result = try stepValue(gpa, ast, names, memo, id);
+    if (memo.width_requests != requests) _ = memo.exprs.remove(id);
+    return result;
+}
+
+fn stepValue(
     gpa: std.mem.Allocator,
     ast: *const Ast,
     names: Names,
@@ -536,6 +564,27 @@ fn step(
                 .done => |value| value,
             };
             return .{ .done = try memo.note(gpa, id, booleanValue(ast.exprTag(id), names.scalarOperationAt(id), left, right)) };
+        },
+        .bit_not, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => {
+            const unary = ast.exprTag(id) == .bit_not;
+            const left, const right = if (unary) .{ ast.unaryOperand(id), ExprId.none } else .{ ast.binary(id).lhs, ast.binary(id).rhs };
+            const lhs = switch (try step(gpa, ast, names, memo, left)) {
+                .waits => |w| return .{ .waits = w },
+                .done => |v| v,
+            };
+            const rhs: ?Value = if (unary) null else switch (try step(gpa, ast, names, memo, right)) {
+                .waits => |w| return .{ .waits = w },
+                .done => |v| v,
+            };
+            const max = if (names.bitwise_max) |width| width(names.scalar_ctx orelse names.ctx, id) else if (names.scalarOperationAt(id)) |operation| switch (operation) {
+                .integer => |range| if (range.min == 0) range.max else null,
+                .truth => null,
+            } else null;
+            const op = ast.exprTag(id);
+            if (names.bitwise_max != null and max == null and (unary or op == .shift_left or op == .shift_right) and
+                lhs.isConstant() and (rhs == null or rhs.?.isConstant()))
+                memo.width_requests += 1;
+            return .{ .done = try memo.recordBitwise(gpa, id, op, lhs, rhs, max) };
         },
         .add, .sub, .mul, .div, .rem => {
             const b = ast.binary(id);
@@ -611,6 +660,10 @@ fn step(
                 // itself, and so does every member of a ring of them.
                 .open => return .{ .done = try memo.note(gpa, id, .absent) },
                 .settled => |v| return .{ .done = try memo.note(gpa, id, v) },
+                .awaiting_width => {
+                    memo.width_requests += 1;
+                    return .{ .done = .absent };
+                },
             };
             // Only an immutable binding with an initialiser to read: a `var`
             // may be assigned again, and a destructuring `let` binds part of a
@@ -905,7 +958,7 @@ fn combined(op: node.Expr.Tag, a: Value, b: Value) Value {
 /// leaves `i128` without being refused: the operands are as wide as a literal
 /// may be written, so a product of two of them can leave it. Every tag the
 /// parser gives an arithmetic operation is answered, and a tag that is not one
-/// of them never reaches here -- the callers switch on the same five.
+/// of them never reaches here -- the callers select the same operators.
 pub fn arithmetic(op: node.Expr.Tag, a: i128, b: i128) ?i128 {
     return switch (op) {
         .add => std.math.add(i128, a, b) catch null,
@@ -915,6 +968,45 @@ pub fn arithmetic(op: node.Expr.Tag, a: i128, b: i128) ?i128 {
         .rem => remainder(a, b),
         else => unreachable,
     };
+}
+
+fn bitwise(op: node.Expr.Tag, a: i128, b: i128, max: ?i128) ?i128 {
+    if (a < 0 or b < 0) return null;
+    return switch (op) {
+        .bit_and => a & b,
+        .bit_xor => a ^ b,
+        .bit_or => a | b,
+        .bit_not => a ^ (max orelse return null),
+        .shift_left, .shift_right => shift: {
+            const mask = max orelse return null;
+            const bits = @popCount(@as(u128, @intCast(mask)));
+            if (b >= bits) break :shift 0;
+            const count: u7 = @intCast(b);
+            break :shift if (op == .shift_left) (a << count) & mask else a >> count;
+        },
+        else => unreachable,
+    };
+}
+
+fn bitwiseValue(gpa: std.mem.Allocator, pool: *constants.Pool, op: node.Expr.Tag, a: Value, b: ?Value, max: ?i128) !Value {
+    if (a == .not_constant or (b != null and b.? == .not_constant)) return .not_constant;
+    const right = b orelse Value{ .integer = 0 };
+    const left_items = arrayItems(pool, a);
+    const right_items = arrayItems(pool, right);
+    const count = if (left_items) |items| items.len else if (right_items) |items| items.len else {
+        const answer = bitwise(op, a.number() orelse return .absent, right.number() orelse return .absent, max) orelse return .absent;
+        return .{ .integer = answer };
+    };
+    if (left_items != null and right_items != null and right_items.?.len != count) return .absent;
+    const result = try gpa.alloc(ConstantId, count);
+    defer gpa.free(result);
+    for (result, 0..) |*item, lane| {
+        const lhs = arithmeticLane(pool, a, lane) orelse return .absent;
+        const rhs = arithmeticLane(pool, right, lane) orelse return .absent;
+        const answer = bitwise(op, lhs, rhs, max) orelse return .absent;
+        item.* = try pool.intern(gpa, .{ .integer = answer });
+    }
+    return .{ .aggregate = try pool.intern(gpa, .{ .array = result }) };
 }
 
 fn divided(a: i128, b: i128) ?i128 {

@@ -1,0 +1,38 @@
+import std.bench
+
+fn fold[let n: UInt64](bytes: [UInt8; n], count: UInt64, initial: UInt8) -> UInt8
+where requires(count <= n) {
+    var bits = initial
+    for index in UInt64(0)..count {
+        bits = bits | bytes[index]
+    }
+    bits
+}
+
+fn flags[let n: UInt64](values: [UInt16; n], initial: UInt16) -> UInt16 {
+    var result = initial
+    for index in UInt64(0)..n {
+        result = values[index] | result
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let input: [UInt8; 33] = [0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255]
+    let qualified: @simd [UInt8; 33] = copy(input)
+    let initial = bench.black_box(UInt8(4))
+    for count in [UInt64(0), 1, 8, 9, 16, 32, 33] {
+        let actual = fold(qualified, count, initial)
+        if actual != fold(input, count, initial) {
+            return 1
+        }
+    }
+    let flag_values: [UInt16; 17] = [1, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0, 0, 0, 0, 0, 32768]
+    let packed_flags: @simd [UInt16; 17] = copy(flag_values)
+    let start = bench.black_box(UInt16(2))
+    if flags(packed_flags, start) == 33795 && flags(packed_flags, start) == flags(flag_values, start) {
+        0
+    } else {
+        2
+    }
+}

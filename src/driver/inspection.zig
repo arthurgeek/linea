@@ -20,6 +20,11 @@ pub fn hasEntryPoint(program: *const Program) bool {
 /// lowering purpose. Benchmarks take precedence in a mixed case-only root.
 pub fn defaultPurpose(program: *const Program) resolve.Purpose {
     if (hasEntryPoint(program)) return .program;
+    return defaultCasePurpose(program) orelse .program;
+}
+
+/// Which kind of case the selected root declares, with benchmarks first.
+pub fn defaultCasePurpose(program: *const Program) ?resolve.Purpose {
     var tests = false;
     for (program.modules) |module| {
         if (module.root != program.root().root) continue;
@@ -29,7 +34,7 @@ pub fn defaultPurpose(program: *const Program) resolve.Purpose {
             tests = tests or program.ast.declIsTest(decl);
         }
     }
-    return if (tests) .tests else .program;
+    return if (tests) .tests else null;
 }
 
 pub const Scope = enum { user, all };

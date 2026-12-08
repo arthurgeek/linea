@@ -12,7 +12,7 @@ a.out
 # having built rather than part of what was written.
 zig-pkg/
 
-# tree-sitter build outputs. `grammar.js` is the source; a regenerated parser.c
-# is a six-figure-line diff that makes a grammar change unreviewable, and a
-# generated file in the tree can disagree with what it was generated from.
-editor-support/tree-sitter-linea/src/
+# Keep the Tree-sitter scanner source. A regenerated parser can disagree with
+# the grammar it was generated from and makes grammar diffs hard to review.
+editor-support/tree-sitter-linea/src/*
+!editor-support/tree-sitter-linea/src/scanner.c
