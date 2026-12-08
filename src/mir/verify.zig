@@ -6671,17 +6671,34 @@ test "columnar Result formation and direct call preserve a checked payload" {
 }
 
 test "columnar Option None returns through the qualified result buffer" {
+    try checkColumnarOptionReturn(false);
+}
+
+test "columnar Option Some returns its checked columnar descriptor" {
+    try checkColumnarOptionReturn(true);
+}
+
+fn checkColumnarOptionReturn(some: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     var b = Builder.init(gpa);
     defer b.deinit();
     b.return_type = Harness.either;
+    b.param_count = @intFromBool(some);
+    const parameter = if (some) try b.addLocal(Harness.big, .managed_address) else null;
     const slot = try b.addLocal(Harness.either, .value);
     const entry = try b.addBlock();
     const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = Harness.either, .span = Span.empty, .data = .{ .local = slot } });
-    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = 0 } });
+    const tag = try b.addInst(entry, .{ .tag = .constant, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .constant = @intFromBool(some) } });
     _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = Layout.tag_type, .span = Span.empty, .data = .{ .binary = .{ .lhs = base, .rhs = tag } } });
+    const payload = if (some) blk: {
+        const source = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .local = parameter.? } });
+        const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+        const destination = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.big, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(0), .variant = .at(1) } } });
+        _ = try b.addInst(entry, .{ .tag = .copy_value, .ty = Harness.big, .span = Span.empty, .data = .{ .binary = .{ .lhs = destination, .rhs = source } } });
+        break :blk .{ .source = source, .destination = destination };
+    } else null;
     _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = base } });
 
     const functions = try behindTheEntry(gpa, try b.finish(entry, .from(0)));
@@ -6699,12 +6716,24 @@ test "columnar Option None returns through the qualified result buffer" {
     function.return_array = .columnar_range;
     @constCast(function.slot_arrays)[slot.index()] = .columnar_range;
     function.insts.items(.array_storage)[base.index()] = .columnar_range;
+    if (payload) |copy| {
+        @constCast(function.slot_arrays)[parameter.?.index()] = .columnar_range;
+        function.insts.items(.array_storage)[copy.source.index()] = .columnar_range;
+        function.insts.items(.array_storage)[copy.destination.index()] = .columnar_range;
+    }
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
     const layout = types.columnarSumLayout(function.returnStorage()).?;
     try testing.expect(layout.layout.size > h.module.layoutOf(function.return_type).size);
     try testing.expectEqual(@as(u32, 1), layout.variant);
+    if (payload) |copy| {
+        @constCast(function.slot_arrays)[parameter.?.index()] = .ordinary;
+        function.insts.items(.array_storage)[copy.source.index()] = .ordinary;
+        const incompatible = try h.run();
+        try testing.expect(!incompatible.ok);
+        try expectSaid(incompatible.said, "copies between incompatible physical layouts");
+    }
 }
 
 fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
