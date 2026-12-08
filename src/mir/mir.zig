@@ -1197,12 +1197,16 @@ pub const LoopRequest = struct { header: BlockId, latch: BlockId };
 /// permits a callsite inlining request, not purity, aliasing or check erasure.
 pub const LoopCall = struct { header: BlockId, latch: BlockId, call: InstId };
 
+pub const BooleanReduction = enum { all, any };
+
 pub const Mir = struct {
     /// Authored instruction files differing from an entry's normal source
     /// context, in strictly increasing instruction order.
     instruction_sources: []const InstructionSource = &.{},
     loop_requests: []const LoopRequest = &.{},
     loop_calls: []const LoopCall = &.{},
+    /// A proved read-only Boolean array reduction in a SIMD input context.
+    boolean_reduction: ?BooleanReduction = null,
     index_loops: []const IndexLoop = &.{},
     block_index_loops: []const IndexLoopId = &.{},
     insts: InstList.Slice,

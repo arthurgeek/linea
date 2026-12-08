@@ -224,6 +224,16 @@ pub fn verify(
     if (!ok) return false;
     for (module.functions, 0..) |*function, i| {
         const id = FunctionId.at(@intCast(i));
+        if (function.boolean_reduction) |reduction| {
+            if (module.isExternal(id) or @import("boolean_reduction.zig").prove(&module.types, function) != reduction) {
+                try sink.add(.{
+                    .severity = .err,
+                    .message = "compiler defect: Boolean reduction metadata does not describe the verified body",
+                    .notes = &.{defect_note},
+                });
+                return false;
+            }
+        }
         const kind = module.typedGpuSelector(id) orelse continue;
         const signature = module.types.get(function.signature).callable;
         const valid = if (kind == .map_reduce_typed)

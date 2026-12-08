@@ -641,6 +641,30 @@ pub fn integerPredicate(tag: mir.Inst.Tag, ty: TypeId) []const u8 {
     };
 }
 
+/// A stored integer is already in its declared range. MIR arithmetic may
+/// still hold a widened result awaiting its check, so its type alone does
+/// not justify narrowing the comparison.
+pub fn integerComparisonBits(f: *const mir.Mir, id: mir.InstId) ?u8 {
+    switch (f.tagOf(id)) {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
+        else => return null,
+    }
+    const pair = f.binaryOf(id);
+    const ty = f.typeOf(pair.lhs);
+    const integer = ty.integerInfo() orelse return null;
+    if (integer.bits == 64 or f.typeOf(pair.rhs) != ty) return null;
+    const bounds = ty.bounds().?;
+    for ([_]mir.InstId{ pair.lhs, pair.rhs }) |operand| switch (f.tagOf(operand)) {
+        .load, .load_indirect => {},
+        .constant => {
+            const value = f.constantOf(operand);
+            if (value < bounds.min or value > bounds.max) return null;
+        },
+        else => return null,
+    };
+    return integer.bits;
+}
+
 /// Shared primitive vector/scalar text for lifted functions and loop bodies.
 /// Semantic admission, SSA operands and target shape are supplied by consumers.
 pub const Operations = struct {
@@ -894,7 +918,13 @@ pub const Operations = struct {
             32 => "i32",
             64 => "i64",
             else => unreachable,
-        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else if (value.integer_bits == 32) "i32" else "i64";
+        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else switch (value.integer_bits) {
+            8 => "i8",
+            16 => "i16",
+            32 => "i32",
+            64 => "i64",
+            else => unreachable,
+        };
         return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
     }
     pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
@@ -906,6 +936,20 @@ pub const Operations = struct {
         var from: [40]u8 = undefined;
         var to: [40]u8 = undefined;
         try self.w.print("    {s} = vector.broadcast {s} : {s} to {s}\n", .{ result.text(), value.text(), self.valueType(&from, value), self.valueType(&to, result) });
+        return result;
+    }
+
+    pub fn resizeInteger(self: *Operations, value: Value, bits: u8) std.Io.Writer.Error!Value {
+        const integer = value.ty.integerInfo() orelse return value;
+        if (value.integer_bits == bits) return value;
+        var result = self.fresh(value.ty, value.role);
+        result.integer_bits = bits;
+        const operation = if (bits < value.integer_bits) "trunci" else if (integer.signed) "extsi" else "extui";
+        var from: [40]u8 = undefined;
+        var to: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+            result.text(), operation, value.text(), self.valueType(&from, value), self.valueType(&to, result),
+        });
         return result;
     }
 

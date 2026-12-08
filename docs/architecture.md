@@ -3475,6 +3475,18 @@ selection use the same region lowering as user-written loops. Whole-array
 arithmetic enters that lowering through ordinary counted MIR. The GPU backend
 uses its independent device profile on the same verified MIR. Requested and
 ordinary source-loop tests can also build with both LLVM vectorizers disabled.
+Range-proven integer comparisons preserve their operand widths. The planner
+costs those same widths, while checked arithmetic and address computation keep
+their required widths. When a conditional packet can neither fail nor call
+another function, writes to the same private array cell can stay in SSA
+until packet commit. Later writes replace the affected lanes and reads use
+the staged values for lanes already written.
+
+A counted Boolean scan can reduce packed storage when its body and exits
+prove a read-only `all` or `any` operation. A producer whose only exit returns
+such a reduction of its private mask can fold complete packets directly
+from the staged predicates. An input guard failure still enters the original
+scalar producer. A loop with a scalar remainder uses the ordinary stored mask.
 The source-loop Transform schedule exposes recorded ordinary callback
 calls at `-O2` and `-O3`. Its annotations identify producer-selected sites
 for inlining and carry no purity or independence guarantee.
