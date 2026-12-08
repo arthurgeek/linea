@@ -6779,26 +6779,29 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     var caller = Builder.init(gpa);
     defer caller.deinit();
     caller.param_count = 1;
+    caller.return_type = descriptor;
     const slot = try caller.addLocal(descriptor, .value);
     const local = try caller.addLocal(descriptor, .value);
     const entry = try caller.addBlock();
     const input = try caller.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
     const destination = try caller.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = local } });
     _ = try caller.addInst(entry, .{ .tag = .move_value, .ty = descriptor, .span = Span.empty, .data = .{ .binary = .{ .lhs = destination, .rhs = input } } });
-    const call = try caller.addCall(entry, .value, .unit, Span.empty, .at(2), &.{destination});
+    const call = try caller.addCall(entry, .managed_address, descriptor, Span.empty, .at(2), &.{destination});
     _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
 
     var callee = Builder.init(gpa);
     defer callee.deinit();
     callee.param_count = 1;
-    _ = try callee.addLocal(descriptor, .managed_address);
+    callee.return_type = descriptor;
+    const parameter = try callee.addLocal(descriptor, .value);
     const body = try callee.addBlock();
-    const unit = try callee.addInst(body, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
-    _ = try callee.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+    const returned = try callee.addInst(body, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = parameter } });
+    _ = try callee.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = returned } });
 
     const functions = try gpa.realloc(try behindTheEntry(gpa, try caller.finish(entry, .from(0))), 3);
     functions[2] = try callee.finish(body, .from(0));
-    var h = try Harness.initShaped(gpa, functions, &.{ .{}, .{ .conventions = &.{.sink} } });
+    const sink_argument: Harness.Shape = .{ .conventions = &.{.sink} };
+    var h = try Harness.initShaped(gpa, functions, &.{ .{}, sink_argument, sink_argument });
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
@@ -6809,7 +6812,11 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     @constCast(functions[1].slot_arrays)[local.index()] = mode;
     functions[1].insts.items(.array_storage)[input.index()] = mode;
     functions[1].insts.items(.array_storage)[destination.index()] = mode;
-    @constCast(functions[2].slot_arrays)[0] = mode;
+    functions[1].insts.items(.array_storage)[call.index()] = mode;
+    functions[1].return_array = mode;
+    @constCast(functions[2].slot_arrays)[parameter.index()] = mode;
+    functions[2].insts.items(.array_storage)[returned.index()] = mode;
+    functions[2].return_array = mode;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
@@ -6822,12 +6829,20 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     @constCast(functions[1].slot_arrays)[local.index()] = mode;
     functions[1].insts.items(.array_storage)[destination.index()] = mode;
 
-    @constCast(functions[2].slot_arrays)[0] = .ordinary;
+    @constCast(functions[2].slot_arrays)[parameter.index()] = .ordinary;
+    functions[2].insts.items(.array_storage)[returned.index()] = .ordinary;
     const mismatch = try h.run();
     try testing.expect(!mismatch.ok);
     try expectSaid(mismatch.said, "passes managed address argument 0 with a different physical layout");
 
-    @constCast(functions[2].slot_arrays)[0] = mode;
+    @constCast(functions[2].slot_arrays)[parameter.index()] = mode;
+    functions[2].insts.items(.array_storage)[returned.index()] = mode;
+    functions[1].insts.items(.array_storage)[call.index()] = .ordinary;
+    const incompatible_result = try h.run();
+    try testing.expect(!incompatible_result.ok);
+    try expectSaid(incompatible_result.said, "call result uses a different physical layout from its target");
+
+    functions[1].insts.items(.array_storage)[call.index()] = mode;
     h.module.exported_as = try gpa.dupe([]const u8, &.{ "", "", try gpa.dupe(u8, "expose_range") });
     const exported = try h.run();
     try testing.expect(!exported.ok);

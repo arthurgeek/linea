@@ -736,7 +736,7 @@ pub const ColumnLayouts = struct {
     pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         for (functions) |*f| {
             const result = f.returnStorage();
-            if (typing.columnarSumLayout(result) == null and collectionForwardingRole(typing, result) != .value)
+            if (collectionForwardingRole(typing, result) == null)
                 try self.require(gpa, typing, result);
             // A parameter can forward an existing observation or managed
             // address. An aggregate descriptor can also have a slot of its
@@ -755,8 +755,8 @@ pub const ColumnLayouts = struct {
                 const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
                 // A borrow of a verified address carries that address and
                 // its checked referent layout through the value ABI.
-                const forwards_observation = (tag == .call or tag == .borrow) and role == .value;
-                if ((tag == .load or forwards_observation) and
+                const forwards_observation = tag == .borrow and role == .value;
+                if ((tag == .load or tag == .call or forwards_observation) and
                     collectionForwardingRole(typing, storage) == role) continue;
                 // The verifier checks the base, named variant and displacement
                 // of a projected payload against the canonical sum layout.
@@ -767,7 +767,7 @@ pub const ColumnLayouts = struct {
                 // Observing a sum reads the address already carried by its
                 // typed pointer. The verifier checks referent type and layout
                 // against the operand before the address can be used.
-                if ((tag == .call or tag == .observe) and role == .managed_address and
+                if (tag == .observe and role == .managed_address and
                     typing.columnarSumLayout(storage) != null) continue;
                 try self.require(gpa, typing, storage);
             }
