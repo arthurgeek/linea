@@ -1,5 +1,5 @@
 const std = @import("std");
-const RowRange = @import("../support/column_layout.zig").RowRange;
+const column_layout = @import("../support/column_layout.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
 
@@ -1951,7 +1951,11 @@ const Function = struct {
             if (stride == 0 or offset % stride != 0) return false;
             break :blk offset / stride;
         };
-        return RowRange.fromLive(count, count, start, length) != null;
+        const rows = column_layout.RowRange.fromLive(count, count, start, length) orelse return false;
+        const column: column_layout.Column = .{ .offset = 0, .stride = stride };
+        const backing = self.module.layoutOfStorage(mir.storageOf(field.base));
+        const projected = column.window(count, rows, backing.size) orelse return false;
+        return projected.offset == offset and projected.size == self.module.layoutOfStorage(mir.storageOf(id)).size;
     }
 
     fn columnAddress(self: *Function, id: InstId, field: mir_mod.Inst.FieldAddr) std.mem.Allocator.Error!bool {

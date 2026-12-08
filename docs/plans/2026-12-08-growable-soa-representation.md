@@ -58,6 +58,7 @@
 **Interface:** Extend settled storage descriptors to represent a collection's ordinary or columnar ABI and the affected paths in enclosing aggregates. Publish them at reachable instance inputs and outputs. Lowering and verification consume the same descriptor for locals, transfers, payload paths and callable signatures.
 
 - [x] Share row-window arithmetic with fixed-column verification. Check live length against capacity, preserve absolute origins through narrowing, and reject windows that reach only spare capacity.
+- [x] Share checked column byte-window arithmetic with fixed range verification. Bound the full column by its allocation and then derive the selected subrange's byte offset and extent.
 - [x] Define the target layout and physical identity of the borrowed row descriptor. Verify that its layout is incompatible with ordinary storage of the same size and that MIR rejects descriptors until a verified formation path exists.
 - [x] Preserve the canonical collection declarations across finished and reopened type pools. Use their identity to check which logical types can carry the borrowed descriptor.
 - [x] Give columnar `Vec` a distinct storage identity while using the library header's physical layout, including allocator-specific size and alignment. Reject either growable representation in fixed-array MIR until its own construction and provenance rules are available.

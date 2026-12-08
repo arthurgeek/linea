@@ -4,6 +4,26 @@ const testing = std.testing;
 pub const Column = struct {
     offset: u64,
     stride: u64,
+
+    fn endAt(self: Column, count: u64, limit: u64) ?u64 {
+        const bytes = std.math.mul(u64, self.stride, count) catch return null;
+        const end = std.math.add(u64, self.offset, bytes) catch return null;
+        return if (end <= limit) end else null;
+    }
+
+    /// Translate a checked live range into bytes, still bounded by the
+    /// backing column's capacity and the available allocation extent.
+    pub fn window(self: Column, capacity: u64, rows: RowRange, limit: u64) ?ByteWindow {
+        if (rows.start > capacity or rows.count > capacity - rows.start) return null;
+        _ = self.endAt(capacity, limit) orelse return null;
+        // Both products and the addition fit because the entire column fits.
+        return .{ .offset = self.offset + self.stride * rows.start, .size = self.stride * rows.count };
+    }
+};
+
+pub const ByteWindow = struct {
+    offset: u64,
+    size: u64,
 };
 
 pub const Extent = struct {
@@ -43,12 +63,11 @@ pub const Placement = struct {
         const stride = alignUp(size, alignment) orelse return null;
         if (stride > self.limit) return null;
         const offset = alignUp(self.end, alignment) orelse return null;
-        const bytes = std.math.mul(u64, stride, self.count) catch return null;
-        const end = std.math.add(u64, offset, bytes) catch return null;
-        if (end > self.limit) return null;
+        const column: Column = .{ .offset = offset, .stride = stride };
+        const end = column.endAt(self.count, self.limit) orelse return null;
         self.end = end;
         self.alignment = @max(self.alignment, alignment);
-        return .{ .offset = offset, .stride = stride };
+        return column;
     }
 
     pub fn extent(self: Placement) ?Extent {
@@ -112,4 +131,20 @@ test "columnar row ranges retain live bounds when narrowed" {
     const tail = RowRange.fromLive(limit, limit, limit - 7, 7).?;
     try testing.expectEqual(RowRange{ .start = limit, .count = 0 }, tail.narrow(7, 0).?);
     try testing.expect(tail.narrow(7, 1) == null);
+}
+
+test "projecting a column separates the backing capacity from its live window" {
+    const column: Column = .{ .offset = 24, .stride = 8 };
+    const rows = RowRange.fromLive(19, 11, 3, 7).?;
+    const inner = rows.narrow(4, 3).?;
+    const backing = 24 + 19 * 8;
+    try testing.expectEqual(ByteWindow{ .offset = 80, .size = 24 }, column.window(19, inner, backing).?);
+    try testing.expect(column.window(19, inner, backing - 1) == null);
+    try testing.expect(column.window(19, .{ .start = 18, .count = 2 }, backing) == null);
+    try testing.expect(column.window(std.math.maxInt(u64), rows, std.math.maxInt(u64)) == null);
+
+    const marker: Column = .{ .offset = 24, .stride = 0 };
+    try testing.expectEqual(ByteWindow{ .offset = 24, .size = 0 }, marker.window(19, inner, 24).?);
+    const empty = rows.narrow(7, 0).?;
+    try testing.expectEqual(ByteWindow{ .offset = 104, .size = 0 }, column.window(19, empty, backing).?);
 }
