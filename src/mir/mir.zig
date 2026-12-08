@@ -735,19 +735,23 @@ pub const ColumnLayouts = struct {
 
     pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         for (functions) |*f| {
-            try self.require(gpa, typing, f.returnStorage());
-            // Until MIR can establish a descriptor's backing range, only
-            // forward incoming managed addresses through known calls.
+            const result = f.returnStorage();
+            if (rangeTransportRole(typing, result) != .value) try self.require(gpa, typing, result);
+            // A columnar range can enter as a managed address or an existing
+            // observation. Only the observation can travel back as a result.
             for (f.locals, f.slot_arrays, 0..) |ty, mode, i| {
-                if (mode == .columnar_range and i < f.param_count and
-                    f.slotRoleOf(.at(@intCast(i))) == .managed_address and
-                    isColumnarRange(typing, ty)) continue;
-                try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
+                if (i < f.param_count) if (rangeTransportRole(typing, storage)) |role| {
+                    const expected: SlotRole = if (role == .value) .value else .managed_address;
+                    if (f.slotRoleOf(.at(@intCast(i))) == expected) continue;
+                };
+                try self.require(gpa, typing, storage);
             }
             for (f.insts.items(.ty), f.insts.items(.array_storage), f.insts.items(.tag), f.insts.items(.result_role)) |ty, mode, tag, role| {
-                if (mode == .columnar_range and tag == .load and role == .managed_address and
-                    isColumnarRange(typing, ty)) continue;
-                try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
+                if ((tag == .load or (tag == .call and role == .value)) and
+                    rangeTransportRole(typing, storage) == role) continue;
+                try self.require(gpa, typing, storage);
             }
         }
     }
@@ -774,9 +778,9 @@ pub const ColumnLayouts = struct {
         }
     }
 
-    fn isColumnarRange(typing: *const types_mod.Typing, ty: TypeId) bool {
-        return typing.storageLayout(.{ .ty = ty, .array = .columnar_range }) != null and
-            typing.get(ty) != .borrow;
+    fn rangeTransportRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
+        if (storage.array != .columnar_range or typing.storageLayout(storage) == null) return null;
+        return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
