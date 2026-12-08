@@ -164,7 +164,7 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(runtime, "zig build test-native-math "),
     );
-    try testing.expect(std.mem.indexOf(u8, examples, "-Dconformance-part=examples ") != null);
+    try testing.expect(std.mem.indexOf(u8, examples, "-Dwalkers=1 -Dconformance-part=examples ") != null);
     try testing.expect(std.mem.indexOf(u8, transcripts, "-Dwalkers=1 -Dconformance-part=transcripts ") != null);
 }
 

@@ -354,7 +354,11 @@ jobs:
 
       - name: Examples under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
-        run: nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+        # A cold runner can run out of memory when two large examples compile together.
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Command transcripts under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
