@@ -737,8 +737,8 @@ pub const ColumnLayouts = struct {
         for (functions) |*f| {
             const result = f.returnStorage();
             if (collectionForwardingRole(typing, result) != .value) try self.require(gpa, typing, result);
-            // A collection descriptor can enter as a managed address. A
-            // range can also enter and return as an existing observation.
+            // An existing observation can enter and return as a value.
+            // The collection descriptor itself enters by managed address.
             for (f.locals, f.slot_arrays, 0..) |ty, mode, i| {
                 const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
                 if (i < f.param_count) if (collectionForwardingRole(typing, storage)) |role| {
@@ -780,8 +780,7 @@ pub const ColumnLayouts = struct {
 
     fn collectionForwardingRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
         if (!storage.array.isGrowableColumnar() or typing.storageLayout(storage) == null) return null;
-        if (typing.get(storage.ty) != .borrow) return .managed_address;
-        return if (storage.array == .columnar_range) .value else null;
+        return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
     }
 
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {

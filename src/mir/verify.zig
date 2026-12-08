@@ -6572,6 +6572,14 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
 }
 
 test "columnar descriptor results preserve the layout of an incoming observation" {
+    try checkColumnarDescriptorObservation(.columnar_range);
+}
+
+test "columnar vector descriptor results preserve the layout of an incoming observation" {
+    try checkColumnarDescriptorObservation(.columnar_vec);
+}
+
+fn checkColumnarDescriptorObservation(mode: types_mod.ArrayStorage) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -6602,13 +6610,14 @@ test "columnar descriptor results preserve the layout of an incoming observation
     defer h.deinit();
     try testing.expect((try h.run()).ok);
 
-    try nameColumnarCollection(&h.module.types, gpa, Harness.big, .columnar_range);
+    try nameColumnarCollection(&h.module.types, gpa, Harness.big, mode);
+    try testing.expect(h.module.types.storageLayout(.{ .ty = observation, .array = mode }) != null);
     for (functions[1..3]) |*function| {
-        @constCast(function.slot_arrays)[0] = .columnar_range;
-        function.return_array = .columnar_range;
+        @constCast(function.slot_arrays)[0] = mode;
+        function.return_array = mode;
     }
-    for ([_]InstId{ input, call }) |id| functions[1].insts.items(.array_storage)[id.index()] = .columnar_range;
-    functions[2].insts.items(.array_storage)[result.index()] = .columnar_range;
+    for ([_]InstId{ input, call }) |id| functions[1].insts.items(.array_storage)[id.index()] = mode;
+    functions[2].insts.items(.array_storage)[result.index()] = mode;
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
@@ -6618,13 +6627,13 @@ test "columnar descriptor results preserve the layout of an incoming observation
     try testing.expect(!mismatch.ok);
     try expectSaid(mismatch.said, "call result uses a different physical layout from its target");
 
-    functions[1].insts.items(.array_storage)[call.index()] = .columnar_range;
+    functions[1].insts.items(.array_storage)[call.index()] = mode;
     functions[2].insts.items(.array_storage)[result.index()] = .ordinary;
     const erased_return = try h.run();
     try testing.expect(!erased_return.ok);
     try expectSaid(erased_return.said, "returns a value with a different physical layout");
 
-    functions[2].insts.items(.array_storage)[result.index()] = .columnar_range;
+    functions[2].insts.items(.array_storage)[result.index()] = mode;
     h.module.exported_as = try gpa.dupe([]const u8, &.{ "", "", try gpa.dupe(u8, "expose_range_result") });
     const exported = try h.run();
     try testing.expect(!exported.ok);
