@@ -6879,6 +6879,15 @@ fn checkColumnarDescriptorCall(mode: types_mod.ArrayStorage) !void {
     if (!accepted.ok) for (accepted.said) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted.ok);
 
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try @import("dump.zig").dumpMir(&output.writer, &h.module, &functions[1]);
+    const name = h.module.types.nameOf(descriptor);
+    for ([_][]const u8{ "result", "local $0", "move_value", "call" }) |operation| {
+        const qualified = try std.fmt.allocPrint(gpa, "{s} @soa {s}", .{ operation, name });
+        try testing.expect(std.mem.indexOf(u8, output.written(), qualified) != null);
+    }
+
     @constCast(functions[1].slot_arrays)[local.index()] = .ordinary;
     functions[1].insts.items(.array_storage)[destination.index()] = .ordinary;
     const incompatible_local = try h.run();

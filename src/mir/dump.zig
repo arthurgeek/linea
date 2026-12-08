@@ -145,9 +145,12 @@ fn writeInst(
     if (tag.isTerminator()) {
         try w.print("  {s}", .{@tagName(tag)});
     } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value) {
-        try w.print("  {s} {s}", .{ @tagName(tag), module.types.nameOf(ty) });
+        const aggregate_transfer = tag == .copy_value or tag == .move_value;
+        const qualifier = if (aggregate_transfer and mir.transferStorageOf(id).array.isGrowableColumnar()) "@soa " else "";
+        try w.print("  {s} {s}{s}", .{ @tagName(tag), qualifier, module.types.nameOf(ty) });
     } else {
-        try w.print("  %{d} = {s} {s}", .{ id.index(), @tagName(tag), module.types.nameOf(ty) });
+        const qualifier = if (mir.storageOf(id).array.isGrowableColumnar()) "@soa " else "";
+        try w.print("  %{d} = {s} {s}{s}", .{ id.index(), @tagName(tag), qualifier, module.types.nameOf(ty) });
         try writeResultRepresentation(w, module.resultRepresentationOf(mir, id));
     }
 
