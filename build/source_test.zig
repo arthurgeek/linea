@@ -249,11 +249,10 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
         \\          nice -n 10 nix develop --command zig build test-unit --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(unit, "Unit tests, ReleaseFast"));
-    // What `check` leaves to this lane outside a push to main, each whole,
-    // with the Debug compiler.
+    // The guide executes every program with compiler safety checks enabled.
     try testing.expectEqualStrings(
         \\      - name: The guide's programs print what it shows
-        \\        run: nix develop --command zig build guide -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+        \\        run: nix develop --command zig build guide --release=safe -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(unit, "The guide's programs print what it shows"));
     try testing.expectEqualStrings(
         \\      - name: The library's own tests pass

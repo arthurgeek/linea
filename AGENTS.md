@@ -346,8 +346,9 @@ request is never ready. `sweep` reads a clock, so its failure is visible but
 does not block.
 
 Outside a push to `main`, `check` passes `-Dguide=false` and leaves the guide
-and the library's own tests to `optimised-unit`, which runs them with the
-Debug compiler. A push to `main` runs them in `check`. The examples' own
+and the library's own tests to `optimised-unit`. It checks the guide with a
+ReleaseSafe compiler and two walkers, and runs the library's own tests with
+the Debug compiler. A push to `main` runs them in `check`. The examples' own
 tests run in `check` on every event that selects the lane. Outside a push
 to `main`, `check` also passes `-Dslow-tests=false` and leaves the `slow:` unit
 tests to `optimised-unit`, which runs every unit test under ReleaseSafe, so
