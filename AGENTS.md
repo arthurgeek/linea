@@ -257,7 +257,8 @@ check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
 `check` passes `-Dsafe-runner`, which builds the conformance runner ReleaseSafe
-while the compiler under test and the unit tests stay Debug.
+while the compiler under test and the unit tests stay Debug. It limits
+pull-request conformance to two workers.
 
 Name every test that calls `std.testing.fuzz` with the `fuzz:` prefix, or
 `fuzz-slow:` when one input compiles whole programs against the checked library
