@@ -952,10 +952,11 @@ pub const Module = struct {
     }
 
     pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
+        if (storage.array == .columnar_range) return self.types.storageLayout(storage) orelse
+            std.debug.panic("compiler defect: type {d} cannot carry a columnar row descriptor", .{storage.ty.index()});
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
         if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
-        if (storage.array == .columnar_range) return self.types.columnarRangeLayout().storage;
         const layout = self.column_layouts.entries.get(storage.ty) orelse
             std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
         return layout.storage;

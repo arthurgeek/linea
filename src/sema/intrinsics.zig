@@ -605,6 +605,23 @@ pub const RawAccesses = struct {
         return if (arguments.len == 1) arguments[0] else null;
     }
 
+    /// Resolved library identity shared by written qualification and layout.
+    pub fn collectionOf(self: RawAccesses, pool: anytype, t: TypeId) ?Typing.Collection {
+        const origin = pool.instanceOf(t) orelse return null;
+        if (origin.decl == .none) return null;
+        const kind: Typing.Collection.Kind = if (origin.decl == self.vec)
+            .vec
+        else if (origin.decl == self.slice)
+            .slice
+        else if (origin.decl == self.view)
+            .view
+        else
+            return null;
+        const arguments = pool.argsOf(origin);
+        const arity: usize = if (kind == .vec) 2 else 1;
+        return if (arguments.len == arity) .{ .kind = kind, .row = arguments[0] } else null;
+    }
+
     /// Admit the task body's role from checked symbolic signatures, once per
     /// checker. Concrete instantiations and request truth do not participate.
     /// The single direct sink parameter and its unique Address field make

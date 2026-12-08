@@ -748,6 +748,8 @@ fn typecheckInternal(
     c.builder.certified_storage = c.raw_accesses.storage;
     c.builder.certified_buffer = c.raw_accesses.buffer;
     c.builder.certified_slice = c.raw_accesses.slice;
+    c.builder.certified_vec = c.raw_accesses.vec;
+    c.builder.certified_view = c.raw_accesses.view;
     c.builder.certified_address = c.raw_accesses.address;
     c.builder.certified_carried = c.raw_accesses.carried;
     c.builder.certified_foreign_bytes = c.raw_accesses.foreign_bytes;
@@ -9011,12 +9013,12 @@ const Checker = struct {
     fn checkWrittenCollectionQualification(self: *Checker, ref: node.TypeRef, logical: TypeId) !TypeId {
         if (logical == .poison or self.refusedBefore(ref.at)) return .poison;
         try self.noteRefused(ref.at);
-        const message = if (self.collectionElement(logical)) |element|
+        const message = if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection|
             if (ref.soa)
-                if (!self.columnarRowCandidate(element))
+                if (!self.columnarRowCandidate(collection.row))
                     "a columnar collection requires an owned, copyable struct row"
-                else if (self.builder.get(element) == .struct_ and
-                    self.builder.view().columnarRecordExtent(element, 1, std.math.maxInt(u64)) == null)
+                else if (self.builder.get(collection.row) == .struct_ and
+                    self.builder.view().columnarRecordExtent(collection.row, 1, std.math.maxInt(u64)) == null)
                     "this collection's row fields have no representable column layout"
                 else
                     "this collection type use has no verified columnar representation"
@@ -9028,19 +9030,6 @@ const Checker = struct {
             "SIMD qualification requires a fixed array or std.mem Vec, Slice, or View";
         try self.reportAtToken(if (ref.soa) .t_soa_layout else .t_simd_execution, ref.at, message, "use a qualified fixed array", null);
         return .poison;
-    }
-
-    fn collectionElement(self: *const Checker, logical: TypeId) ?TypeId {
-        const origin = self.builder.instanceOf(logical) orelse return null;
-        if (origin.decl == .none) return null;
-        const count: usize = if (origin.decl == self.raw_accesses.vec)
-            2
-        else if (origin.decl == self.raw_accesses.slice or origin.decl == self.raw_accesses.view)
-            1
-        else
-            return null;
-        const arguments = self.builder.argsOf(origin);
-        return if (arguments.len == count) arguments[0] else null;
     }
 
     fn typeOfRefOf(

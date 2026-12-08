@@ -9052,6 +9052,17 @@ pub const Typing = struct {
         return lookupInstance(self.instance_of, self.instances, t);
     }
 
+    pub const Collection = struct {
+        kind: Kind,
+        row: TypeId,
+
+        pub const Kind = enum { vec, slice, view };
+    };
+
+    pub fn collectionOf(self: *const Typing, t: TypeId) ?Collection {
+        return self.raw_accesses.collectionOf(self, t);
+    }
+
     pub const NumericArrayInfo = struct {
         element: TypeId,
         lanes: u32,
@@ -10087,6 +10098,14 @@ pub const Typing = struct {
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
         self.readsParts(storage.ty);
+        if (storage.array == .columnar_range) {
+            const logical = switch (self.get(storage.ty)) {
+                .borrow => |borrow| borrow.referent,
+                else => storage.ty,
+            };
+            const collection = self.collectionOf(logical) orelse return null;
+            if (collection.kind == .vec) return null;
+        }
         return self.arrangement().storageLayout(storage);
     }
 
@@ -10635,6 +10654,8 @@ pub const Typing = struct {
         certified_storage: DeclId = .none,
         certified_buffer: DeclId = .none,
         certified_slice: DeclId = .none,
+        certified_vec: DeclId = .none,
+        certified_view: DeclId = .none,
         /// `mem.address.Address`: an instance holds what its argument may
         /// hold, since the values kept at the address are of that type.
         certified_address: DeclId = .none,
@@ -14243,7 +14264,7 @@ pub const Typing = struct {
         pub fn view(self: *const Builder) Typing {
             return .{
                 .constant_pool = self.constant_pool.*,
-                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
                 .tuple_decls = self.tuple_decls,
                 .matrix_decl = self.matrix_decl,
                 .implementation_selections = self.implementation_selections,
@@ -16088,7 +16109,7 @@ pub const Typing = struct {
                 .constant_pool = constant_pool,
                 // The certified declarations, as `view` answers them, so a pass
                 // reading the finished pool asks what the builder answered.
-                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
                 .implementation_selections = implementation_selections,
                 .closure_release = self.closure_release,
                 .tuple_decls = self.tuple_decls,
@@ -16195,6 +16216,8 @@ pub const Typing = struct {
             b.certified_storage = t.raw_accesses.storage;
             b.certified_buffer = t.raw_accesses.buffer;
             b.certified_slice = t.raw_accesses.slice;
+            b.certified_vec = t.raw_accesses.vec;
+            b.certified_view = t.raw_accesses.view;
             b.certified_address = t.raw_accesses.address;
             b.certified_carried = t.raw_accesses.carried;
             b.certified_protocol_dual = t.raw_accesses.protocol_dual;
@@ -17822,8 +17845,40 @@ test "a borrowed columnar row descriptor has its own physical representation" {
     try testing.expectEqual(@as(u32, 16), descriptor.offset(.start));
     try testing.expectEqual(@as(u32, 24), descriptor.offset(.count));
     try testing.expectEqual(view.layoutOf(value), descriptor.storage);
-    try testing.expectEqual(view.storageLayout(ordinary), view.storageLayout(columnar));
+    try testing.expect(view.storageLayout(columnar) == null);
     try testing.expect(!ordinary.compatible(columnar));
+}
+
+test "growable storage identity survives a reopened type pool" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const library_decl: DeclId = .at(0);
+    const unrelated_decl: DeclId = .at(1);
+    builder.certified_view = library_decl;
+    const row = try builder.addStruct("Row", .copyable, &.{});
+    const parameter = try builder.addParameter("T", library_decl.index(), 0, .unrestricted, &.{});
+    const unrelated_parameter = try builder.addParameter("T", unrelated_decl.index(), 0, .unrestricted, &.{});
+    const template = try builder.addStruct("View", .copyable, &.{.{ .name = "field", .ty = parameter }});
+    const unrelated_template = try builder.addStruct("View", .copyable, &.{.{ .name = "field", .ty = unrelated_parameter }});
+    const view = try builder.instantiate(template, library_decl, &.{row});
+    const unrelated = try builder.instantiate(unrelated_template, unrelated_decl, &.{row});
+    try builder.ensureFilled(view);
+    try builder.ensureFilled(unrelated);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    for ([_]Typing{ typing, reopened.view() }) |pool| {
+        const collection = pool.collectionOf(view).?;
+        try testing.expectEqual(Typing.Collection.Kind.view, collection.kind);
+        try testing.expectEqual(row, collection.row);
+        try testing.expect(pool.collectionOf(unrelated) == null);
+        try testing.expectEqual(pool.columnarRangeLayout().storage, pool.storageLayout(.{ .ty = view, .array = .columnar_range }).?);
+        try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
+    }
 }
 
 test "columnar layout inside a record determines the following field offset" {

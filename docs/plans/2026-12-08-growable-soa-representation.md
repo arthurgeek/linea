@@ -57,6 +57,7 @@
 
 - [x] Share row-window arithmetic with fixed-column verification. Check live length against capacity, preserve absolute origins through narrowing, and reject windows that reach only spare capacity.
 - [x] Define the target layout and physical identity of the borrowed row descriptor. Verify that its layout is incompatible with ordinary storage of the same size and that MIR rejects descriptors until a verified formation path exists.
+- [x] Preserve the canonical collection declarations across finished and reopened type pools. Use their identity to check which logical types can carry the borrowed descriptor.
 - [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
 - [x] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined fixed-array cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts appear even when the callee wrote no qualifiers.
 - [ ] Extend the MIR inspection tests to growable descriptors as the new representation and execution facts reach lowering.
