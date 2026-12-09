@@ -15915,6 +15915,11 @@ pub const Typing = struct {
             self.minted.deinit(self.gpa);
             self.deinitAlikeWatch();
             self.minted = .empty;
+            // The finished pool takes the spellings, while the builder's
+            // lookup table stops here and is rebuilt if the pool reopens.
+            self.clipped_instance_names.deinit(self.gpa);
+            self.clipped_instance_names = .empty;
+            self.recent_clipped_instance_name = &.{};
             self.parameters.deinit(self.gpa);
             self.parameters = .empty;
             // The chain over the standins goes the same way and for the same
@@ -19146,6 +19151,8 @@ test "bounded type displays preserve exact instance identity and symbols" {
 
     var typing = try builder.finish(.empty);
     defer typing.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), builder.clipped_instance_names.capacity());
+    try testing.expectEqualStrings("", builder.recent_clipped_instance_name);
     var reopened = try Typing.Builder.reopen(gpa, &typing);
     defer reopened.deinit();
     const third = try reopened.instantiate(template, declaration, &.{ shared, .u32 });
