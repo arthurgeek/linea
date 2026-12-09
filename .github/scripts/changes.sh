@@ -178,14 +178,16 @@ find_greens() {
       name=$(check_name "$lane")
       for suite in $(awk -F'\t' -v n="$name" -v t="$dry_as_of" \
         '$2 == n && $3 == "success" && (t == "" || $5 < t) { print $1 }' "$runs" | sort -u); do
-        # All three sanitizer jobs must have passed in the same suite.
+        # The corpus anchor, runtime and transcripts must pass in the same
+        # suite, along with the second corpus shard for ThreadSanitizer.
         if [[ "$lane" == sanitize-* ]] && ! awk -F'\t' \
-          -v s="$suite" -v n="sanitize (${lane#sanitize-}, " -v t="$dry_as_of" '
+          -v s="$suite" -v n="sanitize (${lane#sanitize-}, " -v t="$dry_as_of" -v lane="$lane" '
           $1 == s && $3 == "success" && (t == "" || $5 < t) {
             if ($2 == n "runtime)") runtime = 1
             if ($2 == n "transcripts)") transcripts = 1
+            if ($2 == n "corpus-second)") second = 1
           }
-          END { exit !(runtime && transcripts) }' "$runs"; then
+          END { exit !(runtime && transcripts && (lane != "sanitize-thread" || second)) }' "$runs"; then
           continue
         fi
         recorded=$(suite_base "$suite") || { : > "$greens"; return 1; }
@@ -246,7 +248,7 @@ ci() {
     echo "the check runs could not be read: each lane is decided as if no commit had passed it"
   fi
 
-  local sanitize=skip exclude="" fibers=skip fibers_exclude="" runner
+  local sanitize=skip exclude='{"sanitizer":"address","part":"corpus-second"}' fibers=skip fibers_exclude="" runner
   for lane in $lanes; do
     case "$EVENT:$lane" in
       pull_request:*) ;;

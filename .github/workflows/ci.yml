@@ -183,18 +183,36 @@ jobs:
       # The conformance runner is built ReleaseSafe (`-Dsafe-runner`): it
       # compiles and rewrites the generated programs in process, which takes
       # about 4.7 minutes in a Debug runner and 42 seconds in a ReleaseSafe
-      # one. The compiler under test and the unit tests stay Debug.
-      # Leave one vCPU free during pull-request conformance. Concurrent large
-      # HTTP cases need a separate worker limit from build parallelism.
+      # one. Outside pull requests the corpus compiler stays Debug.
+      # Bound pull-request corpus and transcript workers independently of
+      # build parallelism. Concurrent large HTTP cases can exhaust the runner.
       #
       # On a pull request `optimised-unit` runs the guide, the library's own
       # tests and the unit tests named `slow:`, which take ten seconds or more
       # each in a Debug binary. A push to main runs those here.
       - name: Unit tests and conformance suite
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+
+      # The split suites together select the same checks as `test`. Keep the
+      # Debug units, editor and example checks, and use a checked ReleaseSafe
+      # compiler for the full corpus, transcripts and generated properties.
+      - name: Pull request Debug checks
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+
+      - name: Pull request checked corpus
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case
@@ -300,7 +318,7 @@ jobs:
         # list and the enum disagree, so no entry can be dropped by
         # forgetting.
         sanitizer: [address, thread]
-        part: [corpus, runtime, transcripts]
+        part: [corpus, corpus-second, runtime, transcripts]
         # A sanitizer whose run `changes` found inherited, or not needed.
         exclude: ${{ fromJSON(needs.changes.outputs.sanitize-exclude) }}
     steps:
@@ -324,17 +342,17 @@ jobs:
       # stamp and therefore its own cache: sharing this key made both lanes miss
       # together and race to save one incomplete answer.
       - name: Restore program outcomes
-        if: matrix.part == 'corpus'
+        if: matrix.part == 'corpus' || matrix.part == 'corpus-second'
         id: outcomes_restore
         uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/outcomes
             ${{ env.LINEA_SCRATCH }}-${{ github.job }}-${{ matrix.sanitizer }}/linea-cache
-          key: outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: outcomes-${{ github.job }}-${{ matrix.sanitizer }}${{ matrix.part == 'corpus-second' && '-second' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
-            outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+            outcomes-${{ github.job }}-${{ matrix.sanitizer }}${{ matrix.part == 'corpus-second' && '-second' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
+            outcomes-${{ github.job }}-${{ matrix.sanitizer }}${{ matrix.part == 'corpus-second' && '-second' || '' }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
 
       - name: Disable runner core dumps
         run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
@@ -373,18 +391,23 @@ jobs:
       # cache: their own key covers the emitted IR, runtime, commands and Nix
       # tool stamps, and the lane-specific cache above persists them explicitly.
       - name: Conformance suite under ${{ matrix.sanitizer }}
-        if: matrix.part == 'corpus'
+        if: matrix.part == 'corpus' || matrix.part == 'corpus-second'
         # The compiler itself runs optimised with safety checks: the Debug
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
         # corpus and transcript worker pools. Two concurrent heavy HTTP cases
-        # can exhaust runner resources under either sanitizer, even with
-        # example and transcript execution in separate jobs.
+        # can exhaust runner resources under either sanitizer. ThreadSanitizer
+        # walks complementary halves on separate runners to retain this bound.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          case "${{ matrix.sanitizer }}:${{ matrix.part }}" in
+            thread:corpus) part=cases_first ;;
+            thread:corpus-second) part=cases_second ;;
+            *) part=cases ;;
+          esac
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part="$part" -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
@@ -1089,7 +1112,7 @@ jobs:
         run: |
           this_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           lanes=()
-          for lane in check sanitize-address sanitize-thread optimised-unit optimised-corpus optimised-soundness; do
+          for lane in check sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
             lanes+=("outcomes-$lane-$RUNNER_OS-$LOCK-$GITHUB_SHA-$this_run" "$GITHUB_SHA-$this_run")
           done
           .github/scripts/prune-caches.sh "${lanes[@]}" "fuzz-inputs-$RUNNER_OS-$this_run" "$this_run"

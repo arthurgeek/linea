@@ -17013,6 +17013,8 @@ const default_scratch_dir = ".zig-cache/conformance-scratch";
 const SanitizedPart = enum {
     all,
     cases,
+    cases_first,
+    cases_second,
     transcripts,
 
     fn paths(self: SanitizedPart, gpa: std.mem.Allocator, all: []const []const u8) ![]const []const u8 {
@@ -17023,6 +17025,20 @@ const SanitizedPart = enum {
             if (isCommandPath(path) == (self == .transcripts)) try selected.append(gpa, path);
         }
         return selected.toOwnedSlice(gpa);
+    }
+
+    /// Divide the deterministic collected order, keeping every directory
+    /// case and its inputs together. Both halves validate the full golden
+    /// inventory before the selected cases are run.
+    fn programs(self: SanitizedPart, gpa: std.mem.Allocator, all: []const Case) ![]const Case {
+        const start: usize = switch (self) {
+            .cases_first => 0,
+            .cases_second => 1,
+            else => return all,
+        };
+        const selected = try gpa.alloc(Case, (all.len + 1 - start) / 2);
+        for (selected, 0..) |*case, i| case.* = all[start + 2 * i];
+        return selected;
     }
 };
 
@@ -17038,6 +17054,27 @@ test "sanitized corpus partitions every transcript from program cases" {
     try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases" }));
     const options = try parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "transcripts", "--sanitize", "address" });
     try testing.expectEqual(SanitizedPart.transcripts, options.sanitized_part);
+}
+
+test "sanitized corpus halves select disjoint complete cases" {
+    const gpa = testing.allocator;
+    const paths = &.{ "a.lin", "module/main.lin", "module/dependency.lin", "run.cmd", "module.exit" };
+    const first_paths = try SanitizedPart.cases_first.paths(gpa, paths);
+    defer gpa.free(first_paths);
+    const second_paths = try SanitizedPart.cases_second.paths(gpa, paths);
+    defer gpa.free(second_paths);
+    try testing.expectEqualDeep(first_paths, second_paths);
+    const a: Case = .{ .display_path = "a.lin", .stem = "a", .entry = "a.lin", .files = &.{} };
+    const b: Case = .{ .display_path = "module", .stem = "module", .entry = "module", .files = &.{ .{ .path = "main.lin", .text = "" }, .{ .path = "dependency.lin", .text = "" } } };
+    const c: Case = .{ .display_path = "c.lin", .stem = "c", .entry = "c.lin", .files = &.{} };
+    const cases = &.{ a, b, c };
+    const first = try SanitizedPart.cases_first.programs(gpa, cases);
+    defer gpa.free(first);
+    const second = try SanitizedPart.cases_second.programs(gpa, cases);
+    defer gpa.free(second);
+    try testing.expectEqualDeep(@as([]const Case, &.{ a, c }), first);
+    try testing.expectEqualDeep(@as([]const Case, &.{b}), second);
+    try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases_second" }));
 }
 
 const RunnerOptions = struct {
@@ -17858,12 +17895,19 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         break :mirrored if (selected) |entries| try selectPaths(gpa, all_goldens, entries) else all_goldens;
     };
 
-    const cases = try collectCases(gpa, io, tests_dir_path, paths);
+    const all_cases = try collectCases(gpa, io, tests_dir_path, paths);
+    const cases = try options.sanitized_part.programs(gpa, all_cases);
     var corpus: Corpus = .of(cases, paths);
+    switch (options.sanitized_part) {
+        .cases_first, .cases_second => std.debug.print("conformance: {s} checks {d} of {d} program cases\n", .{ @tagName(options.sanitized_part), cases.len, all_cases.len }),
+        else => {},
+    }
 
     // A walk that selects nothing checks nothing, which reads exactly like a
     // walk whose checks all passed.
-    if (corpus.cases + corpus.commands + corpus.sessions == 0) {
+    if (corpus.cases + corpus.commands + corpus.sessions == 0 or
+        (cases.len == 0 and (options.sanitized_part == .cases_first or options.sanitized_part == .cases_second)))
+    {
         try failures.append(gpa, .{
             .path = try displayPath(gpa, tests_dir_path, ""),
             .what = "selects nothing to check",
@@ -17909,7 +17953,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         // either is asked about the other.
         var stems: std.ArrayList([]const u8) = .empty;
         defer stems.deinit(gpa);
-        for (cases) |case| {
+        for (all_cases) |case| {
             var rel = case.stem;
             if (std.mem.startsWith(u8, rel, golden_root)) rel = rel[golden_root.len..];
             while (rel.len > 0 and rel[0] == std.fs.path.sep) rel = rel[1..];
@@ -17929,7 +17973,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         // the case still passes, and what the driver claims about the library
         // is never asked. The same reason a case with no golden at all is
         // refused, extended to the one other file a case can carry.
-        for (cases, stems.items) |case, stem| {
+        for (all_cases, stems.items) |case, stem| {
             if (case.driver == null) continue;
             const exit_golden = try std.mem.concat(gpa, u8, &.{ case.stem, ".exit" });
             defer gpa.free(exit_golden);

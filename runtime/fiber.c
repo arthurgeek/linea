@@ -1045,7 +1045,6 @@ static uint64_t stale_cookie;
 static int replay_requested, replay_finished, replay_rejected;
 #endif
 #if defined(LINEA_FIBER_DELAY_NOTIFIER_TEST)
-static int handoff_delayed, handoff_contended;
 static unsigned handoff_busy;
 #endif
 
@@ -1082,22 +1081,16 @@ void fiber_test_pause(enum linea_fiber_pause_point point) {
 #if defined(LINEA_FIBER_DELAY_NOTIFIER_TEST)
     if (point == linea_fiber_notified && source == NULL) {
         must(pthread_mutex_lock(&handoff_lock));
-        if (!handoff_contended) {
-            handoff_delayed = 1;
-            while (!handoff_contended) must(pthread_cond_wait(&handoff_changed, &handoff_lock));
-            handoff_delayed = 0;
-            must(pthread_cond_broadcast(&handoff_changed));
-            while (handoff_busy < 2) must(pthread_cond_wait(&handoff_changed, &handoff_lock));
-        }
+        /* Wake precedes this hook. A carrier may already have tried the
+         * source lock once; keep holding it through the second attempt. */
+        while (handoff_busy < 2) must(pthread_cond_wait(&handoff_changed, &handoff_lock));
         must(pthread_mutex_unlock(&handoff_lock));
         return;
     }
     if (point == linea_fiber_source_busy) {
         must(pthread_mutex_lock(&handoff_lock));
         handoff_busy += 1;
-        handoff_contended = 1;
         must(pthread_cond_broadcast(&handoff_changed));
-        while (handoff_delayed) must(pthread_cond_wait(&handoff_changed, &handoff_lock));
         must(pthread_mutex_unlock(&handoff_lock));
         return;
     }
