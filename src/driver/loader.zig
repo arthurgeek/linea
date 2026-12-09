@@ -4431,6 +4431,43 @@ test "columnar borrowed range preserves its layout through a generic known call"
     }
 }
 
+test "columnar borrowed ranges refuse whole-row observations across a known call" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable, derive(Release))
+        \\struct Particle { age: UInt64 }
+        \\impl Particle {
+        \\    fn age_of(self: Self) -> UInt64 { self.age }
+        \\    fn update(inout self: Self) { self.age = 29 }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    &particles.push(.{ age = 17 }).unwrap()
+        \\    &particles[0].update()
+        \\    let rows = particles.as_slice()
+        \\    let observed = borrow rows[0]
+        \\    if observed.age == rows[0].age_of() { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var refused: usize = 0;
+    for (sink.items()) |item| {
+        if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) refused += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), refused);
+}
+
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();

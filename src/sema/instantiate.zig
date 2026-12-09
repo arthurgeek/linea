@@ -1435,20 +1435,25 @@ const InstanceReferences = struct { start: u32, end: u32 };
 
 const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
 
-/// The backing array of a built-in row subscript. A projected field and an
-/// operation reached through the Index protocol do not borrow a whole row
-/// by this route.
-fn fixedArrayRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId) !?ExprId {
+/// Find the collection behind a whole-row observation. Recognize only the
+/// built-in array subscript and the standard library's row collections.
+fn columnarRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId, growable: bool) !?ExprId {
     if (operand == .none) return null;
     const row = ast.withoutGroups(operand);
-    if (ast.exprTag(row) != .index or
-        typing.call_index.projectionOf(typing, row) != null or
-        typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    if (ast.exprTag(row) != .index or typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    const projected = typing.call_index.projectionOf(typing, row) != null;
+    if (projected and !growable) return null;
     const base = ast.binary(row).lhs;
     const held = try scope.through(pool, typing.exprType(base));
-    const receiver = pool.view().observedReceiver(held).receiver;
-    if (pool.get(receiver) != .array) return null;
-    const element = pool.get(receiver).array.element;
+    const types = pool.view();
+    const receiver = types.observedReceiver(held).receiver;
+    const element = if (projected) element: {
+        const collection = types.collectionOf(receiver) orelse return null;
+        break :element collection.row;
+    } else if (pool.get(receiver) == .array)
+        pool.get(receiver).array.element
+    else
+        return null;
     const row_type = pool.get(element);
     if (row_type != .struct_ or row_type.struct_.ownership_policy != .copyable) return null;
     return if (element == try scope.through(pool, typing.exprType(row))) base else null;
@@ -2163,7 +2168,7 @@ const ArrayResultFlow = struct {
                 // A lending pattern records the place it observes as source.
                 if (tag == .held or tag == .lent) {
                     const row = if (tag == .held) operations.items(.expression)[index] else source;
-                    if (try fixedArrayRowBase(self.ast, self.typing, pool, scope, row)) |base| {
+                    if (try columnarRowBase(self.ast, self.typing, pool, scope, row, self.table.has_growable_construction)) |base| {
                         try self.storage_uses.append(self.scratch, .{
                             .instance = instance,
                             .use = .{ .at = row, .array = base, .kind = .row_observation },
@@ -2809,7 +2814,7 @@ fn settleArrayResults(
         const growable = fact.modes & (@intFromEnum(ArrayResultFlow.Mode.columnar_vec) | @intFromEnum(ArrayResultFlow.Mode.columnar_range)) != 0;
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
-            .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
+            .row_observation => if (columnar or growable) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => if (growable) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
@@ -3755,7 +3760,7 @@ const Discovery = struct {
     }
 
     fn requireRowObservation(self: *Discovery, operand: ExprId) !void {
-        if (try fixedArrayRowBase(self.ast, self.typing, self.pool, self.instance, operand)) |base|
+        if (try columnarRowBase(self.ast, self.typing, self.pool, self.instance, operand, self.table.has_growable_construction)) |base|
             try self.retainStorageUse(.{ .at = self.ast.withoutGroups(operand), .array = base, .kind = .row_observation });
     }
 
