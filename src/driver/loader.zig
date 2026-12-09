@@ -4272,6 +4272,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
     const source =
         \\import std.env
         \\import std.mem
+        \\use mem.Lender
         \\@copyable
         \\struct Position { heading: UInt64 }
         \\@copyable
@@ -4288,18 +4289,19 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    let one = rows.subspan(start: 1, count: 1).unwrap()
         \\    borrow one[0].age
         \\}
-        \\fn set_age(inout particles: mem.Vec[Particle], index: UInt64, age: UInt64) {
+        \\fn set_age(inout particles: mem.Vec[Particle, mem.Handle], index: UInt64, age: UInt64) {
         \\    particles[index].age = age
         \\}
         \\fn set_fields(inout tag: UInt8, inout age: UInt64) {
         \\    tag = 44
         \\    age = 805
         \\}
-        \\fn observe_vector(owner: borrow mem.Vec[Particle]) -> UInt64 {
-        \\    (*owner)[0].position.heading
+        \\fn observe_vector(owner: borrow mem.Vec[Particle, mem.Handle]) -> UInt64 {
+        \\    (*owner)[0].position.heading + (*owner)[1].age
         \\}
         \\fn main() -> UInt8 {
-        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    defer let arena = mem.Arena.open(mem.system(), 4096)
+        \\    defer var particles: mem.Vec[Particle, mem.Handle] = mem.Vec.new_in(arena.handle())
         \\    if particles.as_slice().length() != 0 { return 1 }
         \\    &particles.reserve(7).unwrap()
         \\    if particles.as_slice().length() != 0 { return 2 }
@@ -4340,9 +4342,12 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles[0].position.heading != 607 || observed_age(borrow nested[0].position.heading) != 363 { return 26 }
         \\    set_fields(&particles[0].tag, &particles[0].position.heading)
         \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
-        \\    if observe_vector(borrow particles) != 805 { return 28 }
+        \\    if observe_vector(borrow particles) != 1108 { return 28 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
-        \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(particles.allocator())
+        \\    let built: Result[mem.Vec[UInt64, mem.Handle], mem.Oom] = mem.Vec.filled_in(particles.allocator(), 3, UInt64(59))
+        \\    defer let ordinary = built.unwrap()
+        \\    if ordinary[2] != 59 { return 29 }
+        \\    var markers: mem.Vec[Marker] = mem.Vec.new()
         \\    &markers.push(Marker {}).unwrap()
         \\    let marker_rows = markers.as_slice()
         \\    let _marker = copy(marker_rows[0])
@@ -4426,6 +4431,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
     var narrowed = false;
     var checked_fields = false;
     var refused_readonly_write = false;
+    var refused_observed_vector_write = false;
     var refused_write_through_loan = false;
     for (lowered.functions) |*function| {
         var first_bounds: ?@import("../mir/mir.zig").InstId = null;
@@ -4452,6 +4458,18 @@ test "columnar borrowed range preserves its layout through a generic known call"
                 },
                 .columnar_read => {
                     const field = &function.insts.items(.data)[index].column_transfer;
+                    if (!refused_observed_vector_write and function.storageOf(field.collection).array == .columnar_vec and
+                        function.tagOf(field.collection) == .observe)
+                    {
+                        function.insts.items(.tag)[index] = .columnar_write;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        try testing.expect(for (corrupted.items()) |item| {
+                            if (std.mem.indexOf(u8, item.message, "columnar collection without exclusive access") != null) break true;
+                        } else false);
+                        function.insts.items(.tag)[index] = .columnar_read;
+                        refused_observed_vector_write = true;
+                    }
                     if (!refused_readonly_write and function.storageOf(field.collection).array == .columnar_range) {
                         function.insts.items(.tag)[index] = .columnar_write;
                         var corrupted = Sink.init(gpa);
@@ -4492,7 +4510,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
             }
         }
     }
-    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write and refused_write_through_loan);
+    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write and
+        refused_observed_vector_write and refused_write_through_loan);
 
     const dump = @import("../mir/dump.zig");
     const explanation = "gather the explicitly copied row into ordinary storage";
@@ -4546,11 +4565,18 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
         \\    fn age_of(self: Self) -> UInt64 { self.age }
         \\    fn update(inout self: Self) { self.age = 29 }
         \\}
+        \\fn first_row[T](rows: mem.Slice[T]) -> Option[borrow T] where carries(rows) {
+        \\    rows.first()
+        \\}
         \\fn main() -> UInt8 {
         \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.push(.{ age = 17 }).unwrap()
         \\    &particles[0].update()
         \\    let rows = particles.as_slice()
+        \\    let _first = particles.first()
+        \\    let _last = particles.last()
+        \\    let _get = rows.get(0)
+        \\    let _generic = first_row(rows)
         \\    let observed = borrow rows[0]
         \\    if observed.age == rows[0].age_of() { 0 } else { 1 }
         \\}
@@ -4561,11 +4587,16 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
     _ = try markColumnarVecConstructor(gpa, &semantics);
     var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
     defer instances.deinit();
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var refused: usize = 0;
     for (sink.items()) |item| {
-        if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) refused += 1;
+        if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused += 1;
+        }
     }
-    try testing.expectEqual(@as(usize, 3), refused);
+    try testing.expectEqual(@as(usize, 7), refused);
 }
 
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {

@@ -356,6 +356,11 @@ pub const RawAccesses = struct {
     vec_finish: DeclId = .none,
     vec_as_slice: DeclId = .none,
     slice_subspan_method: DeclId = .none,
+    vec_first: DeclId = .none,
+    vec_last: DeclId = .none,
+    slice_first: DeclId = .none,
+    slice_last: DeclId = .none,
+    slice_get: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -566,6 +571,11 @@ pub const RawAccesses = struct {
             .vec_allocator = memberOf(program, ast, "mem", "Vec", "allocator"),
             .storage_allocator = memberOf(program, ast, "mem", "Storage", "allocator"),
             .slice_subspan_method = memberOf(program, ast, "mem", "Slice", "subspan"),
+            .vec_first = memberOf(program, ast, "mem", "Vec", "first"),
+            .vec_last = memberOf(program, ast, "mem", "Vec", "last"),
+            .slice_first = memberOf(program, ast, "mem", "Slice", "first"),
+            .slice_last = memberOf(program, ast, "mem", "Slice", "last"),
+            .slice_get = memberOf(program, ast, "mem", "Slice", "get"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
@@ -1086,6 +1096,12 @@ pub const RawAccesses = struct {
 
     pub fn columnarSliceSubspan(self: RawAccesses, d: DeclId) bool {
         return d != .none and d == self.slice_subspan_method;
+    }
+
+    /// These collection methods promise an observation of a whole row.
+    pub fn observesCollectionRow(self: RawAccesses, d: DeclId) bool {
+        return d != .none and (d == self.vec_first or d == self.vec_last or
+            d == self.slice_first or d == self.slice_last or d == self.slice_get);
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {

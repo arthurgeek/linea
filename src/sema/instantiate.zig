@@ -2026,6 +2026,7 @@ const ArrayResultFlow = struct {
         selected: bool = false,
         refused: bool = false,
         layout_mismatch: ExprId = .none,
+        row_observation: bool = false,
     };
 
     scratch: std.mem.Allocator,
@@ -2769,7 +2770,12 @@ fn settleArrayResults(
                 selected.refused = true;
                 continue;
             };
-            if (argument.columnar_required and storage != .columnar) {
+            if (argument.ordinal == 0 and storage.isGrowableColumnar() and key.body == .declaration and
+                typing.raw_accesses.observesCollectionRow(key.body.declaration))
+            {
+                selected.refused = true;
+                selected.row_observation = true;
+            } else if (argument.columnar_required and storage != .columnar) {
                 selected.refused = true;
                 if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
             } else if (storage != .ordinary) {
@@ -2839,6 +2845,12 @@ fn settleArrayResults(
     }
     for (flow.calls.items) |call| {
         if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
+        if (call.row_observation) {
+            const expression = call.site.expr;
+            if (!(try refused_uses.getOrPut(flow.scratch, expression)).found_existing)
+                try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), typecheck.columnar_row_observation_message, typecheck.columnar_row_observation_help);
+            continue;
+        }
         if (call.layout_mismatch != .none) {
             const argument = call.layout_mismatch;
             try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument), program.ast.exprSpan(argument), "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`");
