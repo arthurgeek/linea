@@ -25750,7 +25750,42 @@ const Checker = struct {
                 body != .none and self.ast.exprTag(body) == .block and self.ast.withoutGroups(self.ast.blockOf(body).tail) == id;
             if (!permitted) return try self.report(.t_projection, id, "a storage place is only formed by a projection", .{}, "name the element through indexing");
         }
-        return self.checkCallOf(id, self.res.declaredBy(target), c.args, .named, expected, &.{});
+        const declared = self.res.declaredBy(target);
+        if (c.args.len == 1) if (self.raw_accesses.growableRelayout(declared)) |vector| {
+            return self.checkRelayoutCall(id, c.args, declared, vector, expected);
+        };
+        return self.checkCallOf(id, declared, c.args, .named, expected, &.{});
+    }
+
+    /// The canonical layout operations share a spelling for arrays and
+    /// vectors. Leave fixed-array literal inference and explicit generic
+    /// applications on their existing path. A checked argument supplies
+    /// the logical collection kind only once.
+    fn checkRelayoutCall(self: *Checker, id: ExprId, args: []const ExprId, array: DeclId, vector: DeclId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
+        const arg = args[0];
+        const value = if (self.ast.exprTag(arg) == .marked) self.ast.unaryOperand(arg) else arg;
+        if (expected) |want| {
+            if (self.builder.get(want.ty) == .array)
+                return self.checkCallOf(id, array, args, .named, expected, &.{});
+            const types = self.builder.view();
+            if (types.sum_declarations.result != .none and types.declOfType(want.ty) == types.sum_declarations.result) {
+                const payload = types.columnarSumSuccess(want.ty);
+                if (payload) |success| if (self.raw_accesses.collectionOf(&self.builder, success.ty)) |collection| {
+                    if (collection.kind == .vec) {
+                        const context: Expected = .{ .ty = success.ty, .at = self.locOf(arg), .reason = .parameter };
+                        if (try self.check(value, context) == .poison) return self.record(id, .poison);
+                        return self.checkCallWithKnownArgument(id, vector, args, .named, expected, &.{}, arg);
+                    }
+                };
+            }
+        }
+        if (!self.determinesItsOwnType(value))
+            return self.checkCallOf(id, array, args, .named, expected, &.{});
+        const ty = try self.check(value, null);
+        if (ty == .poison) return self.record(id, .poison);
+        const collection = self.raw_accesses.collectionOf(&self.builder, ty);
+        const selected = if (collection != null and collection.?.kind == .vec) vector else array;
+        return self.checkCallWithKnownArgument(id, selected, args, .named, expected, &.{}, arg);
     }
 
     const BracketCall = union(enum) {
@@ -27969,6 +28004,18 @@ const Checker = struct {
     fn checkCallOf(
         self: *Checker,
         id: ExprId,
+        d: DeclId,
+        given: []const ExprId,
+        form: CallForm,
+        expected: ?Expected,
+        written: []const TypeId,
+    ) std.mem.Allocator.Error!TypeId {
+        return self.checkCallWithKnownArgument(id, d, given, form, expected, written, .none);
+    }
+
+    fn checkCallWithKnownArgument(
+        self: *Checker,
+        id: ExprId,
         d: node.DeclId,
         given: []const ExprId,
         form: CallForm,
@@ -27977,6 +28024,7 @@ const Checker = struct {
         /// function's own type parameters before any argument is read. Empty
         /// where the call names none.
         written: []const TypeId,
+        known_argument: ExprId,
     ) std.mem.Allocator.Error!TypeId {
         const c = self.ast.call(id);
         const params = self.ast.declParams(d);
@@ -28047,6 +28095,11 @@ const Checker = struct {
         defer self.gpa.free(walked);
         @memset(walked, false);
         if (postfix) walked[0] = true;
+        if (known_argument != .none) {
+            for (args, walked) |arg, *was_checked| {
+                if (arg == known_argument) was_checked.* = true;
+            }
+        }
 
         // A call reaching a signature settles its `Self` before any parameter
         // is read, for the reason a generic call settles its parameters first:

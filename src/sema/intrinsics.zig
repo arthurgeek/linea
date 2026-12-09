@@ -377,6 +377,8 @@ pub const RawAccesses = struct {
     array_to_rows: DeclId = .none,
     to_soa: DeclId = .none,
     to_aos: DeclId = .none,
+    vector_to_soa: DeclId = .none,
+    vector_to_aos: DeclId = .none,
     benchmark_barrier: DeclId = DeclId.none,
     take: DeclId = DeclId.none,
     put: DeclId = DeclId.none,
@@ -599,6 +601,8 @@ pub const RawAccesses = struct {
             .array_to_rows = rawAccessDecl(program, ast, "array_to_rows", 1),
             .to_soa = program.libraryDeclIn("mem", "to_soa") orelse .none,
             .to_aos = program.libraryDeclIn("mem", "to_aos") orelse .none,
+            .vector_to_soa = moduleFunction(program, ast, "mem", "_vector_to_soa"),
+            .vector_to_aos = moduleFunction(program, ast, "mem", "_vector_to_aos"),
             .take = rawAccessDecl(program, ast, "slot_take", 2),
             .put = rawAccessDecl(program, ast, "slot_put", 3),
             .place = rawAccessDecl(program, ast, "slot_place", 3),
@@ -1072,6 +1076,13 @@ pub const RawAccesses = struct {
         if (d == .none) return null;
         if (d == self.array_to_columns) return .columnar;
         if (d == self.array_to_rows) return .ordinary;
+        return null;
+    }
+
+    pub fn growableRelayout(self: RawAccesses, declaration: DeclId) ?DeclId {
+        if (declaration == .none) return null;
+        if (declaration == self.to_soa and self.vector_to_soa != .none) return self.vector_to_soa;
+        if (declaration == self.to_aos and self.vector_to_aos != .none) return self.vector_to_aos;
         return null;
     }
 

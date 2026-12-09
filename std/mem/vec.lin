@@ -246,7 +246,7 @@ test "vector relayout publishes verified columns only after acquiring backing" {
     var rows: Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
     let sample: UInt32 = 2143294004
     &rows.push(.{ sample = float32_from_bits(sample), tag = 21, stamp = 111 }).unwrap()
-    let refused = rows._to_columns()
+    let refused = to_soa(rows)
     let original = match refused {
         Err(PushFailure { reason: _, value: returned }) => returned,
         Ok(unexpected) => {
@@ -254,9 +254,9 @@ test "vector relayout publishes verified columns only after acquiring backing" {
             return testing.assert(false, "relayout did not report allocator refusal")
         },
     }
-    let converted: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = original._to_columns().unwrap()
+    let converted: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = to_soa(original).unwrap()
     let attempts = log.attempts()
-    defer let columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = converted._to_columns().unwrap()
+    defer let columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = to_soa(converted).unwrap()
     testing.assert_eq(log.attempts(), attempts, "same-layout conversion called the allocator")?
     testing.assert_eq(log.outstanding(), UInt64(1), "relayout lost or duplicated the original backing")?
     testing.assert_eq(columns.length(), UInt64(1), "relayout changed the live row count")?
@@ -270,7 +270,7 @@ test "vector relayout returns the original columns on reverse refusal" {
     var columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
     let sample: UInt32 = 2147483648
     &columns.push(.{ sample = float32_from_bits(sample), tag = 31, stamp = 211 }).unwrap()
-    let refused = columns._keep_rows()
+    let refused = to_aos(columns)
     let original: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = match refused {
         Err(failure) => failure.into_vec(),
         Ok(unexpected) => {
@@ -278,9 +278,9 @@ test "vector relayout returns the original columns on reverse refusal" {
             return testing.assert(false, "reverse relayout did not report allocator refusal")
         },
     }
-    let converted = original._keep_rows().unwrap()
+    let converted = to_aos(original).unwrap()
     let attempts = log.attempts()
-    defer let rows = converted._keep_rows().unwrap()
+    defer let rows = to_aos(converted).unwrap()
     testing.assert_eq(log.attempts(), attempts, "same-layout reverse conversion called the allocator")?
     testing.assert_eq(log.outstanding(), UInt64(1), "reverse relayout lost or duplicated the original backing")?
     testing.assert_eq(rows.length(), UInt64(1), "reverse relayout changed the live row count")?

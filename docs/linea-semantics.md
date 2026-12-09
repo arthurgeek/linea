@@ -2847,6 +2847,17 @@ That descriptor is temporary at the call site. It permits element writes
 through the loan while the vector controls storage, length, and capacity.
 Disjoint columns can be lent together.
 
+The same `mem.to_soa` and `mem.to_aos` operations consume an owned
+vector and return a `Result`. A change of layout preserves the allocator,
+length, live field bits, and capacity when the destination can represent it.
+If only the spare capacity exceeds the destination's extent limit, the
+conversion can use the live length as capacity. Extent overflow of the live
+rows or allocation refusal returns the original owner with `mem.Oom`.
+For a refused `to_soa`, the error's `value` is the original vector.
+For a refused `to_aos`, `into_vec()` recovers the original columnar vector
+from the error owner, and `reason()` reports the allocation error.
+Requesting the current layout forwards ownership without allocation.
+
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
 be lowered while preserving their scalar semantics, compilation diagnoses the
