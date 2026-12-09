@@ -3953,6 +3953,25 @@ fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink
     return checkProgram(gpa, gpa, program, names, sink, .program);
 }
 
+/// Exercise the contextual construction fact before admitting qualified Vec
+/// operations at the source boundary.
+fn markColumnarVecConstructor(gpa: std.mem.Allocator, semantics: *Semantics) !node.ExprId {
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var constructor: node.ExprId = .none;
+    for (0..ast.exprCount()) |i| {
+        const expression = node.ExprId.at(@intCast(i));
+        if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
+        if (call.target != .declared or call.target.declared != semantics.typing.raw_accesses.vec_new) continue;
+        try testing.expectEqual(node.ExprId.none, constructor);
+        constructor = expression;
+    }
+    try testing.expect(constructor != .none);
+    try semantics.typing.columnar_constructions.put(gpa, constructor, .columnar_vec);
+    return constructor;
+}
+
 test "columnar Vec construction reaches MIR and survives generic forwarding" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
@@ -3979,27 +3998,20 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
     if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
     try testing.expect(!sink.hasErrors());
 
-    // Exercise the contextual construction fact before exposing qualified
-    // Vec operations at the source boundary.
+    const constructor = try markColumnarVecConstructor(gpa, &semantics);
     const ast = &semantics.expanded.ast;
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
-    var constructor: node.ExprId = .none;
     var forwarding: std.ArrayList(node.ExprId) = .empty;
     for (0..ast.exprCount()) |i| {
         const expression = node.ExprId.at(@intCast(i));
         if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
         if (call.target != .declared) continue;
-        if (call.target.declared == semantics.typing.raw_accesses.vec_new) {
-            try testing.expectEqual(node.ExprId.none, constructor);
-            constructor = expression;
-        } else if (std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "forward")) {
+        if (std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "forward")) {
             try forwarding.append(gpa, expression);
         }
     }
-    try testing.expect(constructor != .none);
     try testing.expectEqual(@as(usize, 2), forwarding.items.len);
-    try semantics.typing.columnar_constructions.put(gpa, constructor, .columnar_vec);
 
     var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
         for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
@@ -4062,6 +4074,40 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
         return;
     };
     return error.MissingColumnarLengthRead;
+}
+
+test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn count(rows: mem.Vec[Particle]) -> UInt64 { rows.length() }
+        \\fn invoke(body: fn(rows: mem.Vec[Particle]) -> UInt64, rows: mem.Vec[Particle]) -> UInt64 {
+        \\    body(rows)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _length = invoke(count, particles)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("a columnar collection cannot cross this callable ABI", sink.items()[0].message);
 }
 
 // Mutate the carried library itself: a program cannot redeclare these confined

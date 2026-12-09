@@ -1505,7 +1505,7 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_physical_result: bool = false,
-    reaches_growable_construction: bool = false,
+    has_growable_construction: bool = false,
     array_storage_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ArrayStorageUse)) = .empty,
     fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
@@ -1775,6 +1775,12 @@ fn instantiateWithReceipts(
         .pool = try Typing.Builder.reopen(gpa, typing),
     };
     errdefer out.deinit();
+    var constructions = typing.columnar_constructions.valueIterator();
+    while (constructions.next()) |mode| {
+        if (!mode.isGrowableColumnar()) continue;
+        out.builder.has_growable_construction = true;
+        break;
+    }
     if (purpose != .program) for (cases) |case| try out.case_roots.put(gpa, case.decl, {});
     var request_names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
     defer request_names.deinit(gpa);
@@ -1845,7 +1851,7 @@ fn instantiateWithReceipts(
     }
 
     if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or
-        out.builder.reaches_physical_result or out.builder.reaches_growable_construction)
+        out.builder.reaches_physical_result or out.builder.has_growable_construction)
         try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
     if (!sink.hasErrors())
         try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
@@ -1931,6 +1937,11 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
     if (types.get(referent) != .array) return null;
     while (types.get(referent) == .array) referent = types.get(referent).array.element;
     return if (types.get(referent) == .struct_) referent else null;
+}
+
+fn columnarVecCandidate(types: Typing, ty: TypeId) bool {
+    const collection = types.collectionOf(types.observedReceiver(ty).receiver) orelse return false;
+    return collection.kind == .vec and types.get(collection.row) == .struct_;
 }
 
 test "columnar representation facts preserve distinct growable modes" {
@@ -2117,7 +2128,7 @@ const ArrayResultFlow = struct {
                 }
                 switch (self.typing.get(ty)) {
                     .array, .borrow, .parameter => {},
-                    .struct_ => if (!self.table.reaches_growable_construction) continue,
+                    .struct_ => if (!self.table.has_growable_construction) continue,
                     else => continue,
                 }
                 if (!self.canCarryColumnar(pool, try scope.through(pool, ty))) continue;
@@ -2172,7 +2183,7 @@ const ArrayResultFlow = struct {
                         const ty = self.typing.bindingType(binding);
                         switch (self.typing.get(ty)) {
                             .array, .borrow, .parameter => {},
-                            .struct_ => if (!self.table.reaches_growable_construction) continue,
+                            .struct_ => if (!self.table.has_growable_construction) continue,
                             else => continue,
                         }
                         const concrete = try scope.through(pool, ty);
@@ -2388,12 +2399,10 @@ const ArrayResultFlow = struct {
     fn canCarryColumnar(self: *const ArrayResultFlow, pool: *const Typing.Builder, ty: TypeId) bool {
         const types = pool.view();
         if (columnarRowType(types, ty) != null) return true;
-        if (!self.table.reaches_growable_construction) return false;
         // Discovery's pool is still open. Track the nominal collection here;
         // only a checked producer can seed the columnar mode, and MIR verifies
         // that its settled row and allocator can use that physical layout.
-        const collection = types.collectionOf(types.observedReceiver(ty).receiver) orelse return false;
-        return collection.kind == .vec and types.get(collection.row) == .struct_;
+        return self.table.has_growable_construction and columnarVecCandidate(types, ty);
     }
 
     fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
@@ -2690,11 +2699,12 @@ fn settleArrayResults(
         const expression = tracked.use.at;
         if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
+        const growable = fact.modes & (@intFromEnum(ArrayResultFlow.Mode.columnar_vec) | @intFromEnum(ArrayResultFlow.Mode.columnar_range)) != 0;
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
             .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
-            .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+            .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => typecheck.array_field_layout_message,
             .element => "an array element must match its declared array layout",
             .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
@@ -2705,7 +2715,7 @@ fn settleArrayResults(
             .row_slice => typecheck.columnar_row_slice_help,
             .row_observation => typecheck.columnar_row_observation_help,
             .row_walk => typecheck.columnar_row_walk_help,
-            .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
+            .callable_abi => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
             .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
                 .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
@@ -3255,8 +3265,6 @@ const Discovery = struct {
     }
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
-        if (self.typing.columnar_constructions.get(expression) == .columnar_vec)
-            self.table.reaches_growable_construction = true;
         var formed = key;
         var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
         defer layouts.deinit(self.gpa);
@@ -3639,8 +3647,13 @@ const Discovery = struct {
         for (call_row.args) |argument| {
             if (argument == .none) continue;
             const held = try self.through(self.typing.exprType(argument));
-            const receiver = self.pool.view().observedReceiver(held).receiver;
-            try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
+            const types = self.pool.view();
+            const receiver = types.observedReceiver(held).receiver;
+            if (self.table.has_growable_construction and columnarVecCandidate(types, receiver)) {
+                try self.retainStorageUse(.{ .at = argument, .array = argument, .kind = .callable_abi });
+            } else {
+                try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
+            }
         }
     }
 
