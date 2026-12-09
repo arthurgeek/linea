@@ -487,7 +487,16 @@ const Place = union(enum) {
     }
 };
 
-fn writableColumnarOwner(module: *const Module, mir: *const Mir, place: Place) bool {
+fn writableColumnarOwner(module: *const Module, mir: *const Mir, owner: InstId, place: Place) bool {
+    const storage = mir.storageOf(owner);
+    switch (storage.array) {
+        .columnar_vec => {},
+        .columnar_range => {
+            const collection = module.types.collectionOf(storage.ty) orelse return false;
+            if (collection.kind != .view) return false;
+        },
+        else => return false,
+    }
     return switch (place) {
         .slot, .returned => true,
         .heap => |p| !p.readonly,
@@ -565,7 +574,7 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
             .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = id } },
             .columnar_field_addr => field: {
                 const owner = mir.columnTransferOf(id).collection;
-                const readonly = mir.storageOf(owner).array != .columnar_vec or !writableColumnarOwner(module, mir, out[owner.index()].origin);
+                const readonly = !writableColumnarOwner(module, mir, owner, out[owner.index()].origin);
                 break :field .{
                     .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array, .readonly = readonly } },
                     .carrier = .{ .inst = id },
@@ -2184,7 +2193,7 @@ const Function = struct {
         const represented = switch (collection.kind) {
             .vec => source.array == .columnar_vec and types.columnarVectorHeader(source) != null,
             .slice => !write and source.array == .columnar_range,
-            .view => false,
+            .view => source.array == .columnar_range,
         };
         if (!represented or mir.resultRoleOf(field.collection) != .managed_address or
             mir.typeOf(field.row) != .u64 or mir.resultRoleOf(field.row) != .value) return false;
@@ -2898,7 +2907,7 @@ const Function = struct {
                     const collection = places[field.collection.index()];
                     const write = mir.tagOf(id) == .columnar_write;
                     if (write) {
-                        if (!writableColumnarOwner(self.module, mir, collection))
+                        if (!writableColumnarOwner(self.module, mir, field.collection, collection))
                             try self.reportInstruction(id, "%{d} writes through a columnar collection without exclusive access", .{id.index()});
                     } else try self.writable(id, value, "initializes");
                     try self.through(id, value, self.module.layoutOfStorage(mir.storageOf(field.value)).size, if (write) "reads from" else "initializes");
@@ -6860,6 +6869,57 @@ test "columnar borrowed range length reads the physical count without lending it
 
 test "columnar vector descriptor transport verifies an exact direct call layout" {
     try checkColumnarDescriptorCall(.columnar_vec);
+}
+
+test "columnar view field stores require an exclusive row-range ABI" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const descriptor = Harness.big;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    const slot = try b.addLocal(descriptor, .managed_address);
+    const entry = try b.addBlock();
+    const owner = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
+    const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = Layout.word * 3 } });
+    const count = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = owner, .offset = offset, .part = .at(1) } } });
+    const length = try b.addInst(entry, .{ .tag = .load_indirect, .ty = .u64, .span = Span.empty, .data = .{ .unary = count } });
+    const row = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1 } });
+    const fits = try b.addInst(entry, .{ .tag = .cmp_lt, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = row, .rhs = length } } });
+    const bounds = try b.addInst(entry, .{ .tag = .check, .ty = .bool_, .span = Span.empty, .data = .{ .check = .{ .value = fits, .kind = .index_out_of_bounds } } });
+    const field = try b.addInst(entry, .{ .tag = .columnar_field_addr, .ty = .u8, .result_role = .managed_address, .span = Span.empty, .data = .{ .column_transfer = .{ .value = .none, .collection = owner, .row = row, .bounds = bounds, .ordinal = 0 } } });
+    const value = try b.addInst(entry, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 42 } });
+    _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = .u8, .span = Span.empty, .data = .{ .binary = .{ .lhs = field, .rhs = value } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try behindTheEntry(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const types = &h.module.types;
+    try nameColumnarCollection(types, gpa, descriptor, .columnar_range);
+    const member = types.get(descriptor).struct_.first_field + 1;
+    @constCast(types.fields.items(.name))[member] = "len";
+    @constCast(types.fields.items(.ty))[member] = .u64;
+    const function = &h.module.functions[1];
+    @constCast(function.slot_arrays)[slot.index()] = .columnar_range;
+    function.insts.items(.array_storage)[owner.index()] = .columnar_range;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(accepted.ok);
+
+    const parameter = &@constCast(types.callable_params)[types.get(function.signature).callable.first_param];
+    parameter.convention = .read;
+    const shared = try h.run();
+    try testing.expect(!shared.ok);
+    try expectSaid(shared.said, "writes read-only borrowed storage");
+
+    parameter.convention = .inout;
+    types.raw_accesses.slice = types.raw_accesses.view;
+    types.raw_accesses.view = .none;
+    const slice = try h.run();
+    try testing.expect(!slice.ok);
+    try expectSaid(slice.said, "writes read-only borrowed storage");
 }
 
 test "columnar vector formation requires the canonical empty constructor" {

@@ -3516,8 +3516,7 @@ const Lowerer = struct {
         const owner = self.types().collectionOf(owner_type) orelse return null;
         const mode: types_mod.ArrayStorage = switch (owner.kind) {
             .vec => .columnar_vec,
-            .slice => .columnar_range,
-            .view => return null,
+            .slice, .view => .columnar_range,
         };
         if (try self.knownValueStorage(index.lhs, owner_type) != mode or
             try self.typeAt(index.rhs) != .u64 or try self.typeAt(subscript) != owner.row) return null;
@@ -3561,7 +3560,7 @@ const Lowerer = struct {
             subscript = self.ast.withoutGroups(projection.base);
         }
         const position = try self.columnarRowPosition(subscript) orelse return false;
-        if (position.owner_storage.array != .columnar_vec) return false;
+        if (self.types().collectionOf(position.owner_storage.ty).?.kind == .slice) return false;
         const storage = self.columnarRowValueStorage(position, field);
         const value = if (self.isAggregate(storage.ty)) rhs else temporary: {
             const local = try self.b.addStorageLocal(storage, .value);
