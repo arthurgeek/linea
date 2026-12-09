@@ -121,6 +121,19 @@ extern fn slot_stride[T](shape: SlotType[T]) -> UInt64
 // is None when the extent cannot be represented as a target pointer offset.
 extern fn slot_column_extent[T](shape: SlotType[T], capacity: UInt64) -> Option[UInt64]
 
+// All column extents are checked before acquiring their single buffer.
+// A zero-byte layout has no backing buffer, even at a nonzero capacity.
+fn acquire_column_buffer[T, A: Allocator](shape: SlotType[T], allocator: A, capacity: UInt64) -> Result[Option[Buffer[A]], Oom] where carries(.Ok: allocator) {
+    let bytes = slot_column_extent(shape, capacity) else {
+        return .Err(Oom.Exhausted)
+    }
+    if bytes == 0 {
+        return .Ok(.None)
+    }
+    let buffer = allocator.acquire(bytes)?
+    .Ok(.Some(buffer))
+}
+
 @copyable
 struct ColumnExtentTestRow {
     tag: UInt8,
@@ -149,6 +162,34 @@ test "columnar slot extent checks runtime capacity and alignment" {
     testing.assert_eq(slot_column_extent(tail, 401016175515425035), .None, "overflowing final alignment was accepted")?
     let marker: SlotType[ColumnExtentTestMarker] = .Type
     testing.assert_eq(slot_column_extent(marker, UInt64.max), .Some(0), "zero-sized rows require allocation")?
+}
+
+test "columnar backing allocation checks extent before acquiring" {
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    let row: SlotType[ColumnExtentTestRow] = .Type
+
+    let empty = acquire_column_buffer(row, log.handle(), 0).unwrap()
+    let absent = empty.is_none()
+    empty.release()
+    testing.assert(absent, "zero capacity acquired a backing buffer")?
+    let invalid = acquire_column_buffer(row, log.handle(), UInt64.max)
+    let unrepresentable = invalid.is_err()
+    invalid.release()
+    testing.assert(unrepresentable, "an unrepresentable capacity obtained a buffer")?
+    testing.assert_eq(log.attempts(), UInt64(0), "invalid geometry reached the allocator")?
+
+    let first = acquire_column_buffer(row, log.handle(), 3).unwrap().unwrap()
+    let length = first.length()
+    let refused = acquire_column_buffer(row, log.handle(), 5)
+    let allocation_failed = refused.is_err()
+    refused.release()
+    let outstanding = log.outstanding()
+    first.release()
+    testing.assert_eq(length, UInt64(32), "allocation did not use the padded extent")?
+    testing.assert(allocation_failed, "the chosen allocator's refusal was lost")?
+    testing.assert_eq(log.attempts(), UInt64(2), "columnar capacity did not use one allocation per request")?
+    testing.assert_eq(outstanding, UInt64(1), "a refused replacement disturbed the live allocation")?
+    testing.assert(log.all_disposed(), "the acquired buffer did not retain its allocator")?
 }
 
 // A directly selected empty releaser can share the highest slot's checks
