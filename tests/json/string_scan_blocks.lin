@@ -1,0 +1,66 @@
+import std.json
+import std.mem
+import std.testing
+
+use mem.Lender
+
+fn error_is[A: Allocator](sink result: Result[json.Value[A], json.ParseError], kind: json.ParseErrorKind, offset: UInt64) -> Bool {
+    match result {
+        Ok(value) => {
+            value.release()
+            false
+        },
+        Err(error) => error.kind == kind && error.offset == offset,
+    }
+}
+
+fn main() -> UInt8 {
+    // A raw UTF-8 code point crosses a block boundary. The escape and closing
+    // quote both have source bytes after them.
+    let parsed = json.parse(r#"["0123456789abcdef0123456789abcdef0123456789abcde😀0123456789abcde\uD83D\uDE00","end"]"#).unwrap()
+    let ok = parsed.at(0).unwrap().as_str().unwrap() == "0123456789abcdef0123456789abcdef0123456789abcde😀0123456789abcde😀" && parsed.at(1).unwrap().as_str().unwrap() == "end"
+    parsed.release()
+    if !ok {
+        return 1
+    }
+
+    let limited = json.ParseLimits { max_string_bytes = 16, ..json.ParseLimits.default() }
+    if !error_is(json.parse("\"0123456789abcdef\u{1f}0123456789abcdef\"", limits: limited), .Syntax, 17) {
+        return 2
+    }
+    if !error_is(json.parse(r#""0123456789abcdef\q0123456789abcdef""#, limits: limited), .InvalidEscape, 18) {
+        return 3
+    }
+    if !error_is(json.parse(r#""0123456789abcdefg\q0123456789abcdef""#, limits: limited), .StringLimit, 17) {
+        return 4
+    }
+    if !error_is(json.parse(r#""0123456789abcdef"#), .Syntax, 17) {
+        return 5
+    }
+
+    defer let allocator = testing.TestAllocator.open(mem.system(), fail_at: .Some(4)).unwrap()
+    if !error_is(json.parse_in(allocator.handle(), r#""0123456789abcdefg\q0123456789abcdef""#), .Allocation, 17) {
+        return 6
+    }
+    if !error_is(json.parse("\"0123456789abcdef0123456789abcdefabcdefghijklmn\u{1f}abcdefghijklmnop\""), .Syntax, 47) {
+        return 7
+    }
+    if !error_is(json.parse(r#""0123456789abcdef0123456789abcdefabcdefghijklmn\qabcdefghijklmnop""#), .InvalidEscape, 48) {
+        return 8
+    }
+    if !error_is(json.parse(r#""0123456789abcdef0123456789abcdefabcdefghijklmn"abcdefghijklmnop"#), .TrailingData, 48) {
+        return 9
+    }
+    defer let late = testing.TestAllocator.open(mem.system(), fail_at: .Some(6)).unwrap()
+    if !error_is(json.parse_in(late.handle(), r#""0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef""#), .Allocation, 65) {
+        return 10
+    }
+    let late_limit = json.ParseLimits { max_string_bytes = 50, ..json.ParseLimits.default() }
+    if !error_is(json.parse(r#""0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\q""#, limits: late_limit), .StringLimit, 51) {
+        return 11
+    }
+    if !error_is(json.parse(r#""0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"#), .Syntax, 65) {
+        return 12
+    }
+    0
+}

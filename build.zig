@@ -1430,7 +1430,7 @@ const HeavySteps = struct {
         run.addArg("--sanitize");
         run.addArg(@tagName(self.sanitize));
         switch (self.conformance_part) {
-            .cases, .transcripts => run.addArgs(&.{ "--sanitized-part", @tagName(self.conformance_part) }),
+            .cases, .cases_first, .cases_second, .transcripts => run.addArgs(&.{ "--sanitized-part", @tagName(self.conformance_part) }),
             else => {},
         }
         // A sanitized run watches what runs: the cases that record an exit

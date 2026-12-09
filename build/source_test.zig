@@ -102,8 +102,10 @@ test "CI outcome snapshots preserve restore and save contracts" {
         try testing.expectEqualStrings(paths, source.between(save, "          path: |\n", "          key:").?);
         try testing.expectEqualStrings("${{ steps.outcomes_restore.outputs.cache-primary-key }}", source.between(save, "          key: ", "\n").?);
 
-        const lane = if (std.mem.eql(u8, job_name, "sanitize")) "-${{ matrix.sanitizer }}" else "";
-        const prefix = try std.mem.concat(testing.allocator, u8, &.{ "outcomes-${{ github.job }}", lane, "-${{ runner.os }}-${{ hashFiles('flake.lock') }}-" });
+        const sanitizer = std.mem.eql(u8, job_name, "sanitize");
+        const lane = if (sanitizer) "-${{ matrix.sanitizer }}" else "";
+        const shard = if (sanitizer) "${{ matrix.part == 'corpus-second' && '-second' || '' }}" else "";
+        const prefix = try std.mem.concat(testing.allocator, u8, &.{ "outcomes-${{ github.job }}", lane, shard, "-${{ runner.os }}-${{ hashFiles('flake.lock') }}-" });
         defer testing.allocator.free(prefix);
         const key = try std.mem.concat(testing.allocator, u8, &.{ prefix, "${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}" });
         defer testing.allocator.free(key);
@@ -150,7 +152,7 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     const sanitize = try workflowJob(workflow, "sanitize");
     const native = "- name: Runtime C tests under ${{ matrix.sanitizer }}";
     try testing.expect(std.mem.indexOf(u8, check, native) == null);
-    try testing.expectEqualStrings("part: [corpus, runtime, transcripts]", try onlyLineWith(sanitize, "part: ["));
+    try testing.expectEqualStrings("part: [corpus, corpus-second, runtime, transcripts]", try onlyLineWith(sanitize, "part: ["));
     try testing.expectEqualStrings("name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})", try onlyLineWith(sanitize, "name: sanitize ("));
     const runtime = try stepText(sanitize, "Runtime C tests under ${{ matrix.sanitizer }}");
     const examples = try stepText(sanitize, "Examples under ${{ matrix.sanitizer }}");
@@ -163,7 +165,7 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     try testing.expect(std.mem.indexOf(u8, examples, scratch) != null);
     try testing.expect(std.mem.indexOf(u8, transcripts, scratch) != null);
     try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(transcripts, "if:"));
-    try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'corpus' || matrix.part == 'corpus-second'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(runtime, "zig build test-native-math "),
@@ -181,9 +183,12 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=cases -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
+        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=\"$part\" -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
+    try testing.expectEqualStrings("thread:corpus) part=cases_first ;;", try onlyLineWith(corpus, "thread:corpus)"));
+    try testing.expectEqualStrings("thread:corpus-second) part=cases_second ;;", try onlyLineWith(corpus, "thread:corpus-second)"));
+    try testing.expectEqualStrings("*) part=cases ;;", try onlyLineWith(corpus, "*) part="));
     const saved = try stepText(sanitize, "Keep the resource log");
     try testing.expect(std.mem.indexOf(u8, saved, "if: always()") != null);
     try testing.expect(std.mem.indexOf(u8, saved, "resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ matrix.part }}-${{ github.run_attempt }}") != null);
@@ -224,11 +229,19 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     // with safety checks, on every other event, and a pull request cannot
     // merge without it. A weekly or manual run also runs them ReleaseFast.
     const check = try workflowJob(workflow, "check");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, " -Dslow-tests="));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, workflow, " -Dslow-tests="));
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
+        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
+    for ([_]struct { name: []const u8, command: []const u8 }{
+        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+        .{ .name = "Pull request checked corpus", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+    }) |lane| {
+        const step = try stepText(check, lane.name);
+        try testing.expectEqualStrings("if: ${{ github.event_name == 'pull_request' }}", try onlyLineWith(step, "if: "));
+        try testing.expectEqualStrings(lane.command, try onlyLineWith(step, "zig build test-"));
+    }
     const unit = try workflowJob(workflow, "optimised-unit");
     // The whole step, so a step-level `if:` or `continue-on-error:` cannot
     // turn it off.
@@ -371,7 +384,7 @@ test "CI deletes each lane's older caches on its own ref after the lanes save" {
         \\        run: |
         \\          this_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
         \\          lanes=()
-        \\          for lane in check sanitize-address sanitize-thread optimised-unit optimised-corpus optimised-soundness; do
+        \\          for lane in check sanitize-address sanitize-thread sanitize-thread-second optimised-unit optimised-corpus optimised-soundness; do
         \\            lanes+=("outcomes-$lane-$RUNNER_OS-$LOCK-$GITHUB_SHA-$this_run" "$GITHUB_SHA-$this_run")
         \\          done
         \\          .github/scripts/prune-caches.sh "${lanes[@]}" "fuzz-inputs-$RUNNER_OS-$this_run" "$this_run"

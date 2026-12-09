@@ -13,7 +13,7 @@ pub fn optimizeMode(release: std.Build.ReleaseMode, preferred: ?bool) std.builti
 
 pub const Suite = enum { full, corpus, support, unit, conformance, fuzz };
 pub const Root = enum { joined, fuzz };
-pub const ConformancePart = enum { all, corpus, cases, transcripts, examples };
+pub const ConformancePart = enum { all, corpus, cases, cases_first, cases_second, transcripts, examples };
 
 pub const Options = struct {
     optimize: std.builtin.OptimizeMode,

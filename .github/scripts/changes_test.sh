@@ -82,7 +82,7 @@ git checkout -q main
 P1=$(commit src/other.zig pushed-code)
 P2=$(commit README.md pushed-docs)
 
-lanes=(check "sanitize (address, corpus)" "sanitize (address, runtime)" "sanitize (address, transcripts)" "sanitize (thread, corpus)" "sanitize (thread, runtime)" "sanitize (thread, transcripts)" "optimised (unit)" "optimised (corpus)" "optimised (soundness)" sweep fuzz-mir "fibers (ubuntu-24.04)" "fibers (ubuntu-24.04-arm)")
+lanes=(check "sanitize (address, corpus)" "sanitize (address, runtime)" "sanitize (address, transcripts)" "sanitize (thread, corpus)" "sanitize (thread, corpus-second)" "sanitize (thread, runtime)" "sanitize (thread, transcripts)" "optimised (unit)" "optimised (corpus)" "optimised (soundness)" sweep fuzz-mir "fibers (ubuntu-24.04)" "fibers (ubuntu-24.04-arm)")
 
 # Records at commit $1 a run, suite $2, whose `changes` run $3 recorded the
 # annotations given after it, and in which every lane passed except those
@@ -147,7 +147,7 @@ reset
 record "$C" 1 10 "pull_request $B"
 run_pr "a green commit against the same base" "$D" "$merge"
 expect_lanes inherit inherit inherit inherit inherit
-expect sanitize-exclude '[{"sanitizer":"address"},{"sanitizer":"thread"}]'
+expect sanitize-exclude '[{"sanitizer":"address","part":"corpus-second"},{"sanitizer":"address"},{"sanitizer":"thread"}]'
 expect fibers-exclude '[{"runner":"ubuntu-24.04"},{"runner":"ubuntu-24.04-arm"}]'
 grep -q "^::notice title=tested base::pull_request $B$" "$work/log" ||
   { echo "$case_name: no tested base annotation for $B"; failures=$((failures + 1)); }
@@ -209,7 +209,13 @@ FAILED="sanitize (thread, transcripts)" record "$C" 1 10 "pull_request $B"
 FAILED="sanitize (thread, corpus)" record "$C" 2 20 "pull_request $B"
 run_pr "sanitizer only inherits a complete matrix entry" "$D" "$merge"
 expect sanitize run
-expect sanitize-exclude '[{"sanitizer":"address"}]'
+expect sanitize-exclude '[{"sanitizer":"address","part":"corpus-second"},{"sanitizer":"address"}]'
+
+reset
+FAILED="sanitize (thread, corpus-second)" record "$C" 1 10 "pull_request $B"
+run_pr "ThreadSanitizer requires both corpus halves" "$D" "$merge"
+expect sanitize run
+expect sanitize-exclude '[{"sanitizer":"address","part":"corpus-second"},{"sanitizer":"address"}]'
 
 # Each optimised job is a lane of its own: the one that failed reruns, and
 # the two that passed inherit.
@@ -239,7 +245,7 @@ reset
 record "$C" 1 10 "pull_request $P1"
 run_pr "a green commit against another base" "$D" "$merge"
 expect_lanes run run run run run
-expect sanitize-exclude '[]'
+expect sanitize-exclude '[{"sanitizer":"address","part":"corpus-second"}]'
 
 reset
 record "$C" 1 10 "push $B"

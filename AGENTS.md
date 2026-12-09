@@ -256,9 +256,11 @@ storage generator writes. The extra soundness seeds in `optimised-soundness`
 check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
-`check` passes `-Dsafe-runner`, which builds the conformance runner ReleaseSafe
-while the compiler under test and the unit tests stay Debug. It limits
-pull-request conformance to two workers.
+On pull requests, `check` runs `test-support` with Debug unit tests and a
+ReleaseSafe conformance runner, then `test-corpus` with a ReleaseSafe compiler
+and runner. The two suites retain the checks selected by `test`, subject to
+the guide and slow-test policy below. Other events run `test` with a
+ReleaseSafe conformance runner and Debug compiler and unit tests.
 
 Name every test that calls `std.testing.fuzz` with the `fuzz:` prefix, or
 `fuzz-slow:` when one input compiles whole programs against the checked library
@@ -403,10 +405,12 @@ unsanitized walk. A case recording the runtime's stack overflow report is not
 run under a sanitizer: the sanitized runtime installs no fault handler and
 leaves that fault to the sanitizer, which reports it in its own words.
 CI uses separate runners for corpus cases, native runtime tests, and examples
-with command transcripts. Examples run first in the transcript job so both
-steps reuse the compiler, checked runtime and scratch directory. Sanitized
-transcripts run serially because their native compilations can each hold
-several gigabytes. All three jobs must pass to qualify that sanitizer.
+with command transcripts. The ThreadSanitizer corpus alternates complete cases
+between two runners, with one walker on each. Examples run first in the
+transcript job so both steps reuse the compiler, checked runtime and scratch
+directory. Sanitized transcripts run serially because their native
+compilations can each hold several gigabytes. Qualification requires each
+selected job, including both ThreadSanitizer corpus halves, to pass.
 
 `-Dopt-levels=true` builds every corpus case that runs at every optimisation
 level and holds it to the same exit and output. Pass it locally when changing
