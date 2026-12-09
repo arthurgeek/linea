@@ -487,6 +487,20 @@ const Place = union(enum) {
     }
 };
 
+fn writableColumnarOwner(module: *const Module, mir: *const Mir, place: Place) bool {
+    return switch (place) {
+        .slot, .returned => true,
+        .heap => |p| !p.readonly,
+        .lent => |p| writable: {
+            const signature = module.types.get(mir.signature).callable;
+            const parameters = module.types.callableParams(signature);
+            const parameter = p.local.index();
+            break :writable parameter < parameters.len and parameters[parameter].convention == .inout;
+        },
+        .none, .static => false,
+    };
+}
+
 /// How many computed index steps in a row an address records.
 pub const max_computed_steps = 3;
 
@@ -549,7 +563,14 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
             .addr_of => .{ .origin = .{ .slot = .{ .local = mir.localOf(id), .off = 0 } }, .carrier = .{ .slot = mir.localOf(id) } },
             .observe => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array, .readonly = true } }, .carrier = .{ .inst = mir.unaryOf(id) } },
             .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = id } },
-            .columnar_field_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array, .readonly = true } }, .carrier = .{ .inst = id } },
+            .columnar_field_addr => field: {
+                const owner = mir.columnTransferOf(id).collection;
+                const readonly = mir.storageOf(owner).array != .columnar_vec or !writableColumnarOwner(module, mir, out[owner.index()].origin);
+                break :field .{
+                    .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array, .readonly = readonly } },
+                    .carrier = .{ .inst = id },
+                };
+            },
             .static_addr => .{ .origin = .{ .static = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = id } },
             .load => blk: {
                 const l = mir.localOf(id);
@@ -2161,7 +2182,7 @@ const Function = struct {
         const collection = types.collectionOf(source.ty) orelse return false;
         const length = types.columnarCollectionLength(source) orelse return false;
         const represented = switch (collection.kind) {
-            .vec => !address and source.array == .columnar_vec and types.columnarVectorHeader(source) != null,
+            .vec => source.array == .columnar_vec and types.columnarVectorHeader(source) != null,
             .slice => !write and source.array == .columnar_range,
             .view => false,
         };
@@ -2877,14 +2898,8 @@ const Function = struct {
                     const collection = places[field.collection.index()];
                     const write = mir.tagOf(id) == .columnar_write;
                     if (write) {
-                        try self.writable(id, collection, "writes to");
-                        if (collection == .lent) {
-                            const signature = self.module.types.get(mir.signature).callable;
-                            const parameters = self.module.types.callableParams(signature);
-                            const parameter = collection.lent.local.index();
-                            if (parameter >= parameters.len or parameters[parameter].convention != .inout)
-                                try self.reportInstruction(id, "%{d} writes through a columnar collection without an exclusive lend", .{id.index()});
-                        }
+                        if (!writableColumnarOwner(self.module, mir, collection))
+                            try self.reportInstruction(id, "%{d} writes through a columnar collection without exclusive access", .{id.index()});
                     } else try self.writable(id, value, "initializes");
                     try self.through(id, value, self.module.layoutOfStorage(mir.storageOf(field.value)).size, if (write) "reads from" else "initializes");
                     try self.through(id, collection, self.module.layoutOfStorage(mir.storageOf(field.collection)).size, if (write) "writes to" else "reads from");

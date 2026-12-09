@@ -4289,6 +4289,10 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\fn set_age(inout particles: mem.Vec[Particle], index: UInt64, age: UInt64) {
         \\    particles[index].age = age
         \\}
+        \\fn set_fields(inout tag: UInt8, inout age: UInt64) {
+        \\    tag = 44
+        \\    age = 805
+        \\}
         \\fn main() -> UInt8 {
         \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    if particles.as_slice().length() != 0 { return 1 }
@@ -4324,6 +4328,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    particles[0] = copy(particles[0])
         \\    if particles[0].tag != 33 || particles[0].age != 804 || particles[0].x != 7.0 { return 18 }
         \\    if particles[1].age != 303 { return 19 }
+        \\    set_fields(&particles[0].tag, &particles[0].age)
+        \\    if particles[0].tag != 44 || particles[0].age != 805 || particles[1].tag != 33 { return 25 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
@@ -4452,7 +4458,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
                         checked_fields = true;
                     } else first_bounds = bounds;
                 },
-                .columnar_field_addr => loan = .at(@intCast(index)),
+                .columnar_field_addr => {
+                    const field = function.insts.items(.data)[index].column_transfer;
+                    if (function.storageOf(field.collection).array == .columnar_range)
+                        loan = .at(@intCast(index));
+                },
                 .store_indirect => if (loan) |field| {
                     const store: @import("../mir/mir.zig").InstId = .at(@intCast(index));
                     if (refused_write_through_loan or function.typeOf(store) != function.typeOf(field)) continue;

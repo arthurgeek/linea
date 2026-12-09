@@ -5959,13 +5959,11 @@ const Lowerer = struct {
         const selected = self.ast.withoutGroups(projection.base);
         if (!projection.column and projection.observations == 0) {
             if (projection.field) |field| if (try self.columnarRowPosition(selected)) |position| {
-                if (position.owner_storage.array == .columnar_range) {
-                    const storage = self.columnarRowValueStorage(position, field.index());
-                    const transfer = try self.checkedColumnarRow(position, field.index(), .none, span);
-                    const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
-                    self.b.insts.items(.array_storage)[address.index()] = storage.array;
-                    return address;
-                }
+                const storage = self.columnarRowValueStorage(position, field.index());
+                const transfer = try self.checkedColumnarRow(position, field.index(), .none, span);
+                const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
+                self.b.insts.items(.array_storage)[address.index()] = storage.array;
+                return address;
             };
             if (projection.field) |field| if (try self.columnarRow(selected)) |subscript| {
                 const array = try self.typeAt(subscript.array);

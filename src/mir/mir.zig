@@ -190,7 +190,7 @@ pub const Inst = struct {
         columnar_read,
         /// Replaces one field or row of an owned columnar collection.
         columnar_write,
-        /// Borrows the original field of a read-only columnar range.
+        /// Names the original field with its collection's access authority.
         columnar_field_addr,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the

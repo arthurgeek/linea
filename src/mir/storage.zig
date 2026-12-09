@@ -1913,6 +1913,11 @@ pub const Phase = struct {
                 const source = self.base[owner.index()];
                 const ty = mir.typeOf(owner);
                 try self.use(id, owner, source, ty, false);
+                if (mir.storageOf(owner).array == .columnar_vec) {
+                    const borrowed = try self.borrowedStorage(source, ty);
+                    try self.define(id, borrowed.deps, borrowed.marks);
+                    return;
+                }
                 const from = self.accessOf(source, ty);
                 const deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, .pointee, .keep) else empty_set;
                 const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, .pointee, .keep) else empty_set;
