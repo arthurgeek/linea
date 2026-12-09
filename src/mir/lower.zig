@@ -4131,7 +4131,8 @@ const Lowerer = struct {
         const arms = try self.branchOnSuccess(carrier, value, ok, span);
         const exit = try self.b.addBlock();
         const yields = ty != .unit and ty != .poison and ty != .never;
-        const slot = if (yields) try self.b.addLocal(ty, .value) else null;
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = try self.knownValueStorage(id, ty) };
+        const slot = if (yields) try self.b.addStorageLocal(storage, .value) else null;
 
         self.block = arms.leaves;
         const target = if (u.binder == ExprId.none) BindingId.none else self.res.targetOf(u.binder);

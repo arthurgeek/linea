@@ -2284,15 +2284,17 @@ const ArrayResultFlow = struct {
                 },
                 .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
                 .struct_literal => self.seed(fact, .ordinary),
-                .try_ => {
-                    const operand = self.ast.unaryOperand(item.expr);
+                .try_, .unwrap_else => {
+                    const operand = if (self.ast.exprTag(item.expr) == .try_)
+                        self.ast.unaryOperand(item.expr)
+                    else
+                        self.ast.unwrapElse(item.expr).operand;
+                    // For `else`, the ownership graph supplies the fallback edge.
                     if (try self.isGrowableSuccessCarrier(pool, item.instance, operand))
                         try self.connectValue(item.instance, operand, fact)
                     else
                         self.seed(fact, .ordinary);
                 },
-                // The ownership graph supplies the fallback edge.
-                .unwrap_else => self.seed(fact, .ordinary),
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
                         self.seed(fact, .unresolved);
@@ -2554,10 +2556,10 @@ const ArrayResultFlow = struct {
                 .conditional, .match_, .match_read, .loop_, .unwrap_else => {
                     if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
                     const concrete_modes = fact.modes & ~@intFromEnum(Mode.unresolved);
+                    const growable = concrete_modes & (@intFromEnum(Mode.columnar_vec) | @intFromEnum(Mode.columnar_range)) != 0;
                     const message = if (@popCount(concrete_modes) > 1)
-                        "this control-flow join has incompatible array layouts"
-                    else
-                        "cannot establish a physical array layout for this control-flow join";
+                        if (growable) "this control-flow join has incompatible collection layouts" else "this control-flow join has incompatible array layouts"
+                    else if (growable) "cannot establish a physical collection layout for this control-flow join" else "cannot establish a physical array layout for this control-flow join";
                     try sink.addError(.t_soa_layout, self.ast.fileOfExpr(site.expr), self.ast.exprSpan(site.expr), message, "produce the same layout on every incoming path with explicit relayout where needed");
                 },
                 else => {},

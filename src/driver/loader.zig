@@ -4237,6 +4237,68 @@ test "columnar Vec survives Result propagation and keeps an ordinary error" {
     return error.MissingColumnarLengthCall;
 }
 
+test "columnar Vec unwrap else preserves its layout and refuses an ordinary fallback" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    for ([_][]const u8{ "panic(\"missing\")", "mem.Vec.new_in(mem.system())" }, 0..) |fallback, i| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        const source = try std.fmt.allocPrint(gpa,
+            \\import std.mem
+            \\@copyable
+            \\struct Particle {{ x: Float32 }}
+            \\alias Answer = Option[mem.Vec[Particle]]
+            \\fn wrap(sink value: mem.Vec[Particle]) -> Answer {{ .Some(value) }}
+            \\fn take(sink answer: Answer) -> mem.Vec[Particle] {{
+            \\    let chosen = answer else {{ {s} }}
+            \\    chosen
+            \\}}
+            \\fn main() -> UInt8 {{
+            \\    let value: mem.Vec[Particle] = mem.Vec.new()
+            \\    let _taken = take(wrap(value))
+            \\    panic("finished")
+            \\}}
+        , .{fallback});
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+        defer semantics.deinit(gpa);
+        if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        try testing.expect(!sink.hasErrors());
+        _ = try markColumnarVecConstructor(gpa, &semantics);
+
+        if (i == 1) {
+            try checkInstantiations(gpa, &semantics, &sink);
+            var rejected_join = false;
+            for (sink.items()) |item| {
+                try testing.expectEqual(@as(?Code, .t_soa_layout), item.code);
+                if (std.mem.eql(u8, item.message, "this control-flow join has incompatible collection layouts")) rejected_join = true;
+            }
+            try testing.expect(rejected_join);
+            continue;
+        }
+
+        var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.SourceRejected;
+        };
+        defer lowered.deinit(gpa);
+        if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.VerificationFailed;
+        }
+        const ast = &semantics.expanded.ast;
+        var found = false;
+        for (lowered.origins, lowered.functions) |origin, *function| {
+            if (origin.body != .declaration or origin.body.declaration == .none or
+                !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "take")) continue;
+            try testing.expect(function.returnStorage().array == .columnar_vec);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
 // Mutate the carried library itself: a program cannot redeclare these confined
 // primitives, and malformed library declarations must fail before MIR exists.
 
