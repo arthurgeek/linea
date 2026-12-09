@@ -7507,6 +7507,11 @@ const TypeDisplay = struct {
         if (self.shortened) try self.text.appendSlice(gpa, ellipsis);
         return self.text.toOwnedSlice(gpa);
     }
+
+    fn writtenBytes(self: *TypeDisplay) []const u8 {
+        if (self.shortened) self.text.appendSliceAssumeCapacity(ellipsis);
+        return self.text.items;
+    }
 };
 
 /// What an interpolation literal does with the value piece it was written
@@ -10777,6 +10782,8 @@ pub const Typing = struct {
         /// type's name is source text and is borrowed; an instantiation's is
         /// built, so someone has to give it back.
         owned_names: std.ArrayList([]const u8) = .empty,
+        clipped_instance_names: std.StringHashMapUnmanaged(void) = .empty,
+        recent_clipped_instance_name: []const u8 = &.{},
         owned_contracts: std.ArrayList([]const CallableContract) = .empty,
         owned_bounds: std.ArrayList([]const BoundTrait) = .empty,
         owned_callable_bounds: std.ArrayList([]const TypeId) = .empty,
@@ -11471,19 +11478,23 @@ pub const Typing = struct {
         ) std.mem.Allocator.Error![]const u8 {
             var out: TypeDisplay = .{};
             errdefer out.text.deinit(self.gpa);
-            try out.appendSlice(self.gpa, head);
-            // A name applied to nothing is written bare. A pair of empty
-            // brackets is a spelling the grammar has no place for, so a
-            // reader shown one is shown something they cannot write.
-            if (args.len > 0) {
-                try out.appendSlice(self.gpa, "[");
-                for (args, 0..) |a, i| {
-                    if (i > 0) try out.appendSlice(self.gpa, ", ");
-                    try out.appendSlice(self.gpa, self.nameOf(a));
-                }
-                try out.appendSlice(self.gpa, "]");
-            }
+            try self.writeInstanceDisplay(&out, self.gpa, head, args, false);
             return out.finish(self.gpa);
+        }
+
+        fn writeInstanceDisplay(self: *const Builder, out: *TypeDisplay, gpa: std.mem.Allocator, head: []const u8, args: []const TypeId, tuple: bool) !void {
+            if (!tuple) {
+                try out.appendSlice(gpa, head);
+                // A name applied to nothing is written bare.
+                if (args.len == 0) return;
+            }
+            try out.append(gpa, if (tuple) '(' else '[');
+            for (args, 0..) |argument, index| {
+                if (out.shortened) break;
+                if (index != 0) try out.appendSlice(gpa, ", ");
+                try out.appendSlice(gpa, self.nameOf(argument));
+            }
+            try out.append(gpa, if (tuple) ')' else ']');
         }
 
         /// `Typing.isTupleDecl`, asked of a pool still being built.
@@ -11514,12 +11525,7 @@ pub const Typing = struct {
         ) std.mem.Allocator.Error![]const u8 {
             var out: TypeDisplay = .{};
             errdefer out.text.deinit(self.gpa);
-            try out.appendSlice(self.gpa, "(");
-            for (args, 0..) |a, i| {
-                if (i > 0) try out.appendSlice(self.gpa, ", ");
-                try out.appendSlice(self.gpa, self.nameOf(a));
-            }
-            try out.appendSlice(self.gpa, ")");
+            try self.writeInstanceDisplay(&out, self.gpa, "", args, true);
             return out.finish(self.gpa);
         }
 
@@ -11593,6 +11599,31 @@ pub const Typing = struct {
             try testing.expectEqual(@as(?TypeId, null), try b.closureEntrySignature(consuming));
         }
 
+        /// Diagnostic spellings can coincide when a long type is clipped.
+        /// Keep one copy of those bytes while nominal keys remain distinct.
+        fn keepInstanceName(self: *Builder, head: []const u8, args: []const TypeId, tuple: bool) ![]const u8 {
+            var scratch: [TypeDisplay.byte_limit]u8 = undefined;
+            var display: TypeDisplay = .{ .text = .initBuffer(&scratch) };
+            try self.writeInstanceDisplay(&display, .failing, head, args, tuple);
+            const rendered = display.writtenBytes();
+            if (display.shortened) {
+                if (std.mem.eql(u8, self.recent_clipped_instance_name, rendered)) return self.recent_clipped_instance_name;
+                if (self.clipped_instance_names.getKey(rendered)) |existing| {
+                    self.recent_clipped_instance_name = existing;
+                    return existing;
+                }
+                try self.clipped_instance_names.ensureUnusedCapacity(self.gpa, 1);
+            }
+            const name = try self.gpa.dupe(u8, rendered);
+            errdefer self.gpa.free(name);
+            try self.owned_names.append(self.gpa, name);
+            if (display.shortened) {
+                self.clipped_instance_names.putAssumeCapacityNoClobber(name, {});
+                self.recent_clipped_instance_name = name;
+            }
+            return name;
+        }
+
         /// The type `Name[args]` names, interned so it is one handle wherever
         /// it is written.
         ///
@@ -11627,14 +11658,7 @@ pub const Typing = struct {
             // to be freed again. A tuple declaration's instance is spelled as
             // the tuple syntax that names it, `(A, B)`, rather than as
             // `Tuple2[A, B]`.
-            const name = if (self.isTupleDecl(decl))
-                try self.spellTuple(args)
-            else
-                try self.spellInstance(self.nameOf(template), args);
-            self.owned_names.append(self.gpa, name) catch |err| {
-                self.gpa.free(name);
-                return err;
-            };
+            const name = try self.keepInstanceName(self.nameOf(template), args, self.isTupleDecl(decl));
 
             const first_arg: u32 = @intCast(self.instance_args.items.len);
             try self.instance_args.appendSlice(self.gpa, args);
@@ -13399,6 +13423,7 @@ pub const Typing = struct {
             self.construction_types.deinit(self.gpa);
             self.templates.deinit(self.gpa);
             self.template_of.deinit(self.gpa);
+            self.clipped_instance_names.deinit(self.gpa);
             for (self.owned_names.items) |n| self.gpa.free(n);
             self.owned_names.deinit(self.gpa);
             for (self.owned_contracts.items) |contracts| freeContracts(self.gpa, contracts);
@@ -16273,6 +16298,10 @@ pub const Typing = struct {
             }
             for (t.instances, 0..) |i, at| {
                 try b.noteMinted(@intCast(at), i.decl.index(), t.instance_args[i.first_arg..][0..i.arg_count]);
+                const name = t.nameOf(i.ty);
+                if (std.mem.endsWith(u8, name, TypeDisplay.ellipsis)) {
+                    try b.clipped_instance_names.put(gpa, name, {});
+                }
             }
             for (t.standins, 0..) |s, at| {
                 const args = t.standin_args[s.first_arg..][0..s.arg_count];
@@ -19105,6 +19134,7 @@ test "bounded type displays preserve exact instance identity and symbols" {
     try testing.expect(builder.nameOf(first).len <= TypeDisplay.byte_limit);
     try testing.expect(std.mem.indexOf(u8, builder.nameOf(first), TypeDisplay.ellipsis) != null);
     try testing.expectEqualStrings(builder.nameOf(first), builder.nameOf(second));
+    try testing.expect(builder.nameOf(first).ptr == builder.nameOf(second).ptr);
     const first_symbol = try builder.view().mangledName(gpa, first);
     defer gpa.free(first_symbol);
     const second_symbol = try builder.view().mangledName(gpa, second);
@@ -19113,6 +19143,14 @@ test "bounded type displays preserve exact instance identity and symbols" {
     try testing.expect(std.mem.endsWith(u8, first_symbol, ",UInt8]"));
     try testing.expect(std.mem.endsWith(u8, second_symbol, ",UInt16]"));
     try testing.expect(std.mem.indexOf(u8, first_symbol, TypeDisplay.ellipsis) == null);
+
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    const third = try reopened.instantiate(template, declaration, &.{ shared, .u32 });
+    try testing.expect(third != first and third != second);
+    try testing.expect(reopened.nameOf(third).ptr == typing.nameOf(first).ptr);
 }
 
 test "bounded type displays end at a UTF8 boundary" {
