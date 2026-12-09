@@ -5449,10 +5449,14 @@ pub fn namesAVariant(ast: *const Ast, res: *const Resolution, id: ExprId) bool {
     return resolve_mod.namesAVariant(res, ast, id);
 }
 
-/// The selected variant of a direct construction, rather than the variant
-/// a returned call or pre-existing value might hold at runtime.
+/// The selected variant of a direct construction, including a block tail.
 pub fn constructedVariant(ast: *const Ast, res: *const Resolution, typing: *const Typing, id: ExprId) ?u32 {
-    const expression = ast.withoutGroups(id);
+    var expression = ast.withoutGroups(id);
+    while (ast.exprTag(expression) == .block) {
+        const tail = ast.blockOf(expression).tail;
+        if (tail == .none) return null;
+        expression = ast.withoutGroups(tail);
+    }
     const name = if (ast.exprTag(expression) == .call) ast.withoutGroups(ast.call(expression).callee) else expression;
     return types_mod.variantOrdinalOf(&res.variant_ordinals, &typing.variant_uses, name);
 }

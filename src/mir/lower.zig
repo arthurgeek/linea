@@ -1398,10 +1398,11 @@ fn lowerFunction(
         break :blk try l.buildVariant(b.return_type, @intFromEnum(instance.body.constructor.ordinal), .{ .values = &.{payload} }, span, null);
     } else if (body == ExprId.none)
         try l.poison(span)
-    else if (ast.exprTag(body) == .block)
-        try l.blockExpr(body, null)
-    else
-        try l.expr(body);
+    else body_value: {
+        var owned = try l.returnedVariantDestination(body, span);
+        const dest = if (owned) |*target| target else null;
+        break :body_value if (ast.exprTag(body) == .block) try l.blockExpr(body, dest) else try l.exprInto(body, dest);
+    };
 
     // A body's result is returned where its tail is written, so a debugger
     // stepping out of the function stops on the result line.
@@ -3176,6 +3177,13 @@ const Lowerer = struct {
         return .{ .at = try self.emit(.addr_of, ty, span, .{ .local = slot }) };
     }
 
+    fn returnedVariantDestination(self: *Lowerer, value: ExprId, span: Span) std.mem.Allocator.Error!?Dest {
+        if (value == .none or !self.b.return_array.isGrowableColumnar() or
+            self.types().columnarSumPayload(self.answers) == null or
+            constructedVariant(self.ast, self.res, self.typing, value) == null) return null;
+        return self.columnarVariantDestination(self.answers, self.b.return_array, span);
+    }
+
     /// `Shape.Circle(3)`. Builds the variant rather than calling anything.
     fn construct(self: *Lowerer, id: ExprId, ty: TypeId, span: Span, dest: ?*Dest) std.mem.Allocator.Error!InstId {
         const c = self.ast.call(id);
@@ -4228,17 +4236,9 @@ const Lowerer = struct {
     /// one, and a function with several returns simply has several.
     fn returnExpr(self: *Lowerer, id: ExprId, span: Span) std.mem.Allocator.Error!InstId {
         const value = self.ast.unaryOperand(id);
-        const result = result: {
-            if (value == .none) break :result try self.nothing(.unit, span);
-            if (self.b.return_array.isGrowableColumnar() and
-                self.types().columnarSumPayload(self.answers) != null and
-                constructedVariant(self.ast, self.res, self.typing, value) != null)
-            {
-                var owned = try self.columnarVariantDestination(self.answers, self.b.return_array, span);
-                if (owned) |*dest| break :result try self.exprInto(value, dest);
-            }
-            break :result try self.expr(value);
-        };
+        var owned = try self.returnedVariantDestination(value, span);
+        const dest = if (owned) |*target| target else null;
+        const result = if (value == .none) try self.nothing(.unit, span) else try self.exprInto(value, dest);
 
         // After the operand, which the caller takes, and before the return
         // itself: everything the function scheduled runs on the way out.

@@ -2162,7 +2162,7 @@ const ArrayResultFlow = struct {
                             // A newly formed ordinary alternative uses the
                             // result layout selected by its columnar payload.
                             if (exit == .try_ and sum.ordinary_is_failure) continue;
-                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
+                            if (exit != .try_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
                         }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;

@@ -4249,14 +4249,24 @@ test "columnar Vec survives canonical Option and Result construction and matchin
         defer arena.deinit();
         const gpa = arena.allocator();
         var sink = Sink.init(gpa);
+        const wrapper = if (std.mem.eql(u8, example.constructor, "Err"))
+            \\    if !failed {
+            \\        let value: mem.Vec[Particle] = mem.Vec.new()
+            \\        return .Err(value)
+            \\    }
+            \\    .Ok(())
+        else
+            try std.fmt.allocPrint(gpa,
+                \\    if failed {{ return {s} }}
+                \\    let value: mem.Vec[Particle] = mem.Vec.new()
+                \\    .{s}(value)
+            , .{ example.empty_value, example.constructor });
         const source = try std.fmt.allocPrint(gpa,
             \\import std.mem
             \\@copyable
             \\struct Particle {{ x: Float32 }}
             \\fn wrap(failed: Bool) -> {s} {{
-            \\    if failed {{ return {s} }}
-            \\    let value: mem.Vec[Particle] = mem.Vec.new()
-            \\    .{s}(value)
+            \\{s}
             \\}}
             \\fn take(sink wrapped: {s}) -> mem.Vec[Particle] {{
             \\    match wrapped {{
@@ -4268,7 +4278,7 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             \\    let _present = take(wrap(false))
             \\    panic("finished")
             \\}}
-        , .{ example.carrier, example.empty_value, example.constructor, example.carrier, example.constructor, example.empty_pattern });
+        , .{ example.carrier, wrapper, example.carrier, example.constructor, example.empty_pattern });
         var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
         defer semantics.deinit(gpa);
         if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
