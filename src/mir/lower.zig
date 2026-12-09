@@ -10924,7 +10924,7 @@ test "columnar callable argument cannot cross an ordinary indirect ABI through a
     try testing.expectEqualStrings("a columnar array cannot cross this callable ABI", result.reports[0].message);
 }
 
-test "columnar callable signature cannot be erased into an ordinary function value" {
+test "columnar callable rejects ordinary arguments and unqualified result erasure" {
     const cases = [_][]const u8{
         \\fn first(particles: @soa [Particle; 2]) -> UInt8 { particles[0].id }
         \\fn main() -> UInt8 {
@@ -10943,7 +10943,11 @@ test "columnar callable signature cannot be erased into an ordinary function val
         \\}
         ,
     };
-    for (cases) |body| {
+    const expected = [_][]const u8{
+        "this argument does not match the callable's columnar storage layout",
+        "this function value requires a columnar callable ABI",
+    };
+    for (cases, expected) |body, message| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
@@ -10954,7 +10958,7 @@ test "columnar callable signature cannot be erased into an ordinary function val
         try testing.expect(result.module == null);
         try testing.expectEqual(@as(usize, 1), result.reports.len);
         try testing.expectEqual(.t_soa_layout, result.reports[0].code);
-        try testing.expectEqualStrings("this function value requires a columnar callable ABI", result.reports[0].message);
+        try testing.expectEqualStrings(message, result.reports[0].message);
     }
 }
 
