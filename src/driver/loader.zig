@@ -3956,6 +3956,10 @@ fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink
 /// Exercise the contextual construction fact before admitting qualified Vec
 /// operations at the source boundary.
 fn markColumnarVecConstructor(gpa: std.mem.Allocator, semantics: *Semantics) !node.ExprId {
+    return markColumnarVecConstructorOf(gpa, semantics, semantics.typing.raw_accesses.vec_new);
+}
+
+fn markColumnarVecConstructorOf(gpa: std.mem.Allocator, semantics: *Semantics, declaration: node.DeclId) !node.ExprId {
     const ast = &semantics.expanded.ast;
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var constructor: node.ExprId = .none;
@@ -3963,7 +3967,7 @@ fn markColumnarVecConstructor(gpa: std.mem.Allocator, semantics: *Semantics) !no
         const expression = node.ExprId.at(@intCast(i));
         if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
-        if (call.target != .declared or call.target.declared != semantics.typing.raw_accesses.vec_new) continue;
+        if (call.target != .declared or call.target.declared != declaration) continue;
         try testing.expectEqual(node.ExprId.none, constructor);
         constructor = expression;
     }
@@ -4074,6 +4078,68 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
         return;
     };
     return error.MissingColumnarLengthRead;
+}
+
+test "columnar Vec new_in retains its allocator parameter through MLIR emission" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\import std.mem
+        \\use mem.Lender
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn length(values: mem.Vec[Particle, mem.Handle]) -> UInt64 { values.length() }
+        \\fn main() -> UInt8 {
+        \\    defer let backing = mem.Arena.open(mem.system(), size: 4096)
+        \\    let values: mem.Vec[Particle, mem.Handle] = mem.Vec.new_in(backing.handle())
+        \\    let _count = length(values)
+        \\    panic("finished")
+        \\}
+    ;
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    const constructor = try markColumnarVecConstructorOf(gpa, &semantics, semantics.typing.raw_accesses.vec_new_in);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    var formed = false;
+    for (lowered.functions) |*function| for (function.call_sites) |site| {
+        if (site.expr != constructor) continue;
+        const storage = function.storageOf(site.call);
+        const collection = lowered.types.collectionOf(storage.ty) orelse return error.MissingColumnarCollection;
+        const call = function.callOf(site.call);
+        try testing.expectEqual(.columnar_vec, storage.array);
+        try testing.expect(call.forms_empty_columnar_vec);
+        try testing.expectEqual(collection.allocator.?, function.typeOf(call.args[0]));
+        formed = true;
+    };
+    try testing.expect(formed);
+
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    const mlir = @import("../backend/mlir.zig");
+    if (!try mlir.emit(gpa, &output.writer, &lowered, &table, &sink, .{})) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.EmissionRejected;
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "columnar-vec.mlir", .data = output.written() });
+    const artifact = try tmp.dir.realPathFileAlloc(testing.io, "columnar-vec.mlir", gpa);
+    if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, artifact)) |failure| {
+        std.debug.print("{s}\n", .{failure.output});
+        return error.InvalidColumnarVecIR;
+    }
 }
 
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
