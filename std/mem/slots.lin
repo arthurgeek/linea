@@ -433,6 +433,26 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
         }
     }
 
+    fn remove_columns(inout self: Self, live: UInt64, i: UInt64) -> T where carries() {
+        if i >= live || live > self.len {
+            panic("a columnar row must be live before it can be removed")
+        }
+        let shape: SlotType[T] = .Type
+        match exchange(&self.buffer, .None) {
+            Some(backing) => {
+                var buffer = backing
+                let value = slot_take_columnar(shape, &buffer, self.len, live, i)
+                for position in i..(live - 1) {
+                    let next = slot_take_columnar(shape, &buffer, self.len, live, position + 1)
+                    slot_put_columnar(shape, &buffer, self.len, position, next)
+                }
+                exchange(&self.buffer, .Some(buffer)).release()
+                value
+            },
+            None => slot_empty_columnar(shape),
+        }
+    }
+
     fn push_columns(inout self: Self, live: UInt64, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
         match &self.reserve_columns(live, 1) {
             Ok(_) => {},
@@ -491,6 +511,29 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
         .Ok(())
     }
 
+    test "columnar storage remove preserves complete row order" {
+        var storage: Storage[ColumnExtentTestRow, SystemAllocator] = .{
+            buffer = .None,
+            allocator = system(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        defer storage.dispose()
+        &storage.push_columns(0, .{ tag = 11, value = 100 }).unwrap()
+        &storage.push_columns(1, .{ tag = 22, value = 200 }).unwrap()
+        &storage.push_columns(2, .{ tag = 33, value = 300 }).unwrap()
+        &storage.push_columns(3, .{ tag = 44, value = 400 }).unwrap()
+        let removed = &storage.remove_columns(4, 1)
+        testing.assert(removed.tag == 22 && removed.value == 200, "removal returned the wrong row")?
+        let last = &storage.take_columns(3, 2)
+        let middle = &storage.take_columns(2, 1)
+        let first = &storage.take_columns(1, 0)
+        testing.assert(last.tag == 44 && last.value == 400, "removal did not shift the last row")?
+        testing.assert(middle.tag == 33 && middle.value == 300, "removal did not shift the adjacent row")?
+        testing.assert(first.tag == 11 && first.value == 100, "removal changed the preceding row")?
+        testing.assert_eq(storage.len, UInt64(4), "removal changed backing capacity")?
+    }
+
     test "columnar storage push and take transfer an empty row without allocation" {
         defer let log = TestAllocator.open(system(), fail_at: .Some(1)).unwrap()
         var storage: Storage[ColumnExtentTestMarker, TestHandle[SystemAllocator]] = .{
@@ -501,6 +544,8 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
         }
         defer storage.dispose()
         &storage.push_columns(0, ColumnExtentTestMarker {}).unwrap()
+        &storage.push_columns(1, ColumnExtentTestMarker {}).unwrap()
+        let _removed = &storage.remove_columns(2, 0)
         let _taken = &storage.take_columns(1, 0)
         testing.assert_eq(storage.len, UInt64(4), "taking an empty row changed backing capacity")?
         testing.assert(storage.buffer.is_none(), "an empty row required backing storage")?

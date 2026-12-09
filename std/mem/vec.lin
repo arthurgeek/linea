@@ -1121,6 +1121,15 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
         .Some(value)
     }
 
+    fn _remove_columnar(inout self: Self, i: UInt64) -> Option[T] where carries(.Some: self) {
+        if i >= self.len {
+            return .None
+        }
+        let value = &self.storage.remove_columns(self.len, i)
+        self.len -= 1
+        .Some(value)
+    }
+
     fn _push_columnar(inout self: Self, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
         &self.storage.push_columns(self.len, value)?
         self.len += 1

@@ -2046,7 +2046,7 @@ const Function = struct {
             const raw = self.module.types.raw_accesses;
             if (mir.tagOf(id) == .store_indirect and mir.typeOf(operand) == .u64 and
                 (allowed == raw.storage_push_columns or allowed == raw.storage_take_columns or
-                    allowed == raw.storage_release_columns)) return true;
+                    allowed == raw.storage_remove_columns or allowed == raw.storage_release_columns)) return true;
             if (mir.tagOf(id) == .call) {
                 const call = mir.callOf(id);
                 if (call.func.index() < self.module.origins.len and call.args.len != 0 and call.args[0] == operand) {

@@ -453,6 +453,8 @@ pub fn lower(
     pool.raw_accesses.storage_push_columns = typing.raw_accesses.storage_push_columns;
     pool.raw_accesses.vec_pop_columnar = typing.raw_accesses.vec_pop_columnar;
     pool.raw_accesses.storage_take_columns = typing.raw_accesses.storage_take_columns;
+    pool.raw_accesses.vec_remove_columnar = typing.raw_accesses.vec_remove_columnar;
+    pool.raw_accesses.storage_remove_columns = typing.raw_accesses.storage_remove_columns;
     pool.raw_accesses.vec_truncate_columnar = typing.raw_accesses.vec_truncate_columnar;
     pool.raw_accesses.storage_release_columns = typing.raw_accesses.storage_release_columns;
     owned_pool = pool;
