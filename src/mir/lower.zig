@@ -1751,14 +1751,11 @@ const Lowerer = struct {
                 },
                 else => {},
             }
-            if (!fixed_array) {
-                const construction = self.typing.columnar_constructions.get(at) orelse return .ordinary;
-                return if (construction.isGrowableColumnar()) construction else .ordinary;
-            }
             if (self.instance_id != .none) {
                 if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
             }
             if (self.typing.columnar_constructions.get(at)) |storage| return storage;
+            if (!fixed_array) return .ordinary;
             // Named constants are materialized in their declared static layout.
             if (self.typing.constantValue(self.res.targetOf(at)) != null) return .ordinary;
             switch (tag) {

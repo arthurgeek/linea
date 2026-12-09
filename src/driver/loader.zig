@@ -3953,7 +3953,7 @@ fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink
     return checkProgram(gpa, gpa, program, names, sink, .program);
 }
 
-test "columnar Vec construction reaches MIR with the canonical library constructor" {
+test "columnar Vec construction reaches MIR and survives generic forwarding" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3964,8 +3964,12 @@ test "columnar Vec construction reaches MIR with the canonical library construct
         \\import std.mem
         \\@copyable
         \\struct Particle { x: Float32 }
+        \\fn forward[T](sink value: T) -> T { value }
         \\fn main() -> UInt8 {
-        \\    let _particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    let seed: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _particles = forward(seed)
+        \\    let plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    let _ordinary = forward(plain)
         \\    panic("finished")
         \\}
     );
@@ -3978,15 +3982,21 @@ test "columnar Vec construction reaches MIR with the canonical library construct
     const ast = &semantics.expanded.ast;
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var constructor: node.ExprId = .none;
+    var forwarding: std.ArrayList(node.ExprId) = .empty;
     for (0..ast.exprCount()) |i| {
         const expression = node.ExprId.at(@intCast(i));
         if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
-        if (!semantics.typing.raw_accesses.contextualVectorConstructor(call.target)) continue;
-        try testing.expectEqual(node.ExprId.none, constructor);
-        constructor = expression;
+        if (call.target != .declared) continue;
+        if (call.target.declared == semantics.typing.raw_accesses.vec_new) {
+            try testing.expectEqual(node.ExprId.none, constructor);
+            constructor = expression;
+        } else if (std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "forward")) {
+            try forwarding.append(gpa, expression);
+        }
     }
     try testing.expect(constructor != .none);
+    try testing.expectEqual(@as(usize, 2), forwarding.items.len);
     try semantics.typing.columnar_constructions.put(gpa, constructor, .columnar_vec);
 
     var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
@@ -3998,13 +4008,31 @@ test "columnar Vec construction reaches MIR with the canonical library construct
         for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
         return error.VerificationFailed;
     }
+    var formed = false;
+    var ordinary_forwarded: usize = 0;
+    var columnar_forwarded: usize = 0;
     for (lowered.functions) |*function| for (function.call_sites) |site| {
-        if (site.expr != constructor) continue;
-        try testing.expect(function.storageOf(site.call).array == .columnar_vec);
-        try testing.expect(function.callOf(site.call).forms_empty_columnar_vec);
-        return;
+        const storage = function.storageOf(site.call).array;
+        if (site.expr == constructor) {
+            try testing.expect(storage == .columnar_vec);
+            try testing.expect(function.callOf(site.call).forms_empty_columnar_vec);
+            formed = true;
+        } else if (std.mem.indexOfScalar(node.ExprId, forwarding.items, site.expr) != null) {
+            const call = function.callOf(site.call);
+            try testing.expect(!call.forms_empty_columnar_vec);
+            const callee = lowered.functionOf(call.func);
+            try testing.expectEqual(storage, callee.slotStorageOf(.at(0)).array);
+            try testing.expectEqual(storage, callee.returnStorage().array);
+            switch (storage) {
+                .ordinary => ordinary_forwarded += 1,
+                .columnar_vec => columnar_forwarded += 1,
+                else => return error.UnexpectedForwardedLayout,
+            }
+        }
     };
-    return error.MissingConstructorCall;
+    try testing.expect(formed);
+    try testing.expectEqual(@as(usize, 1), ordinary_forwarded);
+    try testing.expectEqual(@as(usize, 1), columnar_forwarded);
 }
 
 // Mutate the carried library itself: a program cannot redeclare these confined

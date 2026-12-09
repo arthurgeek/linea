@@ -1505,6 +1505,7 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_physical_result: bool = false,
+    reaches_growable_construction: bool = false,
     array_storage_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ArrayStorageUse)) = .empty,
     fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
@@ -1843,7 +1844,8 @@ fn instantiateWithReceipts(
         }
     }
 
-    if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result)
+    if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or
+        out.builder.reaches_physical_result or out.builder.reaches_growable_construction)
         try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
     if (!sink.hasErrors())
         try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
@@ -2115,9 +2117,10 @@ const ArrayResultFlow = struct {
                 }
                 switch (self.typing.get(ty)) {
                     .array, .borrow, .parameter => {},
+                    .struct_ => if (!self.table.reaches_growable_construction) continue,
                     else => continue,
                 }
-                if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
+                if (!self.canCarryColumnar(pool, try scope.through(pool, ty))) continue;
                 try self.connectValue(instance, event.source, try self.value(instance, event.expression));
             }
             for (block.operations.start..block.operations.end) |index| {
@@ -2151,7 +2154,7 @@ const ArrayResultFlow = struct {
                         if (tag == .init and operations.items(.replaces)[index]) {
                             const target = operations.items(.expression)[index];
                             const target_type = self.typing.exprType(target);
-                            if (!canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
+                            if (!self.canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
                             try self.assignments.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
                                 .from = try self.value(instance, source),
@@ -2169,10 +2172,11 @@ const ArrayResultFlow = struct {
                         const ty = self.typing.bindingType(binding);
                         switch (self.typing.get(ty)) {
                             .array, .borrow, .parameter => {},
+                            .struct_ => if (!self.table.reaches_growable_construction) continue,
                             else => continue,
                         }
                         const concrete = try scope.through(pool, ty);
-                        if (!canCarryColumnar(pool, concrete)) continue;
+                        if (!self.canCarryColumnar(pool, concrete)) continue;
                         const declared = self.modeOfBinding(instance, binding);
                         const fixed = switch (step) {
                             .field, .element_component, .payload => true,
@@ -2242,6 +2246,7 @@ const ArrayResultFlow = struct {
                     }
                 },
                 .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
+                .struct_literal => self.seed(fact, .ordinary),
                 // Success extracts the fixed ordinary payload. For an
                 // `else` the ownership graph supplies the other incoming edge.
                 .try_, .unwrap_else => self.seed(fact, .ordinary),
@@ -2273,6 +2278,10 @@ const ArrayResultFlow = struct {
                 .borrow, .dereference, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
+                    if (self.typing.columnar_constructions.get(item.expr) == .columnar_vec) {
+                        self.seed(fact, .columnar_vec);
+                        continue;
+                    }
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
                         if (call.target == .declared) {
                             const raw = self.typing.raw_accesses;
@@ -2354,7 +2363,7 @@ const ArrayResultFlow = struct {
         for (args, 0..) |arg, ordinal| {
             if (arg == .none) continue;
             const ty = try scope.through(pool, self.typing.exprType(arg));
-            if (!canCarryColumnar(pool, ty)) continue;
+            if (!self.canCarryColumnar(pool, ty)) continue;
             try arguments.append(self.scratch, .{
                 .ordinal = @intCast(ordinal),
                 .expression = arg,
@@ -2376,8 +2385,15 @@ const ArrayResultFlow = struct {
         if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
     }
 
-    fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
-        return columnarRowType(pool.view(), ty) != null;
+    fn canCarryColumnar(self: *const ArrayResultFlow, pool: *const Typing.Builder, ty: TypeId) bool {
+        const types = pool.view();
+        if (columnarRowType(types, ty) != null) return true;
+        if (!self.table.reaches_growable_construction) return false;
+        // Discovery's pool is still open. Track the nominal collection here;
+        // only a checked producer can seed the columnar mode, and MIR verifies
+        // that its settled row and allocator can use that physical layout.
+        const collection = types.collectionOf(types.observedReceiver(ty).receiver) orelse return false;
+        return collection.kind == .vec and types.get(collection.row) == .struct_;
     }
 
     fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
@@ -2395,7 +2411,7 @@ const ArrayResultFlow = struct {
             const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
             defer self.table.gpa.free(scope.args);
             const ty = try scope.through(pool, source.returns);
-            const result = if (canCarryColumnar(pool, ty)) try self.add() else null;
+            const result = if (self.canCarryColumnar(pool, ty)) try self.add() else null;
             self.results.items[ordinal] = result;
             const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
                 .declaration => |decl| .{ .declaration = decl },
@@ -3239,6 +3255,8 @@ const Discovery = struct {
     }
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
+        if (self.typing.columnar_constructions.get(expression) == .columnar_vec)
+            self.table.reaches_growable_construction = true;
         var formed = key;
         var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
         defer layouts.deinit(self.gpa);
@@ -3974,7 +3992,7 @@ const Discovery = struct {
     }
 
     fn comparisonTarget(self: *Discovery, expression: ExprId, role: ProtocolRole, trait: DeclId, operand: TypeId, found: Implemented) !void {
-        if (!ArrayResultFlow.canCarryColumnar(self.pool, operand)) return self.internImplemented(found);
+        if (columnarRowType(self.pool.view(), operand) == null) return self.internImplemented(found);
         if (self.ast.declIsExtern(found.member) or self.ast.declIsExport(found.member)) {
             const pair = self.ast.binary(expression);
             const storage: types_mod.StorageType = .{ .ty = operand, .array = .ordinary };
