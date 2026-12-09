@@ -10260,7 +10260,7 @@ pub const Typing = struct {
 
     const CanonicalSumPayload = struct { variant: u32, ty: TypeId };
 
-    fn columnarSumPayload(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
+    pub fn columnarSumPayload(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
         const success = self.columnarSumSuccess(ty) orelse return null;
         // `Vec.finish` returns a still-owned collection in Result[(), Self].
         // Its success has no storage to qualify, so only the error can carry it.

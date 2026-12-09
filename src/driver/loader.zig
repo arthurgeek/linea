@@ -4243,6 +4243,7 @@ test "columnar Vec survives canonical Option and Result construction and matchin
     for ([_]struct { carrier: []const u8, constructor: []const u8, empty_value: []const u8, empty_pattern: []const u8 }{
         .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some", .empty_value = ".None", .empty_pattern = "None" },
         .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok", .empty_value = ".Err(7)", .empty_pattern = "Err(_)" },
+        .{ .carrier = "Result[(), mem.Vec[Particle]]", .constructor = "Err", .empty_value = ".Ok(())", .empty_pattern = "Ok(_)" },
     }) |example| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

@@ -1941,7 +1941,7 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
 
 fn columnarCollectionCandidate(types: Typing, ty: TypeId) bool {
     const receiver = types.observedReceiver(ty).receiver;
-    const held = if (types.columnarSumSuccess(receiver)) |success| success.ty else receiver;
+    const held = if (types.columnarSumPayload(receiver)) |payload| payload.ty else receiver;
     const collection = types.collectionOf(held) orelse return false;
     return types.get(collection.row) == .struct_;
 }
@@ -2012,6 +2012,7 @@ const ArrayResultFlow = struct {
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
     const QualifiedBinding = struct { source: Value, array: Fact };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
+    const SumReturn = struct { ordinary_variant: u32, ordinary_is_failure: bool };
     const Call = struct {
         site: Value,
         protocol: ?ProtocolRole,
@@ -2100,7 +2101,7 @@ const ArrayResultFlow = struct {
         body: @import("../ownership/cfg.zig").ValueFlow.Body,
         instance: InstanceId,
         result: ?Fact,
-        growable_failure: ?u32,
+        sum_return: ?SumReturn,
         pool: *Typing.Builder,
         scope: types_mod.Instantiation,
     ) !void {
@@ -2156,12 +2157,12 @@ const ArrayResultFlow = struct {
                 if (source == .none) continue;
                 switch (tag) {
                     .returned => if (result) |destination| {
-                        if (growable_failure) |failure| {
+                        if (sum_return) |sum| {
                             const exit = self.ast.exprTag(operations.items(.expression)[index]);
-                            // A freshly formed failure uses the result layout.
-                            // Returning an existing sum still constrains it.
-                            if (exit == .try_) continue;
-                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == failure) continue;
+                            // A newly formed ordinary alternative uses the
+                            // result layout selected by its columnar payload.
+                            if (exit == .try_ and sum.ordinary_is_failure) continue;
+                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
                         }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;
@@ -2206,9 +2207,9 @@ const ArrayResultFlow = struct {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
                                 const types = pool.view();
                                 const sum = types.observedReceiver(carrier).receiver;
-                                const success = types.columnarSumSuccess(sum) orelse break :fixed true;
+                                const selected = types.columnarSumPayload(sum) orelse break :fixed true;
                                 const bound = types.observedReceiver(concrete).receiver;
-                                break :fixed payload.variant != success.variant or success.ty != bound or
+                                break :fixed payload.variant != selected.variant or selected.ty != bound or
                                     !columnarCollectionCandidate(types, sum);
                             },
                             .whole => if (projection == .part)
@@ -2268,7 +2269,9 @@ const ArrayResultFlow = struct {
         const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
         defer self.table.gpa.free(scope.args);
         const carrier = try scope.through(pool, written);
-        return columnarCollectionCandidate(pool.view(), carrier);
+        const types = pool.view();
+        const payload = types.columnarSumPayload(carrier) orelse return false;
+        return types.successVariantOf(carrier) == payload.variant and columnarCollectionCandidate(types, carrier);
     }
 
     fn finishSources(self: *ArrayResultFlow, pool: *Typing.Builder) !void {
@@ -2338,10 +2341,10 @@ const ArrayResultFlow = struct {
                         }
                     }
                     if (self.table.has_growable_construction) {
-                        if (self.typing.columnarSumSuccess(self.typing.exprType(item.expr))) |success| {
+                        if (self.typing.columnarSumPayload(self.typing.exprType(item.expr))) |selected| {
                             const call = self.ast.call(item.expr);
                             if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, item.expr)) |variant| {
-                                if (variant == success.variant and call.args.len == 1)
+                                if (variant == selected.variant and call.args.len == 1)
                                     try self.connectValue(item.instance, call.args[0], fact)
                                 else
                                     self.seed(fact, .ordinary);
@@ -2478,10 +2481,14 @@ const ArrayResultFlow = struct {
             const ty = try scope.through(pool, source.returns);
             const result = if (self.canCarryColumnar(pool, ty)) try self.add() else null;
             const types = pool.view();
-            const growable_failure = if (self.table.has_growable_construction and result != null and types.columnarSumSuccess(ty) != null)
-                types.failureVariantOf(ty)
-            else
-                null;
+            const selected = if (self.table.has_growable_construction and result != null) types.columnarSumPayload(ty) else null;
+            const sum_return: ?SumReturn = if (selected) |payload| sum: {
+                const failure = types.failureVariantOf(ty).?;
+                break :sum .{
+                    .ordinary_variant = if (payload.variant == failure) types.successVariantOf(ty).? else failure,
+                    .ordinary_is_failure = payload.variant != failure,
+                };
+            } else null;
             self.results.items[ordinal] = result;
             const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
                 .declaration => |decl| .{ .declaration = decl },
@@ -2489,7 +2496,7 @@ const ArrayResultFlow = struct {
                 else => unreachable,
             };
             if (execution.bodyFor(body_key)) |body|
-                try self.recordBody(execution, body, instance_id, result, growable_failure, pool, scope);
+                try self.recordBody(execution, body, instance_id, result, sum_return, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
             if (self.table.array_storage_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
@@ -3744,8 +3751,8 @@ const Discovery = struct {
                 const ty = try self.pool.variantFieldType(carrier, variant, @intCast(index));
                 if (self.table.has_growable_construction) {
                     const types = self.pool.view();
-                    if (types.columnarSumSuccess(carrier)) |success| {
-                        if (success.variant == variant and columnarCollectionCandidate(types, carrier)) continue;
+                    if (types.columnarSumPayload(carrier)) |payload| {
+                        if (payload.variant == variant and columnarCollectionCandidate(types, carrier)) continue;
                     }
                 }
                 try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);

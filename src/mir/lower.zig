@@ -4230,14 +4230,12 @@ const Lowerer = struct {
         const value = self.ast.unaryOperand(id);
         const result = result: {
             if (value == .none) break :result try self.nothing(.unit, span);
-            const view = self.types();
-            if (self.b.return_array.isGrowableColumnar() and view.columnarSumSuccess(self.answers) != null) {
-                if (constructedVariant(self.ast, self.res, self.typing, value)) |variant| {
-                    if (view.failureVariantOf(self.answers) == variant) {
-                        var owned = try self.columnarVariantDestination(self.answers, self.b.return_array, span);
-                        if (owned) |*dest| break :result try self.exprInto(value, dest);
-                    }
-                }
+            if (self.b.return_array.isGrowableColumnar() and
+                self.types().columnarSumPayload(self.answers) != null and
+                constructedVariant(self.ast, self.res, self.typing, value) != null)
+            {
+                var owned = try self.columnarVariantDestination(self.answers, self.b.return_array, span);
+                if (owned) |*dest| break :result try self.exprInto(value, dest);
             }
             break :result try self.expr(value);
         };
