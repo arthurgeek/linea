@@ -36,3 +36,28 @@ the caller's vector.
   $ sed 's/@simd //g; s/inout rows: mem[.]View/inout rows: @simd mem.View/' ordinary.lin > view.lin
   $ linea dump-mir --function=update view.lin > view.mir
   $ grep -q '^@simd loop ' view.mir
+
+The caller can also run a kernel directly on the vector. Both an unallocated
+vector and a reserved vector with no live rows execute zero packets.
+
+  $ for layout in ordinary columnar; do
+  >     awk '/^fn update/ { sub(/mem[.]View/, "mem.Vec") } /    defer var rows/ || /    &rows[.]reserve/ { print; print "    update(&rows, 2.0)"; next } /    var write =/ { skip = 1; next } /    &rows[.]split/ { print "    update(&rows, scale)"; skip = 0; next } !skip { sub(/rows\[0\][.]signal != 0[.]0/, "rows[0].signal != 0.5"); print }' "$layout.lin" > "$layout-owned.lin"
+  >     linea dump-mlir --function=update "$layout-owned.lin" > "$layout-owned.mlir" && grep -Eq 'arith[.]mulf .* : vector<[0-9]+xf32>' "$layout-owned.mlir" || exit
+  >     PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$layout-owned.lin" || exit
+  >     PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$layout-owned.lin" || exit
+  > done
+
+Spare capacity does not authorize a SIMD access beyond the live rows.
+
+  $ for layout in ordinary columnar; do
+  >     awk '/    update\(&rows, 2[.]0\)/ { next } { sub(/\.\.rows[.]length\(\) \{/, "..(rows.length() + 1) {"); print }' "$layout-owned.lin" > "$layout-overrun.lin"
+  >     sed 's/@simd //g' "$layout-overrun.lin" > "$layout-reference.lin"
+  >     for mode in overrun reference; do
+  >         if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 "$1.lin" > "$1.out" 2> "$1.err"; exit "$?"' sh "$layout-$mode" 2>/dev/null; then
+  >             echo "$layout-$mode accepted an out-of-bounds row"; exit 1
+  >         fi
+  >     done
+  >     grep -q 'index out of bounds' "$layout-overrun.err" || exit
+  >     sed 's/-overrun[.]lin/-reference.lin/g' "$layout-overrun.err" > "$layout-normalized.err"
+  >     cmp "$layout-reference.err" "$layout-normalized.err" || exit
+  > done

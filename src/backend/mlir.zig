@@ -3000,8 +3000,17 @@ const FunctionEmitter = struct {
     }
 
     fn rangeWordAddress(self: *FunctionEmitter, serial: usize, word: []const u8, base: InstId, offset: u32) std.Io.Writer.Error!void {
+        return self.rangeWordAddressFrom(serial, word, .{ .value = base }, offset);
+    }
+
+    const RangeBase = union(enum) { value: InstId, text: []const u8 };
+
+    fn rangeWordAddressFrom(self: *FunctionEmitter, serial: usize, word: []const u8, base: RangeBase, offset: u32) std.Io.Writer.Error!void {
         try self.w.print("    %vr{d}_{s}_at = llvm.getelementptr ", .{ serial, word });
-        try self.writeValue(base);
+        switch (base) {
+            .value => |value| try self.writeValue(value),
+            .text => |text| try self.w.writeAll(text),
+        }
         try self.w.print("[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{offset});
     }
 
@@ -3020,8 +3029,12 @@ const FunctionEmitter = struct {
 
     fn columnarVectorWords(self: *FunctionEmitter, n: usize, owner: InstId) std.Io.Writer.Error!void {
         const header = self.module.types.columnarVectorHeader(self.mir.storageOf(owner)).?;
+        try self.columnarVectorWordsFrom(n, header, .{ .value = owner });
+    }
+
+    fn columnarVectorWordsFrom(self: *FunctionEmitter, n: usize, header: types_mod.ColumnarVectorHeader, owner: RangeBase) std.Io.Writer.Error!void {
         for ([3][]const u8{ "length", "capacity", "tag" }, [3]u32{ header.length, header.capacity, header.buffer_tag }) |word, offset| {
-            try self.rangeWordAddress(n, word, owner, offset);
+            try self.rangeWordAddressFrom(n, word, owner, offset);
             try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
         }
         try self.w.print("    %vr{d}_fits = arith.cmpi ule, %vr{d}_length, %vr{d}_capacity : i64\n", .{ n, n, n });
@@ -3030,7 +3043,7 @@ const FunctionEmitter = struct {
         try self.w.print("    %vr{d}_some = arith.constant {d} : i64\n", .{ n, header.some });
         try self.w.print("    %vr{d}_has_buffer = arith.cmpi eq, %vr{d}_tag, %vr{d}_some : i64\n", .{ n, n, n });
         try self.w.print("    %vr{d}_base = scf.if %vr{d}_has_buffer -> (i64) {{\n", .{ n, n });
-        try self.rangeWordAddress(n, "buffer_base", owner, header.buffer_base);
+        try self.rangeWordAddressFrom(n, "buffer_base", owner, header.buffer_base);
         try self.w.print("      %vr{d}_buffer_base = llvm.load %vr{d}_buffer_base_at : !llvm.ptr -> i64\n", .{ n, n });
         try self.w.print("      scf.yield %vr{d}_buffer_base : i64\n    }} else {{\n", .{n});
         try self.w.print("      %vr{d}_none = arith.constant {d} : i64\n", .{ n, header.none });
@@ -3157,20 +3170,28 @@ const FunctionEmitter = struct {
 
     /// The verified range retains the allocation's checked capacity and its
     /// live origin. Use both before the packet loop computes relative rows.
-    pub fn borrowedColumnBase(self: *FunctionEmitter, instruction: InstId, address: InstId, descriptor: []const u8, backing: []const u8, base: []const u8, column: u32) std.Io.Writer.Error!void {
+    pub fn borrowedColumnWords(self: *FunctionEmitter, instruction: InstId, address: InstId, header: u32, descriptor: []const u8, base: []const u8, length: []const u8, column: u32) std.Io.Writer.Error!void {
         const part = self.mir.columnTransferOf(address);
-        const layout = self.module.types.columnarRangeLayout();
-        const row = self.module.types.collectionOf(self.mir.typeOf(part.collection)).?.row;
+        const types = &self.module.types;
+        const storage = self.mir.storageOf(part.collection);
+        const row = types.collectionOf(storage.ty).?.row;
         // Scalar cleanup emits the original instruction with its own names.
         const n = self.mir.insts.len + instruction.index();
-        for ([_]types_mod.ColumnarRangeLayout.Field{ .capacity, .start }) |field| {
-            const word = @tagName(field);
-            try self.w.print("    %vr{d}_{s}_at = llvm.getelementptr {s}[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{ n, word, descriptor, layout.offset(field) });
-            try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ n, word, n, word });
+        const vector = storage.array == .columnar_vec;
+        if (vector) {
+            try self.columnarVectorWordsFrom(n, types.columnarVectorHeader(storage).?, .{ .text = descriptor });
+        } else {
+            const layout = types.columnarRangeLayout();
+            for ([_]types_mod.ColumnarRangeLayout.Field{ .base, .capacity, .start, .count }) |field| {
+                const word = @tagName(field);
+                try self.rangeWordAddressFrom(n, word, .{ .text = descriptor }, layout.offset(field));
+                try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ n, word, n, word });
+            }
         }
         try self.columnarPrefix(n, row, column);
-        try self.columnarCellOffset(n, column, "start");
-        try self.w.print("    {s} = arith.addi {s}, %vr{d}_cell_offset{d} : i64\n", .{ base, backing, n, column });
+        try self.columnarCellOffset(n, column, if (vector) "zero" else "start");
+        try self.w.print("    {s} = arith.addi %vr{d}_base, %vr{d}_cell_offset{d} : i64\n", .{ base, n, n, column });
+        try self.w.print("    {s} = arith.addi %vr{d}_{s}, %l{d}_zero : i64\n", .{ length, n, if (vector) "length" else "count", header });
     }
 
     fn columnarProjection(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {

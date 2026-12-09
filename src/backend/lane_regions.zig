@@ -2,6 +2,7 @@
 //! identities and target widths. A request is not an independence certificate.
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
+const types_mod = @import("../sema/types.zig");
 const flow = @import("../mir/control_flow.zig");
 const lanes = @import("lane_functions.zig");
 const local_values = @import("../mir/local_values.zig");
@@ -22,6 +23,7 @@ pub const Access = struct {
         base_offset: u64,
         length_offset: u64,
         descriptor_bytes: u64,
+        backing_extent_offset: ?u64 = null,
         shift: ?mir.LocalId = null,
     };
     pub const Indexed = struct {
@@ -231,15 +233,14 @@ pub const Report = struct {
         const raw = f.rawAddressOf(f.rawAccessOf(record.row_address)) orelse return false;
         if (!access.record_field or access.record_column != null or access.indexed != null or access.extent != 0 or
             access.borrowed_field_offset != record.field_offset or access.stride != record.stride or
-            fields.shift != null or fields.base_offset != record.descriptor.at.offset or fields.length_offset != record.descriptor.len.offset or
-            f.tagOf(raw.byte_offset) != .mul or f.tagOf(raw.byte_extent) != .mul) return false;
+            !std.meta.eql(fields, record.descriptor) or f.tagOf(raw.byte_offset) != .mul) return false;
         const row = f.binaryOf(raw.byte_offset);
-        const extent = f.binaryOf(raw.byte_extent);
         const base = descriptorField(f, raw.base) orelse return false;
-        const length = descriptorField(f, extent.lhs) orelse return false;
-        if (base.local != access.storage or length.local != access.storage or base.offset != fields.base_offset or length.offset != fields.length_offset or
-            f.tagOf(row.rhs) != .constant or f.constantOf(row.rhs) != record.stride or
-            f.tagOf(extent.rhs) != .constant or f.constantOf(extent.rhs) != record.stride) return false;
+        const extent = if (fields.backing_extent_offset != null) raw.byte_extent else scaledInput(f, raw.byte_extent, record.stride) orelse return false;
+        const length = descriptorField(f, extent) orelse return false;
+        if (base.local != access.storage or length.local != base.local or base.offset != fields.base_offset or
+            length.offset != (fields.backing_extent_offset orelse fields.length_offset) or
+            f.tagOf(row.rhs) != .constant or f.constantOf(row.rhs) != record.stride) return false;
         return self.matchesBorrowedDisplacement(region, row.lhs, record.stride, record.field_offset, access.offset);
     }
 
@@ -614,6 +615,7 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
 const IndexBound = struct { index: mir.InstId, length: mir.InstId };
 const AddressChecks = struct {
     indices: std.AutoHashMapUnmanaged(IndexBound, mir.InstId) = .empty,
+    live_indices: std.AutoHashMapUnmanaged(mir.InstId, mir.InstId) = .empty,
     overflow: std.AutoHashMapUnmanaged(mir.InstId, mir.InstId) = .empty,
 };
 
@@ -624,7 +626,7 @@ const BorrowedAccess = struct {
     field_offset: ?u32 = null,
     column: ?u32 = null,
     index: mir.InstId,
-    control: [26]mir.InstId,
+    control: [31]mir.InstId,
 };
 
 fn storageAddress(f: *const mir.Mir, address: mir.InstId) ?mir.InstId {
@@ -636,8 +638,26 @@ const BorrowedRecord = struct {
     row_address: mir.InstId,
     stride: u64,
     field_offset: u32,
-    descriptor: @import("../sema/types.zig").Typing.TextFields,
+    descriptor: Access.Borrowed,
 };
+
+fn ordinaryVectorWords(module: *const mir.Module, ty: types_mod.TypeId, collection: types_mod.Typing.Collection) ?Access.Borrowed {
+    const types = &module.types;
+    const slots = types.lookupField(ty, "storage") orelse return null;
+    const count = types.lookupField(ty, "len") orelse return null;
+    if (types.declOfType(slots.ty) != types.raw_accesses.storage or count.ty != .u64 or
+        !std.mem.eql(types_mod.TypeId, types.appliedTo(slots.ty), &.{ collection.row, collection.allocator orelse return null })) return null;
+    const at = types.lookupField(slots.ty, "at") orelse return null;
+    const bytes = types.lookupField(slots.ty, "len") orelse return null;
+    if (types.raw_accesses.addressElement(types, at.ty) != collection.row or
+        types.layoutOf(at.ty).size != types.layoutOf(.u64).size or bytes.ty != .u64) return null;
+    return .{
+        .base_offset = @as(u64, slots.offset) + at.offset,
+        .length_offset = count.offset,
+        .descriptor_bytes = module.layoutOf(ty).size,
+        .backing_extent_offset = @as(u64, slots.offset) + bytes.offset,
+    };
+}
 
 fn borrowedRecord(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId, local: mir.LocalId) ?BorrowedRecord {
     if (f.tagOf(address) != .field_addr) return null;
@@ -648,11 +668,16 @@ fn borrowedRecord(module: *const mir.Module, f: *const mir.Mir, address: mir.Ins
     if (storage.array != .ordinary) return null;
     const collection = types.collectionOf(storage.ty) orelse return null;
     if (types.get(collection.row) != .struct_ or f.typeOf(field.base) != collection.row) return null;
-    const descriptor = switch (collection.kind) {
-        .slice => types.sliceFields(storage.ty),
-        .view => types.viewFields(storage.ty),
-        .vec => null,
-    } orelse return null;
+    const descriptor = if (collection.kind == .vec)
+        ordinaryVectorWords(module, storage.ty, collection) orelse return null
+    else descriptor: {
+        const fields = (if (collection.kind == .slice) types.sliceFields(storage.ty) else types.viewFields(storage.ty)) orelse return null;
+        break :descriptor Access.Borrowed{
+            .base_offset = fields.at.offset,
+            .length_offset = fields.len.offset,
+            .descriptor_bytes = module.layoutOf(storage.ty).size,
+        };
+    };
     const ordinal = @intFromEnum(field.part);
     if (ordinal >= types.fieldCount(collection.row)) return null;
     const member = types.fieldStorage(collection.row, ordinal);
@@ -671,15 +696,29 @@ fn borrowedDisplacement(expression: Linear, stride: u64, field: u32) ?i128 {
     return if (field_overflow == 0) offset else null;
 }
 
-fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.LocalId, offset: u64, address: mir.InstId, base: mir.InstId } {
+fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.LocalId, offset: u64, address: mir.InstId, base: mir.InstId, parent: mir.InstId } {
     if (f.tagOf(id) != .load_indirect or f.typeOf(id) != .u64) return null;
     const address = f.unaryOf(id);
     if (f.tagOf(address) != .field_addr) return null;
     const field = f.fieldAddrOf(address);
-    if (field.variant != .none or f.tagOf(field.base) != .load or f.tagOf(field.offset) != .constant) return null;
-    const local = f.localOf(field.base);
+    if (field.variant != .none or f.tagOf(field.offset) != .constant) return null;
+    var offset = std.math.cast(u32, f.constantOf(field.offset)) orelse return null;
+    var base = field.base;
+    var parent: mir.InstId = .none;
+    if (f.tagOf(base) == .field_addr) {
+        parent = base;
+        const outer = f.fieldAddrOf(base);
+        if (outer.variant != .none or f.tagOf(outer.offset) != .constant) return null;
+        const outer_offset = std.math.cast(u32, f.constantOf(outer.offset)) orelse return null;
+        const combined, const overflow = @addWithOverflow(offset, outer_offset);
+        if (overflow != 0) return null;
+        offset = combined;
+        base = outer.base;
+    }
+    if (f.tagOf(base) != .load) return null;
+    const local = f.localOf(base);
     if (local.index() >= f.param_count or f.slotRoleOf(local) != .managed_address) return null;
-    return .{ .local = local, .offset = std.math.cast(u64, f.constantOf(field.offset)) orelse return null, .address = address, .base = field.base };
+    return .{ .local = local, .offset = offset, .address = address, .base = base, .parent = parent };
 }
 
 fn borrowedColumn(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId, writes: bool) ?BorrowedAccess {
@@ -689,10 +728,10 @@ fn borrowedColumn(module: *const mir.Module, f: *const mir.Mir, address: mir.Ins
     const local = f.localOf(part.collection);
     if (local.index() >= f.param_count or f.slotRoleOf(local) != .managed_address) return null;
     const storage = f.slotStorageOf(local);
-    if (storage.array != .columnar_range or !storage.compatible(f.storageOf(part.collection))) return null;
+    if (!storage.array.isGrowableColumnar() or !storage.compatible(f.storageOf(part.collection))) return null;
     const types = &module.types;
     const collection = types.collectionOf(storage.ty) orelse return null;
-    if (collection.kind == .vec or (writes and collection.kind != .view) or ordinal >= types.fieldCount(collection.row)) return null;
+    if ((writes and collection.kind == .slice) or ordinal >= types.fieldCount(collection.row)) return null;
     const convention = types.callableParams(types.get(f.signature).callable)[local.index()].convention;
     if (convention != .inout and (writes or convention != .read)) return null;
     const member = types.fieldStorage(collection.row, ordinal);
@@ -700,19 +739,27 @@ fn borrowedColumn(module: *const mir.Module, f: *const mir.Mir, address: mir.Ins
     const stride = types.strideOf(member.ty);
     if (stride == 0) return null;
     const layout = types.columnarRangeLayout();
+    const descriptor: Access.Borrowed = if (collection.kind == .vec) descriptor: {
+        const header = types.columnarVectorHeader(storage) orelse return null;
+        break :descriptor .{
+            .base_offset = header.buffer_base,
+            .length_offset = header.length,
+            .descriptor_bytes = module.layoutOfStorage(storage).size,
+        };
+    } else .{
+        .base_offset = layout.offset(.base),
+        .length_offset = layout.offset(.count),
+        .descriptor_bytes = layout.storage.size,
+    };
     const check = f.checkOf(part.bounds);
     if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt) return null;
     const indices = f.binaryOf(check.value);
     if (indices.lhs != part.row) return null;
     const count = descriptorField(f, indices.rhs) orelse return null;
-    if (count.base != part.collection or count.offset != layout.offset(.count)) return null;
+    if (count.base != part.collection or count.parent != .none or count.offset != descriptor.length_offset) return null;
     var result: BorrowedAccess = .{
         .storage = local,
-        .fields = .{
-            .base_offset = layout.offset(.base),
-            .length_offset = layout.offset(.count),
-            .descriptor_bytes = layout.storage.size,
-        },
+        .fields = descriptor,
         .stride = stride,
         .column = ordinal,
         .index = part.row,
@@ -722,12 +769,17 @@ fn borrowedColumn(module: *const mir.Module, f: *const mir.Mir, address: mir.Ins
     return result;
 }
 
-fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *const AddressChecks) ?struct { check: mir.InstId, input: mir.InstId } {
-    const check = checks.overflow.get(product) orelse return null;
+fn scaledInput(f: *const mir.Mir, product: mir.InstId, bytes: u64) ?mir.InstId {
     if (f.tagOf(product) != .mul) return null;
     const pair = f.binaryOf(product);
     if (f.tagOf(pair.rhs) != .constant or f.constantOf(pair.rhs) != bytes) return null;
-    return .{ .check = check, .input = pair.lhs };
+    return pair.lhs;
+}
+
+const CheckedScale = struct { check: mir.InstId, input: mir.InstId };
+
+fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *const AddressChecks) ?CheckedScale {
+    return .{ .check = checks.overflow.get(product) orelse return null, .input = scaledInput(f, product, bytes) orelse return null };
 }
 
 const ShiftedIndex = struct {
@@ -771,20 +823,32 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     // The verified scalar alignment check tests the byte offset. A scaled
     // index is aligned to the element layout once its multiplication fits.
     if (stride == 0 or stride % layout.alignment != 0) return null;
-    const extent = checkedScale(f, parts.byte_extent, stride, checks) orelse return null;
+    const backing_extent = if (record) |field| field.descriptor.backing_extent_offset else null;
+    const extent: CheckedScale = if (backing_extent == null)
+        checkedScale(f, parts.byte_extent, stride, checks) orelse return null
+    else
+        .{ .check = mir.InstId.none, .input = parts.byte_extent };
     const offset = checkedScale(f, parts.byte_offset, stride, checks) orelse return null;
     const length = descriptorField(f, extent.input) orelse return null;
     if (base.local != length.local or base.offset == length.offset) return null;
+    if (backing_extent == null and (base.parent != .none or length.parent != .none)) return null;
+    const index_check = if (backing_extent != null)
+        checks.live_indices.get(offset.input) orelse return null
+    else
+        checks.indices.get(.{ .index = offset.input, .length = extent.input }) orelse return null;
+    const live_count = f.binaryOf(f.checkOf(index_check).value).rhs;
+    const live = descriptorField(f, live_count) orelse return null;
+    if (live.local != base.local or live.parent != .none) return null;
     if (record) |field| {
-        if (base.offset != field.descriptor.at.offset or length.offset != field.descriptor.len.offset) return null;
+        if (base.offset != field.descriptor.base_offset or live.offset != field.descriptor.length_offset or
+            length.offset != (backing_extent orelse field.descriptor.length_offset)) return null;
     }
     const signature = module.types.get(f.signature).callable;
     const convention = module.types.callableParams(signature)[base.local.index()].convention;
     if (writes and convention != .inout) return null;
     if (!writes and convention != .read and convention != .inout) return null;
     const descriptor_size = module.layoutOf(f.locals[base.local.index()]).size;
-    if (descriptor_size < 8 or base.offset > descriptor_size - 8 or length.offset > descriptor_size - 8) return null;
-    const index_check = checks.indices.get(.{ .index = offset.input, .length = extent.input }) orelse return null;
+    if (descriptor_size < 8 or base.offset > descriptor_size - 8 or length.offset > descriptor_size - 8 or live.offset > descriptor_size - 8) return null;
     const alignment = if (raw.alignment_check != .none) f.checkOf(raw.alignment_check).value else .none;
     const shift = shiftedIndex(f, offset.input, checks);
     if (record != null and shift != null) return null;
@@ -792,8 +856,9 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
         .storage = base.local,
         .fields = .{
             .base_offset = base.offset,
-            .length_offset = length.offset,
+            .length_offset = live.offset,
             .descriptor_bytes = descriptor_size,
+            .backing_extent_offset = backing_extent,
             .shift = if (shift) |shifted| shifted.local else null,
         },
         .stride = stride,
@@ -826,6 +891,11 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
             if (shift) |shifted| shifted.load else .none,
             if (shift) |shifted| shifted.sum else .none,
             if (shift != null) offset.input else .none,
+            base.parent,
+            length.parent,
+            live_count,
+            live.address,
+            live.base,
         },
     };
 }
@@ -1005,6 +1075,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     // Only checks earlier in this block can witness a borrowed access.
     for (blocks.items) |block| {
         address_checks.indices.clearRetainingCapacity();
+        address_checks.live_indices.clearRetainingCapacity();
         address_checks.overflow.clearRetainingCapacity();
         for (f.instsOf(block)) |id| {
             const address = switch (f.tagOf(id)) {
@@ -1015,6 +1086,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (check.kind == .index_out_of_bounds and f.tagOf(check.value) == .cmp_lt) {
                         const pair = f.binaryOf(check.value);
                         try address_checks.indices.put(temporary, .{ .index = pair.lhs, .length = pair.rhs }, id);
+                        try address_checks.live_indices.put(temporary, pair.lhs, id);
                     }
                     continue;
                 },
