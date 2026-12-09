@@ -4706,7 +4706,7 @@ const RequestFlow = struct {
                         // are distinct. Explicit written requests still apply.
                         try frame.answers.append(self.gpa, question.known);
                     },
-                    .product => if (view.seeds.items.len == 0) {
+                    .product, .range => if (view.seeds.items.len == 0) {
                         frame.direct = .unsupported;
                         return;
                     },
@@ -8112,7 +8112,7 @@ const RequestBody = struct {
         // Borrowing creates a descriptor with its own physical identity.
         flow.views.physicalRecipe(range, .computation);
         try flow.graph().connect(source, range);
-        try flow.views.forward(flow.gpa, source, range);
+        flow.views.rangeRequest(source, range);
     }
 
     fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
@@ -10437,7 +10437,7 @@ const RequestViewGraph = struct {
         }
     };
     const Origin = struct { site: @import("../ownership/cfg.zig").ValueFlow.ValueSite, set: @import("../ownership/cfg.zig").AliasRoutes.SetId };
-    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed };
+    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed, range };
     // Request dependency is not value equality: negate(x), for example, may
     // inherit x's request while producing a different value. This recipe is
     // recorded by the existing expression consumer, never inferred from modes.
@@ -10605,6 +10605,18 @@ const RequestViewGraph = struct {
         try self.nodes.items(.sources)[to.index()].append(gpa, from);
     }
 
+    fn rangeRequest(self: *@This(), source: RepresentationFacts.FactId, destination: RepresentationFacts.FactId) void {
+        const from = self.by_fact.get(source) orelse return;
+        const to = self.by_fact.get(destination) orelse return;
+        const kind = self.nodes.items(.kind)[to.index()];
+        std.debug.assert(kind == .unknown or kind == .forward);
+        self.assertSourceMutable(to);
+        // A new descriptor inherits traversal intent. Its header fields do
+        // not project through the owner's type.
+        self.nodes.items(.kind)[to.index()] = .range;
+        self.nodes.items(.parent)[to.index()] = from;
+    }
+
     fn select(self: *@This(), destination: RepresentationFacts.FactId, parent: RepresentationFacts.FactId, step: ComponentProjection) void {
         const to = self.by_fact.get(destination) orelse return;
         const from = self.by_fact.get(parent) orelse return;
@@ -10691,7 +10703,7 @@ const RequestPhysicalValues = struct {
         switch (view.kind) {
             .ordinary => return if (query.field == null) .atom else .unknown,
             .input => return .atom,
-            .unknown, .unsupported => return .unknown,
+            .unknown, .unsupported, .range => return .unknown,
             .forward => return if (view.sources.items.len == 0) .unknown else .sources,
             .product => {
                 const field = query.field orelse return .atom;
@@ -11510,6 +11522,14 @@ const RequestViewEvaluator = struct {
                     .input => merge(&frames.items[top].answer, try context.input(view.owner, view.parameter, view.ty, self, query.path)),
                     .forward => for (view.sources.items) |source| {
                         try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                    },
+                    .range => {
+                        if (query.path == .root)
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = .root })
+                        else if (view.sources.items.len == 0)
+                            merge(&frames.items[top].answer, null);
+                        for (view.sources.items) |source|
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
                     },
                     .selected => {
                         const path = try self.prepend(view.projection, query.path);
@@ -12438,8 +12458,12 @@ const RequestProfileBuilder = struct {
                     },
                     .unsupported => frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed),
                     .selected => try frame.dependencies.append(self.gpa, .{ .source = .{ .view = view.parent.?, .owner = query.owner, .environment = query.environment } }),
-                    .forward => for (view.sources.items) |input| {
-                        try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                    .forward, .range => {
+                        for (view.sources.items) |input| {
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                        }
+                        if (view.kind == .range)
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = view.parent.?, .owner = query.owner, .environment = query.environment } });
                     },
                     .borrowed => {
                         if (view.parent) |target| try frame.dependencies.append(self.gpa, .{ .source = .{ .view = target, .owner = query.owner, .environment = query.environment } });
@@ -12527,6 +12551,7 @@ const RequestProfileBuilder = struct {
             .source => |source_query| {
                 const view = flow.views.nodes.get(source_query.view.index());
                 const fixed = if (view.seeds.items.len == 0) SupportId.empty else try self.seeds.written(view.seeds.items, try self.annotationOwner(source_query.owner));
+                const inputs = if (view.kind == .range) answers[0 .. answers.len - 1] else answers;
                 var base: Id = .none;
                 if (view.kind == .selected) {
                     std.debug.assert(answers.len == 2);
@@ -12534,7 +12559,7 @@ const RequestProfileBuilder = struct {
                 } else {
                     var different = false;
                     var have_source = false;
-                    for (answers) |answer| {
+                    for (inputs) |answer| {
                         if (!have_source) {
                             base = answer;
                             have_source = true;
@@ -12544,10 +12569,23 @@ const RequestProfileBuilder = struct {
                     if (different) {
                         if (self.numericLeaf(view.ty) or self.scalar(view.ty)) {
                             var merged: Mode = .ordinary;
-                            for (answers) |answer| merged = merge(merged, self.mode(answer));
+                            for (inputs) |answer| merged = merge(merged, self.mode(answer));
                             if (view.kind == .borrowed and view.parent == null) merged = merge(merged, .unknown);
                             base = try self.leaf(view.ty, merged);
-                        } else base = try self.choice(view.ty, answers);
+                        } else base = try self.choice(view.ty, inputs);
+                    }
+                }
+                if (view.kind == .range) {
+                    const intent = self.mode(answers[answers.len - 1]);
+                    if (base == .none) {
+                        base = try self.leaf(view.ty, intent);
+                    } else {
+                        const request = switch (intent) {
+                            .ordinary => SupportId.empty,
+                            .unknown => try self.seeds.leaf(.unknown),
+                            .requested => try self.seeds.store.input(.constant),
+                        };
+                        base = try self.annotation(base, view.ty, request);
                     }
                 }
                 return self.annotation(base, view.ty, fixed);
