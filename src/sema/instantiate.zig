@@ -2161,19 +2161,7 @@ const ArrayResultFlow = struct {
                             // A freshly formed failure uses the result layout.
                             // Returning an existing sum still constrains it.
                             if (exit == .try_) continue;
-                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == failure) {
-                                const expression = self.ast.withoutGroups(source);
-                                const payloads = if (self.ast.exprTag(expression) == .call) self.ast.call(expression).args else &.{};
-                                for (payloads) |payload| {
-                                    if (!self.canCarryColumnar(pool, try scope.through(pool, self.typing.exprType(payload)))) continue;
-                                    try self.storage_uses.append(self.scratch, .{
-                                        .instance = instance,
-                                        .use = .{ .at = payload, .array = payload, .kind = .variant_payload },
-                                        .array = try self.value(instance, payload),
-                                    });
-                                }
-                                continue;
-                            }
+                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == failure) continue;
                         }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;
@@ -3707,7 +3695,8 @@ const Discovery = struct {
         const types = self.pool.view();
         if (columnarRowType(types, storage.ty)) |row| {
             if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
-        } else if (kind != .field or !self.table.has_growable_construction or !columnarVecCandidate(types, storage.ty)) return;
+        } else if ((kind != .field and kind != .variant_payload) or
+            !self.table.has_growable_construction or !columnarVecCandidate(types, storage.ty)) return;
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
 
@@ -3745,6 +3734,12 @@ const Discovery = struct {
             if (self.pool.get(carrier) != .enum_) return;
             for (call_node.args, 0..) |arg, index| {
                 const ty = try self.pool.variantFieldType(carrier, variant, @intCast(index));
+                if (self.table.has_growable_construction) {
+                    const types = self.pool.view();
+                    if (types.columnarSumSuccess(carrier)) |success| {
+                        if (success.variant == variant and columnarVecCandidate(types, carrier)) continue;
+                    }
+                }
                 try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);
             }
             return;

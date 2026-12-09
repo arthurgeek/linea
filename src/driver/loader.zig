@@ -4293,7 +4293,8 @@ test "columnar Vec cannot be returned in a canonical Result failure payload" {
         \\struct Particle { x: Float32 }
         \\alias Particles = mem.Vec[Particle]
         \\fn fail(sink value: Particles) -> Result[Particles, Particles] {
-        \\    return .Err(value)
+        \\    let failed: Result[Particles, Particles] = .Err(value)
+        \\    failed
         \\}
         \\fn main() -> UInt8 {
         \\    let value: Particles = mem.Vec.new()
