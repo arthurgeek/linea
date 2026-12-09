@@ -5364,6 +5364,11 @@ fn columnarSignatureWritten(ast: *const Ast, res: *const Resolution, source: nod
     return columnarWritten(ast, res, ref) or ((ref.kind == .named or ref.kind == .selection) and ref.soa);
 }
 
+fn collectionExecutionWritten(ast: *const Ast, source: node.TypeRef) bool {
+    const ref = ast.withoutTypeGroups(source);
+    return ref.simd and (ref.kind == .named or ref.kind == .selection);
+}
+
 /// The representation requested by a qualified signature, before checking
 /// whether the concrete row and allocator can support it.
 pub fn writtenColumnarStorage(raw: RawAccesses, types: Typing, ty: TypeId) ?types_mod.ArrayStorage {
@@ -7860,7 +7865,9 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
-        if (qualifiedResult(self.ast, self.res, d)) return self.typeOfQualifiedSignature(m, d, ref);
+        if (qualifiedResult(self.ast, self.res, d) or
+            (supportsQualifiedSignature(self.ast, d) and collectionExecutionWritten(self.ast, ref)))
+            return self.typeOfQualifiedSignature(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -9091,15 +9098,18 @@ const Checker = struct {
             unqualified.soa = false;
             unqualified.simd = false;
             const logical = try self.typeOfRefAt(m, owner, unqualified, site);
-            if ((site == .field or site == .signature) and ref.soa and !ref.simd) {
+            if (site == .field or site == .signature) {
                 if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
                     // A declared part can be read before every row field has
                     // been resolved. Discovery checks its concrete layout.
-                    const admitted = if (site == .field)
+                    const admitted = !ref.soa or if (site == .field)
                         self.columnarRowCandidate(collection.row)
                     else
                         self.columnarCollectionRowRefusal(collection.row) == null;
-                    if (admitted) return logical;
+                    if (admitted) {
+                        try self.noteRepresentationSource(owner, ref);
+                        return logical;
+                    }
                 }
             }
             return self.checkWrittenCollectionQualification(ref, logical);
@@ -9903,8 +9913,10 @@ const Checker = struct {
     fn parameterType(self: *Checker, d: DeclId, index: usize) !TypeId {
         const written = self.ast.declParams(d)[index].written;
         const module = self.program.moduleOf(d);
-        if (!qualifiedParameter(self.ast, self.res, d, index)) return self.typeOfRefOf(module, d, written);
-        return self.typeOfQualifiedSignature(module, d, written);
+        if (qualifiedParameter(self.ast, self.res, d, index) or
+            (supportsQualifiedSignature(self.ast, d) and collectionExecutionWritten(self.ast, written)))
+            return self.typeOfQualifiedSignature(module, d, written);
+        return self.typeOfRefOf(module, d, written);
     }
 
     fn typeOfQualifiedSignature(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
@@ -18731,16 +18743,18 @@ const Checker = struct {
             // held against a type nobody knows.
             const local = b != .none and d.pattern == .none;
             const written = self.ast.withoutTypeGroups(d.annotation);
-            const ty = if (local and d.init != .none and written.soa and !written.simd and
+            const ty = if (local and d.init != .none and (written.soa or written.simd) and
                 (written.kind == .named or written.kind == .selection))
             collection_type: {
                 try self.noteRepresentationSource(self.generic, written);
                 var logical_ref = written;
                 logical_ref.soa = false;
+                logical_ref.simd = false;
                 const logical = try self.typeOfRef(logical_ref);
                 if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
-                    if (self.columnarCollectionRowRefusal(collection.row) == null) {
-                        collection_storage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
+                    if (!written.soa or self.columnarCollectionRowRefusal(collection.row) == null) {
+                        if (written.soa)
+                            collection_storage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
                         break :collection_type logical;
                     }
                 }
@@ -19633,7 +19647,7 @@ const Checker = struct {
         if (source != .written or want.ty == .poison) return false;
         const written = source.written;
         const ref = self.ast.withoutTypeGroups(written.reference);
-        if (!ref.soa or ref.simd or (ref.kind != .named and ref.kind != .selection)) return false;
+        if (!ref.soa or (ref.kind != .named and ref.kind != .selection)) return false;
         if (want.reason != .annotation and (want.reason != .return_type or
             !qualifiedResult(self.ast, self.res, written.within) or self.ast.declReturnRef(written.within).at != written.reference.at))
             return false;

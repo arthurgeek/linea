@@ -2588,10 +2588,17 @@ const ArrayResultFlow = struct {
                 const raw = self.typing.raw_accesses;
                 const receiver = key.parameterStorage(0);
                 const declaration = key.body.declaration;
-                if ((receiver == .columnar_vec and raw.columnarVectorSlice(declaration)) or
-                    (receiver == .columnar_range and raw.columnarSliceSubspan(declaration)))
-                {
-                    self.seed(fact, .columnar_range);
+                const columnar_source: ?types_mod.ArrayStorage = if (raw.columnarVectorSlice(declaration))
+                    .columnar_vec
+                else if (raw.columnarSliceSubspan(declaration))
+                    .columnar_range
+                else
+                    null;
+                if (columnar_source) |expected| {
+                    // These two adapters derive their descriptor layout from
+                    // the receiver, including the Some payload of subspan.
+                    const mode: Mode = if (receiver == expected) .columnar_range else if (receiver == .ordinary) .ordinary else .unresolved;
+                    self.seed(fact, mode);
                     continue;
                 }
             };
@@ -5352,12 +5359,13 @@ fn carriesArray(typing: anytype, ty: TypeId) bool {
     };
 }
 
-/// Runtime value intent can also travel with a checked element descriptor.
-/// Written representation requests still apply only to array type uses.
+/// Preserve caller requests on arrays and checked collection descriptors.
 fn carriesLaneStorage(flow: *RequestFlow, ty: TypeId) bool {
     const view = flow.out.pool.view();
     if (carriesArray(&view, ty)) return true;
-    const element = RequestValues.checkedViewElement(flow, RequestValues.ordinaryType(flow, ty)) orelse return false;
+    const ordinary = RequestValues.ordinaryType(flow, ty);
+    if (view.collectionOf(ordinary) != null) return true;
+    const element = RequestValues.checkedViewElement(flow, ordinary) orelse return false;
     return laneScalar(element);
 }
 
@@ -7910,6 +7918,14 @@ const RequestBody = struct {
         }
     }
 
+    fn retainRangeRequest(self: *RequestBody, source: FactId, range: FactId) !void {
+        const flow = self.flow;
+        // Borrowing creates a descriptor with its own physical identity.
+        flow.views.physicalRecipe(range, .computation);
+        try flow.graph().connect(source, range);
+        try flow.views.forward(flow.gpa, source, range);
+    }
+
     fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
         const flow = self.flow;
         const ast = &flow.program.ast;
@@ -8009,6 +8025,25 @@ const RequestBody = struct {
             try flow.graph().connect(arguments.items[0], result);
             return;
         }
+        if (normal.target == .declared) {
+            const raw = flow.typing.raw_accesses;
+            if (raw.columnarVectorSlice(normal.target.declared)) {
+                try self.retainRangeRequest(arguments.items[0], result);
+                return;
+            }
+            if (raw.columnarSliceSubspan(normal.target.declared)) {
+                const parent = flow.values.by_fact.get(result).?;
+                const variant = flow.out.pool.view().successVariantOf(flow.values.typeOf(parent)).?;
+                const part: ComponentProjection = .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } };
+                const payload = try flow.values.project(flow, parent, part);
+                const range = try flow.createValue(flow.values.typeOf(payload), false);
+                try self.retainRangeRequest(arguments.items[0], range);
+                flow.views.product(result);
+                try flow.views.field(flow.gpa, result, part, range);
+                try self.join(range, flow.values.rootFact(payload));
+                return;
+            }
+        }
         try self.keptCallbacks(normal, arguments.items);
         if (normal.target == .closure_recovery) {
             // Checking already selected this closure's exact capture record.
@@ -8038,6 +8073,21 @@ const RequestBody = struct {
         else
             try self.unplaced_calls.put(flow.gpa, id, {});
         const key = flow.out.builder.instances.items[logical.index()].key;
+        const caller = flow.out.builder.instances.items[self.owner.index()].key.body;
+        if (key.body == .closure and caller == .declaration and
+            flow.typing.raw_accesses.columnarSplitSource(caller.declaration) != null and
+            ast.blockOf(self.source.body).tail == id)
+        {
+            // The canonical split lends both ranges of the incoming owner.
+            // Transfer its request to the callback arguments only.
+            for (arguments.items[0..2]) |*argument| {
+                const ty = flow.values.typeOf(flow.values.by_fact.get(argument.*).?);
+                const range = try flow.createValue(ty, false);
+                try self.join(argument.*, range);
+                try self.retainRangeRequest(self.facts.parameters.items[0], range);
+                argument.* = range;
+            }
+        }
         if (key.body == .erased_entry) {
             const callable = key.body.erased_entry.callable;
             if (flow.out.pool.get(callable) == .closure and flow.out.pool.get(callable).closure.environment == .unit) {
@@ -8400,7 +8450,7 @@ const RequestPatterns = struct {
         state: types_mod.BoundAdmissionId,
         ordinal: u32,
     };
-    const Nominal = struct { declaration: DeclId, arguments: []const Id };
+    const Nominal = struct { declaration: DeclId, arguments: []const Id, requested: bool = false };
     const Node = struct {
         kind: enum { array, nominal, callable, parameter, call_input, creator_result, projection, admission, joined },
         requested: bool = false,
@@ -8417,11 +8467,12 @@ const RequestPatterns = struct {
         pub fn hash(_: @This(), key: Nominal) u64 {
             var h = std.hash.Wyhash.init(0);
             std.hash.autoHash(&h, key.declaration);
+            std.hash.autoHash(&h, key.requested);
             h.update(std.mem.sliceAsBytes(key.arguments));
             return h.final();
         }
         pub fn eql(_: @This(), a: Nominal, b: Nominal) bool {
-            return a.declaration == b.declaration and std.mem.eql(Id, a.arguments, b.arguments);
+            return a.declaration == b.declaration and a.requested == b.requested and std.mem.eql(Id, a.arguments, b.arguments);
         }
     };
     const CallableContext = struct {
@@ -8565,14 +8616,18 @@ const RequestPatterns = struct {
     }
 
     fn nominal(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id) !Id {
-        const key: Nominal = .{ .declaration = declaration, .arguments = arguments };
+        return self.nominalRequest(gpa, declaration, arguments, false);
+    }
+
+    fn nominalRequest(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id, requested: bool) !Id {
+        const key: Nominal = .{ .declaration = declaration, .arguments = arguments, .requested = requested };
         const entry = try self.nominals.getOrPut(gpa, key);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.nominals.remove(key);
         const owned = try gpa.dupe(Id, arguments);
         errdefer gpa.free(owned);
         const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned });
+        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned, .requested = requested });
         entry.key_ptr.arguments = owned;
         entry.value_ptr.* = id;
         return id;
@@ -9226,7 +9281,7 @@ const RequestTypeUses = struct {
                             continue;
                         };
                         const value = if (binding != .none and flow.resolution.kindOf(binding) == .declared_type)
-                            try self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{})
+                            try self.patterns.nominalRequest(flow.gpa, flow.resolution.declaredBy(binding), &.{}, ref.simd)
                         else
                             Id.ordinary;
                         try self.normalized.put(flow.gpa, query, value);
@@ -9258,7 +9313,18 @@ const RequestTypeUses = struct {
             }
             const value = switch (frame.action) {
                 .enter => unreachable,
-                .alias => results.pop().?,
+                .alias => alias: {
+                    const target = results.pop().?;
+                    if (!ref.simd or (ref.kind != .named and ref.kind != .selection))
+                        break :alias target;
+                    if (target != .ordinary) {
+                        const ordinal = @intFromEnum(target) - 1;
+                        if (self.patterns.nodes.items(.kind)[ordinal] == .nominal)
+                            break :alias try self.patterns.nominalRequest(flow.gpa, self.patterns.nodes.items(.declaration)[ordinal], self.patterns.nodes.items(.arguments)[ordinal], true);
+                    }
+                    const request = try self.patterns.nominalRequest(flow.gpa, .none, &.{}, true);
+                    break :alias try self.patterns.joined(flow.gpa, &.{ target, request });
+                },
                 .array => try self.patterns.array(flow.gpa, ref.simd, results.items[frame.start]),
                 .product => try self.patterns.nominal(flow.gpa, .none, results.items[frame.start..]),
                 .callable => try self.patterns.callable(flow.gpa, results.items[frame.start..]),
@@ -9319,7 +9385,7 @@ const RequestTypeUses = struct {
                     continue;
                 },
                 .application => application: {
-                    const environment_id = try self.patterns.nominal(flow.gpa, frame.declaration, results.items[frame.start..]);
+                    const environment_id = try self.patterns.nominalRequest(flow.gpa, frame.declaration, results.items[frame.start..], ref.simd);
                     results.shrinkRetainingCapacity(frame.start);
                     if (!frame.alias) break :application environment_id;
                     const accepted = flow.typing.typeApplicationArgumentsAt(ref.name).?;
@@ -9698,10 +9764,10 @@ const RequestValues = struct {
         const patterns = &flow.type_uses.patterns;
         const index = @intFromEnum(pattern) - 1;
         switch (patterns.nodes.items(.kind)[index]) {
-            .array => if (patterns.nodes.items(.requested)[index]) {
+            .array, .nominal => if (patterns.nodes.items(.requested)[index]) {
                 try flow.graph().connect(try flow.graph().add(true), self.rootFact(value));
             },
-            .nominal, .callable => {},
+            .callable => {},
             .joined => {
                 // Copy the owned run: recursive seeding may grow the pattern
                 // interner, but never changes this immutable argument slice.
@@ -11394,8 +11460,8 @@ const RequestViewContext = struct {
                 const patterns = &flow.type_uses.patterns;
                 const index = @intFromEnum(current) - 1;
                 break :result switch (patterns.nodes.items(.kind)[index]) {
-                    .array => patterns.nodes.items(.requested)[index],
-                    .nominal, .callable => false,
+                    .array, .nominal => patterns.nodes.items(.requested)[index],
+                    .callable => false,
                     .parameter, .call_input, .creator_result, .projection, .admission, .joined => null,
                 };
             }
@@ -11572,8 +11638,8 @@ const RequestProfileSeeds = struct {
                 const patterns = &seeds.flow.type_uses.patterns;
                 const ordinal = @intFromEnum(pattern) - 1;
                 return switch (patterns.nodes.items(.kind)[ordinal]) {
-                    .array => if (patterns.nodes.items(.requested)[ordinal]) seeds.store.input(.constant) else .empty,
-                    .nominal, .callable => .empty,
+                    .array, .nominal => if (patterns.nodes.items(.requested)[ordinal]) seeds.store.input(.constant) else .empty,
+                    .callable => .empty,
                     .parameter => selected: {
                         const parameter = patterns.nodes.items(.parameter_key)[ordinal];
                         const owner = source.written.owner;

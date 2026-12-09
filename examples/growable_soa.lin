@@ -26,7 +26,7 @@ fn calibrate(signal: Float32) -> Float32 {
 
 fn calibrate_prefix(values: mem.Slice[Float32], active: UInt64) -> [Float32; 21]
 where requires(active <= 21) {
-    var output: @simd [Float32; 21] = mem.filled(-1.0)
+    var output: [Float32; 21] = mem.filled(-1.0)
     for i in UInt64(0)..active {
         output[i] = values[i] * 2.0
     }
@@ -36,7 +36,7 @@ where requires(active <= 21) {
 fn main() -> UInt8 {
     defer var rows: @soa mem.Vec[Reading] = readings()
     let selected: @soa mem.Slice[Reading] = rows.as_slice().subspan(start: 2, count: bench.black_box(UInt64(17))).unwrap()
-    let signals = selected.signal
+    let signals: @simd mem.Slice[Float32] = selected.signal
     let calculated = calibrate_prefix(signals, signals.length())
     let loaded: [Float32; 20] = simd.load_partial(signals, signals.length(), Float32(-1.0))
     if loaded[0] != 2.0 || loaded[16] != 18.0 || loaded[17] != -1.0 || calculated[0] != 4.0 || calculated[16] != 36.0 || calculated[17] != -1.0 {

@@ -2546,7 +2546,9 @@ const Lowerer = struct {
         if (self.ast.exprTag(place) != .index) return null;
         const receiver = self.ast.withoutGroups(self.ast.binary(place).lhs);
         if (!self.representationMode(receiver)) return null;
-        const shape = switch (self.types().get(try self.typeAt(receiver))) {
+        const receiver_type = try self.typeAt(receiver);
+        if (self.types().collectionOf(receiver_type) != null) return lane;
+        const shape = switch (self.types().get(receiver_type)) {
             .array => |array| array,
             else => return null,
         };
@@ -3508,6 +3510,7 @@ const Lowerer = struct {
         const projection = self.typing.placeProjection(id) orelse return null;
         const field = projection.field orelse return null;
         if (projection.column or projection.observations != 0) return null;
+        try self.requestLoopForElement(id);
         return self.readColumnarRow(self.ast.withoutGroups(projection.base), field.index(), span);
     }
 
@@ -3624,6 +3627,7 @@ const Lowerer = struct {
         }
         const position = try self.columnarRowPosition(subscript) orelse return false;
         if (self.types().collectionOf(position.owner_storage.ty).?.kind == .slice) return false;
+        try self.requestLoopForElement(target);
         const storage = self.columnarRowValueStorage(position, field);
         if (field) |ordinal| {
             if (!self.isAggregate(storage.ty)) {
