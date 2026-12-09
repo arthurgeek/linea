@@ -444,6 +444,8 @@ pub fn lower(
     // handed over -- and what a written type settled to is one nothing below
     // here can work out again. The sealed copy preserves every handle.
     pool.written_types = try gpa.dupe(TypeId, typing.written_types);
+    pool.raw_accesses.vec_new = typing.raw_accesses.vec_new;
+    pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
     owned_pool = pool;
 
     // Keep each transferred allocation owned until the final function handoff.
@@ -1738,7 +1740,7 @@ const Lowerer = struct {
     }
 
     fn knownValueStorage(self: *Lowerer, expression: ExprId, ty: TypeId) std.mem.Allocator.Error!types_mod.ArrayStorage {
-        if (instantiate_mod.columnarRowType(self.types(), ty) == null) return .ordinary;
+        const fixed_array = instantiate_mod.columnarRowType(self.types(), ty) != null;
         var at = self.ast.withoutGroups(expression);
         while (true) {
             const tag = self.ast.exprTag(at);
@@ -1748,6 +1750,10 @@ const Lowerer = struct {
                     continue;
                 },
                 else => {},
+            }
+            if (!fixed_array) {
+                const construction = self.typing.columnar_constructions.get(at) orelse return .ordinary;
+                return if (construction.isGrowableColumnar()) construction else .ordinary;
             }
             if (self.instance_id != .none) {
                 if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
@@ -6131,6 +6137,10 @@ const Lowerer = struct {
         const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
         const call = try self.directCall(ty, span, target, args);
         if (ty != .never) {
+            if (self.typing.columnar_constructions.get(written) == .columnar_vec) {
+                self.b.insts.items(.array_storage)[call.index()] = .columnar_vec;
+                self.b.insts.items(.data)[call.index()].call.forms_empty_columnar_vec = true;
+            }
             try self.b.recordCallSite(written, call);
             if (self.calls.callOf(self.typing, written)) |normal| try self.retainLoopCall(normal, call, ty, if (args.len != 0) args[0] else .none);
         }

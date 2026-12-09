@@ -3953,6 +3953,60 @@ fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink
     return checkProgram(gpa, gpa, program, names, sink, .program);
 }
 
+test "columnar Vec construction reaches MIR with the canonical library constructor" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn main() -> UInt8 {
+        \\    let _particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+
+    // Exercise the contextual construction fact before exposing qualified
+    // Vec operations at the source boundary.
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var constructor: node.ExprId = .none;
+    for (0..ast.exprCount()) |i| {
+        const expression = node.ExprId.at(@intCast(i));
+        if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
+        if (!semantics.typing.raw_accesses.contextualVectorConstructor(call.target)) continue;
+        try testing.expectEqual(node.ExprId.none, constructor);
+        constructor = expression;
+    }
+    try testing.expect(constructor != .none);
+    try semantics.typing.columnar_constructions.put(gpa, constructor, .columnar_vec);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+    for (lowered.functions) |*function| for (function.call_sites) |site| {
+        if (site.expr != constructor) continue;
+        try testing.expect(function.storageOf(site.call).array == .columnar_vec);
+        try testing.expect(function.callOf(site.call).forms_empty_columnar_vec);
+        return;
+    };
+    return error.MissingConstructorCall;
+}
+
 // Mutate the carried library itself: a program cannot redeclare these confined
 // primitives, and malformed library declarations must fail before MIR exists.
 
