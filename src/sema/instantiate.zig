@@ -2695,10 +2695,12 @@ const ArrayResultFlow = struct {
             if (fact.ready and fact.modes == @intFromEnum(binding.required)) continue;
             const expression = binding.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
-            const message, const help = if (binding.required == .columnar_range)
-                .{ "this binding requires a columnar row range", "supply a range borrowed from columnar storage" }
-            else
-                .{ "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`" };
+            const message, const help = switch (binding.required) {
+                .columnar_range => .{ "this binding requires a columnar row range", "supply a range borrowed from columnar storage" },
+                .columnar_vec => .{ "this binding requires a columnar vector", "supply a vector with columnar storage" },
+                .columnar => .{ "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`" },
+                .ordinary, .unresolved => unreachable,
+            };
             try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), message, help);
         }
     }

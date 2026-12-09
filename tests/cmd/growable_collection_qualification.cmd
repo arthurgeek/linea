@@ -31,10 +31,10 @@ Ordinary makers retain their own result representation.
   $ linea dump-mir formed.lin > formed.mir
   $ grep -Fq '@soa Vec[Particle' formed.mir
 
-  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\nfn make() -> mem.Vec[Particle] { mem.Vec.new() }\nfn main() -> UInt8 {\n    defer let _other: @soa mem.Vec[Particle] = make()\n    0\n}\n' > constructors.lin
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { x: Float32 }\nfn make() -> mem.Vec[Particle] { mem.Vec.new() }\nfn main() -> UInt8 {\n    defer let _other: @soa mem.Vec[Particle] = make()\n    0\n}\n' > constructors.lin
   $ linea check constructors.lin 2> constructors.err
   [1]
-  $ grep -Fc 'this call cannot take its vector layout from the binding' constructors.err
+  $ grep -Fc 'this binding requires a columnar vector' constructors.err
   1
   $ grep -Fc 'error[' constructors.err
   1
@@ -69,3 +69,20 @@ A qualified function result retains the borrowed row range through a call.
   $ linea check ordinary_result.lin 2> ordinary_result.err
   [1]
   $ grep -Fq 'this result requires a columnar row range on every returning path' ordinary_result.err
+
+The written result provides a construction context for either canonical
+constructor. A caller can bind the resulting vector with the same qualifier.
+
+  $ printf 'import std.mem\n\n@(copyable, derive(Release))\nstruct Particle { id: UInt8, speed: Float32 }\n\nfn make(with_allocator: Bool) -> @soa mem.Vec[Particle] {\n    if with_allocator {\n        return mem.Vec.new_in(mem.system())\n    }\n    mem.Vec.new()\n}\n\nfn main() -> UInt8 {\n    defer var first: @soa mem.Vec[Particle] = make(false)\n    defer var second: @soa mem.Vec[Particle] = make(true)\n    &first.push(.{ id = 2, speed = 1.25 }).unwrap()\n    &second.push(.{ id = 4, speed = 5.5 }).unwrap()\n    if first[0].id == 2 && first[0].speed == 1.25 &&\n       second[0].id == 4 && second[0].speed == 5.5 { 0 } else { 1 }\n}\n' > qualified_vector_result.lin
+  $ linea run -O0 qualified_vector_result.lin
+  $ linea run -O3 qualified_vector_result.lin
+  $ linea dump-mir qualified_vector_result.lin > qualified_vector_result.mir
+  $ grep -Fq 'result @soa Vec[Particle' qualified_vector_result.mir
+
+A qualified result cannot change the layout of a different function's fresh
+ordinary vector.
+
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { x: Float32 }\nfn ordinary() -> mem.Vec[Particle] { mem.Vec.new() }\nfn wrong() -> @soa mem.Vec[Particle] { ordinary() }\nfn main() -> UInt8 {\n    defer let _rows = wrong()\n    0\n}\n' > ordinary_vector_result.lin
+  $ linea check ordinary_vector_result.lin 2> ordinary_vector_result.err
+  [1]
+  $ grep -Fq 'this result requires a columnar vector on every returning path' ordinary_vector_result.err

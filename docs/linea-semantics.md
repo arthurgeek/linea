@@ -2830,7 +2830,10 @@ parameter or result with `@soa`. The qualification requires the matching
 columnar descriptor at each call or returning path. A borrowed result
 preserves its backing dependency under the ordinary callable contract.
 Taking a function value with such a signature requires a callable ABI
-that preserves the physical descriptor.
+that preserves the physical descriptor. The canonical `Vec.new()` and
+`Vec.new_in()` constructors can form columnar storage in a qualified binding
+or return. Other functions supply the representation of their own result.
+A qualified binding or result checks that representation.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot

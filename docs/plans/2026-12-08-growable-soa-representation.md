@@ -50,7 +50,7 @@
 - [x] Test resolved collection identities, a user-defined lookalike, invalid scalar rows, and a record row that reaches the representation gate. Resolve the actual collection and row argument before qualification checks.
 - [x] Type resolved calls in a directly qualified local against the written row and allocator. Identify `Vec.new` and `Vec.new_in` as contextual candidates and diagnose the ordinary user-defined result in the constructor transcript.
 - [x] Verify empty descriptor formation for both canonical constructor identities. Check `Vec.new_in` with a borrowed arena allocator through emitted MLIR. The source qualification gate stays in place while ownership and settlement operations are implemented.
-- [ ] Connect local and return annotations to verified physical formation. Replace the temporary constructor refusal with positive run cases that exercise the complete lifecycle of the supported vector.
+- [x] Connect local and return annotations to verified physical formation. Run both canonical constructors from qualified returns and bindings, then populate and settle the returned vectors. Refuse ordinary results at a qualified destination.
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 

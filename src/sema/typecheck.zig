@@ -18703,9 +18703,8 @@ const Checker = struct {
         const d = self.ast.stmtData(s);
         const b = self.res.bindingOf(s);
 
-        var vector_context: ?node.TypeRef = null;
-        var qualified_range = false;
-        var annotated: ?Expected = if (!d.annotation.wasWritten()) null else blk: {
+        var collection_storage: ?types_mod.ArrayStorage = null;
+        const annotated: ?Expected = if (!d.annotation.wasWritten()) null else blk: {
             // An annotation that names nothing, or that the parser could not
             // read, was reported where it is written, and it still gives the
             // initialiser its context: poison, so a literal that needs a type
@@ -18713,29 +18712,20 @@ const Checker = struct {
             // held against a type nobody knows.
             const local = b != .none and d.pattern == .none;
             const written = self.ast.withoutTypeGroups(d.annotation);
-            const direct_call = d.init != .none and self.ast.exprTag(self.ast.withoutGroups(d.init)) == .call;
             const ty = if (local and d.init != .none and written.soa and !written.simd and
                 (written.kind == .named or written.kind == .selection))
-            vector: {
+            collection_type: {
                 try self.noteRepresentationSource(self.generic, written);
                 var logical_ref = written;
                 logical_ref.soa = false;
                 const logical = try self.typeOfRef(logical_ref);
                 if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
                     if (self.columnarCollectionRowRefusal(collection.row) == null) {
-                        switch (collection.kind) {
-                            .vec => if (direct_call) {
-                                vector_context = written;
-                                break :vector logical;
-                            },
-                            .slice, .view => {
-                                qualified_range = true;
-                                break :vector logical;
-                            },
-                        }
+                        collection_storage = if (collection.kind == .vec) .columnar_vec else .columnar_range;
+                        break :collection_type logical;
                     }
                 }
-                break :vector try self.checkWrittenCollectionQualification(written, logical);
+                break :collection_type try self.checkWrittenCollectionQualification(written, logical);
             } else try self.bindingTypeCountingLiteral(d.annotation, d.init, local);
             break :blk .{
                 .ty = ty,
@@ -18756,24 +18746,6 @@ const Checker = struct {
             TypeId.poison
         else
             try self.check(d.init, annotated);
-        if (vector_context) |written| {
-            // Settle the logical call first so type inference can read the
-            // row and allocator from the written annotation. Only the
-            // canonical constructors can use this context to form storage.
-            var formed = false;
-            if (t != .poison and !self.refusedBefore(written.at)) {
-                const initializer = self.ast.withoutGroups(d.init);
-                const call = self.call_of[initializer.index()];
-                formed = call != no_call and self.raw_accesses.contextualVectorConstructor(self.calls.items[call].target);
-                if (formed) {
-                    try self.columnar_constructions.put(self.gpa, initializer, .columnar_vec);
-                } else {
-                    try self.noteRefused(written.at);
-                    try self.reportAtToken(.t_soa_layout, written.at, "this call cannot take its vector layout from the binding", "use ordinary vector storage", null);
-                }
-            }
-            if (!formed) annotated.?.ty = .poison;
-        }
         if (d.pattern != ExprId.none) {
             try self.noteRefusedBinders(d.pattern, d.init);
         } else if (b != BindingId.none and d.init != ExprId.none and try self.fromRefusedCall(d.init)) {
@@ -18825,8 +18797,8 @@ const Checker = struct {
             // nothing more.
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
-            if (qualified_range and t != .poison and t != .never) {
-                try self.columnar_bindings.put(self.gpa, b, .columnar_range);
+            if (collection_storage != null and t != .poison and t != .never) {
+                try self.columnar_bindings.put(self.gpa, b, collection_storage.?);
             } else if (self.builder.get(bound) == .array and
                 ((d.annotation.wasWritten() and columnarWritten(self.ast, self.res, d.annotation)) or self.isKnownColumnarValue(d.init)))
             {
@@ -19627,7 +19599,27 @@ const Checker = struct {
                 else => {},
             }
         };
+        if (checked != .poison and self.ast.exprTag(id) == .call) if (expected) |want| {
+            if (self.hasColumnarVectorConstructionContext(want)) {
+                const call = self.call_of[id.index()];
+                if (call != no_call and self.raw_accesses.contextualVectorConstructor(self.calls.items[call].target))
+                    try self.columnar_constructions.put(self.gpa, id, .columnar_vec);
+            }
+        };
         return checked;
+    }
+
+    fn hasColumnarVectorConstructionContext(self: *const Checker, want: Expected) bool {
+        const source = want.source orelse return false;
+        if (source != .written or want.ty == .poison) return false;
+        const written = source.written;
+        const ref = self.ast.withoutTypeGroups(written.reference);
+        if (!ref.soa or ref.simd or (ref.kind != .named and ref.kind != .selection)) return false;
+        if (want.reason != .annotation and (want.reason != .return_type or
+            !qualifiedResult(self.ast, self.res, written.within) or self.ast.declReturnRef(written.within).at != written.reference.at))
+            return false;
+        const collection = self.raw_accesses.collectionOf(&self.builder, want.ty) orelse return false;
+        return collection.kind == .vec;
     }
 
     fn hasColumnarConstructionContext(self: *const Checker, want: Expected) bool {
