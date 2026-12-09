@@ -1879,6 +1879,23 @@ pub const Phase = struct {
                 const borrowed = try self.borrowedStorage(owner, owner_type);
                 try self.writeFrom(id, p.lhs, destination, mir.typeOf(p.lhs), borrowed.deps, borrowed.marks);
             },
+            .columnar_subspan => {
+                const part = mir.subspanOf(id);
+                const source = self.base[part.source.index()];
+                const destination = self.base[part.destination.index()];
+                const source_type = mir.typeOf(part.source);
+                try self.use(id, part.source, source, source_type, false);
+                const payload = self.module.types.columnarSumLayout(mir.storageOf(part.destination)).?;
+                const placement: Placement = .{ .at = .{
+                    .off = payload.offset,
+                    .len = self.module.layoutOfStorage(payload.payload).size,
+                    .structure = true,
+                } };
+                const from = self.accessOf(source, source_type);
+                const deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, placement, viewsRead(source)) else empty_set;
+                const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, placement, viewsRead(source)) else empty_set;
+                try self.writeFrom(id, part.destination, destination, mir.typeOf(part.destination), deps, marks);
+            },
             .load_indirect => {
                 const a = mir.unaryOf(id);
                 const b = self.base[a.index()];

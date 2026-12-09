@@ -1410,6 +1410,16 @@ const Function = struct {
                     }
                 }
             },
+            .subspan => {
+                const part = mir.subspanOf(id);
+                for ([_]InstId{ part.destination, part.source, part.start, part.count }) |operand| {
+                    if (!try self.operandInRange(id, operand)) return false;
+                }
+                if (!self.columnarSubspan(id, part)) {
+                    try self.reportInstruction(id, "%{d} requires a columnar slice receiver and compatible Option payload", .{id.index()});
+                    return false;
+                }
+            },
             .binary, .field => {
                 const p = mir.binaryOf(id);
                 if (!try self.operandInRange(id, p.lhs)) return false;
@@ -1685,6 +1695,7 @@ const Function = struct {
             .store_raw,
             .storage_addr,
             .columnar_vec_range,
+            .columnar_subspan,
             .static_addr,
             .benchmark_barrier,
             .address_bits,
@@ -2103,6 +2114,30 @@ const Function = struct {
         const collection = types.collectionOf(vector.ty) orelse return false;
         const borrowed = types.collectionOf(range.ty) orelse return false;
         return borrowed.kind == .slice and borrowed.row == collection.row;
+    }
+
+    fn columnarSubspan(self: *const Function, id: InstId, part: mir_mod.Inst.Subspan) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        if (self.id.index() >= self.module.origins.len) return false;
+        const origin = self.module.originOf(self.id).body;
+        if (origin != .declaration or !types.raw_accesses.columnarSliceSubspan(origin.declaration) or
+            mir.param_count != 3 or mir.typeOf(id) != .unit or
+            mir.tagOf(part.destination) != .addr_of or mir.localOf(part.destination).index() < mir.param_count or
+            mir.resultRoleOf(part.destination) != .managed_address) return false;
+        for ([_]InstId{ part.source, part.start, part.count }, 0..) |operand, parameter| {
+            if (mir.tagOf(operand) != .load or mir.localOf(operand).index() != parameter) return false;
+        }
+        if (mir.resultRoleOf(part.source) != .managed_address or
+            mir.typeOf(part.start) != .u64 or mir.typeOf(part.count) != .u64 or
+            mir.resultRoleOf(part.start) != .value or mir.resultRoleOf(part.count) != .value) return false;
+        const source = mir.storageOf(part.source);
+        const output = mir.storageOf(part.destination);
+        if (!output.compatible(.{ .ty = mir.return_type, .array = mir.return_array }) or
+            output.array != .columnar_range or types.declOfType(output.ty) != types.sum_declarations.option) return false;
+        const optional = types.columnarSumLayout(output) orelse return false;
+        const collection = types.collectionOf(source.ty) orelse return false;
+        return collection.kind == .slice and source.compatible(optional.payload);
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2552,6 +2587,7 @@ const Function = struct {
                 .copy_value,
                 .move_value,
                 .columnar_vec_range,
+                .columnar_subspan,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2771,6 +2807,13 @@ const Function = struct {
                     try self.writable(id, output, "initializes");
                     try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(p.lhs)).size, "initializes");
                     try self.through(id, places[p.rhs.index()], self.module.layoutOfStorage(mir.storageOf(p.rhs)).size, "borrows from");
+                },
+                .columnar_subspan => {
+                    const part = mir.subspanOf(id);
+                    const output = places[part.destination.index()];
+                    try self.writable(id, output, "initializes");
+                    try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(part.destination)).size, "initializes");
+                    try self.through(id, places[part.source.index()], self.module.layoutOfStorage(mir.storageOf(part.source)).size, "narrows");
                 },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);

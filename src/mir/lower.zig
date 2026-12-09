@@ -460,6 +460,7 @@ pub fn lower(
     pool.raw_accesses.vec_release_columnar = typing.raw_accesses.vec_release_columnar;
     pool.raw_accesses.storage_finish_columns = typing.raw_accesses.storage_finish_columns;
     pool.raw_accesses.vec_as_slice = typing.raw_accesses.vec_as_slice;
+    pool.raw_accesses.slice_subspan_method = typing.raw_accesses.slice_subspan_method;
     owned_pool = pool;
 
     // Keep each transferred allocation owned until the final function handoff.
@@ -1417,6 +1418,21 @@ fn lowerFunction(
         const range = try l.emit(.addr_of, b.return_type, span, .{ .local = local });
         _ = try l.emit(.columnar_vec_range, .unit, span, .{ .binary = .{ .lhs = range, .rhs = owner } });
         break :columnar_range range;
+    } else if (instance.body == .declaration and key.parameterStorage(0) == .columnar_range and
+        library.raw.columnarSliceSubspan(instance.body.declaration))
+    columnar_subspan: {
+        const input = try l.emit(.load, param_types[0], span, .{ .local = .at(0) });
+        const start = try l.loadLocal(.at(1), .u64, span);
+        const count = try l.loadLocal(.at(2), .u64, span);
+        const local = try b.addStorageLocal(.{ .ty = b.return_type, .array = .columnar_range }, .value);
+        const result = try l.emit(.addr_of, b.return_type, span, .{ .local = local });
+        _ = try l.emit(.columnar_subspan, .unit, span, .{ .subspan = .{
+            .destination = result,
+            .source = input,
+            .start = start,
+            .count = count,
+        } });
+        break :columnar_subspan result;
     } else if (body == ExprId.none)
         try l.poison(span)
     else body_value: {
@@ -1677,6 +1693,7 @@ const Lowerer = struct {
             .copy_value,
             .move_value,
             .columnar_vec_range,
+            .columnar_subspan,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,

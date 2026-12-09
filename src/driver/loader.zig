@@ -4286,9 +4286,18 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    &particles.reserve(7).unwrap()
         \\    if particles.as_slice().length() != 0 { return 2 }
         \\    &particles.push(.{ x = 5.0 }).unwrap()
+        \\    &particles.push(.{ x = 6.0 }).unwrap()
+        \\    &particles.push(.{ x = 7.0 }).unwrap()
         \\    let rows = particles.as_slice()
         \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
-        \\    if forwarded.length() != 1 { return 3 }
+        \\    if forwarded.length() != 3 { return 3 }
+        \\    let tail = forwarded.subspan(start: 1, count: 2) else { return 5 }
+        \\    let last = tail.subspan(start: 1, count: 1) else { return 6 }
+        \\    if last.length() != 1 { return 7 }
+        \\    let endpoint = tail.subspan(start: 2, count: 0) else { return 8 }
+        \\    if endpoint.length() != 0 { return 9 }
+        \\    if tail.subspan(start: 2, count: 1).is_some() { return 10 }
+        \\    if tail.subspan(start: UInt64.max, count: 0).is_some() { return 11 }
         \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
         \\    if markers.as_slice().length() == 1 { 0 } else { 4 }
@@ -4349,19 +4358,33 @@ test "columnar borrowed range preserves its layout through a generic known call"
         return error.VerificationFailed;
     }
     var formed = false;
+    var narrowed = false;
     for (lowered.functions) |*function| {
         for (function.insts.items(.tag), 0..) |tag, index| {
-            if (tag != .columnar_vec_range) continue;
-            formed = true;
-            const pair = &function.insts.items(.data)[index].binary;
-            const owner = pair.rhs;
-            pair.rhs = pair.lhs;
-            var corrupted = Sink.init(gpa);
-            try testing.expect(!try verify(gpa, &lowered, &corrupted));
-            pair.rhs = owner;
+            switch (tag) {
+                .columnar_vec_range => {
+                    formed = true;
+                    const pair = &function.insts.items(.data)[index].binary;
+                    const owner = pair.rhs;
+                    pair.rhs = pair.lhs;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    pair.rhs = owner;
+                },
+                .columnar_subspan => {
+                    narrowed = true;
+                    const part = &function.insts.items(.data)[index].subspan;
+                    const count = part.count;
+                    part.count = part.start;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    part.count = count;
+                },
+                else => {},
+            }
         }
     }
-    try testing.expect(formed);
+    try testing.expect(formed and narrowed);
 
     const mlir = @import("../backend/mlir.zig");
     const tools = @import("toolchain.zig");

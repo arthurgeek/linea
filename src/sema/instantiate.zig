@@ -2519,12 +2519,17 @@ const ArrayResultFlow = struct {
                 .closure => |closure| .{ .closure = self.typing.closureOf(closure).expr },
                 else => unreachable,
             };
-            if (result != null and key.body == .declaration and key.parameterStorage(0) == .columnar_vec and
-                self.typing.raw_accesses.columnarVectorSlice(key.body.declaration))
-            {
-                self.seed(result.?, .columnar_range);
-                continue;
-            }
+            if (key.body == .declaration) if (result) |fact| {
+                const raw = self.typing.raw_accesses;
+                const receiver = key.parameterStorage(0);
+                const declaration = key.body.declaration;
+                if ((receiver == .columnar_vec and raw.columnarVectorSlice(declaration)) or
+                    (receiver == .columnar_range and raw.columnarSliceSubspan(declaration)))
+                {
+                    self.seed(fact, .columnar_range);
+                    continue;
+                }
+            };
             if (execution.bodyFor(body_key)) |body|
                 try self.recordBody(execution, body, instance_id, result, sum_return, pool, scope);
             try self.recordCalls(pool, instance_id, scope);

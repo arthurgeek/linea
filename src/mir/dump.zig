@@ -146,6 +146,8 @@ fn writeInst(
         try w.print("  {s}", .{@tagName(tag)});
     } else if (tag == .columnar_vec_range) {
         try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.binaryOf(id).lhs)) });
+    } else if (tag == .columnar_subspan) {
+        try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.subspanOf(id).destination)) });
     } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value) {
         const aggregate_transfer = tag == .copy_value or tag == .move_value;
         const qualifier = if (aggregate_transfer and mir.transferStorageOf(id).array.isGrowableColumnar()) "@soa " else "";
@@ -171,6 +173,10 @@ fn writeInst(
         .store_indirect, .field_addr, .copy_value, .move_value, .columnar_vec_range => {
             const p2 = mir.binaryOf(id);
             try w.print(" %{d}, %{d}", .{ p2.lhs.index(), p2.rhs.index() });
+        },
+        .columnar_subspan => {
+            const part = mir.subspanOf(id);
+            try w.print(" %{d}, %{d}, %{d}, %{d}", .{ part.destination.index(), part.source.index(), part.start.index(), part.count.index() });
         },
         .store => {
             const s = mir.storeOf(id);

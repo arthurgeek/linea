@@ -2960,6 +2960,7 @@ const FunctionEmitter = struct {
 
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
+            .columnar_subspan => try self.columnarSubspan(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -3033,6 +3034,52 @@ const FunctionEmitter = struct {
             try self.rangeWordAddress(n, word, operands.lhs, layout.offset(field));
             try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, value, n, word });
         }
+    }
+
+    fn columnarSubspan(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const part = self.mir.subspanOf(id);
+        const types = &self.module.types;
+        const sum = types.columnarSumLayout(self.mir.storageOf(part.destination)).?;
+        const layout = types.columnarRangeLayout();
+        const n = id.index();
+        const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
+        for (fields) |field| {
+            const word = @tagName(field);
+            try self.rangeWordAddress(n, word, part.source, layout.offset(field));
+            try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
+        }
+        try self.w.print("    %vr{d}_origin_fits = arith.cmpi ule, %vr{d}_start, %vr{d}_capacity : i64\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_available = arith.subi %vr{d}_capacity, %vr{d}_start : i64\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_extent_fits = arith.cmpi ule, %vr{d}_count, %vr{d}_available : i64\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_parent_fits = arith.andi %vr{d}_origin_fits, %vr{d}_extent_fits : i1\n", .{ n, n, n });
+        try self.w.print("    cf.assert %vr{d}_parent_fits, \"columnar range exceeds backing capacity\"\n", .{n});
+        try self.w.print("    %vr{d}_start_fits = arith.cmpi ule, ", .{n});
+        try self.writeValue(part.start);
+        try self.w.print(", %vr{d}_count : i64\n", .{n});
+        try self.w.print("    %vr{d}_remaining = arith.subi %vr{d}_count, ", .{ n, n });
+        try self.writeValue(part.start);
+        try self.w.writeAll(" : i64\n");
+        try self.w.print("    %vr{d}_count_fits = arith.cmpi ule, ", .{n});
+        try self.writeValue(part.count);
+        try self.w.print(", %vr{d}_remaining : i64\n", .{n});
+        try self.w.print("    %vr{d}_fits = arith.andi %vr{d}_start_fits, %vr{d}_count_fits : i1\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_some = arith.constant {d} : i64\n", .{ n, sum.variant });
+        try self.w.print("    %vr{d}_none = arith.constant {d} : i64\n", .{ n, types.failureVariantOf(self.mir.typeOf(part.destination)).? });
+        try self.w.print("    %vr{d}_tag = arith.select %vr{d}_fits, %vr{d}_some, %vr{d}_none : i64\n", .{ n, n, n, n });
+        try self.rangeWordAddress(n, "tag", part.destination, 0);
+        try self.w.print("    llvm.store %vr{d}_tag, %vr{d}_tag_at : i64, !llvm.ptr\n", .{ n, n });
+        try self.w.print("    scf.if %vr{d}_fits {{\n", .{n});
+        try self.w.print("      %vr{d}_narrowed_start = arith.addi %vr{d}_start, ", .{ n, n });
+        try self.writeValue(part.start);
+        try self.w.writeAll(" : i64\n");
+        const targets = [4][]const u8{ "base_result", "capacity_result", "start_result", "count_result" };
+        for (fields, targets, [4][]const u8{ "base", "capacity", "narrowed_start", "" }) |field, word, value| {
+            try self.rangeWordAddress(n, word, part.destination, sum.offset + layout.offset(field));
+            try self.w.writeAll("      llvm.store ");
+            if (field == .count) try self.writeValue(part.count) else try self.w.print("%vr{d}_{s}", .{ n, value });
+            try self.w.print(", %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, word });
+        }
+        try self.w.writeAll("    }\n");
     }
 
     fn writeFunctionType(self: *FunctionEmitter, target: FunctionId) std.Io.Writer.Error!void {

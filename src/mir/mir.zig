@@ -184,6 +184,8 @@ pub const Inst = struct {
         /// Initializes the range at `lhs` from the live rows of the owned
         /// columnar vector at `rhs`, preserving its backing and capacity.
         columnar_vec_range,
+        /// Narrows an existing columnar range into an Option destination.
+        columnar_subspan,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the
         /// address selects (`Part`), and, for a variant's payload, which
@@ -324,6 +326,7 @@ pub const Inst = struct {
                 .load_indirect, .borrow, .observe, .address_bits, .benchmark_barrier => .unary,
                 .load_raw, .store_raw, .storage_addr => .raw_access,
                 .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
+                .columnar_subspan => .subspan,
                 .field_addr => .field,
                 .store => .store,
                 .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
@@ -343,7 +346,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -433,6 +436,7 @@ pub const Inst = struct {
         initializes: InstId = .none,
     };
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
+    pub const Subspan = struct { destination: InstId, source: InstId, start: InstId, count: InstId };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
@@ -447,6 +451,7 @@ pub const Inst = struct {
             rhs: InstId,
             transfer_reason: TransferReason = .unspecified,
         },
+        subspan: Subspan,
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1500,6 +1505,11 @@ pub const Mir = struct {
         };
     }
 
+    pub fn subspanOf(self: *const Mir, i: InstId) Inst.Subspan {
+        self.expectPayload(i, .subspan);
+        return self.insts.items(.data)[i.index()].subspan;
+    }
+
     /// The owned slot which consumes a call result in its initializer.
     /// Only call this after ordinary operand and local references are valid.
     pub fn callInitializationSlot(self: *const Mir, id: InstId) ?LocalId {
@@ -1724,6 +1734,11 @@ pub const Mir = struct {
                 scratch[0..2].* = .{ math.lhs, math.rhs };
                 break :pair 2;
             },
+            .subspan => refs: {
+                const subspan = self.subspanOf(id);
+                scratch[0..4].* = .{ subspan.destination, subspan.source, subspan.start, subspan.count };
+                break :refs 4;
+            },
             .store => ref: {
                 scratch[0] = self.storeOf(id).value;
                 break :ref 1;
@@ -1834,6 +1849,7 @@ pub const Mir = struct {
             .store_raw,
             .storage_addr,
             .columnar_vec_range,
+            .columnar_subspan,
             .field_addr,
             .copy_value,
             .move_value,
@@ -1986,7 +2002,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());
