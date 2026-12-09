@@ -4248,6 +4248,38 @@ test "columnar Vec survives canonical Option and Result construction and matchin
     }
 }
 
+test "columnar Vec cannot cross an ordinary record field through generic code" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\struct Holder[T] { items: T }
+        \\fn store[T](sink value: T) -> Holder[T] { .{ items = value } }
+        \\fn main() -> UInt8 {
+        \\    let value: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _held = store(value)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("this field initializer does not match its declared collection layout", sink.items()[0].message);
+}
+
 test "columnar Vec cannot be returned in a canonical Result failure payload" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();

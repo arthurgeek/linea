@@ -2776,7 +2776,7 @@ fn settleArrayResults(
             .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
-            .field => typecheck.array_field_layout_message,
+            .field => if (growable) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
             .element => "an array element must match its declared array layout",
             .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
             .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
@@ -2788,7 +2788,7 @@ fn settleArrayResults(
             .row_walk => typecheck.columnar_row_walk_help,
             .callable_abi => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
             .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
-                .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
+                .ordinary => if (growable) "supply a collection with ordinary storage" else "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
                 .columnar_range => "supply a range borrowed from a columnar owner",
                 .columnar_vec => "supply a vector with columnar storage",
@@ -3704,8 +3704,10 @@ const Discovery = struct {
     }
 
     fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
-        const row = columnarRowType(self.pool.view(), storage.ty) orelse return;
-        if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
+        const types = self.pool.view();
+        if (columnarRowType(types, storage.ty)) |row| {
+            if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
+        } else if (kind != .field or !self.table.has_growable_construction or !columnarVecCandidate(types, storage.ty)) return;
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
 
