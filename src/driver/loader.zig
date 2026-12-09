@@ -4110,12 +4110,12 @@ test "columnar Vec cannot reach an ordinary indirect callable through a known he
     try testing.expectEqualStrings("a columnar collection cannot cross this callable ABI", sink.items()[0].message);
 }
 
-test "columnar Vec survives canonical Option and Result construction" {
+test "columnar Vec survives canonical Option and Result construction and matching" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
-    for ([_]struct { carrier: []const u8, constructor: []const u8 }{
-        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some" },
-        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok" },
+    for ([_]struct { carrier: []const u8, constructor: []const u8, empty_pattern: []const u8 }{
+        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some", .empty_pattern = "None" },
+        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok", .empty_pattern = "Err(_)" },
     }) |example| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -4126,12 +4126,18 @@ test "columnar Vec survives canonical Option and Result construction" {
             \\@copyable
             \\struct Particle {{ x: Float32 }}
             \\fn wrap(sink value: mem.Vec[Particle]) -> {s} {{ .{s}(value) }}
+            \\fn take(sink wrapped: {s}) -> mem.Vec[Particle] {{
+            \\    match wrapped {{
+            \\        {s}(value) => value,
+            \\        {s} => panic("no vector"),
+            \\    }}
+            \\}}
             \\fn main() -> UInt8 {{
             \\    let value: mem.Vec[Particle] = mem.Vec.new()
-            \\    let _wrapped = wrap(value)
+            \\    let _present = take(wrap(value))
             \\    panic("finished")
             \\}}
-        , .{ example.carrier, example.constructor });
+        , .{ example.carrier, example.constructor, example.carrier, example.constructor, example.empty_pattern });
         var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
         defer semantics.deinit(gpa);
         if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
@@ -4149,19 +4155,27 @@ test "columnar Vec survives canonical Option and Result construction" {
         }
 
         const ast = &semantics.expanded.ast;
-        var found = false;
+        var wrapped = false;
+        var taken = false;
         for (lowered.functions) |*function| for (function.call_sites) |site| {
             const call = function.callOf(site.call);
             const origin = lowered.origins[call.func.index()];
-            if (origin.body != .declaration or origin.body.declaration == .none or
-                !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "wrap")) continue;
+            if (origin.body != .declaration or origin.body.declaration == .none) continue;
+            const name = ast.tokenText(ast.declName(origin.body.declaration));
             const result = function.storageOf(site.call);
-            try testing.expect(result.array == .columnar_vec);
-            try testing.expect(lowered.types.columnarSumLayout(result) != null);
-            try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
-            found = true;
+            if (std.mem.eql(u8, name, "wrap")) {
+                try testing.expect(result.array == .columnar_vec);
+                try testing.expect(lowered.types.columnarSumLayout(result) != null);
+                try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
+                wrapped = true;
+            } else if (std.mem.eql(u8, name, "take")) {
+                try testing.expect(result.array == .columnar_vec);
+                try testing.expect(lowered.types.collectionOf(result.ty) != null);
+                try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
+                taken = true;
+            }
         };
-        try testing.expect(found);
+        try testing.expect(wrapped and taken);
     }
 }
 

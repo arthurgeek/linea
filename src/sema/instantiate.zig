@@ -2192,7 +2192,17 @@ const ArrayResultFlow = struct {
                         if (!self.canCarryColumnar(pool, concrete)) continue;
                         const declared = self.modeOfBinding(instance, binding);
                         const fixed = switch (step) {
-                            .field, .element_component, .payload => true,
+                            .field, .element_component => true,
+                            .payload => |payload| fixed: {
+                                if (!self.table.has_growable_construction or payload.index != 0) break :fixed true;
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                const types = pool.view();
+                                const sum = types.observedReceiver(carrier).receiver;
+                                const success = types.columnarSumSuccess(sum) orelse break :fixed true;
+                                const bound = types.observedReceiver(concrete).receiver;
+                                break :fixed payload.variant != success.variant or success.ty != bound or
+                                    !columnarVecCandidate(types, sum);
+                            },
                             .whole => if (projection == .part)
                                 (self.typing.partSelection(projection.part) orelse continue) == .base
                             else newtype: {
@@ -2202,14 +2212,15 @@ const ArrayResultFlow = struct {
                             },
                             else => false,
                         };
-                        // Fields, variant payloads and newtype bases have
-                        // the storage fixed by their declarations.
+                        // Declared parts have fixed storage except a canonical
+                        // success payload, whose mode is carried by the sum.
                         const input = if (fixed) value: {
                             const fact = try self.add();
                             self.seed(fact, declared orelse .ordinary);
                             break :value fact;
                         } else switch (step) {
                             .whole => if (projection == .whole) try self.value(instance, source) else continue,
+                            .payload => try self.value(instance, source),
                             .element => element: {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
                                 if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
