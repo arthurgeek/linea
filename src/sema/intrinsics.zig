@@ -204,10 +204,14 @@ pub const RawAccesses = struct {
     vec_new_in: DeclId = .none,
     vec_from_columns: DeclId = .none,
     vec_to_rows: DeclId = .none,
+    vec_into_row_allocation: DeclId = .none,
+    vec_into_columnar_allocation: DeclId = .none,
     vec_to_columns: DeclId = .none,
     vec_keep_columns: DeclId = .none,
     vec_keep_rows: DeclId = .none,
-    columnar_storage: DeclId = .none,
+    columnar_allocation: DeclId = .none,
+    row_allocation_finish: DeclId = .none,
+    columnar_allocation_finish: DeclId = .none,
     vec_allocator: DeclId = .none,
     storage_allocator: DeclId = .none,
     /// `mem.Kept`, the addresses that own a task body kept in bytes.
@@ -493,10 +497,14 @@ pub const RawAccesses = struct {
             .vec_new_in = memberOf(program, ast, "mem", "Vec", "new_in"),
             .vec_from_columns = memberOf(program, ast, "mem", "Vec", "_from_columns"),
             .vec_to_rows = memberOf(program, ast, "mem", "Vec", "_to_rows"),
+            .vec_into_row_allocation = memberOf(program, ast, "mem", "Vec", "into_row_allocation"),
+            .vec_into_columnar_allocation = memberOf(program, ast, "mem", "Vec", "into_columnar_allocation"),
             .vec_to_columns = memberOf(program, ast, "mem", "Vec", "_to_columns"),
             .vec_keep_columns = memberOf(program, ast, "mem", "Vec", "_keep_columns"),
             .vec_keep_rows = memberOf(program, ast, "mem", "Vec", "_keep_rows"),
-            .columnar_storage = structIn(program, ast, "mem", "ColumnarStorage"),
+            .columnar_allocation = structIn(program, ast, "mem", "ColumnarAllocation"),
+            .row_allocation_finish = memberOf(program, ast, "mem", "RowAllocation", "finish"),
+            .columnar_allocation_finish = memberOf(program, ast, "mem", "ColumnarAllocation", "finish"),
             .kept = structIn(program, ast, "mem", "Kept"),
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
@@ -954,6 +962,8 @@ pub const RawAccesses = struct {
     /// buffer, whose bytes need no settling, and an arena's table of chunks.
     const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve" };
 
+    const slot_disposal_users = slot_users ++ [_][]const u8{ "row_allocation_finish", "columnar_allocation_finish" };
+
     const slots_message = "a slot is taken, put, placed or given up only by `Storage` and `Vec` and the declarations the table names, each of which settles or hands on every value it puts";
     const task_help = "start the task with `task.prepare(body)` and `start()`";
     const closure_help = "build the closure with `Closure.open` or `Closure.open_in`";
@@ -976,7 +986,8 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
         .{ .decls = &.{"slot_release_is_empty"}, .allowed = &.{"release_from"}, .message = "only the vector's release walk uses a proof about its selected element release", .help = "use the vector's release or truncate operation" },
-        .{ .decls = &.{ "take", "put", "place", "span", "storage_dispose", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
+        .{ .decls = &.{ "take", "put", "place", "span", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
+        .{ .decls = &.{"storage_dispose"}, .allowed = &slot_disposal_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the allocation owner's own operations" },
         .{ .decls = &.{"address_advance"}, .allowed = &.{"view_split"}, .message = "`address.advance` advances a checked extent only where `View.split` lends its suffix", .help = "use the view's split operation" },
         .{ .decls = &.{"number_address"}, .allowed = &.{ "foreign_at", "record_release" }, .message = "`number_address` makes an address of any number, so only the declarations the table names, each reading memory C or a test log handed over, call it", .help = "reach bytes through an address made from what owns them" },
         .{ .decls = &.{"foreign_at"}, .allowed = &.{"foreign_at_test"}, .types = &.{ "c_text", "c_text_list" }, .message = "`foreign_at` makes an address of the number a C view holds, so only that view's own members call it, under a contract tying the address to the view", .help = "read the view through its own operations" },
@@ -1143,7 +1154,7 @@ pub const RawAccesses = struct {
     /// The drain owns contiguous rows, and bulk append's implementation
     /// reads a contiguous source and writes contiguous destination slots.
     pub fn requiresContiguousCollection(self: RawAccesses, d: DeclId, ordinal: u32) bool {
-        return d != .none and ((d == self.vec_drain and ordinal == 0) or
+        return d != .none and (((d == self.vec_drain or d == self.vec_into_row_allocation) and ordinal == 0) or
             (d == self.vec_append_slice and ordinal <= 1));
     }
 

@@ -2858,6 +2858,16 @@ For a refused `to_aos`, `into_vec()` recovers the original columnar vector
 from the error owner, and `reason()` reports the allocation error.
 Requesting the current layout forwards ownership without allocation.
 
+`Vec.into_row_allocation()` consumes a contiguous vector, and
+`Vec.into_columnar_allocation()` consumes a columnar one. Both hand off
+the live storage in an opaque typed owner. Its allocator, length, capacity,
+and backing byte extent travel with it. `into_vec()` checks that geometry
+and restores the corresponding vector without allocating. Releasing an
+allocation settles its rows in the same order as releasing the vector, when
+the row implements `Release`. Otherwise `finish()` can dispose an empty
+allocation and returns the original owner if rows remain live. An individual
+column cannot be handed off from the shared allocation.
+
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
 be lowered while preserving their scalar semantics, compilation diagnoses the

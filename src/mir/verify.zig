@@ -2152,19 +2152,20 @@ const Function = struct {
                 }
             }
         }
-        if (self.reverseRelayoutOwnsBacking(field.base) and self.movesColumnarBackingToLocal(id, operand)) return true;
+        if (self.consumesColumnarBacking(field.base) and self.movesColumnarBackingToLocal(id, operand)) return true;
         try self.reportInstruction(id, "%{d} uses a columnar collection header address outside a length read", .{id.index()});
         return false;
     }
 
-    fn reverseRelayoutOwnsBacking(self: *const Function, base: InstId) bool {
+    fn consumesColumnarBacking(self: *const Function, base: InstId) bool {
         const mir = self.mir;
-        const relayout = self.module.types.raw_accesses.vec_to_rows;
-        if (relayout == .none or self.id.index() >= self.module.origins.len or mir.param_count != 1 or
+        if (self.id.index() >= self.module.origins.len or mir.param_count != 1 or
             mir.slotStorageOf(.at(0)).array != .columnar_vec or
             (mir.tagOf(base) != .addr_of and mir.tagOf(base) != .load) or mir.localOf(base) != LocalId.at(0)) return false;
         const body = self.module.originOf(self.id).body;
-        return body == .declaration and body.declaration == relayout;
+        if (body != .declaration or body.declaration == .none) return false;
+        const raw = self.module.types.raw_accesses;
+        return body.declaration == raw.vec_to_rows or body.declaration == raw.vec_into_columnar_allocation;
     }
 
     // Settlement and consuming relayout take ownership of the header in a
@@ -2738,7 +2739,7 @@ const Function = struct {
                     mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
                     mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == length.offset) return true;
             }
-            if (self.columnarBackingRoutine() != null or self.reverseRelayoutOwnsBacking(field.base)) {
+            if (self.columnarBackingRoutine() != null or self.consumesColumnarBacking(field.base)) {
                 if (types.columnarVectorSlots(base)) |member| {
                     if (@intFromEnum(field.part) == member.ordinal and mir.typeOf(id) == member.ty and
                         mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
@@ -3643,9 +3644,9 @@ const Function = struct {
         const collection = module.types.collectionOf(storage.ty) orelse return false;
         const allocator = collection.allocator orelse return false;
         if (body.declaration == raw_accesses.vec_from_columns) {
-            if (callee.param_count != 1 or callee.locals.len == 0 or raw_accesses.columnar_storage == .none) return false;
+            if (callee.param_count != 1 or callee.locals.len == 0 or raw_accesses.columnar_allocation == .none) return false;
             const input = callee.slotStorageOf(.at(0));
-            if (input.array != .ordinary or module.types.declOfType(input.ty) != raw_accesses.columnar_storage or
+            if (input.array != .ordinary or module.types.declOfType(input.ty) != raw_accesses.columnar_allocation or
                 !std.mem.eql(TypeId, module.types.appliedTo(input.ty), &.{ collection.row, allocator })) return false;
         } else {
             const parameters: []const TypeId = if (body.declaration == raw_accesses.vec_new) &.{} else &.{allocator};

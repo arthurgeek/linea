@@ -57,6 +57,13 @@ impl[T, A: Allocator] Storage[T, A] {
         self.len
     }
 
+    fn backing_extent(self: Self) -> UInt64 {
+        match read self.buffer {
+            Some(buffer) => buffer.length(),
+            None => 0,
+        }
+    }
+
     // The allocator the storage's buffer comes from, and a larger one would.
     fn allocator(self: Self) -> A where carries(self) {
         copy(self.allocator)

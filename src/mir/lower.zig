@@ -449,7 +449,8 @@ pub fn lower(
     pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
     pool.raw_accesses.vec_from_columns = typing.raw_accesses.vec_from_columns;
     pool.raw_accesses.vec_to_rows = typing.raw_accesses.vec_to_rows;
-    pool.raw_accesses.columnar_storage = typing.raw_accesses.columnar_storage;
+    pool.raw_accesses.vec_into_columnar_allocation = typing.raw_accesses.vec_into_columnar_allocation;
+    pool.raw_accesses.columnar_allocation = typing.raw_accesses.columnar_allocation;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;

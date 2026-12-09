@@ -159,12 +159,94 @@ fn vec_initializer_must_not_run(_: UInt64) -> UInt64 {
     panic("initializer ran without a nonempty allocation")
 }
 
+// An opaque allocation owner for a contiguous vector's initialized prefix.
+@opaque
+struct RowAllocation[T, A: Allocator] {
+    storage: Storage[T, A],
+    length: UInt64,
+}
+
+impl[T, A: Allocator] RowAllocation[T, A] {
+    pub fn length(self: Self) -> UInt64 {
+        self.length
+    }
+
+    pub fn capacity(self: Self) -> UInt64 {
+        let shape: SlotType[T] = .Type
+        self.storage.capacity() / slot_stride(shape)
+    }
+
+    pub fn backing_extent(self: Self) -> UInt64 {
+        self.storage.backing_extent()
+    }
+
+    pub fn allocator(self: Self) -> A where carries(self) {
+        self.storage.allocator()
+    }
+
+    pub fn into_vec(sink self: Self) -> Vec[T, A] where carries(self) {
+        Vec._from_rows(self)
+    }
+
+    pub fn finish(sink self: Self) -> Result[(), Self] where carries(.Err: self) {
+        if self.length != 0 {
+            return .Err(self)
+        }
+        let RowAllocation { storage, length: _ } = self
+        storage.dispose()
+        .Ok(())
+    }
+}
+
+impl[T: Release, A: Allocator] Release for RowAllocation[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
+}
+
 // The live prefix and its prepared column backing travel together until
 // the compiler's checked columnar constructor receives both.
 @opaque
-struct ColumnarStorage[T, A: Allocator] {
+struct ColumnarAllocation[T, A: Allocator] {
     storage: Storage[T, A],
     length: UInt64,
+}
+
+impl[T: Copyable + Owned, A: Allocator] ColumnarAllocation[T, A] {
+    pub fn length(self: Self) -> UInt64 {
+        self.length
+    }
+
+    pub fn capacity(self: Self) -> UInt64 {
+        self.storage.capacity()
+    }
+
+    pub fn backing_extent(self: Self) -> UInt64 {
+        self.storage.backing_extent()
+    }
+
+    pub fn allocator(self: Self) -> A where carries(self) {
+        self.storage.allocator()
+    }
+
+    pub fn into_vec(sink self: Self) -> @soa Vec[T, A] where carries(self) {
+        Vec._from_columns(self)
+    }
+
+    pub fn finish(sink self: Self) -> Result[(), Self] where carries(.Err: self) {
+        if self.length != 0 {
+            return .Err(self)
+        }
+        let ColumnarAllocation { storage, length: _ } = self
+        storage.dispose()
+        .Ok(())
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Release for ColumnarAllocation[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
 }
 
 // A refused row relayout retains the live columns and their allocator.
@@ -172,7 +254,7 @@ struct ColumnarStorage[T, A: Allocator] {
 @opaque
 struct ColumnarRelayoutFailure[T: Copyable + Owned, A: Allocator] {
     reason: Oom,
-    columns: ColumnarStorage[T, A],
+    columns: ColumnarAllocation[T, A],
 }
 
 impl[T: Copyable + Owned, A: Allocator] ColumnarRelayoutFailure[T, A] {
@@ -182,7 +264,7 @@ impl[T: Copyable + Owned, A: Allocator] ColumnarRelayoutFailure[T, A] {
 
     pub fn into_vec(sink self: Self) -> @soa Vec[T, A] where carries(self) {
         let ColumnarRelayoutFailure { reason: _, columns } = self
-        Vec._from_columns(columns)
+        columns.into_vec()
     }
 }
 
@@ -200,8 +282,22 @@ impl[T: Copyable + Owned, A: Allocator] Display for ColumnarRelayoutFailure[T, A
 }
 
 impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
-    fn _from_columns(sink columns: ColumnarStorage[T, A]) -> Self where carries(columns) {
-        let ColumnarStorage { storage, length } = columns
+    // This owns the same live prefix and allocation as the vector.
+    pub fn into_columnar_allocation(sink self: @soa Vec[T, A]) -> ColumnarAllocation[T, A] where carries(self) {
+        let Vec { storage, len: length } = self
+        .{ storage, length }
+    }
+
+    fn _from_columns(sink columns: ColumnarAllocation[T, A]) -> Self where carries(columns) {
+        let shape: SlotType[T] = .Type
+        let capacity = columns.capacity()
+        let extent = slot_column_extent(shape, capacity) else {
+            panic("columnar allocation capacity exceeds its extent limit")
+        }
+        if columns.length() > capacity || columns.backing_extent() != extent {
+            panic("columnar allocation geometry does not match its vector")
+        }
+        let ColumnarAllocation { storage, length } = columns
         .{ storage, len = length }
     }
 
@@ -215,7 +311,7 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
                 return .Err(.{ reason, value })
             },
         }
-        let prepared: ColumnarStorage[T, A] = .{ storage = owned, length }
+        let prepared: ColumnarAllocation[T, A] = .{ storage = owned, length }
         let result: @soa Vec[T, A] = Vec._from_columns(prepared)
         .Ok(result)
     }
@@ -234,7 +330,7 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
         match &owned.relayout_to_rows(length) {
             Ok(_) => .Ok(.{ storage = owned, len = length }),
             Err(reason) => {
-                let columns: ColumnarStorage[T, A] = .{ storage = owned, length }
+                let columns: ColumnarAllocation[T, A] = .{ storage = owned, length }
                 .Err(.{ reason, columns })
             },
         }
@@ -520,6 +616,23 @@ impl[T] Vec[T, SystemAllocator] {
 }
 
 impl[T, A: Allocator] Vec[T, A] {
+    // Contiguous storage hands off its typed allocation without settling rows.
+    pub fn into_row_allocation(sink self: Self) -> RowAllocation[T, A] where carries(self) {
+        let Vec { storage, len: length } = self
+        .{ storage, length }
+    }
+
+    fn _from_rows(sink rows: RowAllocation[T, A]) -> Self where carries(rows) {
+        let shape: SlotType[T] = .Type
+        let stride = slot_stride(shape)
+        let extent = rows.storage.capacity()
+        if rows.length() > extent / stride || extent % stride != 0 || rows.backing_extent() != extent {
+            panic("row allocation geometry does not match its vector")
+        }
+        let RowAllocation { storage, length } = rows
+        .{ storage, len = length }
+    }
+
     // Copy the backing allocator's handle, retaining its owner dependencies.
     // A derived allocation can outlive this vector but not that allocator's owner.
     pub fn allocator(self: Self) -> A where carries(self) {
