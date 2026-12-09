@@ -5449,6 +5449,14 @@ pub fn namesAVariant(ast: *const Ast, res: *const Resolution, id: ExprId) bool {
     return resolve_mod.namesAVariant(res, ast, id);
 }
 
+/// The selected variant of a direct construction, rather than the variant
+/// a returned call or pre-existing value might hold at runtime.
+pub fn constructedVariant(ast: *const Ast, res: *const Resolution, typing: *const Typing, id: ExprId) ?u32 {
+    const expression = ast.withoutGroups(id);
+    const name = if (ast.exprTag(expression) == .call) ast.withoutGroups(ast.call(expression).callee) else expression;
+    return types_mod.variantOrdinalOf(&res.variant_ordinals, &typing.variant_uses, name);
+}
+
 /// The base a field expression selects from, groups stripped on both sides.
 /// One derivation, exported: what a selection's base *is* must have one
 /// answer, and the caller that re-derived it privately is how such answers

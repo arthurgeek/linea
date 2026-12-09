@@ -4113,9 +4113,9 @@ test "columnar Vec cannot reach an ordinary indirect callable through a known he
 test "columnar Vec survives canonical Option and Result construction and matching" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
-    for ([_]struct { carrier: []const u8, constructor: []const u8, empty_pattern: []const u8 }{
-        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some", .empty_pattern = "None" },
-        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok", .empty_pattern = "Err(_)" },
+    for ([_]struct { carrier: []const u8, constructor: []const u8, empty_value: []const u8, empty_pattern: []const u8 }{
+        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some", .empty_value = ".None", .empty_pattern = "None" },
+        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok", .empty_value = ".Err(7)", .empty_pattern = "Err(_)" },
     }) |example| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -4125,7 +4125,11 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             \\import std.mem
             \\@copyable
             \\struct Particle {{ x: Float32 }}
-            \\fn wrap(sink value: mem.Vec[Particle]) -> {s} {{ .{s}(value) }}
+            \\fn wrap(failed: Bool) -> {s} {{
+            \\    if failed {{ return {s} }}
+            \\    let value: mem.Vec[Particle] = mem.Vec.new()
+            \\    .{s}(value)
+            \\}}
             \\fn take(sink wrapped: {s}) -> mem.Vec[Particle] {{
             \\    match wrapped {{
             \\        {s}(value) => value,
@@ -4133,11 +4137,10 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             \\    }}
             \\}}
             \\fn main() -> UInt8 {{
-            \\    let value: mem.Vec[Particle] = mem.Vec.new()
-            \\    let _present = take(wrap(value))
+            \\    let _present = take(wrap(false))
             \\    panic("finished")
             \\}}
-        , .{ example.carrier, example.constructor, example.carrier, example.constructor, example.empty_pattern });
+        , .{ example.carrier, example.empty_value, example.constructor, example.carrier, example.constructor, example.empty_pattern });
         var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
         defer semantics.deinit(gpa);
         if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});

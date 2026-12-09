@@ -31,6 +31,7 @@ const Typing = types_mod.Typing;
 const TypeId = types_mod.TypeId;
 const Layout = types_mod.Layout;
 const typecheck = @import("../sema/typecheck.zig").typecheck;
+const constructedVariant = @import("../sema/typecheck.zig").constructedVariant;
 const isCatchAll = @import("../sema/typecheck.zig").isCatchAll;
 const lentReceiver = @import("../sema/typecheck.zig").lentReceiver;
 const DisposalPlan = @import("../ownership/cfg.zig").DisposalPlan;
@@ -4218,10 +4219,19 @@ const Lowerer = struct {
     /// one, and a function with several returns simply has several.
     fn returnExpr(self: *Lowerer, id: ExprId, span: Span) std.mem.Allocator.Error!InstId {
         const value = self.ast.unaryOperand(id);
-        const result = if (value == ExprId.none)
-            try self.nothing(.unit, span)
-        else
-            try self.expr(value);
+        const result = result: {
+            if (value == .none) break :result try self.nothing(.unit, span);
+            const view = self.types();
+            if (self.b.return_array.isGrowableColumnar() and view.columnarSumSuccess(self.answers) != null) {
+                if (constructedVariant(self.ast, self.res, self.typing, value)) |variant| {
+                    if (view.failureVariantOf(self.answers) == variant) {
+                        var owned = try self.columnarVariantDestination(self.answers, self.b.return_array, span);
+                        if (owned) |*dest| break :result try self.exprInto(value, dest);
+                    }
+                }
+            }
+            break :result try self.expr(value);
+        };
 
         // After the operand, which the caller takes, and before the return
         // itself: everything the function scheduled runs on the way out.

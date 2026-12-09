@@ -2100,7 +2100,7 @@ const ArrayResultFlow = struct {
         body: @import("../ownership/cfg.zig").ValueFlow.Body,
         instance: InstanceId,
         result: ?Fact,
-        returns_growable_sum: bool,
+        growable_failure: ?u32,
         pool: *Typing.Builder,
         scope: types_mod.Instantiation,
     ) !void {
@@ -2156,9 +2156,25 @@ const ArrayResultFlow = struct {
                 if (source == .none) continue;
                 switch (tag) {
                     .returned => if (result) |destination| {
-                        // `?` constructs the failing variant in the enclosing
-                        // result's layout. Only the success payload chooses it.
-                        if (returns_growable_sum and self.ast.exprTag(operations.items(.expression)[index]) == .try_) continue;
+                        if (growable_failure) |failure| {
+                            const exit = self.ast.exprTag(operations.items(.expression)[index]);
+                            // A freshly formed failure uses the result layout.
+                            // Returning an existing sum still constrains it.
+                            if (exit == .try_) continue;
+                            if (exit == .return_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == failure) {
+                                const expression = self.ast.withoutGroups(source);
+                                const payloads = if (self.ast.exprTag(expression) == .call) self.ast.call(expression).args else &.{};
+                                for (payloads) |payload| {
+                                    if (!self.canCarryColumnar(pool, try scope.through(pool, self.typing.exprType(payload)))) continue;
+                                    try self.storage_uses.append(self.scratch, .{
+                                        .instance = instance,
+                                        .use = .{ .at = payload, .array = payload, .kind = .variant_payload },
+                                        .array = try self.value(instance, payload),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;
                         if (operations.items(.projection)[index] == .whole) {
@@ -2334,8 +2350,7 @@ const ArrayResultFlow = struct {
                     if (self.table.has_growable_construction) {
                         if (self.typing.columnarSumSuccess(self.typing.exprType(item.expr))) |success| {
                             const call = self.ast.call(item.expr);
-                            const callee = self.ast.withoutGroups(call.callee);
-                            if (types_mod.variantOrdinalOf(&self.resolution.variant_ordinals, &self.typing.variant_uses, callee)) |variant| {
+                            if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, item.expr)) |variant| {
                                 if (variant == success.variant and call.args.len == 1)
                                     try self.connectValue(item.instance, call.args[0], fact)
                                 else
@@ -2472,8 +2487,11 @@ const ArrayResultFlow = struct {
             defer self.table.gpa.free(scope.args);
             const ty = try scope.through(pool, source.returns);
             const result = if (self.canCarryColumnar(pool, ty)) try self.add() else null;
-            const returns_growable_sum = self.table.has_growable_construction and result != null and
-                pool.view().columnarSumSuccess(ty) != null;
+            const types = pool.view();
+            const growable_failure = if (self.table.has_growable_construction and result != null and types.columnarSumSuccess(ty) != null)
+                types.failureVariantOf(ty)
+            else
+                null;
             self.results.items[ordinal] = result;
             const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
                 .declaration => |decl| .{ .declaration = decl },
@@ -2481,7 +2499,7 @@ const ArrayResultFlow = struct {
                 else => unreachable,
             };
             if (execution.bodyFor(body_key)) |body|
-                try self.recordBody(execution, body, instance_id, result, returns_growable_sum, pool, scope);
+                try self.recordBody(execution, body, instance_id, result, growable_failure, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
             if (self.table.array_storage_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
@@ -2760,7 +2778,7 @@ fn settleArrayResults(
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => typecheck.array_field_layout_message,
             .element => "an array element must match its declared array layout",
-            .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
+            .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
             .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
             .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
         };
