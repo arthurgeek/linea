@@ -1,0 +1,40 @@
+@(copyable)
+struct Item {
+    tag: UInt8,
+    count: UInt64,
+}
+
+alias Columnar[let n: UInt64] = @soa [Item; n]
+alias Pair = Columnar[2]
+alias Inferred = @soa [Item; _]
+
+struct Batch {
+    rows: Pair,
+    marker: UInt64,
+}
+
+fn update[let n: UInt64](inout rows: [Item; n]) {
+    rows[0].count += 3
+}
+
+fn make() -> Pair {
+    [.{ tag = 1, count = 10 }, .{ tag = 2, count = 20 }]
+}
+
+fn first(rows: Pair) -> UInt64 {
+    rows.count[0]
+}
+
+fn main() -> UInt8 {
+    var batch = Batch { rows = make(), marker = 40 }
+    var short: Inferred = [.{ tag = 3, count = 30 }]
+    var long: Inferred = [.{ tag = 4, count = 40 }, .{ tag = 5, count = 50 }, .{ tag = 6, count = 60 }]
+    update(&batch.rows)
+    update(&short)
+    update(&long)
+    if first(batch.rows) == 13 && batch.rows.tag[1] == 2 && batch.marker == 40 && short.count[0] == 33 && long.count[0] == 43 && long.tag[2] == 6 {
+        0
+    } else {
+        1
+    }
+}

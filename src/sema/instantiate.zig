@@ -2132,7 +2132,7 @@ const ArrayResultFlow = struct {
             // A body with no value-producing exit still has a callable ABI.
             // Use its declared layout, with the ordinary ABI as the default.
             const declaration = self.table.instances.items[instance.index()].key.body;
-            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, declaration.declaration);
+            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, self.resolution, declaration.declaration);
             self.seed(destination, if (qualified) .columnar else .ordinary);
         };
     }
@@ -2274,7 +2274,7 @@ const ArrayResultFlow = struct {
                 .ordinal = @intCast(ordinal),
                 .expression = arg,
                 .fact = try self.value(site.instance, arg),
-                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, target.declaration, ordinal),
+                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal),
             });
         }
         if (arguments.items.len == 0) return;
@@ -2644,7 +2644,7 @@ fn settleArrayResults(
         const fact = flow.nodes.items[result.index()];
         const mode = if (fact.ready) fact.modes else 0;
         const declaration = instance.key.body;
-        if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, declaration.declaration) and
+        if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, flow.resolution, declaration.declaration) and
             mode != @intFromEnum(ArrayResultFlow.Mode.columnar))
         {
             const written = flow.ast.declReturnRef(declaration.declaration).at;
@@ -2689,7 +2689,7 @@ fn settleArrayResults(
             if (typing.call_index.functionValueOf(typing, expression) == null) continue;
             const target = out.builder.instances.items[entry.value_ptr.index()];
             const body = target.key.body;
-            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, body.declaration);
+            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, flow.resolution, body.declaration);
             if (!written and target.key.columnar_parameters.len == 0 and target.array_result == .ordinary) continue;
             if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
@@ -3079,7 +3079,7 @@ fn discoverReporting(
     // both halves here so the sealed pool already contains every handle the
     // function header names.
     const answer = try walk.through(source.returns);
-    if (key.body == .declaration and typecheck.qualifiedResult(ast, source.decl) and answer != .poison) {
+    if (key.body == .declaration and typecheck.qualifiedResult(ast, resolution, source.decl) and answer != .poison) {
         builder.reaches_physical_result = true;
         if (!try pool.prepareColumnarArray(answer)) {
             const written = ast.declReturnRef(source.decl);
@@ -3098,7 +3098,7 @@ fn discoverReporting(
     for (source.params) |parameter| {
         const concrete = try walk.through(typing.bindingType(parameter));
         const ordinal = resolution.paramIndexOf(parameter);
-        if (key.body == .declaration and typecheck.qualifiedParameter(ast, source.decl, ordinal) and
+        if (key.body == .declaration and typecheck.qualifiedParameter(ast, resolution, source.decl, ordinal) and
             concrete != .poison and !try pool.prepareColumnarArray(concrete))
         {
             const written = ast.declParams(source.decl)[ordinal].written;
@@ -3171,7 +3171,7 @@ const Discovery = struct {
         {
             if (self.calls.callOf(self.typing, expression)) |normal| {
                 for (normal.args, 0..) |argument, ordinal| {
-                    const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, key.body.declaration, ordinal);
+                    const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, key.body.declaration, ordinal);
                     if (required or (argument != .none and self.knownColumnarArgument(argument)))
                         try columns.append(self.gpa, @intCast(ordinal));
                 }

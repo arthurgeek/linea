@@ -1,0 +1,7 @@
+alias Bytes = [UInt8; _]
+
+fn main() -> UInt8 {
+    let concrete: Bytes = [7]
+    let _refused: Bytes = concrete
+    0
+}

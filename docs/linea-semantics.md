@@ -2798,6 +2798,10 @@ assignment keeps the destination's layout, and incoming values at a join
 or return must agree. Known Linea calls specialize for actual argument
 layouts. A callable boundary with a fixed physical convention requires the
 matching layout. A runtime observation preserves the layout of its referent.
+An alias of an explicitly qualified array carries that qualification through
+other aliases and generic arguments. Applying the alias has the same storage
+requirements as writing the qualified array at that site
+([ADR 0336](adr/0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md)).
 
 An explicit SoA request visible on the base's type or binding permits its
 named column projection. A column and its corresponding indexed row field
@@ -4449,7 +4453,12 @@ length parameter, such as `n + 1`, is neither, and nor is a local initialised
 from one. A binding initialized with an
 array literal may instead write `[T; _]` to infer the count from that literal: a
 local `let` or `var`, a module constant or an `impl` constant. Grouping
-parentheses around the literal are allowed.
+parentheses around the literal are allowed. An array alias may leave its outer
+length as `_`, with or without a storage qualification. For example,
+`alias Bytes = [UInt8; _]` can annotate bindings of different lengths, each
+inferred from its own literal. A use of such an alias without a literal to
+count is refused
+([ADR 0336](adr/0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md)).
 
 A length that is not a constant, or not a count, is reported for its form and
 its value, and is silent only where a report already made explains why a

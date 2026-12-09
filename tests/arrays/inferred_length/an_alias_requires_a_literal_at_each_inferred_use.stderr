@@ -1,0 +1,5 @@
+error[T-ArraySize]: an inferred array length needs an array literal to count
+ --> tests/arrays/inferred_length/an_alias_requires_a_literal_at_each_inferred_use.lin:5:19
+  |
+5 |     let _refused: Bytes = concrete
+  |                   ^^^^^ supply an array literal or write an explicit length

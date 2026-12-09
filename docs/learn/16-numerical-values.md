@@ -163,6 +163,10 @@ transfers remain the separate tensor capabilities described in the
 [SIMD arrays example](../../examples/simd_arrays.lin) also checks negative zero,
 subnormal values, infinity and canonical computed NaNs by their exact bits.
 
+An alias can carry the execution request. With
+`alias Packed = @simd [Float32; _]`, each binding annotated with `Packed`
+counts its own array literal and requests SIMD for admitted computations.
+
 The [interactive Mandelbrot example](../../examples/mandelbrot/) selects SIMD
 at the renderer boundary by qualifying the borrowed coordinate arrays.
 Its numerical loops use ordinary arrays, and worker tasks fill disjoint
@@ -193,7 +197,43 @@ row storage. Use `mem.to_soa` or `mem.to_aos` to convert an owned fixed array.
 An existing SIMD computation can use a column array independently of the
 record array's storage layout.
 
-See the [particle example](../../examples/soa_particles.lin) for a complete
+An alias can name a fixed-array layout that you use in several places.
+For example, `alias ParticleColumns[let n: UInt64] = @soa [Particle; n]`
+lets a simulation declare a field as `ParticleColumns[128]`.
+
+Use `_` in an array alias when the binding's initializer can supply the
+length. Each binding counts its own array literal. This works for ordinary
+arrays and for columnar arrays. In this example, `short` holds one byte,
+`long` holds three, and `particles.x` holds two positions.
+
+```linea
+import std.io
+
+@(copyable)
+struct Particle {
+    x: Float32,
+    id: UInt8,
+}
+
+alias Bytes = [UInt8; _]
+alias Particles = @soa [Particle; _]
+
+fn main() -> Result[UInt8, io.IoError] {
+    let short: Bytes = [7]
+    let long: Bytes = [1, 2, 9]
+    let particles: Particles = [.{ x = 0.5, id = 1 }, .{ x = 2.0, id = 2 }]
+    io.println("{short[0]}, {long[2]}, {particles.x[1]}")?
+    .Ok(0)
+}
+```
+
+```text
+7, 9, 2.0
+```
+
+Write an explicit length when using an alias in a field or signature,
+where there is no binding initializer to count. See the
+[particle example](../../examples/soa_particles.lin) for a complete
 comparison of the two layouts.
 
 ## Fixed matrices

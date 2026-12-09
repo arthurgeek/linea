@@ -1,0 +1,13 @@
+@(copyable)
+struct Item {
+    tag: UInt8,
+    count: UInt64,
+}
+
+alias Rows = @soa [Item; 2]
+
+type _OpaqueRows = Rows
+
+fn main() -> UInt8 {
+    0
+}

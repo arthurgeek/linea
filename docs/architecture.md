@@ -490,6 +490,11 @@ of sibling elements.
 The array TypeId continues to record its element and length. A storage use
 also carries an ordinary or columnar layout. Typing records written
 qualifications, column selections, and declared record field layouts.
+Resolution records the terminal array of an alias in the same linear walk
+that settles alias heads. Each written use reads that descriptor by alias
+ID, and typing substitutes its named arguments separately. An inferred
+outer length in an alias template stays symbolic until a binding counts
+its own literal. Only the concrete array type is recorded for the binding.
 The ownership pass compares a column projection and an indexed row field
 through their common logical place, including named fields of zero size.
 

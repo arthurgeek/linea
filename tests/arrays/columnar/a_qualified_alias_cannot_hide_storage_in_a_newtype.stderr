@@ -1,0 +1,5 @@
+error[T-SoaLayout]: this type use cannot establish columnar storage
+ --> tests/arrays/columnar/a_qualified_alias_cannot_hide_storage_in_a_newtype.lin:9:20
+  |
+9 | type _OpaqueRows = Rows
+  |                    ^^^^ qualify a local binding, record field, or known function parameter or result

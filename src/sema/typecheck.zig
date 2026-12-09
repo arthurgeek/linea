@@ -1075,11 +1075,10 @@ fn typecheckInternal(
             const run = try gpa.alloc(types_mod.Field, ast.declFields(d).len);
             defer gpa.free(run);
             for (ast.declFields(d), 0..) |f, k| {
-                const written = ast.withoutTypeGroups(f.written);
                 run[k] = .{
                     .name = ast.tokenText(f.name),
                     .ty = .poison,
-                    .layout = if (written.kind == .array and written.soa) .columnar else .ordinary,
+                    .layout = if (columnarWritten(ast, resolution, f.written)) .columnar else .ordinary,
                 };
                 if (ast.tokenName(f.name) != .none) try c.field_name_spellings.put(gpa, ast.tokenName(f.name), ast.tokenText(f.name));
             }
@@ -1631,7 +1630,7 @@ fn typecheckInternal(
             const ordinal = resolution.paramIndexOf(binding);
             const ty = try c.parameterType(owner, ordinal);
             c.setBindingType(binding, ty);
-            if (ty != .poison and qualifiedParameter(ast, owner, ordinal))
+            if (ty != .poison and qualifiedParameter(ast, resolution, owner, ordinal))
                 try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
@@ -1646,7 +1645,7 @@ fn typecheckInternal(
             const ordinal = resolution.paramIndexOf(binding);
             const ty = try c.parameterType(plan.member, ordinal);
             c.setBindingType(binding, ty);
-            if (ty != .poison and qualifiedParameter(ast, plan.member, ordinal))
+            if (ty != .poison and qualifiedParameter(ast, resolution, plan.member, ordinal))
                 try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
@@ -5350,25 +5349,27 @@ fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
         !ast.declIsExtern(d) and !ast.declIsExport(d);
 }
 
-pub fn qualifiedParameter(ast: *const Ast, d: DeclId, ordinal: usize) bool {
+fn columnarWritten(ast: *const Ast, res: *const Resolution, ref: node.TypeRef) bool {
+    return if (res.writtenArray(ast, ref)) |array| array.soa else false;
+}
+
+pub fn qualifiedParameter(ast: *const Ast, res: *const Resolution, d: DeclId, ordinal: usize) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
     const params = ast.declParams(d);
     if (ordinal >= params.len or params[ordinal].pattern != .none) return false;
-    const written = ast.withoutTypeGroups(params[ordinal].written);
-    return written.kind == .array and written.soa;
+    return columnarWritten(ast, res, params[ordinal].written);
 }
 
-pub fn qualifiedResult(ast: *const Ast, d: DeclId) bool {
+pub fn qualifiedResult(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
-    const written = ast.withoutTypeGroups(ast.declReturnRef(d));
-    return written.kind == .array and written.soa;
+    return columnarWritten(ast, res, ast.declReturnRef(d));
 }
 
-pub fn hasQualifiedArraySignature(ast: *const Ast, d: DeclId) bool {
-    if (qualifiedResult(ast, d)) return true;
+pub fn hasQualifiedArraySignature(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
+    if (qualifiedResult(ast, res, d)) return true;
     if (!supportsQualifiedSignature(ast, d)) return false;
     for (0..ast.declParams(d).len) |ordinal| {
-        if (qualifiedParameter(ast, d, ordinal)) return true;
+        if (qualifiedParameter(ast, res, d, ordinal)) return true;
     }
     return false;
 }
@@ -7827,7 +7828,7 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
-        if (qualifiedResult(self.ast, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
+        if (qualifiedResult(self.ast, self.res, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -7925,12 +7926,8 @@ const Checker = struct {
         for (self.refused_parts.items) |seen| {
             if (seen == ref.at) return .poison;
         }
-        const written = self.ast.withoutTypeGroups(ref);
-        if (self.ast.declTag(part.decl) == .struct_ and written.kind == .array and written.soa) {
-            var ordinary = written;
-            ordinary.soa = false;
-            const logical = try self.typeOfRef(ordinary);
-            return self.checkWrittenArrayStorage(written, logical, .field);
+        if (self.ast.declTag(part.decl) == .struct_) {
+            return self.typeOfRefAt(self.current, self.generic, ref, .field);
         }
         // Whole, not rebuilt from its head and its arguments. An array has no
         // head, so a `TypeRef` reassembled from those two is a named type with
@@ -8960,10 +8957,11 @@ const Checker = struct {
         }
     }
 
-    const ArrayStorageSite = enum { local, field, signature, other };
+    const ArrayStorageSite = enum { alias, local, field, signature, other };
 
     fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
+        if (self.builder.get(array) != .array) return .poison;
         const shape = self.builder.get(array).array;
         const element = shape.element;
         if (element == .poison) return .poison;
@@ -9010,7 +9008,39 @@ const Checker = struct {
         owner: node.DeclId,
         ref: node.TypeRef,
     ) std.mem.Allocator.Error!TypeId {
-        try self.noteRepresentationSource(owner, ref);
+        const site: ArrayStorageSite = if (owner != .none and
+            self.ast.declTag(owner) == .alias and self.ast.declReturnRef(owner).at == ref.at)
+            .alias
+        else
+            .other;
+        return self.typeOfRefAt(m, owner, ref, site);
+    }
+
+    fn typeOfRefAt(
+        self: *Checker,
+        m: ModuleId,
+        owner: DeclId,
+        source: node.TypeRef,
+        site: ArrayStorageSite,
+    ) std.mem.Allocator.Error!TypeId {
+        const ref = self.ast.withoutTypeGroups(source);
+        try self.noteRepresentationSource(owner, source);
+        if (ref.at != source.at) try self.noteRepresentationSource(owner, ref);
+        if (ref.kind == .array) return self.arrayTypeOf(m, owner, ref, site);
+        if (self.res.writtenArray(self.ast, ref)) |array| if (array.soa or array.inferred_length != .none) {
+            const alias = self.res.aliasReachedBy(ref.name).?;
+            const applied = try self.appliedAlias(m, owner, ref.name, alias, ref.args);
+            if (applied == .poison) return .poison;
+            var use = ref;
+            use.soa = array.soa;
+            if (array.inferred_length != .none and site != .alias) {
+                use.inferred_length = ref.name;
+                return self.refuseArrayInference(use, false);
+            }
+            const checked = try self.checkWrittenArrayStorage(use, applied, site);
+            self.recordWritten(owner, ref.name, checked);
+            return checked;
+        };
         switch (ref.kind) {
             .grouped => {
                 const arguments = self.ast.typeArgs(ref.args);
@@ -9029,7 +9059,7 @@ const Checker = struct {
             .named => if (self.namesADeclaredType(ref.name)) {
                 return self.declaredTypeOf(owner, ref);
             },
-            .array => return self.arrayTypeOf(m, owner, ref),
+            .array => unreachable,
             .length_argument => return self.lengthArgumentOf(ref),
             .callable => return self.callableTypeOf(m, owner, ref),
             .tuple => return self.tupleTypeOf(m, owner, ref),
@@ -9793,15 +9823,12 @@ const Checker = struct {
     fn parameterType(self: *Checker, d: DeclId, index: usize) !TypeId {
         const written = self.ast.declParams(d)[index].written;
         const module = self.program.moduleOf(d);
-        if (!qualifiedParameter(self.ast, d, index)) return self.typeOfRefOf(module, d, written);
+        if (!qualifiedParameter(self.ast, self.res, d, index)) return self.typeOfRefOf(module, d, written);
         return self.typeOfQualifiedSignatureArray(module, d, written);
     }
 
     fn typeOfQualifiedSignatureArray(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
-        const qualified = self.ast.withoutTypeGroups(written);
-        var ordinary = qualified;
-        ordinary.soa = false;
-        return self.checkWrittenArrayStorage(qualified, try self.typeOfRefOf(module, owner, ordinary), .signature);
+        return self.typeOfRefAt(module, owner, written, .signature);
     }
 
     /// Returns the binding a declaration's parameter declares, or null when its
@@ -11358,6 +11385,7 @@ const Checker = struct {
         m: ModuleId,
         owner: node.DeclId,
         ref: node.TypeRef,
+        site: ArrayStorageSite,
     ) std.mem.Allocator.Error!TypeId {
         const written = self.ast.typeArgs(ref.args);
         const element = if (written.len == 0)
@@ -11365,7 +11393,19 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), .other);
+        const array = if (site == .alias and ref.inferred_length != .none) blk: {
+            // This unnamed length is replaced at each binding. It has no
+            // declared owner, so substituting the alias's named arguments
+            // leaves it alone.
+            const context_owner = @intFromEnum(DeclId.none);
+            const length = self.builder.internedParameter(context_owner, 0) orelse new: {
+                const parameter = try self.builder.addParameter("_", context_owner, 0, .unrestricted, &.{});
+                self.builder.pool.items[parameter.index()].parameter.length = true;
+                break :new parameter;
+            };
+            break :blk try self.builder.arrayOfLength(element, length);
+        } else try self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, array, site);
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11376,16 +11416,30 @@ const Checker = struct {
     fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId, local: bool) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
         try self.noteRepresentationSource(self.generic, ref);
-        if (ref.kind != .array) return self.typeOfRef(ref);
-        const arguments = self.ast.typeArgs(ref.args);
-        if (arguments.len != 1) return .poison;
+        const shape = self.res.writtenArray(self.ast, ref) orelse return self.typeOfRef(ref);
+        const site: ArrayStorageSite = if (local) .local else .other;
         const literal = if (initializer == .none) ExprId.none else self.ast.withoutGroups(initializer);
         const items: ?[]const ExprId = if (literal != .none and self.ast.exprTag(literal) == .array_literal)
             self.ast.call(literal).args
         else
             null;
-        const inferred = ref.inferred_length != .none;
+        const inferred = shape.inferred_length != .none;
+        var use = ref;
+        use.soa = shape.soa;
+        if (ref.kind != .array) {
+            if (!inferred) return self.typeOfRefAt(self.current, self.generic, ref, site);
+            const alias = self.res.aliasReachedBy(ref.name).?;
+            const template = try self.appliedAlias(self.current, self.generic, ref.name, alias, ref.args);
+            if (template == .poison) return .poison;
+            use.inferred_length = ref.name;
+            if (items == null) return self.refuseArrayInference(use, true);
+            const array = try self.builder.arrayOf(self.builder.get(template).array.element, @intCast(items.?.len));
+            self.recordWritten(self.generic, ref.name, array);
+            return self.checkWrittenArrayStorage(use, array, site);
+        }
         if (inferred and items == null) return self.refuseArrayInference(ref, true);
+        const arguments = self.ast.typeArgs(ref.args);
+        if (arguments.len != 1) return .poison;
         const element_initializer = if (items) |elements|
             (if (elements.len == 0) ExprId.none else elements[0])
         else
@@ -11397,7 +11451,7 @@ const Checker = struct {
             try self.builder.arrayOf(element, @intCast(items.?.len))
         else
             try self.arrayTypeWithElement(ref, element);
-        return self.checkWrittenArrayStorage(ref, array, if (local) .local else .other);
+        return self.checkWrittenArrayStorage(ref, array, site);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`
@@ -18653,7 +18707,7 @@ const Checker = struct {
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
             if (self.builder.get(bound) == .array and
-                ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
+                ((d.annotation.wasWritten() and columnarWritten(self.ast, self.res, d.annotation)) or self.isKnownColumnarValue(d.init)))
             {
                 try self.columnar_bindings.put(self.gpa, b, {});
             }
@@ -19458,9 +19512,9 @@ const Checker = struct {
     fn hasColumnarConstructionContext(self: *const Checker, want: Expected) bool {
         const source = want.source orelse return false;
         return switch (source) {
-            .written => |written| self.ast.withoutTypeGroups(written.reference).soa and
+            .written => |written| columnarWritten(self.ast, self.res, written.reference) and
                 (want.reason == .annotation or (want.reason == .return_type and
-                    qualifiedResult(self.ast, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
+                    qualifiedResult(self.ast, self.res, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
             .component => |component| switch (component.part) {
                 .field => |field| storage: {
                     const enclosing = self.builder.construction_types.items[component.construction.index()];

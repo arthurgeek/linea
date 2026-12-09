@@ -1,0 +1,8 @@
+@(copyable)
+pub struct Item {
+    code: UInt8,
+    total: UInt64,
+}
+
+pub alias Rows = @soa [Item; _]
+pub alias Values[T] = [T; _]
