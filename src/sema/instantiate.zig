@@ -1967,10 +1967,13 @@ fn qualifiedResultStorage(ast: *const Ast, resolution: *const Resolution, typing
 fn prepareQualifiedStorage(pool: *Typing.Builder, typing: *const Typing, ty: TypeId, required: types_mod.ArrayStorage) !bool {
     if (required == .columnar) return pool.prepareColumnarArray(ty);
     const types = pool.view();
-    const collection = typing.raw_accesses.collectionOf(&types, types.observedReceiver(ty).receiver) orelse return false;
+    const receiver = types.observedReceiver(ty).receiver;
+    const represented = if (types.columnarSumPayload(receiver)) |payload| payload.ty else receiver;
+    const collection = typing.raw_accesses.collectionOf(&types, represented) orelse return false;
     const row = collection.row;
     return pool.get(row) == .struct_ and pool.get(row).struct_.ownership_policy == .copyable and
-        try pool.mayCopy(row) and !try pool.mayCarryDependencies(row) and pool.view().columnarRowFitsBuffer(row);
+        try pool.mayCopy(row) and !try pool.mayCarryDependencies(row) and pool.view().columnarRowFitsBuffer(row) and
+        pool.view().storageLayout(.{ .ty = ty, .array = required }) != null;
 }
 
 fn qualifiedSignatureHelp(required: types_mod.ArrayStorage) []const u8 {
@@ -2050,7 +2053,11 @@ const ArrayResultFlow = struct {
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
     const QualifiedBinding = struct { source: Value, array: Fact, required: Mode };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
-    const SumReturn = struct { ordinary_variant: u32, ordinary_is_failure: bool };
+    const SumReturn = struct {
+        ordinary_variant: u32,
+        ordinary_is_failure: bool,
+        written_layout: ?types_mod.ArrayStorage,
+    };
     const Call = struct {
         site: Value,
         protocol: ?ProtocolRole,
@@ -2072,6 +2079,7 @@ const ArrayResultFlow = struct {
     values: std.AutoHashMapUnmanaged(Value, Fact) = .empty,
     initializers: std.AutoHashMapUnmanaged(Binding, Fact) = .empty,
     pending: std.ArrayList(Value) = .empty,
+    returned_alternatives: std.AutoHashMapUnmanaged(Value, Mode) = .empty,
     processed_values: usize = 0,
     results: std.ArrayList(?Fact) = .empty,
     ready: std.ArrayList(Fact) = .empty,
@@ -2152,6 +2160,38 @@ const ArrayResultFlow = struct {
         return true;
     }
 
+    /// The non-columnar alternative contains no column descriptor of its own.
+    /// A fresh alternative in a returning expression uses the written result
+    /// ABI. Values read from existing storage keep their established layout.
+    fn recordReturnedAlternatives(self: *ArrayResultFlow, instance: InstanceId, root: ExprId, sum: SumReturn) !void {
+        const layout = sum.written_layout orelse return;
+        var pending: std.ArrayList(ExprId) = .empty;
+        defer pending.deinit(self.table.gpa);
+        try pending.append(self.table.gpa, root);
+        while (pending.pop()) |source| {
+            if (source == .none) continue;
+            const expression = self.ast.withoutGroups(source);
+            switch (self.ast.exprTag(expression)) {
+                .block => try pending.append(self.table.gpa, self.ast.blockOf(expression).tail),
+                .marked => try pending.append(self.table.gpa, self.ast.unaryOperand(expression)),
+                .conditional => {
+                    const conditional = self.ast.conditional(expression);
+                    try pending.append(self.table.gpa, conditional.then);
+                    try pending.append(self.table.gpa, conditional.otherwise);
+                },
+                .match_, .match_read => {
+                    const arms = self.ast.call(expression).args;
+                    var arm: usize = 1;
+                    while (arm < arms.len) : (arm += 2) try pending.append(self.table.gpa, arms[arm]);
+                },
+                else => {
+                    if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, expression) == sum.ordinary_variant)
+                        try self.returned_alternatives.put(self.scratch, .{ .instance = instance, .expr = expression }, Mode.forStorage(layout));
+                },
+            }
+        }
+    }
+
     fn recordBody(
         self: *ArrayResultFlow,
         flow: *const @import("../ownership/cfg.zig").ValueFlow,
@@ -2226,6 +2266,8 @@ const ArrayResultFlow = struct {
                                 }
                                 continue;
                             }
+                            if (operations.items(.projection)[index] == .whole)
+                                try self.recordReturnedAlternatives(instance, source, sum);
                             if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
                         }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
@@ -2343,6 +2385,10 @@ const ArrayResultFlow = struct {
         while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
             const item = self.pending.items[self.processed_values];
             const fact = self.values.get(item).?;
+            if (self.returned_alternatives.get(item)) |mode| {
+                self.seed(fact, mode);
+                continue;
+            }
             if (self.typing.constantValue(self.resolution.targetOf(item.expr)) != null) {
                 self.seed(fact, .ordinary);
                 continue;
@@ -2580,6 +2626,7 @@ const ArrayResultFlow = struct {
                 break :sum .{
                     .ordinary_variant = if (payload.variant == failure) types.successVariantOf(ty).? else failure,
                     .ordinary_is_failure = payload.variant != failure,
+                    .written_layout = qualifiedResultStorage(self.ast, self.resolution, self.typing, key),
                 };
             } else null;
             self.results.items[ordinal] = result;

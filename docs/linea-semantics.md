@@ -2835,6 +2835,13 @@ caller-owned return buffer. A function value must match these qualifications
 when stored, passed, or returned under that callable type. An indirect call
 requires each argument to supply its declared representation and preserves
 the result's declared representation and backing dependency.
+On a parameter or result, `@soa Option[P]` and `@soa Result[P, E]` use
+the canonical columnar layout when the success payload is an eligible
+collection. `@soa Result[(), E]` selects the error payload when it is an
+eligible collection. The other variant uses the same wrapper layout and
+keeps its own payload's ordinary representation. A fresh alternative in
+a conditional or match returning such a result uses that result's written
+layout. An already formed ordinary wrapper retains its layout.
 The canonical `Vec.new()` and
 `Vec.new_in()` constructors can form columnar storage in a qualified binding
 or return. Other functions supply the representation of their own result.

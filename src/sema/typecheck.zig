@@ -5374,7 +5374,8 @@ fn collectionExecutionWritten(ast: *const Ast, source: node.TypeRef) bool {
 pub fn writtenColumnarStorage(raw: RawAccesses, types: Typing, ty: TypeId) ?types_mod.ArrayStorage {
     const referent = types.observedReceiver(ty).receiver;
     if (types.get(referent) == .array) return .columnar;
-    const collection = raw.collectionOf(&types, referent) orelse return null;
+    const payload = if (types.columnarSumPayload(referent)) |held| held.ty else referent;
+    const collection = raw.collectionOf(&types, payload) orelse return null;
     return if (collection.kind == .vec) .columnar_vec else .columnar_range;
 }
 
@@ -9090,7 +9091,12 @@ const Checker = struct {
             unqualified.simd = false;
             const logical = try self.typeOfRefAt(m, owner, unqualified, site);
             if (site == .field or site == .signature) {
-                if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
+                const types = self.builder.view();
+                const represented = if (site == .signature and ref.soa and !ref.simd)
+                    if (types.columnarSumPayload(logical)) |payload| payload.ty else logical
+                else
+                    logical;
+                if (self.raw_accesses.collectionOf(&self.builder, represented)) |collection| {
                     // A declared part can be read before every row field has
                     // been resolved. Discovery checks its concrete layout.
                     const admitted = !ref.soa or if (site == .field)
