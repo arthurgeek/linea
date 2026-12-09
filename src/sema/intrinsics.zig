@@ -623,7 +623,12 @@ pub const RawAccesses = struct {
             return null;
         const arguments = pool.argsOf(origin);
         const arity: usize = if (kind == .vec) 2 else 1;
-        return if (arguments.len == arity) .{ .kind = kind, .row = arguments[0] } else null;
+        if (arguments.len != arity) return null;
+        return .{
+            .kind = kind,
+            .row = arguments[0],
+            .allocator = if (kind == .vec) arguments[1] else null,
+        };
     }
 
     pub fn contextualVectorConstructor(self: RawAccesses, target: types_mod.CallTarget) bool {

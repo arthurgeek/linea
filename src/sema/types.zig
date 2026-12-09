@@ -9093,6 +9093,8 @@ pub const Typing = struct {
     pub const Collection = struct {
         kind: Kind,
         row: TypeId,
+        /// Owned vectors retain their allocator; a borrowed descriptor does not.
+        allocator: ?TypeId,
 
         pub const Kind = enum { vec, slice, view };
     };
@@ -10168,7 +10170,12 @@ pub const Typing = struct {
         if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
             row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
             self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
-        return if (collection.kind == .vec) .columnar_vec else .columnar_range;
+        const allocator = collection.allocator orelse return .columnar_range;
+        if (allocator.index() >= self.pool.len) return null;
+        return switch (self.get(allocator)) {
+            .parameter, .open_type, .open_integer, .open_float, .poison, .length => null,
+            else => .columnar_vec,
+        };
     }
 
     /// Which columnar descriptor this settled type can carry. A positive
@@ -18016,7 +18023,7 @@ test "a borrowed columnar row descriptor has its own physical representation" {
     try testing.expect(!ordinary.compatible(columnar));
 }
 
-test "growable storage identity survives a reopened type pool" {
+test "growable columnar storage identity survives a reopened type pool" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -18050,6 +18057,7 @@ test "growable storage identity survives a reopened type pool" {
         const collection = pool.collectionOf(view).?;
         try testing.expectEqual(Typing.Collection.Kind.view, collection.kind);
         try testing.expectEqual(row, collection.row);
+        try testing.expectEqual(@as(?TypeId, null), collection.allocator);
         try testing.expect(pool.collectionOf(unrelated) == null);
         try testing.expectEqual(pool.columnarRangeLayout().storage, pool.storageLayout(.{ .ty = view, .array = .columnar_range }).?);
         try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
@@ -18078,11 +18086,16 @@ test "columnar Vec keeps the allocator layout and a distinct storage identity" {
     const small = try builder.instantiate(template, declaration, &.{ row, .u8 });
     const wide_allocator = try builder.arrayOf(.u64, 4);
     const wide = try builder.instantiate(template, declaration, &.{ row, wide_allocator });
+    const open_allocator = try builder.instantiate(template, declaration, &.{ row, allocator });
     try builder.ensureFilled(small);
     try builder.ensureFilled(wide);
     _ = try builder.capabilityOf(row);
     _ = try builder.mayCarryDependencies(row);
     const pool = builder.view();
+    try testing.expectEqual(@as(?TypeId, .u8), pool.collectionOf(small).?.allocator);
+    try testing.expectEqual(@as(?TypeId, wide_allocator), pool.collectionOf(wide).?.allocator);
+    try testing.expectEqual(@as(?TypeId, allocator), pool.collectionOf(open_allocator).?.allocator);
+    try testing.expect(pool.growableColumnarMode(open_allocator) == null);
     try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
     for ([_]TypeId{ small, wide }) |logical| {
         try testing.expectEqual(@as(?ArrayStorage, .columnar_vec), pool.growableColumnarMode(logical));
