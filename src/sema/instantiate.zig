@@ -1786,6 +1786,14 @@ fn instantiateWithReceipts(
         out.builder.has_growable_construction = true;
         break;
     }
+    if (!out.builder.has_growable_construction) {
+        var bindings = typing.columnar_bindings.valueIterator();
+        while (bindings.next()) |mode| {
+            if (!mode.isGrowableColumnar()) continue;
+            out.builder.has_growable_construction = true;
+            break;
+        }
+    }
     if (purpose != .program) for (cases) |case| try out.case_roots.put(gpa, case.decl, {});
     var request_names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
     defer request_names.deinit(gpa);
@@ -2015,7 +2023,7 @@ const ArrayResultFlow = struct {
     };
     const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
-    const QualifiedBinding = struct { source: Value, array: Fact };
+    const QualifiedBinding = struct { source: Value, array: Fact, required: Mode };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
     const SumReturn = struct { ordinary_variant: u32, ordinary_is_failure: bool };
     const Call = struct {
@@ -2269,9 +2277,10 @@ const ArrayResultFlow = struct {
                             else => continue,
                         };
                         if (declared) |mode| {
-                            if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
+                            if (mode != .ordinary) try self.qualified_bindings.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
                                 .array = input,
+                                .required = mode,
                             });
                         } else {
                             try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
@@ -2662,10 +2671,14 @@ const ArrayResultFlow = struct {
         for (self.qualified_bindings.items) |binding| {
             if (!live[binding.source.instance.index()]) continue;
             const fact = self.nodes.items[binding.array.index()];
-            if (fact.storage() == .columnar) continue;
+            if (fact.ready and fact.modes == @intFromEnum(binding.required)) continue;
             const expression = binding.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
-            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`");
+            const message, const help = if (binding.required == .columnar_range)
+                .{ "this binding requires a columnar row range", "supply a range borrowed from columnar storage" }
+            else
+                .{ "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`" };
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), message, help);
         }
     }
 

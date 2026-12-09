@@ -45,3 +45,14 @@ Bulk append currently requires contiguous rows.
   $ linea check append.lin 2> append.err
   [1]
   $ grep -Fq 'this operation requires contiguous row storage' append.err
+
+A qualified slice binding checks the storage the initializer supplies.
+
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { tag: UInt8, speed: Float32 }\nfn main() -> UInt8 {\n    defer var source: @soa mem.Vec[Particle] = mem.Vec.new()\n    &source.push(.{ tag = 4, speed = 2.0 }).unwrap()\n    &source.push(.{ tag = 7, speed = 5.5 }).unwrap()\n    let tail: @soa mem.Slice[Particle] = source.as_slice().subspan(start: 1, count: 1).unwrap()\n    if tail.length() == 1 && tail[0].tag == 7 && tail[0].speed == 5.5 { 0 } else { 1 }\n}\n' > qualified_slice.lin
+  $ linea run -O0 qualified_slice.lin
+  $ linea run -O3 qualified_slice.lin
+
+  $ printf 'import std.mem\n@copyable\nstruct Particle { speed: Float32 }\nfn main() -> UInt8 {\n    let rows = [Particle { speed = 3.0 }]\n    let _slice: @soa mem.Slice[Particle] = rows.as_slice()\n    0\n}\n' > ordinary_slice.lin
+  $ linea check ordinary_slice.lin 2> ordinary_slice.err
+  [1]
+  $ grep -Fq 'this binding requires a columnar row range' ordinary_slice.err

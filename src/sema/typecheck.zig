@@ -18686,6 +18686,7 @@ const Checker = struct {
         const b = self.res.bindingOf(s);
 
         var vector_context: ?node.TypeRef = null;
+        var qualified_range = false;
         var annotated: ?Expected = if (!d.annotation.wasWritten()) null else blk: {
             // An annotation that names nothing, or that the parser could not
             // read, was reported where it is written, and it still gives the
@@ -18695,7 +18696,7 @@ const Checker = struct {
             const local = b != .none and d.pattern == .none;
             const written = self.ast.withoutTypeGroups(d.annotation);
             const direct_call = d.init != .none and self.ast.exprTag(self.ast.withoutGroups(d.init)) == .call;
-            const ty = if (local and direct_call and written.soa and !written.simd and
+            const ty = if (local and d.init != .none and written.soa and !written.simd and
                 (written.kind == .named or written.kind == .selection))
             vector: {
                 try self.noteRepresentationSource(self.generic, written);
@@ -18703,9 +18704,17 @@ const Checker = struct {
                 logical_ref.soa = false;
                 const logical = try self.typeOfRef(logical_ref);
                 if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
-                    if (collection.kind == .vec and self.columnarCollectionRowRefusal(collection.row) == null) {
-                        vector_context = written;
-                        break :vector logical;
+                    if (self.columnarCollectionRowRefusal(collection.row) == null) {
+                        switch (collection.kind) {
+                            .vec => if (direct_call) {
+                                vector_context = written;
+                                break :vector logical;
+                            },
+                            .slice, .view => {
+                                qualified_range = true;
+                                break :vector logical;
+                            },
+                        }
                     }
                 }
                 break :vector try self.checkWrittenCollectionQualification(written, logical);
@@ -18798,7 +18807,9 @@ const Checker = struct {
             // nothing more.
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
-            if (self.builder.get(bound) == .array and
+            if (qualified_range and t != .poison and t != .never) {
+                try self.columnar_bindings.put(self.gpa, b, .columnar_range);
+            } else if (self.builder.get(bound) == .array and
                 ((d.annotation.wasWritten() and columnarWritten(self.ast, self.res, d.annotation)) or self.isKnownColumnarValue(d.init)))
             {
                 try self.columnar_bindings.put(self.gpa, b, .columnar);
