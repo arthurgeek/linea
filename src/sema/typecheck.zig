@@ -23869,6 +23869,12 @@ const Checker = struct {
             const of = switch (self.ast.exprTag(id)) {
                 .field => blk: {
                     if (callees.contains(id)) continue;
+                    // Column projections name a logical field of the row.
+                    // The checker already admitted the projection and lowering
+                    // forms a verified loan without exposing descriptor fields.
+                    if (self.place_projections.get(id)) |projection| {
+                        if (projection.isGrowableColumn(&self.builder.view())) continue;
+                    }
                     // `Buffer.alignment` names a constant of the type, not a
                     // field of a value.
                     const operand = self.ast.withoutGroups(self.ast.unaryOperand(id));

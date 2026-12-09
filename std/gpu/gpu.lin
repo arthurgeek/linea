@@ -424,6 +424,17 @@ fn run_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
     layout: ElementwiseLayout,
     kernel: mem.GpuKernel,
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
+    let pending = submit_elementwise[B, L, R, T, rank](left, right, shape, layout, kernel)?
+    pending.wait()
+}
+
+fn submit_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: Resident[B, L],
+    right: Resident[B, R],
+    shape: [UInt64; rank],
+    layout: ElementwiseLayout,
+    kernel: mem.GpuKernel,
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left) {
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
@@ -434,12 +445,10 @@ fn run_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
         Zip => mem.GpuJob.zip_typed(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
         Outer => mem.GpuJob.outer(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
     }
-    let job = match pending {
-        Ok(job) => job,
-        Err(code) => return .Err(runtime_error(code)),
+    match pending {
+        Ok(job) => .Ok(.{ job, shape = copy(shape), inputs = .{} }),
+        Err(code) => .Err(runtime_error(code)),
     }
-    let data: Resident[B, T] = completed(job)?
-    tensor.Tensor.from_storage(data, shape)
 }
 
 fn prepare_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
