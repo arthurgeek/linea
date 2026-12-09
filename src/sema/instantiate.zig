@@ -1939,11 +1939,11 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
     return if (types.get(referent) == .struct_) referent else null;
 }
 
-fn columnarVecCandidate(types: Typing, ty: TypeId) bool {
+fn columnarCollectionCandidate(types: Typing, ty: TypeId) bool {
     const receiver = types.observedReceiver(ty).receiver;
     const held = if (types.columnarSumSuccess(receiver)) |success| success.ty else receiver;
     const collection = types.collectionOf(held) orelse return false;
-    return collection.kind == .vec and types.get(collection.row) == .struct_;
+    return types.get(collection.row) == .struct_;
 }
 
 test "columnar representation facts preserve distinct growable modes" {
@@ -2209,7 +2209,7 @@ const ArrayResultFlow = struct {
                                 const success = types.columnarSumSuccess(sum) orelse break :fixed true;
                                 const bound = types.observedReceiver(concrete).receiver;
                                 break :fixed payload.variant != success.variant or success.ty != bound or
-                                    !columnarVecCandidate(types, sum);
+                                    !columnarCollectionCandidate(types, sum);
                             },
                             .whole => if (projection == .part)
                                 (self.typing.partSelection(projection.part) orelse continue) == .base
@@ -2268,7 +2268,7 @@ const ArrayResultFlow = struct {
         const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
         defer self.table.gpa.free(scope.args);
         const carrier = try scope.through(pool, written);
-        return columnarVecCandidate(pool.view(), carrier);
+        return columnarCollectionCandidate(pool.view(), carrier);
     }
 
     fn finishSources(self: *ArrayResultFlow, pool: *Typing.Builder) !void {
@@ -2331,9 +2331,11 @@ const ArrayResultFlow = struct {
                 .borrow, .dereference, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
-                    if (self.typing.columnar_constructions.get(item.expr) == .columnar_vec) {
-                        self.seed(fact, .columnar_vec);
-                        continue;
+                    if (self.typing.columnar_constructions.get(item.expr)) |storage| {
+                        if (storage.isGrowableColumnar()) {
+                            self.seed(fact, Mode.forStorage(storage));
+                            continue;
+                        }
                     }
                     if (self.table.has_growable_construction) {
                         if (self.typing.columnarSumSuccess(self.typing.exprType(item.expr))) |success| {
@@ -2456,7 +2458,7 @@ const ArrayResultFlow = struct {
         // Discovery's pool is still open. Track the nominal collection here;
         // only a checked producer can seed the columnar mode, and MIR verifies
         // that its settled row and allocator can use that physical layout.
-        return self.table.has_growable_construction and columnarVecCandidate(types, ty);
+        return self.table.has_growable_construction and columnarCollectionCandidate(types, ty);
     }
 
     fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
@@ -3701,7 +3703,7 @@ const Discovery = struct {
                 .field, .element, .variant_payload, .newtype_base, .capture => {},
                 else => return,
             }
-            if (!columnarVecCandidate(types, storage.ty)) return;
+            if (!columnarCollectionCandidate(types, storage.ty)) return;
         }
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
@@ -3717,7 +3719,7 @@ const Discovery = struct {
             const held = try self.through(self.typing.exprType(argument));
             const types = self.pool.view();
             const receiver = types.observedReceiver(held).receiver;
-            if (self.table.has_growable_construction and columnarVecCandidate(types, receiver)) {
+            if (self.table.has_growable_construction and columnarCollectionCandidate(types, receiver)) {
                 try self.retainStorageUse(.{ .at = argument, .array = argument, .kind = .callable_abi });
             } else {
                 try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
@@ -3743,7 +3745,7 @@ const Discovery = struct {
                 if (self.table.has_growable_construction) {
                     const types = self.pool.view();
                     if (types.columnarSumSuccess(carrier)) |success| {
-                        if (success.variant == variant and columnarVecCandidate(types, carrier)) continue;
+                        if (success.variant == variant and columnarCollectionCandidate(types, carrier)) continue;
                     }
                 }
                 try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);

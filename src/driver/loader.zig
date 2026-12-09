@@ -4142,6 +4142,57 @@ test "columnar Vec new_in retains its allocator parameter through MLIR emission"
     }
 }
 
+test "columnar borrowed range preserves its layout through a generic known call" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
+        \\fn main() -> UInt8 {
+        \\    let particles: [Particle; 1] = [.{ x = 5.0 }]
+        \\    let rows = particles.as_slice()
+        \\    let forwarded = forward(rows)
+        \\    if forwarded.length() == 1 { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var formation: node.ExprId = .none;
+    var forwarding: node.ExprId = .none;
+    for (0..ast.exprCount()) |i| {
+        const expr = node.ExprId.at(@intCast(i));
+        if (ast.exprTag(expr) != .call or ast.fileOfExpr(expr) != entry_file) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expr) orelse continue;
+        switch (call.target) {
+            .array_view => formation = expr,
+            .declared => |decl| if (std.mem.eql(u8, ast.tokenText(ast.declName(decl)), "forward")) {
+                forwarding = expr;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(formation != .none and forwarding != .none);
+    // Supply the fact that a verified borrowed-range producer will publish.
+    try semantics.typing.columnar_constructions.put(gpa, formation, .columnar_range);
+    var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = instances.table();
+    const callee = table.callAt(.at(0), forwarding, null) orelse return error.MissingRangeForwarder;
+    try testing.expectEqual(.columnar_range, table.instances[callee.index()].key.parameterStorage(0));
+    try testing.expectEqual(.columnar_range, table.instances[callee.index()].array_result);
+}
+
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
