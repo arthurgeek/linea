@@ -10204,7 +10204,7 @@ pub const Typing = struct {
     pub fn growableColumnarMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
         if (self.columnarCollectionMode(ty)) |mode| return mode;
         const logical = self.columnarReferent(ty) orelse return null;
-        const payload = self.columnarSumSuccess(logical) orelse return null;
+        const payload = self.columnarSumPayload(logical) orelse return null;
         return self.columnarCollectionMode(payload.ty);
     }
 
@@ -10243,23 +10243,33 @@ pub const Typing = struct {
         };
     }
 
-    /// A canonical Option or Result can carry one qualified success payload.
-    /// Resolve its physical placement without changing the logical enum or
+    /// Resolve one qualified payload without changing the logical enum or
     /// the ordinary layout used by another value of that same type.
     pub fn columnarSumLayout(self: *const Typing, storage: StorageType) ?ColumnarSumLayout {
         if (!storage.array.isGrowableColumnar()) return null;
-        const success = self.columnarSumSuccess(storage.ty) orelse return null;
-        const payload: StorageType = .{ .ty = success.ty, .array = storage.array };
+        const selected = self.columnarSumPayload(storage.ty) orelse return null;
+        const payload: StorageType = .{ .ty = selected.ty, .array = storage.array };
         const layout = self.columnarCollectionStorageLayout(payload) orelse return null;
         return .{
-            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = success.variant, .layout = layout }),
-            .variant = success.variant,
+            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = selected.variant, .layout = layout }),
+            .variant = selected.variant,
             .payload = payload,
             .offset = @intCast(Arrangement.singlePayloadOffset(layout)),
         };
     }
 
-    pub fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?struct { variant: u32, ty: TypeId } {
+    const CanonicalSumPayload = struct { variant: u32, ty: TypeId };
+
+    fn columnarSumPayload(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
+        const success = self.columnarSumSuccess(ty) orelse return null;
+        // `Vec.finish` returns a still-owned collection in Result[(), Self].
+        // Its success has no storage to qualify, so only the error can carry it.
+        if (success.ty != .unit or self.declOfType(ty) != self.sum_declarations.result) return success;
+        const failure = self.failureVariantOf(ty).?;
+        return .{ .variant = failure, .ty = self.variantFieldType(ty, failure, 0) };
+    }
+
+    pub fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
         if (ty.index() >= self.pool.len or self.get(ty) != .enum_) return null;
         const declaration = self.declOfType(ty) orelse return null;
         const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;
@@ -18168,6 +18178,7 @@ test "canonical Option and Result lay out columnar collection payloads" {
     const wide_error = try builder.arrayOf(.u64, 7);
     const result = try builder.instantiate(result_template, result_declaration, &.{ view, wide_error });
     const small_result = try builder.instantiate(result_template, result_declaration, &.{ view, .u8 });
+    const returned_owner = try builder.instantiate(result_template, result_declaration, &.{ .unit, view });
     const unrelated_template = try builder.addEnum("OtherOption", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
     builder.setVariantFields(unrelated_template, 1, try builder.addFields(&.{.{ .name = "", .ty = view }}), 1);
     const unrelated = try builder.instantiate(unrelated_template, .at(3), &.{view});
@@ -18180,7 +18191,7 @@ test "canonical Option and Result lay out columnar collection payloads" {
     defer reopened.deinit();
     try reopened.seal();
     for ([_]Typing{ typing, reopened.view() }) |pool| {
-        for ([_]TypeId{ view, option, result, small_result }) |logical| {
+        for ([_]TypeId{ view, option, result, small_result, returned_owner }) |logical| {
             try testing.expectEqual(@as(?ArrayStorage, .columnar_range), pool.growableColumnarMode(logical));
         }
         try testing.expect(pool.growableColumnarMode(unrelated) == null);
@@ -18203,6 +18214,13 @@ test "canonical Option and Result lay out columnar collection payloads" {
         try testing.expectEqual(@as(u32, 40), small_layout.layout.size);
         try testing.expectEqual(@as(u32, 0), small_layout.variant);
         try testing.expectEqual(@as(u32, 8), small_layout.offset);
+        const returned_storage: StorageType = .{ .ty = returned_owner, .array = .columnar_range };
+        const returned_layout = pool.columnarSumLayout(returned_storage).?;
+        try testing.expectEqual(@as(u32, 40), returned_layout.layout.size);
+        try testing.expectEqual(@as(u32, 1), returned_layout.variant);
+        try testing.expectEqual(@as(u32, 8), returned_layout.offset);
+        try testing.expectEqual(StorageType{ .ty = view, .array = .columnar_range }, pool.variantPlacement(returned_storage, 1, 0).?.storage);
+        try testing.expectEqual(StorageType{ .ty = .unit, .array = .ordinary }, pool.variantPlacement(returned_storage, 0, 0).?.storage);
         try testing.expect(pool.storageLayout(.{ .ty = option, .array = .columnar_vec }) == null);
         try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
     }

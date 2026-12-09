@@ -660,8 +660,8 @@ const Members = struct {
                 if (off == 0) return width == sum.layout.size or width == Layout.tag_width;
                 const payload = self.module.layoutOfStorage(sum.payload);
                 if (off == sum.offset and width == payload.size) return true;
-                // A named ordinary failure payload still uses the ordinary
-                // enum geometry. The projection verifier checks the variant.
+                // The ordinary alternative keeps its enum geometry. The
+                // projection verifier checks which variant it names.
                 return self.isMember(storage.ty, off, width);
             }
             const layout = types.columnarCollectionStorageLayout(storage) orelse return false;
