@@ -22,15 +22,26 @@ A suitable row reaches the representation gate.
   [1]
   $ grep -Fq 'this collection type use has no verified columnar representation' record_rows.err
 
-The annotation still gives `Vec.new` its row type while physical construction
-is gated. Ordinary makers retain their own result representation.
+The annotation establishes columnar storage for the two canonical constructors.
+Ordinary makers retain their own result representation.
 
-  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\nfn make() -> mem.Vec[Particle] { mem.Vec.new() }\nfn main() -> UInt8 {\n    defer let _direct: @soa mem.Vec[Particle] = mem.Vec.new()\n    defer let _explicit: @soa mem.Vec[Particle] = mem.Vec.new_in(mem.system())\n    defer let _other: @soa mem.Vec[Particle] = make()\n    0\n}\n' > constructors.lin
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { tag: UInt8, speed: Float32 }\nfn first(particles: mem.Vec[Particle]) -> Float32 { particles[0].speed }\nfn main() -> UInt8 {\n    defer var direct: @soa mem.Vec[Particle] = mem.Vec.new()\n    defer var explicit: @soa mem.Vec[Particle] = mem.Vec.new_in(mem.system())\n    &direct.push(.{ tag = 3, speed = 1.25 }).unwrap()\n    &explicit.push(.{ tag = 7, speed = 5.5 }).unwrap()\n    let first_row = explicit.as_slice().subspan(start: 0, count: 1).unwrap()\n    if first(direct) == 1.25 && first_row[0].tag == 7 && first_row[0].speed == 5.5 { 0 } else { 1 }\n}\n' > formed.lin
+  $ linea run -O0 formed.lin
+  $ linea run -O3 formed.lin
+  $ linea dump-mir formed.lin > formed.mir
+  $ grep -Fq '@soa Vec[Particle' formed.mir
+
+  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\nfn make() -> mem.Vec[Particle] { mem.Vec.new() }\nfn main() -> UInt8 {\n    defer let _other: @soa mem.Vec[Particle] = make()\n    0\n}\n' > constructors.lin
   $ linea check constructors.lin 2> constructors.err
   [1]
-  $ grep -Fc 'this vector constructor has no verified columnar representation' constructors.err
-  2
   $ grep -Fc 'this call cannot take its vector layout from the binding' constructors.err
   1
   $ grep -Fc 'error[' constructors.err
-  3
+  1
+
+Bulk append currently requires contiguous rows.
+
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { x: Float32 }\nfn main() -> UInt8 {\n    defer var columnar: @soa mem.Vec[Particle] = mem.Vec.new()\n    &columnar.append_slice([Particle { x = 3.0 }].as_slice()).unwrap()\n    0\n}\n' > append.lin
+  $ linea check append.lin 2> append.err
+  [1]
+  $ grep -Fq 'this operation requires contiguous row storage' append.err

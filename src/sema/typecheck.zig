@@ -18731,18 +18731,21 @@ const Checker = struct {
             try self.check(d.init, annotated);
         if (vector_context) |written| {
             // Settle the logical call first so type inference can read the
-            // row and allocator from the written annotation. MIR formation
-            // for the qualified result remains gated.
+            // row and allocator from the written annotation. Only the
+            // canonical constructors can use this context to form storage.
+            var formed = false;
             if (t != .poison and !self.refusedBefore(written.at)) {
-                const call = self.call_of[self.ast.withoutGroups(d.init).index()];
-                const contextual = call != no_call and self.raw_accesses.contextualVectorConstructor(self.calls.items[call].target);
-                try self.noteRefused(written.at);
-                try self.reportAtToken(.t_soa_layout, written.at, if (contextual)
-                    "this vector constructor has no verified columnar representation"
-                else
-                    "this call cannot take its vector layout from the binding", "use ordinary vector storage", null);
+                const initializer = self.ast.withoutGroups(d.init);
+                const call = self.call_of[initializer.index()];
+                formed = call != no_call and self.raw_accesses.contextualVectorConstructor(self.calls.items[call].target);
+                if (formed) {
+                    try self.columnar_constructions.put(self.gpa, initializer, .columnar_vec);
+                } else {
+                    try self.noteRefused(written.at);
+                    try self.reportAtToken(.t_soa_layout, written.at, "this call cannot take its vector layout from the binding", "use ordinary vector storage", null);
+                }
             }
-            annotated.?.ty = .poison;
+            if (!formed) annotated.?.ty = .poison;
         }
         if (d.pattern != ExprId.none) {
             try self.noteRefusedBinders(d.pattern, d.init);
