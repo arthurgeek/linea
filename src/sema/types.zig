@@ -10160,6 +10160,18 @@ pub const Typing = struct {
         return self.arrangement().storageLayout(storage);
     }
 
+    /// The logical row count lives in the canonical owned Vec header.
+    pub fn columnarVecLengthField(self: *const Typing, storage: StorageType) ?u32 {
+        if (storage.array != .columnar_vec or self.columnarCollectionStorageLayout(storage) == null or
+            self.get(storage.ty) != .struct_) return null;
+        for (0..self.fieldCount(storage.ty)) |i| {
+            const ordinal: u32 = @intCast(i);
+            if (self.fieldType(storage.ty, ordinal) == .u64 and
+                std.mem.eql(u8, self.fieldName(storage.ty, ordinal), "len")) return ordinal;
+        }
+        return null;
+    }
+
     fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
         const logical = self.columnarReferent(ty) orelse return null;
         const collection = self.collectionOf(logical) orelse return null;

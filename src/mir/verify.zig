@@ -665,7 +665,9 @@ const Members = struct {
                 return self.isMember(storage.ty, off, width);
             }
             const layout = types.columnarCollectionStorageLayout(storage) orelse return false;
-            return off == 0 and width == layout.size;
+            if (off == 0 and width == layout.size) return true;
+            const length = types.columnarVecLengthField(storage) orelse return false;
+            return width == self.module.layoutOf(.u64).size and off == types.fieldOffset(storage.ty, length);
         }
         const layout = self.module.column_layouts.entries.get(storage.ty) orelse return false;
         if (off == 0 and width == layout.storage.size) return true;
@@ -2024,10 +2026,20 @@ const Function = struct {
     }
 
     fn operandInRange(self: *Function, id: InstId, operand: InstId) std.mem.Allocator.Error!bool {
-        if (self.instInRange(operand)) return true;
-        try self.reportInstruction(id, "%{d} reads %{d}, and the function has {d} instruction(s)", .{
-            id.index(), operand.index(), self.mir.insts.len,
-        });
+        const mir = self.mir;
+        if (!self.instInRange(operand)) {
+            try self.reportInstruction(id, "%{d} reads %{d}, and the function has {d} instruction(s)", .{
+                id.index(), operand.index(), mir.insts.len,
+            });
+            return false;
+        }
+        if (mir.tagOf(operand) != .field_addr) return true;
+        const field = mir.fieldAddrOf(operand);
+        if (!self.instInRange(field.base) or field.variant != .none or mir.storageOf(field.base).array != .columnar_vec) return true;
+        // The validated header field supplies a value, never a borrow or
+        // a writable place that could change the vector's live extent.
+        if (mir.tagOf(id) == .load_indirect and mir.typeOf(id) == .u64) return true;
+        try self.reportInstruction(id, "%{d} uses a columnar vector header address outside a length read", .{id.index()});
         return false;
     }
 
@@ -2403,6 +2415,12 @@ const Function = struct {
         if (base_storage.isGrowableColumnar()) {
             // Named payloads have already been checked against the sum's layout.
             if (field.variant != .none) return true;
+            const base = mir.storageOf(field.base);
+            if (types.columnarVecLengthField(base)) |length| {
+                if (@intFromEnum(field.part) == length and mir.typeOf(id) == .u64 and
+                    mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
+                    mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == types.fieldOffset(base.ty, length)) return true;
+            }
             try self.reportInstruction(id, "%{d} requires a verified growable columnar projection", .{id.index()});
             return false;
         }

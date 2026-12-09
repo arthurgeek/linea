@@ -3967,8 +3967,10 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
         \\fn forward[T](sink value: T) -> T { value }
         \\fn main() -> UInt8 {
         \\    let seed: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _length = seed.length()
         \\    let _particles = forward(seed)
         \\    let plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    let _plain_length = plain.length()
         \\    let _ordinary = forward(plain)
         \\    panic("finished")
         \\}
@@ -4033,6 +4035,33 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
     try testing.expect(formed);
     try testing.expectEqual(@as(usize, 1), ordinary_forwarded);
     try testing.expectEqual(@as(usize, 1), columnar_forwarded);
+
+    const InstId = @import("../mir/mir.zig").InstId;
+    for (lowered.functions) |*function| for (function.insts.items(.tag), 0..) |*tag, i| {
+        if (tag.* != .load_indirect) continue;
+        const address = function.unaryOf(InstId.at(@intCast(i)));
+        if (function.tagOf(address) != .field_addr) continue;
+        const field = function.fieldAddrOf(address);
+        if (function.storageOf(field.base).array != .columnar_vec) continue;
+
+        tag.* = .address_bits;
+        var escape = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &escape));
+        try testing.expect(for (escape.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        tag.* = .load_indirect;
+
+        const offset = &function.insts.items(.data)[field.offset.index()].constant;
+        offset.* += 1;
+        var shifted = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &shifted));
+        try testing.expect(for (shifted.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "requires a verified growable columnar projection") != null) break true;
+        } else false);
+        return;
+    };
+    return error.MissingColumnarLengthRead;
 }
 
 // Mutate the carried library itself: a program cannot redeclare these confined
