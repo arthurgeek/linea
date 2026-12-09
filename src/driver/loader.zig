@@ -4317,11 +4317,26 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles[0].tag != 33 || particles[0].age != 804 || particles[0].x != 7.0 { return 18 }
         \\    if particles[1].age != 303 { return 19 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
-        \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
+        \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
         \\    let marker_rows = markers.as_slice()
         \\    let _marker = copy(marker_rows[0])
-        \\    if marker_rows.length() == 1 { 0 } else { 4 }
+        \\    if marker_rows.length() != 1 {
+        \\        markers.release()
+        \\        return 4
+        \\    }
+        \\    var returned = match markers.finish() {
+        \\        Ok(_) => return 20,
+        \\        Err(items) => items,
+        \\    }
+        \\    let had_row = &returned.pop().is_some()
+        \\    match returned.finish() {
+        \\        Ok(_) => if had_row { 0 } else { 21 },
+        \\        Err(unexpected) => {
+        \\            unexpected.release()
+        \\            22
+        \\        },
+        \\    }
         \\}
     ;
     var files: FileTable = .empty;

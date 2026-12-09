@@ -459,6 +459,8 @@ pub fn lower(
     pool.raw_accesses.storage_release_columns = typing.raw_accesses.storage_release_columns;
     pool.raw_accesses.vec_release_columnar = typing.raw_accesses.vec_release_columnar;
     pool.raw_accesses.storage_finish_columns = typing.raw_accesses.storage_finish_columns;
+    pool.raw_accesses.vec_finish = typing.raw_accesses.vec_finish;
+    pool.raw_accesses.storage_dispose = typing.raw_accesses.storage_dispose;
     pool.raw_accesses.vec_as_slice = typing.raw_accesses.vec_as_slice;
     pool.raw_accesses.slice_subspan_method = typing.raw_accesses.slice_subspan_method;
     owned_pool = pool;
