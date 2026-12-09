@@ -184,8 +184,8 @@ jobs:
       # compiles and rewrites the generated programs in process, which takes
       # about 4.7 minutes in a Debug runner and 42 seconds in a ReleaseSafe
       # one. The compiler under test and the unit tests stay Debug.
-      # Bound pull-request corpus and transcript workers independently of
-      # build parallelism. Concurrent large HTTP cases can exhaust the runner.
+      # Leave one vCPU free during pull-request conformance. Concurrent large
+      # HTTP cases need a separate worker limit from build parallelism.
       #
       # On a pull request `optimised-unit` runs the guide, the library's own
       # tests and the unit tests named `slow:`, which take ten seconds or more
@@ -194,7 +194,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 2 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case

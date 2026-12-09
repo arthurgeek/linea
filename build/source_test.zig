@@ -226,7 +226,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     const check = try workflowJob(workflow, "check");
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, " -Dslow-tests="));
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 2 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
+        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
     const unit = try workflowJob(workflow, "optimised-unit");
