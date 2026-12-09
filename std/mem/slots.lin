@@ -458,11 +458,19 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
             Ok(_) => {},
             Err(reason) => return .Err(.{ reason, value }),
         }
+        &self.put_column_row(live, value)
+        .Ok(())
+    }
+
+    fn put_column_row(inout self: Self, i: UInt64, sink value: T) where retains(self: value) {
+        if i >= self.len {
+            panic("a columnar row must fit its backing capacity")
+        }
         let shape: SlotType[T] = .Type
         match exchange(&self.buffer, .None) {
             Some(backing) => {
                 var buffer = backing
-                slot_put_columnar(shape, &buffer, self.len, live, value)
+                slot_put_columnar(shape, &buffer, self.len, i, value)
                 exchange(&self.buffer, .Some(buffer)).release()
             },
             None => {
@@ -473,6 +481,54 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
                 let _ = value
             },
         }
+    }
+
+    // The ordinary header measures bytes. Allocate the complete column
+    // buffer before taking any row, so refusal leaves the owner intact.
+    fn relayout_to_columns(inout self: Self, live: UInt64) -> Result[(), Oom] where carries() {
+        let shape: SlotType[T] = .Type
+        let stride = slot_stride(shape)
+        let capacity = self.len / stride
+        if live > capacity {
+            return .Err(Oom.Exhausted)
+        }
+        var next: Self = .{ buffer = .None, allocator = self.allocator(), at = address.nowhere(), len = 0 }
+        match &next.grow_columns(0, capacity) {
+            Ok(_) => {},
+            Err(reason) => {
+                next.dispose()
+                return .Err(reason)
+            },
+        }
+        for i in UInt64(0)..live {
+            let row = slot_take(&self, i * stride)
+            &next.put_column_row(i, row)
+        }
+        exchange(&self, next).dispose()
+        .Ok(())
+    }
+
+    // The column header measures rows. Once the ordinary allocation is
+    // ready, moving the live prefix neither allocates nor settles a row.
+    fn relayout_to_rows(inout self: Self, live: UInt64) -> Result[(), Oom] where carries() {
+        let shape: SlotType[T] = .Type
+        let stride = slot_stride(shape)
+        let capacity = self.len
+        if live > capacity || capacity > UInt64.max / stride {
+            return .Err(Oom.Exhausted)
+        }
+        let allocator = self.allocator()
+        var next: Self = if capacity == 0 {
+            .{ buffer = .None, allocator, at = address.nowhere(), len = 0 }
+        } else {
+            let backing = allocator.acquire(capacity * stride)?
+            Storage.from_buffer(backing)
+        }
+        for i in UInt64(0)..live {
+            let row = &self.take_columns(live, i)
+            slot_put(&next, i * stride, row)
+        }
+        exchange(&self, next).dispose()
         .Ok(())
     }
 
@@ -532,6 +588,87 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
         testing.assert(middle.tag == 33 && middle.value == 300, "removal did not shift the adjacent row")?
         testing.assert(first.tag == 11 && first.value == 100, "removal changed the preceding row")?
         testing.assert_eq(storage.len, UInt64(4), "removal changed backing capacity")?
+    }
+
+    test "columnar relayout preserves live rows, capacity and float bits across a round trip" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+        let shape: SlotType[ColumnRowTestValue] = .Type
+        let stride = slot_stride(shape)
+        let bytes = 5 * stride
+        var storage: Storage[ColumnRowTestValue, TestHandle[SystemAllocator]] = Storage.from_buffer(log.handle().acquire(bytes).unwrap())
+        defer storage.dispose()
+        let signed_zero: UInt32 = 2147483648
+        let nan_payload: UInt32 = 2143294004
+        slot_put(&storage, 0, .{ sample = float32_from_bits(signed_zero), tag = 21, stamp = 111 })
+        slot_put(&storage, stride, .{ sample = float32_from_bits(nan_payload), tag = 22, stamp = 112 })
+
+        testing.assert(&storage.relayout_to_columns(2).is_err(), "the refused relayout reported success")?
+        testing.assert_eq(storage.len, bytes, "refusal changed the original byte capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(1), "refusal disposed the original allocation")?
+        let original = slot_take(&storage, stride)
+        testing.assert(original.tag == 22 && original.stamp == 112, "refusal changed the original row")?
+        testing.assert_eq(float32_to_bits(original.sample), nan_payload, "refusal changed the original NaN bits")?
+        slot_put(&storage, stride, original)
+
+        &storage.relayout_to_columns(2).unwrap()
+        testing.assert_eq(storage.len, UInt64(5), "relayout changed the logical capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(1), "relayout kept both allocations live")?
+        &storage.relayout_to_rows(2).unwrap()
+        testing.assert_eq(storage.len, bytes, "the round trip changed capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(1), "the round trip kept both allocations live")?
+        let first = slot_take(&storage, 0)
+        let second = slot_take(&storage, stride)
+        testing.assert(first.tag == 21 && first.stamp == 111 && second.tag == 22 && second.stamp == 112, "the round trip changed row values or order")?
+        testing.assert_eq(float32_to_bits(first.sample), signed_zero, "the round trip changed signed zero")?
+        testing.assert_eq(float32_to_bits(second.sample), nan_payload, "the round trip changed NaN bits")?
+    }
+
+    test "columnar relayout leaves the backing and rows live on reverse allocation refusal" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+        let shape: SlotType[ColumnExtentTestRow] = .Type
+        let backing = acquire_column_buffer(shape, log.handle(), 5).unwrap().unwrap()
+        var storage: Storage[ColumnExtentTestRow, TestHandle[SystemAllocator]] = Storage.from_buffer(backing)
+        storage.len = 5
+        defer storage.dispose()
+        &storage.push_columns(0, .{ tag = 31, value = 4000 }).unwrap()
+        &storage.push_columns(1, .{ tag = 32, value = 5000 }).unwrap()
+        testing.assert(&storage.relayout_to_rows(2).is_err(), "the refused reverse relayout reported success")?
+        testing.assert_eq(storage.len, UInt64(5), "refusal changed the original capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(1), "refusal disposed the column buffer")?
+        let second = &storage.take_columns(2, 1)
+        let first = &storage.take_columns(1, 0)
+        testing.assert(first.tag == 31 && first.value == 4000 && second.tag == 32 && second.value == 5000, "refusal changed the column values")?
+    }
+
+    test "columnar relayout preserves zero-sized row capacity without column allocation" {
+        defer let log = TestAllocator.open(system()).unwrap()
+        var storage: Storage[ColumnExtentTestMarker, TestHandle[SystemAllocator]] = .{
+            buffer = .None,
+            allocator = log.handle(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        defer storage.dispose()
+        &storage.relayout_to_columns(0).unwrap()
+        &storage.relayout_to_rows(0).unwrap()
+        testing.assert_eq(log.attempts(), UInt64(0), "relayout allocated for empty storage")?
+
+        let shape: SlotType[ColumnExtentTestMarker] = .Type
+        let stride = slot_stride(shape)
+        let allocated = log.handle().acquire(5 * stride).unwrap()
+        let ordinary: Storage[ColumnExtentTestMarker, TestHandle[SystemAllocator]] = Storage.from_buffer(allocated)
+        exchange(&storage, ordinary).dispose()
+        for i in UInt64(0)..2 {
+            slot_put(&storage, i * stride, ColumnExtentTestMarker {})
+        }
+        &storage.relayout_to_columns(2).unwrap()
+        testing.assert_eq(storage.len, UInt64(5), "zero-sized columnar capacity changed")?
+        testing.assert(storage.buffer.is_none(), "zero-sized columns acquired a buffer")?
+        testing.assert_eq(log.attempts(), UInt64(1), "zero-sized columns invoked the allocator")?
+        &storage.relayout_to_rows(2).unwrap()
+        testing.assert_eq(storage.len, 5 * stride, "the ordinary capacity changed")?
+        let _first = slot_take(&storage, 0)
+        let _second = slot_take(&storage, stride)
     }
 
     test "columnar storage push and take transfer an empty row without allocation" {
