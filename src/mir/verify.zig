@@ -3137,6 +3137,26 @@ const Function = struct {
         try pending.append(self.gpa, b);
     }
 
+    fn formsEmptyColumnarVec(self: *const Function, id: InstId, target: FunctionId, callee: *const Mir) bool {
+        const module = self.module;
+        const storage = self.mir.storageOf(id);
+        if (storage.array != .columnar_vec or callee.return_array != .ordinary or
+            target.index() >= module.origins.len or module.isExternal(target) or !module.returnsIndirectly(target)) return false;
+
+        const body = module.origins[target.index()].body;
+        const raw_accesses = module.types.raw_accesses;
+        if (body != .declaration or !raw_accesses.contextualVectorConstructor(.{ .declared = body.declaration })) return false;
+
+        const collection = module.types.collectionOf(storage.ty) orelse return false;
+        const allocator = collection.allocator orelse return false;
+        const parameters: []const TypeId = if (body.declaration == raw_accesses.vec_new) &.{} else &.{allocator};
+        if (callee.param_count != parameters.len or callee.locals.len < parameters.len or
+            !std.mem.eql(TypeId, callee.locals[0..parameters.len], parameters)) return false;
+
+        const physical = module.types.columnarCollectionStorageLayout(storage) orelse return false;
+        return std.meta.eql(physical, module.layoutOf(storage.ty));
+    }
+
     fn typedArguments(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const c = self.mir.callOf(id);
         const callee = self.module.functionOf(c.func);
@@ -3150,6 +3170,9 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} ordinary call targets a Never-returning function", .{id.index()});
         } else if (!is_noreturn and self.mir.typeOf(id) != result_type) {
             try self.reportInstruction(id, "%{d} call result type differs from its target", .{id.index()});
+        } else if (c.forms_empty_columnar_vec) {
+            if (!self.formsEmptyColumnarVec(id, c.func, callee))
+                try self.reportInstruction(id, "%{d} does not form a verified empty columnar vector", .{id.index()});
         } else if (!is_noreturn and self.mir.storageOf(id).array != callee.return_array) {
             try self.reportInstruction(id, "%{d} call result uses a different physical layout from its target", .{id.index()});
         }
@@ -6559,6 +6582,61 @@ test "columnar descriptor transport verifies an exact direct call layout" {
 
 test "columnar vector descriptor transport verifies an exact direct call layout" {
     try checkColumnarDescriptorCall(.columnar_vec);
+}
+
+test "columnar vector formation requires the canonical empty constructor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const descriptor = Harness.big;
+
+    var caller = Builder.init(gpa);
+    defer caller.deinit();
+    caller.return_type = descriptor;
+    const entry = try caller.addBlock();
+    const call = try caller.addCall(entry, .managed_address, descriptor, Span.empty, .at(2), &.{});
+    _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
+
+    var callee = Builder.init(gpa);
+    defer callee.deinit();
+    callee.return_type = descriptor;
+    const slot = try callee.addLocal(descriptor, .value);
+    const body = try callee.addBlock();
+    const returned = try callee.addInst(body, .{ .tag = .addr_of, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
+    _ = try callee.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = returned } });
+
+    const functions = try gpa.realloc(try behindTheEntry(gpa, try caller.finish(entry, .from(0))), 3);
+    functions[2] = try callee.finish(body, .from(0));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    try nameColumnarCollection(&h.module.types, gpa, descriptor, .columnar_vec);
+    const constructor: node.DeclId = .at(9);
+    h.module.types.raw_accesses.vec_new = constructor;
+    const origins = try gpa.alloc(mir_mod.Origin, functions.len);
+    @memset(origins, .{ .decl = .none });
+    origins[2] = .{ .decl = constructor, .body = .{ .declaration = constructor } };
+    h.module.origins = origins;
+    functions[1].return_array = .columnar_vec;
+    functions[1].insts.items(.array_storage)[call.index()] = .columnar_vec;
+
+    const unmarked = try h.run();
+    try testing.expect(!unmarked.ok);
+    try expectSaid(unmarked.said, "call result uses a different physical layout from its target");
+
+    functions[1].insts.items(.data)[call.index()].call.forms_empty_columnar_vec = true;
+    try testing.expect((try h.run()).ok);
+
+    origins[2].body = .{ .declaration = .at(10) };
+    const ordinary_maker = try h.run();
+    try testing.expect(!ordinary_maker.ok);
+    try expectSaid(ordinary_maker.said, "does not form a verified empty columnar vector");
+
+    origins[2].body = .{ .declaration = constructor };
+    functions[1].return_array = .ordinary;
+    functions[1].insts.items(.array_storage)[call.index()] = .ordinary;
+    const erased_layout = try h.run();
+    try testing.expect(!erased_layout.ok);
+    try expectSaid(erased_layout.said, "does not form a verified empty columnar vector");
 }
 
 test "columnar collection fields verify the enclosing record's physical offsets" {

@@ -421,6 +421,9 @@ pub const Inst = struct {
     pub const Call = struct {
         func: FunctionId,
         args: ExtraIndex,
+        /// A canonical Vec constructor builds the same empty header for both
+        /// layouts. This marks a contextual formation, before any rows exist.
+        forms_empty_columnar_vec: bool = false,
         // The immediately following move into a fresh, unnameable slot, if
         // lowering offered that slot to the initializer. MIR still describes
         // the call and move separately.
@@ -1476,12 +1479,22 @@ pub const Mir = struct {
     }
 
     /// The function a call names, and its arguments.
-    pub fn callOf(self: *const Mir, i: InstId) struct { func: FunctionId, args: []const InstId, initializes: InstId } {
+    pub fn callOf(self: *const Mir, i: InstId) struct {
+        func: FunctionId,
+        args: []const InstId,
+        initializes: InstId,
+        forms_empty_columnar_vec: bool,
+    } {
         self.expectPayload(i, .call);
         const c = self.insts.items(.data)[i.index()].call;
         const at = c.args.index();
         const n = self.extra[at].index();
-        return .{ .func = c.func, .args = self.extra[at + 1 ..][0..n], .initializes = c.initializes };
+        return .{
+            .func = c.func,
+            .args = self.extra[at + 1 ..][0..n],
+            .initializes = c.initializes,
+            .forms_empty_columnar_vec = c.forms_empty_columnar_vec,
+        };
     }
 
     /// The owned slot which consumes a call result in its initializer.
