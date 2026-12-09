@@ -509,6 +509,45 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
     }
 }
 
+@copyable
+struct ColumnReleaseTestRow {
+    tag: UInt64,
+}
+
+impl Release for ColumnReleaseTestRow {
+    fn release(sink self: Self) {
+        core.println("{self.tag}").unwrap()
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Storage[T, A] {
+    fn release_columns(inout self: Self, kept: UInt64, length: UInt64) {
+        var live = length
+        while live > kept {
+            let index = live - 1
+            let row = &self.take_columns(live, index)
+            Release.release(row)
+            live = index
+        }
+    }
+
+    test "columnar release order visits only live rows from last to first" {
+        var storage: Storage[ColumnReleaseTestRow, SystemAllocator] = .{
+            buffer = .None,
+            allocator = system(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        defer storage.dispose()
+        for i in UInt64(0)..6 {
+            &storage.push_columns(i, .{ tag = 40 + i }).unwrap()
+        }
+        &storage.release_columns(2, 6)
+        &storage.release_columns(0, 2)
+        testing.assert_eq(storage.len, UInt64(8), "settling rows changed backing capacity")?
+    }
+}
+
 // A directly selected empty releaser can share the highest slot's checks
 // across the aligned range. Unknown and effectful releasers visit every slot.
 extern fn slot_release_is_empty[T](shape: SlotType[T], releaser: fn(sink self: T)) -> Bool

@@ -342,6 +342,9 @@ pub const RawAccesses = struct {
     vec_pop: DeclId = .none,
     vec_pop_columnar: DeclId = .none,
     storage_take_columns: DeclId = .none,
+    vec_truncate: DeclId = .none,
+    vec_truncate_columnar: DeclId = .none,
+    storage_release_columns: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -538,6 +541,9 @@ pub const RawAccesses = struct {
             .vec_pop = memberOf(program, ast, "mem", "Vec", "pop"),
             .vec_pop_columnar = memberOf(program, ast, "mem", "Vec", "_pop_columnar"),
             .storage_take_columns = memberOf(program, ast, "mem", "Storage", "take_columns"),
+            .vec_truncate = memberOf(program, ast, "mem", "Vec", "truncate"),
+            .vec_truncate_columnar = memberOf(program, ast, "mem", "Vec", "_truncate_columnar"),
+            .storage_release_columns = memberOf(program, ast, "mem", "Storage", "release_columns"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
@@ -1032,6 +1038,7 @@ pub const RawAccesses = struct {
         if (d != .none and d == self.vec_reserve and self.vec_reserve_columnar != .none) return self.vec_reserve_columnar;
         if (d != .none and d == self.vec_push and self.vec_push_columnar != .none) return self.vec_push_columnar;
         if (d != .none and d == self.vec_pop and self.vec_pop_columnar != .none) return self.vec_pop_columnar;
+        if (d != .none and d == self.vec_truncate and self.vec_truncate_columnar != .none) return self.vec_truncate_columnar;
         return null;
     }
 
@@ -1041,6 +1048,7 @@ pub const RawAccesses = struct {
         if (d != .none and d == self.vec_reserve_columnar and self.storage_reserve_columns != .none) return self.storage_reserve_columns;
         if (d != .none and d == self.vec_push_columnar and self.storage_push_columns != .none) return self.storage_push_columns;
         if (d != .none and d == self.vec_pop_columnar and self.storage_take_columns != .none) return self.storage_take_columns;
+        if (d != .none and d == self.vec_truncate_columnar and self.storage_release_columns != .none) return self.storage_release_columns;
         return null;
     }
 

@@ -4091,11 +4091,15 @@ test "columnar Vec reserve selects verified columnar backing growth" {
         \\import std.mem
         \\@copyable
         \\struct Particle { tag: UInt8, age: UInt64 }
+        \\impl Release for Particle {
+        \\    fn release(sink self: Self) { let _ = self }
+        \\}
         \\fn main() -> UInt8 {
         \\    var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.reserve(7).unwrap()
         \\    &particles.push(.{ tag = 3, age = 28 }).unwrap()
         \\    let _last = &particles.pop()
+        \\    &particles.clear()
         \\    var plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
         \\    &plain.reserve(7).unwrap()
         \\    panic("finished")
@@ -4119,6 +4123,7 @@ test "columnar Vec reserve selects verified columnar backing growth" {
     var ordinary = false;
     var columnar_push = false;
     var columnar_pop = false;
+    var columnar_truncate = false;
     var columnar: ?*mir_mod.Mir = null;
     var other_target: ?mir_mod.FunctionId = null;
     for (lowered.functions, lowered.origins, 0..) |*function, origin, index| {
@@ -4135,9 +4140,11 @@ test "columnar Vec reserve selects verified columnar backing growth" {
             columnar_push = columnar_push or function.slotStorageOf(.at(0)).array == .columnar_vec;
         if (std.mem.eql(u8, name, "_pop_columnar"))
             columnar_pop = columnar_pop or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_truncate_columnar"))
+            columnar_truncate = columnar_truncate or function.slotStorageOf(.at(0)).array == .columnar_vec;
         if (std.mem.eql(u8, name, "grow_columns")) other_target = .at(@intCast(index));
     }
-    try testing.expect(ordinary and columnar_push and columnar_pop);
+    try testing.expect(ordinary and columnar_push and columnar_pop and columnar_truncate);
     const function = columnar orelse return error.MissingColumnarReserve;
     const unapproved = other_target orelse return error.MissingColumnarGrowth;
     for (function.insts.items(.tag), 0..) |tag, index| {

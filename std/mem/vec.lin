@@ -1335,6 +1335,16 @@ impl[T: Release, A: Allocator] Vec[T, A] {
     }
 }
 
+impl[T: Copyable + Owned + Release, A: Allocator] Vec[T, A] {
+    fn _truncate_columnar(inout self: Self, length: UInt64) {
+        if length >= self.len {
+            return
+        }
+        &self.storage.release_columns(length, self.len)
+        self.len = length
+    }
+}
+
 impl[T: Release, A: Allocator] Release for Vec[T, A] {
     fn release(sink self: Self) {
         let Vec { storage: owned, len: length } = self
