@@ -887,6 +887,11 @@ pub const ColumnLayouts = struct {
 };
 
 pub const Module = struct {
+    pub const GpuRowAdapter = struct {
+        function: FunctionId,
+        source: FunctionId,
+    };
+
     /// Extent of the producing compilation's retained FileId domain. This
     /// validates references, not source bytes/spans. Required for overrides;
     /// modules without overrides may leave the extent unavailable.
@@ -948,6 +953,8 @@ pub const Module = struct {
     names: [][]const u8,
     /// Where each function came from, indexed alongside `functions`.
     origins: []const Origin,
+    /// Source functions represented by generated typed GPU row adapters.
+    gpu_row_adapters: []const GpuRowAdapter = &.{},
     /// The type table this module's code refers to, as lowering left it.
     ///
     /// Lowering interns instantiations the checker never saw, so the pool a
@@ -1302,6 +1309,7 @@ pub const Module = struct {
         }
         gpa.free(self.origins);
         gpa.free(self.gpu_map_reduce_wrappers);
+        gpa.free(self.gpu_row_adapters);
         self.representations.deinit(gpa);
         self.types.deinit(gpa);
         self.column_layouts.deinit(gpa);

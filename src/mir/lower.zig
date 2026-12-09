@@ -513,6 +513,11 @@ pub fn lower(
     else
         try gpuReductionWrappers(gpa, program);
     errdefer gpa.free(gpu_map_reduce_wrappers);
+    const gpu_row_adapters = try gpa.alloc(Module.GpuRowAdapter, mono.gpu_adapters.count());
+    errdefer gpa.free(gpu_row_adapters);
+    for (gpu_row_adapters, mono.gpu_adapters.keys(), mono.gpu_adapter_base..) |*adapter, source, index| {
+        adapter.* = .{ .function = .at(@intCast(index)), .source = source };
+    }
     try mono.column_layouts.collect(gpa, &pool, lowered.items);
     try mono.column_layouts.collectStatics(gpa, &pool, statics);
     var column_layouts = mono.column_layouts;
@@ -535,6 +540,7 @@ pub fn lower(
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
         .gpu_map_reduce_wrappers = gpu_map_reduce_wrappers,
+        .gpu_row_adapters = gpu_row_adapters,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
         .gpu_reduce_function_f64 = functionIfReached(instances, library.raw.gpu_reduce_function_f64),
