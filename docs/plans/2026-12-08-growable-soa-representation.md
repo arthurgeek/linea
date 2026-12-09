@@ -95,3 +95,15 @@ device. It compares each narrowed device result with the ordinary function
 on the CPU and verifies that a submission from a writable split snapshots
 that side's original field values. Physical GPU execution on other hardware
 remains unverified.
+
+## Informative throughput measurement
+
+Run `linea bench -O3 examples/growable_soa.lin` in the development shell.
+The AoS and SoA cases update one Float32 field across 16,384 live rows
+through the same ordinary function. Setup and allocation occur outside the
+timed body. The update alternates multiplication by 0.5 and 2.0.
+
+On the Apple M1 Pro with LLVM 21.1.8, the example measured 6.834 µs per
+AoS update and 1.297 µs per SoA update. The same traversal in two earlier
+runs measured 6.846–6.879 µs for AoS and 1.300–1.307 µs for SoA. These
+measurements describe the single-field workload on that machine.

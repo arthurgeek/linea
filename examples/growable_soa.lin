@@ -64,9 +64,7 @@ fn check_split_upload(device: gpu.Device, inout rows: @soa mem.View[Reading]) ->
     rows[0].signal = -10.0
     defer let result = job.wait().unwrap()
     defer let host = gpu.download(result).unwrap()
-    host.length() == rows.length() &&
-        host[0].to_bits() == adjust_reading(first).to_bits() &&
-        host[host.length() - 1].to_bits() == adjust_reading(last).to_bits()
+    host.length() == rows.length() && host[0].to_bits() == adjust_reading(first).to_bits() && host[host.length() - 1].to_bits() == adjust_reading(last).to_bits()
 }
 
 test "a narrowed growable column uploads and runs on the device" {
@@ -99,4 +97,77 @@ test "a narrowed growable column uploads and runs on the device" {
     }
     &rows.split(7, &upload)
     testing.assert(checked && rows[6].signal == 6.0 && rows[7].signal == -10.0, "device split upload lost the row range or its snapshot")?
+}
+
+let measured_rows: UInt64 = 16384
+
+fn fill_readings(inout rows: mem.Vec[Reading]) {
+    &rows.reserve(measured_rows).unwrap()
+    for i in UInt64(0)..measured_rows {
+        &rows.push(.{ id = i, signal = Float32(i), bias = 0.25 * Float32(i) }).unwrap()
+    }
+}
+
+fn scale_signals(inout rows: mem.Vec[Reading], factor: Float32) {
+    for i in UInt64(0)..rows.length() {
+        rows[i].signal = rows[i].signal * factor
+    }
+}
+
+@derive(Release)
+struct OrdinarySignalBenchmark {
+    rows: mem.Vec[Reading],
+}
+
+@derive(Release)
+struct ColumnarSignalBenchmark {
+    rows: @soa mem.Vec[Reading],
+}
+
+fn ordinary_signal_input() -> OrdinarySignalBenchmark {
+    var rows: mem.Vec[Reading] = mem.Vec.new()
+    fill_readings(&rows)
+    .{ rows }
+}
+
+fn columnar_signal_input() -> ColumnarSignalBenchmark {
+    var rows: @soa mem.Vec[Reading] = mem.Vec.new()
+    fill_readings(&rows)
+    .{ rows }
+}
+
+// The same row traversal runs with either layout. Alternating factors keep
+// the inputs bounded, and vector construction stays outside the timed work.
+bench "growable AoS signals" -> Result[bench.Measurement, mem.Oom] {
+    defer var state = ordinary_signal_input()
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            scale_signals(&state.rows, factor)
+            halve = !halve
+            state.rows[iteration % measured_rows].signal
+        },
+    )
+}
+
+bench "growable SoA signals" -> Result[bench.Measurement, mem.Oom] {
+    defer var state = columnar_signal_input()
+    var halve = true
+    bench.iter(
+        inout [inout state, inout halve] |iteration| {
+            let factor: Float32 = if halve {
+                0.5
+            } else {
+                2.0
+            }
+            scale_signals(&state.rows, factor)
+            halve = !halve
+            state.rows[iteration % measured_rows].signal
+        },
+    )
 }
