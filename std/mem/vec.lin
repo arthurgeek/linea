@@ -337,6 +337,79 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
     }
 }
 
+fn growth_test_row(index: UInt64) -> ColumnRowTestValue {
+    .{ sample = float32_from_bits(UInt32(2143294004) + UInt32(index)), tag = UInt8(index + 11), stamp = index * 37 }
+}
+
+fn assert_growth_test_row(actual: ColumnRowTestValue, index: UInt64) -> Result[(), testing.Failure] {
+    let expected = growth_test_row(index)
+    testing.assert_eq(float32_to_bits(actual.sample), float32_to_bits(expected.sample), "growth changed float bits")?
+    testing.assert_eq(actual.tag, expected.tag, "growth changed the tag")?
+    testing.assert_eq(actual.stamp, expected.stamp, "growth changed the stamp")
+}
+
+test "columnar vectors preserve live rows at every refused growth" {
+    let count = UInt64(20)
+    let attempts = {
+        defer let log = TestAllocator.open(system()).unwrap()
+        defer var rows: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+        for i in UInt64(0)..count {
+            &rows.push(growth_test_row(i)).unwrap()
+        }
+        log.attempts()
+    }
+    testing.assert(attempts > 2, "growth test did not reach several acquisitions")?
+
+    for fail_at in UInt64(1)..(attempts + 1) {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(fail_at)).unwrap()
+        var refused = false
+        {
+            defer var rows: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+            for i in UInt64(0)..count {
+                match &rows.push(growth_test_row(i)) {
+                    Ok(_) => {},
+                    Err(PushFailure { reason, value: returned }) => {
+                        testing.assert_eq(reason, Oom.Exhausted, "growth lost the allocation error")?
+                        testing.assert_eq(rows.length(), i, "refused growth changed the live length")?
+                        testing.assert_eq(
+                            log.outstanding(),
+                            if i == 0 {
+                                UInt64(0)
+                            } else {
+                                UInt64(1)
+                            },
+                            "refused growth changed backing ownership",
+                        )?
+                        assert_growth_test_row(returned, i)?
+                        for previous in UInt64(0)..i {
+                            let kept = copy(rows[previous])
+                            assert_growth_test_row(kept, previous)?
+                        }
+                        &rows.push(returned).unwrap()
+                        testing.assert_eq(rows.length(), i + 1, "retry did not append the refused row")?
+                        for live in UInt64(0)..rows.length() {
+                            let kept = copy(rows[live])
+                            assert_growth_test_row(kept, live)?
+                        }
+                        refused = true
+                        break
+                    },
+                }
+            }
+        }
+        testing.assert(refused, "a growth boundary was never tested")?
+        testing.assert(log.all_disposed(), "growth or retry leaked a buffer")?
+    }
+
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    defer var reserved: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    &reserved.reserve(count).unwrap()
+    for i in UInt64(0)..count {
+        &reserved.push(growth_test_row(i)).unwrap()
+    }
+    testing.assert_eq(log.attempts(), UInt64(1), "reserved pushes asked for another backing buffer")?
+}
+
 test "vector relayout publishes verified columns only after acquiring backing" {
     defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
     var rows: Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
