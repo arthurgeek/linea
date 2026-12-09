@@ -180,9 +180,10 @@ fn writeInst(
             const part = mir.subspanOf(id);
             try w.print(" %{d}, %{d}, %{d}, %{d}", .{ part.destination.index(), part.source.index(), part.start.index(), part.count.index() });
         },
-        .columnar_read, .columnar_write => {
+        .columnar_read, .columnar_write, .columnar_field_addr => {
             const field = mir.columnTransferOf(id);
-            try w.print(" %{d}, %{d}[%{d}]", .{ field.value.index(), field.collection.index(), field.row.index() });
+            if (tag != .columnar_field_addr) try w.print(" %{d},", .{field.value.index()});
+            try w.print(" %{d}[%{d}]", .{ field.collection.index(), field.row.index() });
             if (field.ordinal) |ordinal| try w.print(".{d}", .{ordinal});
             try w.print(" checked by %{d}", .{field.bounds.index()});
             if (explain_transfers and tag == .columnar_read and field.ordinal == null) try w.writeAll(" // gather the explicitly copied row into ordinary storage");

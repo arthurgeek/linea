@@ -1908,6 +1908,16 @@ pub const Phase = struct {
                     if (collection.root != no_entity) try self.invalidate(collection.root, self.accessOf(collection, collection_type), id);
                 } else try self.writeFrom(id, field.value, value, value_type, empty_set, empty_set);
             },
+            .columnar_field_addr => {
+                const owner = mir.columnTransferOf(id).collection;
+                const source = self.base[owner.index()];
+                const ty = mir.typeOf(owner);
+                try self.use(id, owner, source, ty, false);
+                const from = self.accessOf(source, ty);
+                const deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, .pointee, .keep) else empty_set;
+                const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, .pointee, .keep) else empty_set;
+                try self.define(id, deps, marks);
+            },
             .load_indirect => {
                 const a = mir.unaryOf(id);
                 const b = self.base[a.index()];

@@ -1706,7 +1706,7 @@ const Lowerer = struct {
             .branch,
             .trap,
             => .none,
-            .addr_of, .field_addr, .storage_addr, .observe, .static_addr => .managed_address,
+            .addr_of, .field_addr, .storage_addr, .observe, .static_addr, .columnar_field_addr => .managed_address,
             .load => if (self.b.slotRoleOf(data.local) == .managed_address) .managed_address else .value,
             .load_indirect => mir_mod.valueRole(self.mono.pool.layoutOf(ty)),
             .call, .call_indirect => self.mono.callResultRole(ty),
@@ -3526,7 +3526,7 @@ const Lowerer = struct {
         return if (field) |ordinal| self.types().fieldStorage(position.row, ordinal) else .{ .ty = position.row, .array = .ordinary };
     }
 
-    fn transferGrowableColumnarRow(self: *Lowerer, tag: Inst.Tag, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!void {
+    fn checkedColumnarRow(self: *Lowerer, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!Inst.ColumnTransfer {
         const owner = try self.expr(position.owner);
         const row = try self.expr(position.index);
         const length = self.types().columnarCollectionLength(position.owner_storage).?;
@@ -3534,13 +3534,18 @@ const Lowerer = struct {
         const count = try self.readThrough(count_at, .u64, span);
         const fits = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = row, .rhs = count } });
         const bounds = try self.check(fits, .bool_, span, .index_out_of_bounds);
-        _ = try self.emit(tag, .unit, span, .{ .column_transfer = .{
+        return .{
             .value = value,
             .collection = owner,
             .row = row,
             .bounds = bounds,
             .ordinal = field,
-        } });
+        };
+    }
+
+    fn transferGrowableColumnarRow(self: *Lowerer, tag: Inst.Tag, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!void {
+        const transfer = try self.checkedColumnarRow(position, field, value, span);
+        _ = try self.emit(tag, .unit, span, .{ .column_transfer = transfer });
     }
 
     fn writeGrowableColumnarRow(self: *Lowerer, target: ExprId, rhs: InstId, span: Span) std.mem.Allocator.Error!bool {
@@ -5953,6 +5958,15 @@ const Lowerer = struct {
         const projection = self.typing.placeProjection(id) orelse return self.poison(span);
         const selected = self.ast.withoutGroups(projection.base);
         if (!projection.column and projection.observations == 0) {
+            if (projection.field) |field| if (try self.columnarRowPosition(selected)) |position| {
+                if (position.owner_storage.array == .columnar_range) {
+                    const storage = self.columnarRowValueStorage(position, field.index());
+                    const transfer = try self.checkedColumnarRow(position, field.index(), .none, span);
+                    const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
+                    self.b.insts.items(.array_storage)[address.index()] = storage.array;
+                    return address;
+                }
+            };
             if (projection.field) |field| if (try self.columnarRow(selected)) |subscript| {
                 const array = try self.typeAt(subscript.array);
                 const base = try self.expr(subscript.array);

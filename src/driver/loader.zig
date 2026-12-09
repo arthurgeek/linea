@@ -4281,6 +4281,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\struct Marker {}
         \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
         \\fn wrap[T](source: mem.Slice[T]) -> Option[mem.Slice[T]] where carries(.Some: source) { .Some(copy(source)) }
+        \\fn observed_age(field: borrow UInt64) -> UInt64 { *field }
+        \\fn retain_age(rows: mem.Slice[Particle]) -> borrow UInt64 where carries(rows) {
+        \\    let one = rows.subspan(start: 1, count: 1).unwrap()
+        \\    borrow one[0].age
+        \\}
         \\fn set_age(inout particles: mem.Vec[Particle], index: UInt64, age: UInt64) {
         \\    particles[index].age = age
         \\}
@@ -4298,6 +4303,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    let tail = forwarded.subspan(start: 1, count: 2) else { return 5 }
         \\    let last = tail.subspan(start: 1, count: 1) else { return 6 }
         \\    if last.length() != 1 { return 7 }
+        \\    let age_field = borrow last[0].age
+        \\    if observed_age(age_field) != 303 { return 23 }
+        \\    if observed_age(retain_age(tail)) != 303 { return 24 }
         \\    let gathered = copy(last[0])
         \\    if gathered.tag != 33 || gathered.age != 303 || gathered.x != 7.0 { return 14 }
         \\    let probe = (env.args().count() - 1) % 2
@@ -4401,8 +4409,10 @@ test "columnar borrowed range preserves its layout through a generic known call"
     var narrowed = false;
     var checked_fields = false;
     var refused_readonly_write = false;
+    var refused_write_through_loan = false;
     for (lowered.functions) |*function| {
         var first_bounds: ?@import("../mir/mir.zig").InstId = null;
+        var loan: ?@import("../mir/mir.zig").InstId = null;
         for (function.insts.items(.tag), 0..) |tag, index| {
             switch (tag) {
                 .columnar_vec_range => {
@@ -4442,11 +4452,26 @@ test "columnar borrowed range preserves its layout through a generic known call"
                         checked_fields = true;
                     } else first_bounds = bounds;
                 },
+                .columnar_field_addr => loan = .at(@intCast(index)),
+                .store_indirect => if (loan) |field| {
+                    const store: @import("../mir/mir.zig").InstId = .at(@intCast(index));
+                    if (refused_write_through_loan or function.typeOf(store) != function.typeOf(field)) continue;
+                    const lhs = &function.insts.items(.data)[index].binary.lhs;
+                    const old = lhs.*;
+                    lhs.* = field;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    try testing.expect(for (corrupted.items()) |item| {
+                        if (std.mem.indexOf(u8, item.message, "writes read-only borrowed storage") != null) break true;
+                    } else false);
+                    lhs.* = old;
+                    refused_write_through_loan = true;
+                },
                 else => {},
             }
         }
     }
-    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write);
+    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write and refused_write_through_loan);
 
     const dump = @import("../mir/dump.zig");
     const explanation = "gather the explicitly copied row into ordinary storage";

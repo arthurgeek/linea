@@ -2961,7 +2961,7 @@ const FunctionEmitter = struct {
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
-            .columnar_read, .columnar_write => try self.columnarTransfer(id),
+            .columnar_read, .columnar_write, .columnar_field_addr => try self.columnarTransfer(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -3091,9 +3091,10 @@ const FunctionEmitter = struct {
         const part = self.mir.columnTransferOf(id);
         const types = &self.module.types;
         const row = types.collectionOf(self.mir.typeOf(part.collection)).?.row;
-        const width = self.module.layoutOfStorage(self.mir.storageOf(part.value)).size;
+        const address = self.mir.tagOf(id) == .columnar_field_addr;
+        const width = self.module.layoutOfStorage(self.mir.storageOf(if (address) id else part.value)).size;
         const write = self.mir.tagOf(id) == .columnar_write;
-        if (width == 0) return;
+        if (width == 0 and !address) return;
         const n = id.index();
         const vector = self.mir.storageOf(part.collection).array == .columnar_vec;
         if (vector) {
@@ -3134,10 +3135,14 @@ const FunctionEmitter = struct {
                 try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_capacity, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
                 try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
             }
-            if (field.size == 0 or (part.ordinal != null and part.ordinal.? != member)) continue;
+            if ((field.size == 0 and !address) or (part.ordinal != null and part.ordinal.? != member)) continue;
 
             try self.w.print("    %vr{d}_delta{d} = arith.muli %vr{d}_absolute, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
             try self.w.print("    %vr{d}_cell_offset{d} = arith.addi %vr{d}_offset{d}, %vr{d}_delta{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+            if (address) {
+                try self.w.print("    %v{d} = llvm.getelementptr %vr{d}_backing[%vr{d}_cell_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, n, n, ordinal });
+                return;
+            }
             try self.w.print("    %vr{d}_cell{d} = llvm.getelementptr %vr{d}_backing[%vr{d}_cell_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, ordinal, n, n, ordinal });
             const target_offset = if (part.ordinal == null) types.fieldOffset(row, member) else 0;
             if (target_offset != 0) {

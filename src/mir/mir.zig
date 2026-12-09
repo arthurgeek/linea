@@ -190,6 +190,8 @@ pub const Inst = struct {
         columnar_read,
         /// Replaces one field or row of an owned columnar collection.
         columnar_write,
+        /// Borrows the original field of a read-only columnar range.
+        columnar_field_addr,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the
         /// address selects (`Part`), and, for a variant's payload, which
@@ -331,7 +333,7 @@ pub const Inst = struct {
                 .load_raw, .store_raw, .storage_addr => .raw_access,
                 .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
                 .columnar_subspan => .subspan,
-                .columnar_read, .columnar_write => .column_transfer,
+                .columnar_read, .columnar_write, .columnar_field_addr => .column_transfer,
                 .field_addr => .field,
                 .store => .store,
                 .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
@@ -1753,8 +1755,8 @@ pub const Mir = struct {
             },
             .column_transfer => refs: {
                 const field = self.columnTransferOf(id);
-                scratch[0..4].* = .{ field.value, field.collection, field.row, field.bounds };
-                break :refs 4;
+                scratch[0..4].* = .{ field.collection, field.row, field.bounds, field.value };
+                break :refs if (self.tagOf(id) == .columnar_field_addr) 3 else 4;
             },
             .store => ref: {
                 scratch[0] = self.storeOf(id).value;
@@ -1869,6 +1871,7 @@ pub const Mir = struct {
             .columnar_subspan,
             .columnar_read,
             .columnar_write,
+            .columnar_field_addr,
             .field_addr,
             .copy_value,
             .move_value,
