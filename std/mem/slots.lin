@@ -565,7 +565,23 @@ impl Release for ColumnReleaseTestRow {
     }
 }
 
+@copyable
+struct ColumnReleaseTestMarker {}
+
+impl Release for ColumnReleaseTestMarker {
+    fn release(sink self: Self) {
+        let _ = self
+        core.println("marker").unwrap()
+    }
+}
+
 impl[T: Copyable + Owned + Release, A: Allocator] Storage[T, A] {
+    fn finish_columns(sink self: Self, length: UInt64) {
+        var storage = self
+        &storage.release_columns(0, length)
+        storage.dispose()
+    }
+
     fn release_columns(inout self: Self, kept: UInt64, length: UInt64) {
         var live = length
         while live > kept {
@@ -577,19 +593,33 @@ impl[T: Copyable + Owned + Release, A: Allocator] Storage[T, A] {
     }
 
     test "columnar release order visits only live rows from last to first" {
-        var storage: Storage[ColumnReleaseTestRow, SystemAllocator] = .{
+        defer let log = TestAllocator.open(system()).unwrap()
+        var storage: Storage[ColumnReleaseTestRow, TestHandle[SystemAllocator]] = .{
             buffer = .None,
-            allocator = system(),
+            allocator = log.handle(),
             at = address.nowhere(),
             len = 0,
         }
-        defer storage.dispose()
         for i in UInt64(0)..6 {
             &storage.push_columns(i, .{ tag = 40 + i }).unwrap()
         }
         &storage.release_columns(2, 6)
-        &storage.release_columns(0, 2)
-        testing.assert_eq(storage.len, UInt64(8), "settling rows changed backing capacity")?
+        let capacity = storage.len
+        storage.finish_columns(2)
+        testing.assert_eq(capacity, UInt64(8), "settling rows changed backing capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(0), "final settlement left a buffer live")?
+
+        let attempts = log.attempts()
+        var markers: Storage[ColumnReleaseTestMarker, TestHandle[SystemAllocator]] = .{
+            buffer = .None,
+            allocator = log.handle(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        &markers.push_columns(0, ColumnReleaseTestMarker {}).unwrap()
+        &markers.push_columns(1, ColumnReleaseTestMarker {}).unwrap()
+        markers.finish_columns(2)
+        testing.assert_eq(log.attempts(), attempts, "zero-sized settlement allocated storage")?
     }
 }
 

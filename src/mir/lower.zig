@@ -457,6 +457,8 @@ pub fn lower(
     pool.raw_accesses.storage_remove_columns = typing.raw_accesses.storage_remove_columns;
     pool.raw_accesses.vec_truncate_columnar = typing.raw_accesses.vec_truncate_columnar;
     pool.raw_accesses.storage_release_columns = typing.raw_accesses.storage_release_columns;
+    pool.raw_accesses.vec_release_columnar = typing.raw_accesses.vec_release_columnar;
+    pool.raw_accesses.storage_finish_columns = typing.raw_accesses.storage_finish_columns;
     owned_pool = pool;
 
     // Keep each transferred allocation owned until the final function handoff.

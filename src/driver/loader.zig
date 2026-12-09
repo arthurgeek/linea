@@ -4095,15 +4095,17 @@ test "columnar Vec reserve selects verified columnar backing growth" {
         \\    fn release(sink self: Self) { let _ = self }
         \\}
         \\fn main() -> UInt8 {
-        \\    var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.reserve(7).unwrap()
         \\    &particles.push(.{ tag = 3, age = 28 }).unwrap()
         \\    let _removed = &particles.remove(0)
         \\    let _last = &particles.pop()
         \\    &particles.clear()
+        \\    &particles.push(.{ tag = 7, age = 314 }).unwrap()
         \\    var plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
         \\    &plain.reserve(7).unwrap()
-        \\    panic("finished")
+        \\    plain.release()
+        \\    0
         \\}
     );
     defer semantics.deinit(gpa);
@@ -4126,6 +4128,7 @@ test "columnar Vec reserve selects verified columnar backing growth" {
     var columnar_pop = false;
     var columnar_remove = false;
     var columnar_truncate = false;
+    var columnar_release: ?*mir_mod.Mir = null;
     var columnar: ?*mir_mod.Mir = null;
     var other_target: ?mir_mod.FunctionId = null;
     for (lowered.functions, lowered.origins, 0..) |*function, origin, index| {
@@ -4146,9 +4149,28 @@ test "columnar Vec reserve selects verified columnar backing growth" {
             columnar_remove = columnar_remove or function.slotStorageOf(.at(0)).array == .columnar_vec;
         if (std.mem.eql(u8, name, "_truncate_columnar"))
             columnar_truncate = columnar_truncate or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_release_columnar")) {
+            try testing.expectEqual(.columnar_vec, function.slotStorageOf(.at(0)).array);
+            columnar_release = function;
+        }
         if (std.mem.eql(u8, name, "grow_columns")) other_target = .at(@intCast(index));
     }
     try testing.expect(ordinary and columnar_push and columnar_pop and columnar_remove and columnar_truncate);
+    const releaser = columnar_release orelse return error.MissingColumnarRelease;
+    for (releaser.insts.items(.tag), 0..) |*tag, index| {
+        if (tag.* != .move_value) continue;
+        const moved = releaser.binaryOf(.at(@intCast(index))).rhs;
+        if (releaser.tagOf(moved) != .field_addr) continue;
+        if (releaser.storageOf(releaser.fieldAddrOf(moved).base).array != .columnar_vec) continue;
+        tag.* = .copy_value;
+        var copied = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &copied));
+        try testing.expect(for (copied.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        tag.* = .move_value;
+        break;
+    } else return error.MissingColumnarBackingMove;
     const function = columnar orelse return error.MissingColumnarReserve;
     const unapproved = other_target orelse return error.MissingColumnarGrowth;
     for (function.insts.items(.tag), 0..) |tag, index| {
