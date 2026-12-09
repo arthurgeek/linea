@@ -257,7 +257,8 @@ check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
 `check` passes `-Dsafe-runner`, which builds the conformance runner ReleaseSafe
-while the compiler under test and the unit tests stay Debug.
+while the compiler under test and the unit tests stay Debug. It limits
+pull-request conformance to two workers.
 
 Name every test that calls `std.testing.fuzz` with the `fuzz:` prefix, or
 `fuzz-slow:` when one input compiles whole programs against the checked library
@@ -345,8 +346,9 @@ request is never ready. `sweep` reads a clock, so its failure is visible but
 does not block.
 
 Outside a push to `main`, `check` passes `-Dguide=false` and leaves the guide
-and the library's own tests to `optimised-unit`, which runs them with the
-Debug compiler. A push to `main` runs them in `check`. The examples' own
+and the library's own tests to `optimised-unit`. It checks the guide with a
+ReleaseSafe compiler and two walkers, and runs the library's own tests with
+the Debug compiler. A push to `main` runs them in `check`. The examples' own
 tests run in `check` on every event that selects the lane. Outside a push
 to `main`, `check` also passes `-Dslow-tests=false` and leaves the `slow:` unit
 tests to `optimised-unit`, which runs every unit test under ReleaseSafe, so
@@ -400,10 +402,11 @@ programs; the corpus-wide frontend and editor properties stay with the
 unsanitized walk. A case recording the runtime's stack overflow report is not
 run under a sanitizer: the sanitized runtime installs no fault handler and
 leaves that fault to the sanitizer, which reports it in its own words.
-CI runs the corpus cases on one runner and the native runtime tests, examples
-and command transcripts on another for each sanitizer. Sanitized transcripts
-run serially because their native compilations can each hold several gigabytes.
-Both jobs must pass to qualify that sanitizer.
+CI uses separate runners for corpus cases, native runtime tests, and examples
+with command transcripts. Examples run first in the transcript job so both
+steps reuse the compiler, checked runtime and scratch directory. Sanitized
+transcripts run serially because their native compilations can each hold
+several gigabytes. All three jobs must pass to qualify that sanitizer.
 
 `-Dopt-levels=true` builds every corpus case that runs at every optimisation
 level and holds it to the same exit and output. Pass it locally when changing

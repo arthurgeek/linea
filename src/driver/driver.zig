@@ -1496,7 +1496,12 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     if (!sink.hasErrors()) {
                         const case_roots = try runner.selectCases(gpa, res.tests, filter);
                         defer gpa.free(case_roots);
-                        if (try @import("../mir/lower.zig").lowerProgramCases(gpa, &settled.expanded, res, typing, disposals, &sink, purpose, case_roots)) |lowered| {
+                        // A library's dispatcher can reach many numerical bodies.
+                        // Let discovery return its temporary tables as they grow
+                        // and settle, independently of the retained frontend.
+                        if (try @import("../mir/lower.zig").lowerProgramCases(process.gpa, &settled.expanded, res, typing, disposals, &sink, purpose, case_roots)) |module| {
+                            var lowered = module;
+                            defer lowered.deinit(process.gpa);
                             // Beside nothing the user wrote. `run` builds next
                             // to the source so an interrupted one leaves
                             // something recognisable, and that is wrong here

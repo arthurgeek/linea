@@ -150,21 +150,25 @@ test "CI splits sanitized program cases from transcripts, native tests and examp
     const sanitize = try workflowJob(workflow, "sanitize");
     const native = "- name: Runtime C tests under ${{ matrix.sanitizer }}";
     try testing.expect(std.mem.indexOf(u8, check, native) == null);
-    try testing.expectEqualStrings("part: [corpus, runtime]", try onlyLineWith(sanitize, "part: ["));
+    try testing.expectEqualStrings("part: [corpus, runtime, transcripts]", try onlyLineWith(sanitize, "part: ["));
     try testing.expectEqualStrings("name: sanitize (${{ matrix.sanitizer }}, ${{ matrix.part }})", try onlyLineWith(sanitize, "name: sanitize ("));
     const runtime = try stepText(sanitize, "Runtime C tests under ${{ matrix.sanitizer }}");
     const examples = try stepText(sanitize, "Examples under ${{ matrix.sanitizer }}");
     const transcripts = try stepText(sanitize, "Command transcripts under ${{ matrix.sanitizer }}");
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(runtime, "if:"));
-    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(examples, "if:"));
-    try testing.expectEqualStrings("if: matrix.part == 'runtime'", try onlyLineWith(transcripts, "if:"));
+    try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(examples, "if:"));
+    try testing.expect(std.mem.indexOf(u8, sanitize, examples).? < std.mem.indexOf(u8, sanitize, transcripts).?);
+    const scratch = "-Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\"";
+    try testing.expect(std.mem.indexOf(u8, examples, scratch) != null);
+    try testing.expect(std.mem.indexOf(u8, transcripts, scratch) != null);
+    try testing.expectEqualStrings("if: matrix.part == 'transcripts'", try onlyLineWith(transcripts, "if:"));
     try testing.expectEqualStrings("if: matrix.part == 'corpus'", try onlyLineWith(corpus, "if:"));
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(runtime, "zig build test-native-math "),
     );
-    try testing.expect(std.mem.indexOf(u8, examples, "-Dconformance-part=examples ") != null);
+    try testing.expect(std.mem.indexOf(u8, examples, "-Dwalkers=1 -Dconformance-part=examples ") != null);
     try testing.expect(std.mem.indexOf(u8, transcripts, "-Dwalkers=1 -Dconformance-part=transcripts ") != null);
 }
 
@@ -177,7 +181,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
+        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=cases -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
     const saved = try stepText(sanitize, "Keep the resource log");
@@ -222,7 +226,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     const check = try workflowJob(workflow, "check");
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, " -Dslow-tests="));
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
+        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
     const unit = try workflowJob(workflow, "optimised-unit");
@@ -245,11 +249,10 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
         \\          nice -n 10 nix develop --command zig build test-unit --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(unit, "Unit tests, ReleaseFast"));
-    // What `check` leaves to this lane outside a push to main, each whole,
-    // with the Debug compiler.
+    // The guide executes every program with compiler safety checks enabled.
     try testing.expectEqualStrings(
         \\      - name: The guide's programs print what it shows
-        \\        run: nix develop --command zig build guide -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+        \\        run: nix develop --command zig build guide --release=safe -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(unit, "The guide's programs print what it shows"));
     try testing.expectEqualStrings(
         \\      - name: The library's own tests pass
@@ -274,7 +277,7 @@ test "CI runs the optimised corpus and the soundness property in lanes every pul
         \\        run: |
         \\          .github/scripts/resource-log.sh follow & follower=$!
         \\          trap 'kill "$follower" 2>/dev/null || true' EXIT
-        \\          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+        \\          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(try workflowJob(workflow, "optimised-corpus"), "Conformance suite, optimised"));
     try expectPrunesCheckedLibraries(try workflowJob(workflow, "optimised-corpus"));
     try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
@@ -538,6 +541,23 @@ fn outcomeStep(job: []const u8, action: []const u8) ?[]const u8 {
     var steps = std.mem.splitSequence(u8, job, "\n      - ");
     while (steps.next()) |step| if (std.mem.indexOf(u8, step, action) != null) return step;
     return null;
+}
+
+test "CI sweep reserves its job for fresh measurements" {
+    const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(workflow);
+    const build = try workflowJob(workflow, "sweep-build");
+    const measure = try workflowJob(workflow, "sweep");
+    try testing.expectEqualStrings("needs: [changes, sweep-build]", try onlyLineWith(measure, "    needs:"));
+    try testing.expectEqualStrings("timeout-minutes: 30", try onlyLineWith(measure, "    timeout-minutes:"));
+    try testing.expect(std.mem.indexOf(u8, build, "zig build conformance-runner -Drelease -Dcpu=baseline") != null);
+    try testing.expect(std.mem.indexOf(u8, build, "name: sweep-runner\n") != null);
+    try testing.expect(std.mem.indexOf(u8, measure, "uses: actions/download-artifact@v4") != null);
+    try testing.expect(std.mem.indexOf(u8, measure, "name: sweep-runner\n") != null);
+    try testing.expect(std.mem.indexOf(u8, measure, "zig build") == null);
+    try testing.expect(std.mem.indexOf(u8, measure, "continue-on-error") == null);
+    try testing.expect(std.mem.indexOf(u8, measure, "--sweep\n") != null);
+    try testing.expect(std.mem.indexOf(u8, measure, "--sweep-filter") == null);
 }
 
 test "CI lanes run on the decision changes makes for each of them" {

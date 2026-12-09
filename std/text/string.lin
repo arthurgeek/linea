@@ -1,5 +1,6 @@
 import std.mem
 import std.release
+import std.simd
 import std.testing
 
 use mem.Oom
@@ -699,32 +700,55 @@ test "a string is a text writer" {
     .Ok(())
 }
 
+let utf8_ascii_block: UInt64 = 64
+
+fn is_ascii_block(bytes: mem.Slice[UInt8], start: UInt64) -> Bool {
+    let block = bytes.subspan(start, count: utf8_ascii_block).unwrap()
+    let lanes: @simd [UInt8; utf8_ascii_block] = simd.load_partial(block, utf8_ascii_block, UInt8(0))
+    let non_ascii: [UInt8; utf8_ascii_block] = mem.filled(128)
+    simd.all(simd.less(lanes, non_ascii))
+}
+
 // Report the lead-byte offset of an invalid or truncated encoded sequence.
 // Restrict the second byte to exclude overlong encodings and non-scalars.
 pub fn validate_utf8(bytes: mem.Slice[UInt8]) -> Result[(), Utf8Error] where carries() {
+    let length = bytes.length()
     var at: UInt64 = 0
-    while at < bytes.length() {
-        let lead = bytes[at]
-        // Legal lead bytes select widths: ASCII, C2..DF, E0..EF, F0..F4.
-        // C0/C1 would be overlong; F5..FF cannot start a valid Unicode scalar.
-        let width: UInt64 = match read lead {
-            0..=127 => 1,
-            194..=223 => 2,
-            224..=239 => 3,
-            240..=244 => 4,
-            _ => 0,
+    while at < length {
+        let end = if length - at >= utf8_ascii_block {
+            if bytes[at] < 128 && is_ascii_block(bytes, at) {
+                at += utf8_ascii_block
+                continue
+            }
+            at + utf8_ascii_block
+        } else {
+            length
         }
-        if width == 0 || width > bytes.length() - at {
-            return .Err(.{ offset = at })
-        }
-        for i in UInt64(1)..width {
-            let byte = bytes[at + i]
-            // Continuation bytes have the binary prefix 10: 128..191.
-            if byte < 128 || byte > 191 {
+        // A sequence that starts in this block can end in the next one.
+        while at < end {
+            let lead = bytes[at]
+            if lead < 128 {
+                at += 1
+                continue
+            }
+            // Legal non-ASCII lead bytes select widths: C2..DF, E0..EF, F0..F4.
+            // C0/C1 would be overlong; F5..FF cannot start a valid Unicode scalar.
+            let width: UInt64 = match read lead {
+                194..=223 => 2,
+                224..=239 => 3,
+                240..=244 => 4,
+                _ => 0,
+            }
+            if width == 0 || width > length - at {
                 return .Err(.{ offset = at })
             }
-        }
-        if width > 1 {
+            for i in UInt64(1)..width {
+                let byte = bytes[at + i]
+                // Continuation bytes have the binary prefix 10: 128..191.
+                if byte < 128 || byte > 191 {
+                    return .Err(.{ offset = at })
+                }
+            }
             let second = bytes[at + 1]
             let invalid = match read lead {
                 // E0 A0 is the lowest three-byte encoding (U+0800).
@@ -740,8 +764,8 @@ pub fn validate_utf8(bytes: mem.Slice[UInt8]) -> Result[(), Utf8Error] where car
             if invalid {
                 return .Err(.{ offset = at })
             }
+            at += width
         }
-        at += width
     }
     .Ok(())
 }
