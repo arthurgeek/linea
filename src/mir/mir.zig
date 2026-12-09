@@ -181,6 +181,9 @@ pub const Inst = struct {
         store_raw,
         /// A checked heap address pointing at a concrete typed element.
         storage_addr,
+        /// Initializes the range at `lhs` from the live rows of the owned
+        /// columnar vector at `rhs`, preserving its backing and capacity.
+        columnar_vec_range,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the
         /// address selects (`Part`), and, for a variant's payload, which
@@ -320,7 +323,7 @@ pub const Inst = struct {
                 .load, .addr_of => .local,
                 .load_indirect, .borrow, .observe, .address_bits, .benchmark_barrier => .unary,
                 .load_raw, .store_raw, .storage_addr => .raw_access,
-                .store_indirect, .copy_value, .move_value => .binary,
+                .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
                 .field_addr => .field,
                 .store => .store,
                 .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
@@ -1830,6 +1833,7 @@ pub const Mir = struct {
             .load_raw,
             .store_raw,
             .storage_addr,
+            .columnar_vec_range,
             .field_addr,
             .copy_value,
             .move_value,
@@ -1982,7 +1986,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());

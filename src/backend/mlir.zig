@@ -2959,6 +2959,7 @@ const FunctionEmitter = struct {
             },
 
             .storage_addr => try self.rawPointer(id, "v"),
+            .columnar_vec_range => try self.columnarVectorRange(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -2991,6 +2992,46 @@ const FunctionEmitter = struct {
             .call_indirect => try self.callIndirect(id, false),
             .call_noreturn => try self.call(id, true),
             .call_indirect_noreturn => try self.callIndirect(id, true),
+        }
+    }
+
+    fn rangeWordAddress(self: *FunctionEmitter, serial: usize, word: []const u8, base: InstId, offset: u32) std.Io.Writer.Error!void {
+        try self.w.print("    %vr{d}_{s}_at = llvm.getelementptr ", .{ serial, word });
+        try self.writeValue(base);
+        try self.w.print("[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{offset});
+    }
+
+    fn columnarVectorRange(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const operands = self.mir.binaryOf(id);
+        const types = &self.module.types;
+        const header = types.columnarVectorHeader(self.mir.storageOf(operands.rhs)).?;
+        const layout = types.columnarRangeLayout();
+        const n = id.index();
+        for ([3][]const u8{ "length", "capacity", "tag" }, [3]u32{ header.length, header.capacity, header.buffer_tag }) |word, offset| {
+            try self.rangeWordAddress(n, word, operands.rhs, offset);
+            try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
+        }
+        try self.w.print("    %vr{d}_fits = arith.cmpi ule, %vr{d}_length, %vr{d}_capacity : i64\n", .{ n, n, n });
+        try self.w.print("    cf.assert %vr{d}_fits, \"columnar vector length exceeds backing capacity\"\n", .{n});
+        try self.w.print("    %vr{d}_zero = arith.constant 0 : i64\n", .{n});
+        try self.w.print("    %vr{d}_some = arith.constant {d} : i64\n", .{ n, header.some });
+        try self.w.print("    %vr{d}_has_buffer = arith.cmpi eq, %vr{d}_tag, %vr{d}_some : i64\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_base = scf.if %vr{d}_has_buffer -> (i64) {{\n", .{ n, n });
+        try self.rangeWordAddress(n, "buffer_base", operands.rhs, header.buffer_base);
+        try self.w.print("      %vr{d}_buffer_base = llvm.load %vr{d}_buffer_base_at : !llvm.ptr -> i64\n", .{ n, n });
+        try self.w.print("      scf.yield %vr{d}_buffer_base : i64\n    }} else {{\n", .{n});
+        try self.w.print("      %vr{d}_none = arith.constant {d} : i64\n", .{ n, header.none });
+        try self.w.print("      %vr{d}_absent = arith.cmpi eq, %vr{d}_tag, %vr{d}_none : i64\n", .{ n, n, n });
+        try self.w.print("      cf.assert %vr{d}_absent, \"columnar vector has an invalid backing tag\"\n", .{n});
+        if (!header.empty_row) {
+            try self.w.print("      %vr{d}_empty = arith.cmpi eq, %vr{d}_capacity, %vr{d}_zero : i64\n", .{ n, n, n });
+            try self.w.print("      cf.assert %vr{d}_empty, \"columnar vector capacity requires backing storage\"\n", .{n});
+        }
+        try self.w.print("      scf.yield %vr{d}_zero : i64\n    }}\n", .{n});
+        const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
+        for (fields, [4][]const u8{ "base", "capacity", "zero", "length" }, [4][]const u8{ "base_result", "capacity_result", "start_result", "count_result" }) |field, value, word| {
+            try self.rangeWordAddress(n, word, operands.lhs, layout.offset(field));
+            try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, value, n, word });
         }
     }
 

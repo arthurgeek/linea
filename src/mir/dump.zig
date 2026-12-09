@@ -144,6 +144,8 @@ fn writeInst(
     // than left out along with the name.
     if (tag.isTerminator()) {
         try w.print("  {s}", .{@tagName(tag)});
+    } else if (tag == .columnar_vec_range) {
+        try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.binaryOf(id).lhs)) });
     } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value) {
         const aggregate_transfer = tag == .copy_value or tag == .move_value;
         const qualifier = if (aggregate_transfer and mir.transferStorageOf(id).array.isGrowableColumnar()) "@soa " else "";
@@ -166,7 +168,7 @@ fn writeInst(
             const raw = mir.rawAccessOf(id);
             try w.print(" %{d}, %{d}", .{ raw.address.index(), raw.value.index() });
         },
-        .store_indirect, .field_addr, .copy_value, .move_value => {
+        .store_indirect, .field_addr, .copy_value, .move_value, .columnar_vec_range => {
             const p2 = mir.binaryOf(id);
             try w.print(" %{d}, %{d}", .{ p2.lhs.index(), p2.rhs.index() });
         },

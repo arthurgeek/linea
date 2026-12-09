@@ -724,6 +724,16 @@ pub const ColumnarRangeLayout = struct {
     }
 };
 
+pub const ColumnarVectorHeader = struct {
+    length: u32,
+    capacity: u32,
+    buffer_tag: u32,
+    buffer_base: u32,
+    some: u32,
+    none: u32,
+    empty_row: bool,
+};
+
 const StampedLayout = struct {
     value: Layout = .scalar,
     generation: u32 = 0,
@@ -10190,6 +10200,35 @@ pub const Typing = struct {
             !std.mem.eql(TypeId, self.appliedTo(slots.ty), &.{ vec.row, allocator }) or
             self.fieldStorage(storage.ty, slots.index).array != .ordinary) return null;
         return .{ .ordinal = slots.index, .offset = slots.offset, .ty = slots.ty };
+    }
+
+    /// The columns use the vector's original backing and their offset is
+    /// determined by its backing capacity, even when the live range is empty.
+    pub fn columnarVectorHeader(self: *const Typing, storage: StorageType) ?ColumnarVectorHeader {
+        const slots = self.columnarVectorSlots(storage) orelse return null;
+        const length = self.columnarCollectionLength(storage) orelse return null;
+        const capacity = self.lookupField(slots.ty, "len") orelse return null;
+        const optional = self.lookupField(slots.ty, "buffer") orelse return null;
+        if (capacity.ty != .u64 or self.sum_declarations.option == .none or
+            self.declOfType(optional.ty) != self.sum_declarations.option) return null;
+        const some = self.successVariantOf(optional.ty) orelse return null;
+        const none = self.failureVariantOf(optional.ty) orelse return null;
+        if (self.variantFieldCount(optional.ty, some) != 1) return null;
+        const buffer = self.variantFieldType(optional.ty, some, 0);
+        const collection = self.collectionOf(storage.ty) orelse return null;
+        if (self.declOfType(buffer) != self.raw_accesses.buffer or
+            !std.mem.eql(TypeId, self.appliedTo(buffer), &.{collection.allocator orelse return null})) return null;
+        const base = self.lookupField(buffer, "at") orelse return null;
+        if (base.ty != .u64) return null;
+        return .{
+            .length = length.offset,
+            .capacity = slots.offset + capacity.offset,
+            .buffer_tag = slots.offset + optional.offset,
+            .buffer_base = slots.offset + optional.offset + self.variantFieldOffset(optional.ty, some, 0) + base.offset,
+            .some = some,
+            .none = none,
+            .empty_row = self.layoutOf(collection.row).size == 0,
+        };
     }
 
     fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {

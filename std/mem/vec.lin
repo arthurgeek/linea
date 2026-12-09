@@ -631,6 +631,8 @@ impl[T, A: Allocator] Vec[T, A] {
     trav positions(self: Self) = 0..self.len
 
     // Borrow the live elements as a slice; spare capacity is not included.
+    // A columnar instance forms a checked row descriptor over the same live
+    // extent and retains the backing capacity for addressing its columns.
     pub fn as_slice(self: Self) -> Slice[T] where borrows(self) {
         slot_span(self.storage, self.len, 0, self.len)
     }

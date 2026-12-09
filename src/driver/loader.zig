@@ -4269,19 +4269,35 @@ test "columnar borrowed range preserves its layout through a generic known call"
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+    const source =
         \\import std.mem
         \\@copyable
         \\struct Particle { x: Float32 }
+        \\impl Release for Particle {
+        \\    fn release(sink self: Self) { let _ = self }
+        \\}
+        \\@(copyable, derive(Release))
+        \\struct Marker {}
         \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
         \\fn wrap[T](source: mem.Slice[T]) -> Option[mem.Slice[T]] where carries(.Some: source) { .Some(copy(source)) }
         \\fn main() -> UInt8 {
-        \\    let particles: [Particle; 1] = [.{ x = 5.0 }]
+        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    if particles.as_slice().length() != 0 { return 1 }
+        \\    &particles.reserve(7).unwrap()
+        \\    if particles.as_slice().length() != 0 { return 2 }
+        \\    &particles.push(.{ x = 5.0 }).unwrap()
         \\    let rows = particles.as_slice()
         \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
-        \\    if forwarded.length() == 1 { 0 } else { 1 }
+        \\    if forwarded.length() != 1 { return 3 }
+        \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
+        \\    &markers.push(Marker {}).unwrap()
+        \\    if markers.as_slice().length() == 1 { 0 } else { 4 }
         \\}
-    );
+    ;
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
     defer semantics.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
     try testing.expect(!sink.hasErrors());
@@ -4299,9 +4315,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         if (ast.exprTag(expr) != .call) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expr) orelse continue;
         switch (call.target) {
-            .array_view => formation = expr,
             .declared => |decl| {
                 const name = ast.tokenText(ast.declName(decl));
+                if (std.mem.eql(u8, name, "as_slice")) formation = expr;
                 if (std.mem.eql(u8, name, "forward")) forwarding = expr;
                 if (std.mem.eql(u8, name, "wrap")) wrapping = expr;
             },
@@ -4309,18 +4325,66 @@ test "columnar borrowed range preserves its layout through a generic known call"
         }
     }
     try testing.expect(formation != .none and forwarding != .none and wrapping != .none and unwrapping != .none);
-    // Supply the fact that a verified borrowed-range producer will publish.
-    try semantics.typing.columnar_constructions.put(gpa, formation, .columnar_range);
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    _ = try markColumnarVecConstructorOf(gpa, &semantics, semantics.typing.raw_accesses.vec_new_in);
     var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
     defer instances.deinit();
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
     try testing.expect(!sink.hasErrors());
     const table = instances.table();
+    if (table.arrayValueLayout(.at(0), formation) != .columnar_range)
+        return error.MissingColumnarBorrowedRange;
     for ([_]node.ExprId{ forwarding, wrapping }) |call| {
         const callee = table.callAt(.at(0), call, null) orelse return error.MissingRangeForwarder;
         try testing.expectEqual(.columnar_range, table.instances[callee.index()].key.parameterStorage(0));
         try testing.expectEqual(.columnar_range, table.instances[callee.index()].array_result);
     }
     try testing.expectEqual(.columnar_range, table.arrayValueLayout(.at(0), unwrapping) orelse return error.MissingUnwrappedRange);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    const verify = @import("../mir/verify.zig").verify;
+    if (!try verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+    var formed = false;
+    for (lowered.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .columnar_vec_range) continue;
+            formed = true;
+            const pair = &function.insts.items(.data)[index].binary;
+            const owner = pair.rhs;
+            pair.rhs = pair.lhs;
+            var corrupted = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &corrupted));
+            pair.rhs = owner;
+        }
+    }
+    try testing.expect(formed);
+
+    const mlir = @import("../backend/mlir.zig");
+    const tools = @import("toolchain.zig");
+    const runtime = @import("runtime_test_options");
+    var emitted: std.Io.Writer.Allocating = .init(gpa);
+    try testing.expect(try mlir.emit(gpa, &emitted.writer, &lowered, &files, &sink, .{ .sanitize = mlir.Sanitizer.named(runtime.sanitize) }));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    for ([_][]const u8{ "0", "3" }) |level| {
+        const executable = try std.fmt.allocPrint(gpa, "{s}/range-O{s}", .{ directory, level });
+        const mid = try tools.Intermediates.of(gpa, executable);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = mid.ir, .data = emitted.written() });
+        if (try tools.build(gpa, testing.io, .{ .mid = mid, .out_path = executable, .runtime_path = runtime.checked_runtime, .opt = level, .sanitize = runtime.sanitize })) |failure| {
+            std.debug.print("{s}\n", .{failure.output});
+            return error.ColumnarRangeNativeBuildFailed;
+        }
+        const ran = try std.process.run(gpa, testing.io, .{ .argv = &.{executable} });
+        if (ran.term != .exited or ran.term.exited != 0) {
+            std.debug.print("columnar range O{s}: {any}\n{s}", .{ level, ran.term, ran.stderr });
+            return error.ColumnarRangeNativeExecutionFailed;
+        }
+    }
 }
 
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {

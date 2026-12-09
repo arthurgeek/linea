@@ -1420,6 +1420,12 @@ const Function = struct {
                 // recorded result representations. A mismatched pair is
                 // refused here while the report can name the instruction.
                 switch (mir.tagOf(id)) {
+                    .columnar_vec_range => {
+                        if (!self.columnarVectorRange(id, p.lhs, p.rhs)) {
+                            try self.reportInstruction(id, "%{d} requires a borrowed range of the canonical columnar vector receiver", .{id.index()});
+                            return false;
+                        }
+                    },
                     .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => {
                         const ty = mir.typeOf(id);
                         const want = self.module.resultRepresentationOf(mir, id);
@@ -1678,6 +1684,7 @@ const Function = struct {
             .load_raw,
             .store_raw,
             .storage_addr,
+            .columnar_vec_range,
             .static_addr,
             .benchmark_barrier,
             .address_bits,
@@ -2077,6 +2084,25 @@ const Function = struct {
             self.mir.slotStorageOf(.at(0)).array != .columnar_vec) return null;
         const body = self.module.originOf(self.id).body;
         return if (body == .declaration) self.module.types.raw_accesses.columnarVectorBacking(body.declaration) else null;
+    }
+
+    fn columnarVectorRange(self: *const Function, id: InstId, destination: InstId, owner: InstId) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        if (self.id.index() >= self.module.origins.len) return false;
+        const origin = self.module.originOf(self.id).body;
+        if (origin != .declaration or !types.raw_accesses.columnarVectorSlice(origin.declaration) or
+            mir.param_count != 1 or mir.typeOf(id) != .unit or
+            mir.tagOf(owner) != .load or mir.localOf(owner) != LocalId.at(0) or
+            mir.tagOf(destination) != .addr_of or mir.localOf(destination) == LocalId.at(0) or
+            mir.resultRoleOf(owner) != .managed_address or mir.resultRoleOf(destination) != .managed_address) return false;
+        const vector = mir.storageOf(owner);
+        const range = mir.storageOf(destination);
+        if (types.columnarVectorHeader(vector) == null or range.array != .columnar_range or
+            range.ty != mir.return_type or mir.return_array != .columnar_range) return false;
+        const collection = types.collectionOf(vector.ty) orelse return false;
+        const borrowed = types.collectionOf(range.ty) orelse return false;
+        return borrowed.kind == .slice and borrowed.row == collection.row;
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2525,6 +2551,7 @@ const Function = struct {
                 .store_raw,
                 .copy_value,
                 .move_value,
+                .columnar_vec_range,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2738,6 +2765,13 @@ const Function = struct {
                 },
                 .load_raw => try self.moves(id, mir.typeOf(id), "reads"),
                 .store_raw => try self.moves(id, mir.typeOf(id), "writes"),
+                .columnar_vec_range => {
+                    const p = mir.binaryOf(id);
+                    const output = places[p.lhs.index()];
+                    try self.writable(id, output, "initializes");
+                    try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(p.lhs)).size, "initializes");
+                    try self.through(id, places[p.rhs.index()], self.module.layoutOfStorage(mir.storageOf(p.rhs)).size, "borrows from");
+                },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);
                     const destination = mir.storageOf(p.lhs);

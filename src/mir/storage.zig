@@ -1705,6 +1705,17 @@ pub const Phase = struct {
         try self.set(dst.root, v);
     }
 
+    fn borrowedStorage(self: *Phase, base: Base, ty: TypeId) !struct { deps: SetId, marks: MarkId } {
+        const window = self.accessOf(base, ty);
+        var deps = if (base.carrier != no_entity) try self.project(self.deps[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
+        const marks = if (base.carrier != no_entity) try self.projectMarks(self.stale[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
+        if (base.root != no_entity) {
+            const held = window.first();
+            deps = try self.cons(.{ .hoff = 0, .hlen = held.len, .root = base.root, .off = held.off, .len = held.len, .role = .view }, deps);
+        }
+        return .{ .deps = deps, .marks = marks };
+    }
+
     /// What a register value carries once stored through an address of
     /// `ty`: at the bytes written, or at the part of the first element for
     /// a strided write.
@@ -1856,14 +1867,17 @@ pub const Phase = struct {
                 // holds what those bytes hold, relative to them, and observes
                 // them as a whole -- the part of the first element, for an
                 // element chosen at run time.
-                const window = self.accessOf(b, mir.typeOf(a));
-                var deps = if (b.carrier != no_entity) try self.project(self.deps[b.carrier], window, .pointee, viewsBorrowed(b)) else empty_set;
-                const marks = if (b.carrier != no_entity) try self.projectMarks(self.stale[b.carrier], window, .pointee, viewsBorrowed(b)) else empty_set;
-                if (b.root != no_entity) {
-                    const r = window.first();
-                    deps = try self.cons(.{ .hoff = 0, .hlen = r.len, .root = b.root, .off = r.off, .len = r.len, .role = .view }, deps);
-                }
-                try self.define(id, deps, marks);
+                const borrowed = try self.borrowedStorage(b, mir.typeOf(a));
+                try self.define(id, borrowed.deps, borrowed.marks);
+            },
+            .columnar_vec_range => {
+                const p = mir.binaryOf(id);
+                const owner = self.base[p.rhs.index()];
+                const destination = self.base[p.lhs.index()];
+                const owner_type = mir.typeOf(p.rhs);
+                try self.use(id, p.rhs, owner, owner_type, false);
+                const borrowed = try self.borrowedStorage(owner, owner_type);
+                try self.writeFrom(id, p.lhs, destination, mir.typeOf(p.lhs), borrowed.deps, borrowed.marks);
             },
             .load_indirect => {
                 const a = mir.unaryOf(id);
