@@ -408,5 +408,5 @@ contexts:
     # context tries alternatives in order rather than taking the longest.
     - match: '\.\.=|\.\.'
       scope: keyword.operator.linea
-    - match: '&&|\|\||==|!=|<=|>=|[+\-*/%]=|[+\-*/%<>=&!^|]'
+    - match: '&&|\|\||==|!=|<=|>=|<<|>>|[+\-*/%]=|[+\-*/%<>=&!^|~]'
       scope: keyword.operator.linea

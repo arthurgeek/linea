@@ -1,0 +1,20 @@
+import std.bench
+
+let inverse: UInt8 = ~UInt8(128)
+
+let shifted: UInt8 = UInt8(253) << 2
+
+let zero: UInt8 = UInt8(255) >> 8
+
+fn main() -> UInt8 {
+    let high = bench.black_box(UInt64.max - 9223372036854775807)
+    let count = bench.black_box(UInt64(64))
+    let byte = bench.black_box(UInt8(253))
+    let wide_16 = bench.black_box(UInt16.max)
+    let wide_32 = bench.black_box(UInt32.max)
+    if inverse == 127 && shifted == 244 && zero == 0 && ~byte == 2 && byte << 2 == 244 && byte >> 2 == 63 && high >> 63 == 1 && high << 1 == 0 && high >> count == 0 && UInt8(4) ^ 2 & 3 | 1 == 7 && UInt8(1) << 1 + 2 == 8 && UInt8(16) >> 1 >> 2 == 2 && byte >> 255 == 0 && wide_16 << 15 == 32768 && wide_16 >> 16 == 0 && ~wide_16 == 0 && wide_32 << 31 == 2147483648 && wide_32 >> 32 == 0 && ~wide_32 == 0 && wide_32 ^ (wide_32 >> 1) == 2147483648 {
+        0
+    } else {
+        1
+    }
+}

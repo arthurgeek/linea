@@ -1,0 +1,48 @@
+import std.mem
+
+fn fold[let n: UInt64](bytes: [UInt8; n], count: UInt64, initial: UInt8) -> UInt8
+where requires(count <= n) {
+    var bits = initial
+    for index in UInt64(0)..count {
+        bits = bits | bytes[index]
+    }
+    bits
+}
+
+fn flags[let n: UInt64](values: [UInt16; n]) -> UInt16 {
+    var bits = UInt16(8)
+    for index in UInt64(1)..(n - 1) {
+        bits = bits | values[index + 1]
+    }
+    bits
+}
+
+fn main() -> UInt8 {
+    var input: [UInt8; 1025] = mem.filled(0)
+    for position in UInt64(0)..1025 {
+        input[position] = 128
+        let qualified: borrow @simd [UInt8; 1025] = borrow input
+        for count in [UInt64(0), position, position + 1, 1025] {
+            let expected = if count > position {
+                UInt8(132)
+            } else {
+                UInt8(4)
+            }
+            if fold(*qualified, count, 4) != expected {
+                return 1
+            }
+        }
+        input[position] = 0
+    }
+    var flag_values: [UInt16; 258] = mem.filled(0)
+    flag_values[0] = 32768
+    flag_values[1] = 16384
+    flag_values[129] = 1024
+    flag_values[257] = 1
+    let qualified: borrow @simd [UInt16; 258] = borrow flag_values
+    if flags(*qualified) == 1033 {
+        0
+    } else {
+        2
+    }
+}

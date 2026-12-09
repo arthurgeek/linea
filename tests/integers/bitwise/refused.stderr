@@ -1,0 +1,26 @@
+error[T-Operands]: bitwise operations are not defined for `Int64`
+ --> tests/integers/bitwise/refused.lin:2:22
+  |
+2 |     let _ = Int64(1) | 2
+  |                      ^ use the same built-in unsigned integer type for each operand or array element
+error[T-Operands]: bitwise operations are not defined for `Float64`
+ --> tests/integers/bitwise/refused.lin:3:24
+  |
+3 |     let _ = Float64(1) & 2.0
+  |                        ^ use the same built-in unsigned integer type for each operand or array element
+error[T-Operands]: bitwise operations are not defined for `Bool`
+ --> tests/integers/bitwise/refused.lin:4:18
+  |
+4 |     let _ = true | false
+  |                  ^ use the same built-in unsigned integer type for each operand or array element
+error[T-Operands]: expected `UInt8`, found `UInt16`
+ --> tests/integers/bitwise/refused.lin:5:24
+  |
+5 |     let _ = UInt8(1) & UInt16(2)
+  |             -------- expected because of this operand
+  |                        ^^^^^^^^^ expected `UInt8`, found `UInt16`
+error[T-Operands]: bitwise operations are not defined for `Int64`
+ --> tests/integers/bitwise/refused.lin:6:15
+  |
+6 |     let _ = 1 & 2
+  |               ^ use the same built-in unsigned integer type for each operand or array element

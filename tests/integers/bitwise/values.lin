@@ -1,0 +1,59 @@
+fn append(inout order: UInt16, digit: UInt16, value: UInt8) -> UInt8 {
+    order = order * 10 + digit
+    value
+}
+
+let combined_8: UInt8 = UInt8(128) | 127
+
+let masked_8: UInt8 = UInt8(255) & 128
+
+fn check_8(zero: UInt8, high: UInt8, maximum: UInt8) -> Bool {
+    combined_8 == maximum && masked_8 == high && high | (high - 1) == maximum && maximum & high == high && zero & maximum == zero && zero | maximum == maximum
+}
+
+let combined_16: UInt16 = UInt16(32768) | 32767
+
+let masked_16: UInt16 = UInt16(65535) & 32768
+
+fn check_16(zero: UInt16, high: UInt16, maximum: UInt16) -> Bool {
+    combined_16 == maximum && masked_16 == high && high | (high - 1) == maximum && maximum & high == high && zero & maximum == zero && zero | maximum == maximum
+}
+
+let combined_32: UInt32 = UInt32(2147483648) | 2147483647
+
+let masked_32: UInt32 = UInt32(4294967295) & 2147483648
+
+fn check_32(zero: UInt32, high: UInt32, maximum: UInt32) -> Bool {
+    combined_32 == maximum && masked_32 == high && high | (high - 1) == maximum && maximum & high == high && zero & maximum == zero && zero | maximum == maximum
+}
+
+let combined_64: UInt64 = (UInt64.max - 9223372036854775807) | 9223372036854775807
+
+let masked_64: UInt64 = UInt64.max & 9223372036854775808
+
+fn check_64(zero: UInt64, high: UInt64, maximum: UInt64) -> Bool {
+    combined_64 == maximum && masked_64 == high && high | (high - 1) == maximum && maximum & high == high && zero & maximum == zero && zero | maximum == maximum
+}
+
+fn default_mask(mask: UInt8 = UInt8(128) | 127) -> UInt8 {
+    mask
+}
+
+fn main() -> UInt8 {
+    var order: UInt16 = 0
+    let all = append(&order, 1, 255) | append(&order, 2, 1)
+    let none = append(&order, 3, 0) & append(&order, 4, 255)
+    let contextual: UInt8 = 128 | 127
+    let right_typed = 128 | UInt8(127)
+    let mask = |x: UInt8| -> UInt8 {
+        x & 128
+    }
+    let defaulted = |x: UInt8 = (UInt8(128) | 1)| -> UInt8 {
+        x
+    }
+    if contextual == 255 && right_typed == 255 && order == 1234 && all == 255 && none == 0 && default_mask() == 255 && mask(255) == 128 && defaulted() == 129 && UInt8(4) | 1 & 2 == 4 && UInt8(1) | 1 + 1 == 3 && check_8(0, 128, 255) && check_16(0, 32768, 65535) && check_32(0, 2147483648, 4294967295) && check_64(0, 9223372036854775808, 18446744073709551615) {
+        0
+    } else {
+        1
+    }
+}

@@ -99,6 +99,7 @@
           if [ "$_linea_checkout" = 1 ] && command -v hx >/dev/null 2>&1; then
             _ts_dir="$_linea_root/editor-support/tree-sitter-linea"
             _ts_parser="$_ts_dir/src/parser.c"
+            _ts_scanner="$_ts_dir/src/scanner.c"
             _ts_built="$_ts_dir/src/grammar.js.built"
             _hx_grammar="$HOME/.config/helix/runtime/grammars/linea.so"
             _hx_queries="$HOME/.config/helix/runtime/queries/linea"
@@ -107,12 +108,12 @@
                 && cp "$_ts_dir/grammar.js" "$_ts_built"
             fi
             mkdir -p "$(dirname "$_hx_grammar")"
-            if [ ! -f "$_hx_grammar" ] || [ "$_ts_parser" -nt "$_hx_grammar" ]; then
-              cc -shared -fPIC -O2 -I "$_ts_dir/src" -o "$_hx_grammar" "$_ts_parser"
+            if [ ! -f "$_hx_grammar" ] || [ "$_ts_parser" -nt "$_hx_grammar" ] || [ "$_ts_scanner" -nt "$_hx_grammar" ]; then
+              cc -shared -fPIC -O2 -I "$_ts_dir/src" -o "$_hx_grammar" "$_ts_parser" "$_ts_scanner"
             fi
             mkdir -p "$_hx_queries"
             cp "$_ts_dir"/queries/*.scm "$_hx_queries"/
-            unset _ts_dir _ts_parser _ts_built _hx_grammar _hx_queries
+            unset _ts_dir _ts_parser _ts_scanner _ts_built _hx_grammar _hx_queries
           fi
 
           # bat -- the Sublime syntax. Gating the work is load-bearing rather

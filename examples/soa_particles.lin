@@ -18,13 +18,16 @@ fn advance[let count: UInt64](inout particles: [Particle; count], dt: Float32) {
     }
 }
 
+alias ParticleRows = [Particle; _]
+alias ParticleColumns[let count: UInt64] = @soa [Particle; count]
+
 struct Simulation {
-    particles: @soa [Particle; 2],
+    particles: ParticleColumns[2],
     elapsed: Float64,
 }
 
 fn main() -> UInt8 {
-    var ordinary: [Particle; 2] = [
+    var ordinary: ParticleRows = [
         .{ x = 1.0, velocity = 4.0, id = 7, age = 9 },
         .{ x = 10.0, velocity = -2.0, id = 8, age = 19 },
     ]
@@ -100,7 +103,7 @@ struct OrdinaryBenchmark {
 }
 
 struct ColumnarBenchmark {
-    particles: @soa [Particle; benchmark_count],
+    particles: ParticleColumns[benchmark_count],
 }
 
 bench "particles AoS" -> Result[bench.Measurement, mem.Oom] {
