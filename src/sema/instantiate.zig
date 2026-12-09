@@ -2765,10 +2765,10 @@ fn settleArrayResults(
             .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => if (growable) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
-            .element => "an array element must match its declared array layout",
+            .element => if (growable) "an array element must match its declared collection layout" else "an array element must match its declared array layout",
             .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
-            .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
-            .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
+            .newtype_base => if (growable) "a columnar collection cannot be stored in an ordinary newtype base" else if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
+            .capture => if (growable) "a columnar collection cannot be stored in an ordinary closure capture" else if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
         };
         const help = switch (tracked.use.kind) {
             .row_slice => typecheck.columnar_row_slice_help,
@@ -3695,8 +3695,14 @@ const Discovery = struct {
         const types = self.pool.view();
         if (columnarRowType(types, storage.ty)) |row| {
             if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
-        } else if ((kind != .field and kind != .variant_payload) or
-            !self.table.has_growable_construction or !columnarVecCandidate(types, storage.ty)) return;
+        } else {
+            if (!self.table.has_growable_construction) return;
+            switch (kind) {
+                .field, .element, .variant_payload, .newtype_base, .capture => {},
+                else => return,
+            }
+            if (!columnarVecCandidate(types, storage.ty)) return;
+        }
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
 

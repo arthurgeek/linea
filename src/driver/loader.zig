@@ -4280,6 +4280,49 @@ test "columnar Vec cannot cross an ordinary record field through generic code" {
     try testing.expectEqualStrings("this field initializer does not match its declared collection layout", sink.items()[0].message);
 }
 
+test "columnar Vec cannot cross ordinary element, newtype and capture boundaries" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Particles = mem.Vec[Particle]
+        \\type Wrapped = Particles
+        \\fn make() -> Particles { mem.Vec.new() }
+        \\fn main() -> UInt8 {
+        \\    let _wrapped = Wrapped(make())
+        \\    let _array: [Particles; 1] = [make()]
+        \\    let value = make()
+        \\    let _closure = [sink kept = value] || kept.length()
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    const diagnostics = [_][]const u8{
+        "a columnar collection cannot be stored in an ordinary newtype base",
+        "an array element must match its declared collection layout",
+        "a columnar collection cannot be stored in an ordinary closure capture",
+    };
+    try testing.expectEqual(diagnostics.len, sink.items().len);
+    for (diagnostics) |expected| {
+        try testing.expect(for (sink.items()) |item| {
+            if (item.code == .t_soa_layout and std.mem.eql(u8, item.message, expected)) break true;
+        } else false);
+    }
+}
+
 test "columnar Vec cannot be returned in a canonical Result failure payload" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
