@@ -4604,12 +4604,15 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
         \\    left[0].age = right[0].age
         \\}
         \\fn main() -> UInt8 {
-        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.push(.{ age = 17 }).unwrap()
+        \\    &particles.append_slice([Particle { age = 49 }].as_slice()).unwrap()
         \\    &particles[0].update()
         \\    var callback: fn(inout left: mem.View[Particle], inout right: mem.View[Particle]) = update
         \\    &particles.split(1, &callback)
         \\    let rows = particles.as_slice()
+        \\    defer var ordinary: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    &ordinary.append_slice(rows).unwrap()
         \\    let _first = particles.first()
         \\    let _last = particles.last()
         \\    let _get = rows.get(0)
@@ -4617,7 +4620,11 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
         \\    for read row in rows { let _age = row.age }
         \\    for row in copy(rows) { let _age = (*row).age }
         \\    let observed = borrow rows[0]
-        \\    if observed.age == rows[0].age_of() { 0 } else { 1 }
+        \\    let answer = if observed.age == rows[0].age_of() { UInt8(0) } else { UInt8(1) }
+        \\    var pending = particles.drain()
+        \\    for row in &pending { let _age = row.age }
+        \\    pending.finish().unwrap()
+        \\    answer
         \\}
     );
     defer semantics.deinit(gpa);
@@ -4630,6 +4637,7 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var refused: usize = 0;
     var refused_walks: usize = 0;
+    var refused_contiguous_transfers: usize = 0;
     var refused_indirect_split = false;
     for (sink.items()) |item| {
         if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) {
@@ -4644,9 +4652,14 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
             try testing.expectEqual(entry_file, item.primaryLabel().?.file);
             refused_walks += 1;
         }
+        if (std.mem.eql(u8, item.message, "this operation requires contiguous row storage")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_contiguous_transfers += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 7), refused);
     try testing.expectEqual(@as(usize, 2), refused_walks);
+    try testing.expectEqual(@as(usize, 3), refused_contiguous_transfers);
     try testing.expect(refused_indirect_split);
 }
 

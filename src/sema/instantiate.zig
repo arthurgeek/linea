@@ -2026,7 +2026,7 @@ const ArrayResultFlow = struct {
         selected: bool = false,
         refused: bool = false,
         layout_mismatch: ExprId = .none,
-        collection_refusal: enum { none, row_observation, split_abi } = .none,
+        collection_refusal: enum { none, row_observation, split_abi, contiguous_rows } = .none,
         split_has_indirect_callback: bool = false,
     };
 
@@ -2788,13 +2788,19 @@ fn settleArrayResults(
                 selected.refused = true;
                 continue;
             };
-            if (argument.ordinal == 0 and storage.isGrowableColumnar() and key.body == .declaration) {
-                if (typing.raw_accesses.observesCollectionRow(key.body.declaration)) {
+            if (storage.isGrowableColumnar() and key.body == .declaration) {
+                const declaration = key.body.declaration;
+                if (typing.raw_accesses.requiresContiguousCollection(declaration, argument.ordinal)) {
+                    selected.refused = true;
+                    selected.collection_refusal = .contiguous_rows;
+                    continue;
+                }
+                if (argument.ordinal == 0 and typing.raw_accesses.observesCollectionRow(declaration)) {
                     selected.refused = true;
                     selected.collection_refusal = .row_observation;
                     continue;
                 }
-                if (call.split_has_indirect_callback) {
+                if (argument.ordinal == 0 and call.split_has_indirect_callback) {
                     selected.refused = true;
                     selected.collection_refusal = .split_abi;
                     continue;
@@ -2876,6 +2882,7 @@ fn settleArrayResults(
                 const message, const help = switch (call.collection_refusal) {
                     .row_observation => .{ typecheck.columnar_row_observation_message, typecheck.columnar_row_observation_help },
                     .split_abi => .{ "a columnar split needs a callback with a verified columnar View ABI", "pass a statically resolved closure" },
+                    .contiguous_rows => .{ "this operation requires contiguous row storage", "use indexed row copies or supply an ordinary collection" },
                     .none => unreachable,
                 };
                 try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);

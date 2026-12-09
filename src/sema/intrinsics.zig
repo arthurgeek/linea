@@ -355,6 +355,8 @@ pub const RawAccesses = struct {
     storage_finish_columns: DeclId = .none,
     vec_finish: DeclId = .none,
     vec_as_slice: DeclId = .none,
+    vec_drain: DeclId = .none,
+    vec_append_slice: DeclId = .none,
     slice_subspan_method: DeclId = .none,
     vec_first: DeclId = .none,
     vec_last: DeclId = .none,
@@ -568,6 +570,8 @@ pub const RawAccesses = struct {
             .storage_finish_columns = memberOf(program, ast, "mem", "Storage", "finish_columns"),
             .vec_finish = memberOf(program, ast, "mem", "Vec", "finish"),
             .vec_as_slice = memberOf(program, ast, "mem", "Vec", "as_slice"),
+            .vec_drain = memberOf(program, ast, "mem", "Vec", "drain"),
+            .vec_append_slice = memberOf(program, ast, "mem", "Vec", "append_slice"),
             .vec_allocator = memberOf(program, ast, "mem", "Vec", "allocator"),
             .storage_allocator = memberOf(program, ast, "mem", "Storage", "allocator"),
             .slice_subspan_method = memberOf(program, ast, "mem", "Slice", "subspan"),
@@ -1109,6 +1113,13 @@ pub const RawAccesses = struct {
     pub fn observesCollectionRow(self: RawAccesses, d: DeclId) bool {
         return d != .none and (d == self.vec_first or d == self.vec_last or
             d == self.slice_first or d == self.slice_last or d == self.slice_get);
+    }
+
+    /// The drain owns contiguous rows, and bulk append's implementation
+    /// reads a contiguous source and writes contiguous destination slots.
+    pub fn requiresContiguousCollection(self: RawAccesses, d: DeclId, ordinal: u32) bool {
+        return d != .none and ((d == self.vec_drain and ordinal == 0) or
+            (d == self.vec_append_slice and ordinal <= 1));
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
