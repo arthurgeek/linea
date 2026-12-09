@@ -3311,8 +3311,12 @@ pub const PlaceProjection = struct {
     observations: u32,
     receiver: TypeId,
     field: ?FieldOrdinal = null,
-    /// The selected field is a column of the receiver's fixed array.
+    /// The selected field is a column of the receiver's record collection.
     column: bool = false,
+
+    pub fn isGrowableColumn(self: PlaceProjection, types: *const Typing) bool {
+        return self.column and types.get(self.receiver) == .struct_;
+    }
 };
 
 /// A column selection consumes the field and its optional subscript together.
@@ -9416,6 +9420,17 @@ pub const Typing = struct {
         return self.place_projections.get(expression);
     }
 
+    pub fn growableColumn(self: *const Typing, expression: ExprId) ?PlaceProjection {
+        const projection = self.placeProjection(expression) orelse return null;
+        return if (projection.isGrowableColumn(self)) projection else null;
+    }
+
+    pub fn writableColumn(self: *const Typing, expression: ExprId) ?PlaceProjection {
+        const projection = self.growableColumn(expression) orelse return null;
+        const descriptor = self.collectionOf(self.exprType(expression)) orelse return null;
+        return if (descriptor.kind == .view) projection else null;
+    }
+
     pub fn swizzleOf(self: *const Typing, expression: ExprId) ?Swizzle {
         return self.swizzles.get(expression);
     }
@@ -10523,6 +10538,24 @@ pub const Typing = struct {
     pub fn textFields(self: *const Typing, t: TypeId) ?TextFields {
         const bytes = self.lookupField(t, "bytes") orelse return self.spanFields(t, 0);
         return self.spanFields(bytes.ty, bytes.offset);
+    }
+
+    pub fn sliceFields(self: *const Typing, ty: TypeId) ?TextFields {
+        const collection = self.collectionOf(ty) orelse return null;
+        if (collection.kind != .slice) return null;
+        const fields = self.spanFields(ty, 0) orelse return null;
+        return if (fields.at.ty == .u64 and fields.len.ty == .u64) fields else null;
+    }
+
+    pub fn viewFields(self: *const Typing, ty: TypeId) ?TextFields {
+        const collection = self.collectionOf(ty) orelse return null;
+        if (collection.kind != .view) return null;
+        const fields = self.spanFields(ty, 0) orelse return null;
+        const carried = self.lookupField(ty, "carried") orelse return null;
+        if (self.raw_accesses.addressElement(self, fields.at.ty) != collection.row or
+            self.layoutOf(fields.at.ty).size != self.layoutOf(.u64).size or fields.len.ty != .u64 or
+            self.declOfType(carried.ty) != self.raw_accesses.carried or self.layoutOf(carried.ty).size != 0) return null;
+        return fields;
     }
 
     fn spanFields(self: *const Typing, slice: TypeId, base: u32) ?TextFields {

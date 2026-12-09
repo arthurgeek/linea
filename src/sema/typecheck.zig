@@ -18565,9 +18565,22 @@ const Checker = struct {
         }
         if (self.ast.exprTag(owner) == .name_ref) return self.columnar_bindings.get(self.res.targetOf(owner)) == .columnar;
         const projection = self.place_projections.get(owner) orelse return false;
+        if (projection.isGrowableColumn(&self.builder.view())) return false;
         const member = projection.field orelse return false;
         const receiver = if (projection.column) self.builder.get(projection.receiver).array.element else projection.receiver;
         return self.builder.view().fieldStorage(receiver, member.index()).array == .columnar;
+    }
+
+    fn hasVisibleColumnarCollection(self: *const Checker, base: ExprId) bool {
+        const at = self.ast.withoutGroups(base);
+        if (self.ast.refersToBinding(at)) {
+            const mode = self.columnar_bindings.get(self.res.targetOf(at)) orelse return false;
+            return mode.isGrowableColumnar();
+        }
+        const projection = self.place_projections.get(at) orelse return false;
+        if (projection.column) return false;
+        const field = projection.field orelse return false;
+        return self.builder.view().fieldStorage(projection.receiver, field.index()).array.isGrowableColumnar();
     }
 
     /// A relayout's result establishes storage just as a named columnar
@@ -29087,6 +29100,9 @@ const Checker = struct {
     /// What it asserts is checked here and in the ownership pass; what it
     /// costs is decided by lowering.
     fn isAPlace(self: *const Checker, operand: ExprId) bool {
+        if (self.place_projections.get(self.ast.withoutGroups(operand))) |projection| {
+            if (projection.isGrowableColumn(&self.builder.view())) return false;
+        }
         // A constant is held in static storage for the whole program, so it is
         // a place a borrow may observe with no limit, whether it is written
         // bare or reached through a module or a type.
@@ -29475,6 +29491,43 @@ const Checker = struct {
                     if (adjustment.observations > 0) try self.readonly_places.put(self.gpa, id, {});
                     const result = if (swizzle.count == 1) array.element else try self.builder.arrayOf(array.element, swizzle.count);
                     return self.finishSelection(id, result, expected);
+                }
+            }
+        }
+
+        if (id != self.callee and selector == .identifier and self.hasVisibleColumnarCollection(base)) {
+            if (self.raw_accesses.collectionOf(&self.builder, of)) |collection| {
+                if (try self.builder.lookupField(collection.row, name)) |field| {
+                    if (self.sealedHere(collection.row)) return self.reportSealed(id, collection.row, "only its own module can read its parts");
+                    if (self.builder.view().fieldStorage(collection.row, field.index).array != .ordinary)
+                        return self.report(.t_soa_layout, id, "this column's elements require a nonordinary layout", .{}, "access the field through an indexed row");
+                    const ordinal: types_mod.FieldOrdinal = @enumFromInt(field.index);
+                    try self.field_names.put(self.gpa, self.ast.exprMain(id), .{ .receiver = collection.row, .field = ordinal });
+                    try self.place_projections.put(self.gpa, id, .{
+                        .base = base,
+                        .observations = adjustment.observations,
+                        .receiver = of,
+                        .field = ordinal,
+                        .column = true,
+                    });
+                    const source = if (expected) |want| want.source else null;
+                    const mark = if (source != null and source.? == .argument) source.?.argument.argument else ExprId.none;
+                    const exclusive = mark != .none and self.ast.exprTag(mark) == .marked and
+                        self.ast.withoutGroups(self.ast.unaryOperand(mark)) == id;
+                    const descriptor = if (exclusive) writable: {
+                        if (collection.kind == .slice or adjustment.observations != 0 or !self.isAPlace(base)) {
+                            return self.report(.t_soa_layout, id, "an exclusive column loan requires a writable owner", .{}, "lend the column of a mutable vector or writable row range");
+                        }
+                        // The descriptor belongs to the call site. A borrow
+                        // of the descriptor itself cannot follow its owner.
+                        try self.borrowed_temporaries.put(self.gpa, id, .inout);
+                        break :writable self.raw_accesses.view;
+                    } else readonly: {
+                        try self.readonly_places.put(self.gpa, id, {});
+                        if (collection.kind == .vec and adjustment.observations == 0) try self.noteBorrowed(base);
+                        break :readonly self.raw_accesses.slice;
+                    };
+                    return self.finishSelection(id, try self.builder.instantiate(self.type_of_decl.get(descriptor), descriptor, &.{field.ty}), expected);
                 }
             }
         }

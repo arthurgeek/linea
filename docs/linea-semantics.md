@@ -2836,7 +2836,16 @@ or return. Other functions supply the representation of their own result.
 A qualified binding or result checks that representation. A record may declare
 a qualified collection field. The record uses the field's physical layout
 after substituting type arguments. The initializer must supply that layout,
-and a borrowed field retains its backing dependency during record transfers.
+and a borrowed field retains its backing dependency during record transfers. Reading
+a named column of a qualified growable collection yields an ordinary
+`mem.Slice` of the field type over its live rows. Narrowed row ranges project
+their own origin and count. The slice inherits the backing loan and its
+field identity. A field whose element storage is itself qualified cannot
+supply an ordinary column slice. An `inout` argument marked `&` can lend a
+column of a mutable vector or writable row range as an ordinary `mem.View`.
+That descriptor is temporary at the call site. It permits element writes
+through the loan while the vector controls storage, length, and capacity.
+Disjoint columns can be lent together.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot

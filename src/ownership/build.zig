@@ -1307,7 +1307,8 @@ const Builder = struct {
             .block, .conditional, .match_, .match_read, .unwrap_else, .loop_, .while_, .for_, .for_read, .for_inout, .return_, .break_, .continue_ => {},
             else => try self.value(id, .none),
         }
-        if (yieldsAnUnnamedValue(tag) or self.typing.swizzleOf(id) != null) try self.yielded(id, position);
+        if (yieldsAnUnnamedValue(tag) or self.typing.swizzleOf(id) != null or self.typing.growableColumn(id) != null)
+            try self.yielded(id, position);
     }
 
     /// Records a value no place names.
@@ -1536,6 +1537,7 @@ const Builder = struct {
     }
 
     fn selection(self: *Builder, id: ExprId, position: Position) std.mem.Allocator.Error!void {
+        if (self.typing.growableColumn(id)) |column| return self.expr(column.base, .reading);
         if (self.typing.swizzleOf(id)) |swizzle| {
             // Numeric components are snapshots. A gather creates a new array
             // rather than transferring a part of the original array.

@@ -2376,6 +2376,10 @@ const ArrayResultFlow = struct {
                         self.seed(fact, .unresolved);
                         continue;
                     };
+                    if (projection.isGrowableColumn(self.typing)) {
+                        self.seed(fact, .ordinary);
+                        continue;
+                    }
                     const member = projection.field orelse {
                         self.seed(fact, .unresolved);
                         continue;

@@ -134,6 +134,26 @@ extern fn slot_take_columnar[T: Copyable + Owned, A: Allocator](shape: SlotType[
 
 extern fn slot_empty_columnar[T: Copyable + Owned](shape: SlotType[T]) -> T
 
+// Growth and relayout preserve spare capacity only when its geometry fits.
+fn column_capacity[T](shape: SlotType[T], preferred: UInt64, required: UInt64) -> UInt64 {
+    if slot_column_extent(shape, preferred).is_some() {
+        preferred
+    } else {
+        required
+    }
+}
+
+fn relayout_row_capacity(capacity: UInt64, live: UInt64, stride: UInt64) -> Option[UInt64] {
+    let limit = UInt64.max / stride
+    if live > capacity || live > limit {
+        .None
+    } else if capacity > limit {
+        .Some(live)
+    } else {
+        .Some(capacity)
+    }
+}
+
 // All column extents are checked before acquiring their single buffer.
 // A zero-byte layout has no backing buffer, even at a nonzero capacity.
 fn acquire_column_buffer[T, A: Allocator](shape: SlotType[T], allocator: A, capacity: UInt64) -> Result[Option[Buffer[A]], Oom] where carries(.Ok: allocator) {
@@ -168,7 +188,7 @@ struct ColumnExtentTestNested {
 @copyable
 struct ColumnExtentTestMarker {}
 
-@copyable
+@(copyable, derive(Release))
 struct ColumnRowTestValue {
     sample: Float32,
     tag: UInt8,
@@ -313,11 +333,7 @@ impl[T: Copyable, A: Allocator] Storage[T, A] {
             preferred
         }
         let shape: SlotType[T] = .Type
-        let capacity = if slot_column_extent(shape, candidate).is_some() {
-            candidate
-        } else {
-            required
-        }
+        let capacity = column_capacity(shape, candidate, required)
         &self.grow_columns(live, capacity)
     }
 
@@ -488,11 +504,12 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
     fn relayout_to_columns(inout self: Self, live: UInt64) -> Result[(), Oom] where carries() {
         let shape: SlotType[T] = .Type
         let stride = slot_stride(shape)
-        let capacity = self.len / stride
-        if live > capacity {
+        let old_capacity = self.len / stride
+        if live > old_capacity {
             return .Err(Oom.Exhausted)
         }
         var next: Self = .{ buffer = .None, allocator = self.allocator(), at = address.nowhere(), len = 0 }
+        let capacity = column_capacity(shape, old_capacity, live)
         match &next.grow_columns(0, capacity) {
             Ok(_) => {},
             Err(reason) => {
@@ -513,8 +530,7 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
     fn relayout_to_rows(inout self: Self, live: UInt64) -> Result[(), Oom] where carries() {
         let shape: SlotType[T] = .Type
         let stride = slot_stride(shape)
-        let capacity = self.len
-        if live > capacity || capacity > UInt64.max / stride {
+        let capacity = relayout_row_capacity(self.len, live, stride) else {
             return .Err(Oom.Exhausted)
         }
         let allocator = self.allocator()
@@ -588,6 +604,20 @@ impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
         testing.assert(middle.tag == 33 && middle.value == 300, "removal did not shift the adjacent row")?
         testing.assert(first.tag == 11 && first.value == 100, "removal changed the preceding row")?
         testing.assert_eq(storage.len, UInt64(4), "removal changed backing capacity")?
+    }
+
+    test "columnar relayout preserves spare capacity only when the destination extent fits" {
+        let shape: SlotType[ColumnExtentTestRow] = .Type
+        let column_limit: UInt64 = 1024819115206086200
+        testing.assert_eq(column_capacity(shape, column_limit, 3), column_limit, "column relayout dropped representable capacity")?
+        testing.assert_eq(column_capacity(shape, column_limit + 1, 3), UInt64(3), "column relayout kept overflowing spare capacity")?
+
+        let stride = slot_stride(shape)
+        let row_limit = UInt64.max / stride
+        testing.assert_eq(relayout_row_capacity(row_limit, 3, stride), .Some(row_limit), "ordinary relayout dropped representable capacity")?
+        testing.assert_eq(relayout_row_capacity(row_limit + 1, 3, stride), .Some(3), "ordinary relayout kept overflowing spare capacity")?
+        testing.assert_eq(relayout_row_capacity(row_limit + 1, row_limit + 1, stride), .None, "ordinary relayout accepted an overflowing live extent")?
+        testing.assert_eq(relayout_row_capacity(2, 3, stride), .None, "ordinary relayout accepted more live rows than capacity")?
     }
 
     test "columnar relayout preserves live rows, capacity and float bits across a round trip" {
@@ -727,6 +757,26 @@ impl[T: Copyable + Owned + Release, A: Allocator] Storage[T, A] {
             Release.release(row)
             live = index
         }
+    }
+
+    test "columnar relayout settles only when the final owner releases live rows" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(3)).unwrap()
+        let shape: SlotType[ColumnReleaseTestRow] = .Type
+        let stride = slot_stride(shape)
+        var storage: Storage[ColumnReleaseTestRow, TestHandle[SystemAllocator]] = Storage.from_buffer(log.handle().acquire(5 * stride).unwrap())
+        slot_put(&storage, 0, .{ tag = 71 })
+        slot_put(&storage, stride, .{ tag = 72 })
+
+        &storage.relayout_to_columns(2).unwrap()
+        let refused = &storage.relayout_to_rows(2)
+        let backing_after_refusal = log.outstanding()
+        &storage.relayout_to_rows(2).unwrap()
+        &storage.relayout_to_columns(2).unwrap()
+        core.println("settling the converted owner").unwrap()
+        storage.finish_columns(2)
+        testing.assert(refused.is_err(), "the reverse allocation should be refused")?
+        testing.assert_eq(backing_after_refusal, UInt64(1), "reverse refusal lost or duplicated the backing")?
+        testing.assert_eq(log.outstanding(), UInt64(0), "settlement kept a backing allocation live")?
     }
 
     test "columnar release order visits only live rows from last to first" {

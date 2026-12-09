@@ -447,6 +447,9 @@ pub fn lower(
     pool.written_types = try gpa.dupe(TypeId, typing.written_types);
     pool.raw_accesses.vec_new = typing.raw_accesses.vec_new;
     pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
+    pool.raw_accesses.vec_from_columns = typing.raw_accesses.vec_from_columns;
+    pool.raw_accesses.vec_to_rows = typing.raw_accesses.vec_to_rows;
+    pool.raw_accesses.columnar_storage = typing.raw_accesses.columnar_storage;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;
@@ -1704,6 +1707,8 @@ const Lowerer = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_split,
+            .columnar_slice,
+            .columnar_view,
             .columnar_read,
             .columnar_write,
             .benchmark_barrier,
@@ -1818,6 +1823,7 @@ const Lowerer = struct {
                         return self.mono.instances.instances[target.index()].array_result;
                 },
                 .field => if (self.typing.placeProjection(at)) |projection| {
+                    if (projection.isGrowableColumn(self.typing)) return .ordinary;
                     if (projection.field) |field| {
                         const receiver = if (projection.column) self.typing.get(projection.receiver).array.element else projection.receiver;
                         return self.typing.fieldStorage(receiver, field.index()).array;
@@ -6038,6 +6044,17 @@ const Lowerer = struct {
         const address = try self.observeLayers(value, held, projection.observations, span);
         if (projection.field) |field| {
             const receiver = try self.substituted(projection.receiver);
+            if (projection.isGrowableColumn(self.typing)) {
+                const ty = try self.typeAt(id);
+                const destination = try self.baseFor(ty, span, null);
+                const tag: Inst.Tag = if (self.typing.writableColumn(id) != null) .columnar_view else .columnar_slice;
+                _ = try self.emit(tag, .unit, span, .{ .column_projection = .{
+                    .destination = destination,
+                    .owner = address,
+                    .ordinal = field.index(),
+                } });
+                return destination;
+            }
             if (projection.column) return self.columnAddress(address, receiver, field.index(), span);
             const member = self.types().fieldType(receiver, field.index());
             return self.fieldAddr(address, member, self.types().fieldOffset(receiver, field.index()), .at(field.index()), span);
@@ -6566,7 +6583,7 @@ const Lowerer = struct {
         if (ty != .never) {
             if (self.typing.columnar_constructions.get(written) == .columnar_vec) {
                 self.b.insts.items(.array_storage)[call.index()] = .columnar_vec;
-                self.b.insts.items(.data)[call.index()].call.forms_empty_columnar_vec = true;
+                self.b.insts.items(.data)[call.index()].call.forms_columnar_vec = true;
             }
             try self.b.recordCallSite(written, call);
             if (self.calls.callOf(self.typing, written)) |normal| try self.retainLoopCall(normal, call, ty, if (args.len != 0) args[0] else .none);

@@ -1705,7 +1705,9 @@ pub const Phase = struct {
         try self.set(dst.root, v);
     }
 
-    fn borrowedStorage(self: *Phase, base: Base, ty: TypeId) !struct { deps: SetId, marks: MarkId } {
+    const StorageFacts = struct { deps: SetId, marks: MarkId };
+
+    fn borrowedStorage(self: *Phase, base: Base, ty: TypeId) !StorageFacts {
         const window = self.accessOf(base, ty);
         var deps = if (base.carrier != no_entity) try self.project(self.deps[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
         const marks = if (base.carrier != no_entity) try self.projectMarks(self.stale[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
@@ -1904,6 +1906,22 @@ pub const Phase = struct {
                 const borrowed = try self.borrowedStorage(owner, owner_type);
                 for ([_]InstId{ split.left, split.right }) |half|
                     try self.writeFrom(id, half, self.base[half.index()], mir.typeOf(half), borrowed.deps, borrowed.marks);
+            },
+            .columnar_slice, .columnar_view => {
+                const column = mir.columnProjectionOf(id);
+                const source = self.base[column.owner.index()];
+                const ty = mir.typeOf(column.owner);
+                try self.use(id, column.owner, source, ty, false);
+                const borrowed: StorageFacts = if (mir.storageOf(column.owner).array == .columnar_vec)
+                    try self.borrowedStorage(source, ty)
+                else existing: {
+                    const from = self.accessOf(source, ty);
+                    break :existing .{
+                        .deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, .pointee, .keep) else empty_set,
+                        .marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, .pointee, .keep) else empty_set,
+                    };
+                };
+                try self.writeFrom(id, column.destination, self.base[column.destination.index()], mir.typeOf(column.destination), borrowed.deps, borrowed.marks);
             },
             .columnar_read, .columnar_write => {
                 const field = mir.columnTransferOf(id);

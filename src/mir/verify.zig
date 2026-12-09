@@ -1108,6 +1108,7 @@ const Function = struct {
         defer self.gpa.free(places);
         try self.provenance(addresses, places);
         try self.accesses(places);
+        if (self.ok and !try self.scopedColumnLoans(places)) return false;
         try self.escapes(places);
         // An external function's body is a declaration-only stub and is never
         // emitted. Its poison result says no implementation exists here; the
@@ -1471,6 +1472,14 @@ const Function = struct {
                     if (!try self.operandInRange(id, operand)) return false;
                 }
             },
+            .column_projection => {
+                const column = mir.columnProjectionOf(id);
+                if (!try self.operandInRange(id, column.destination) or !try self.operandInRange(id, column.owner)) return false;
+                if (!self.columnarProjectionIsVerified(id, column)) {
+                    try self.reportInstruction(id, "%{d} requires a canonical ordinary descriptor for the matching live column", .{id.index()});
+                    return false;
+                }
+            },
             .column_transfer => {
                 const field = mir.columnTransferOf(id);
                 for ([_]InstId{ field.collection, field.row, field.bounds }) |operand| {
@@ -1598,6 +1607,10 @@ const Function = struct {
                 }
                 if (mir.tagOf(id) == .function_addr and self.module.isExternal(function)) {
                     try self.reportInstruction(id, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
+                    return false;
+                }
+                if (self.isPreparedColumnarConstructor(function)) {
+                    try self.reportInstruction(id, "%{d} code pointer cannot erase columnar vector formation", .{id.index()});
                     return false;
                 }
                 const body = self.module.functionOf(function);
@@ -1755,6 +1768,8 @@ const Function = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_split,
+            .columnar_slice,
+            .columnar_view,
             .columnar_read,
             .columnar_write,
             .columnar_field_addr,
@@ -2127,20 +2142,8 @@ const Function = struct {
             if (mir.tagOf(id) == .store_indirect and mir.typeOf(operand) == .u64 and
                 (allowed == raw.storage_push_columns or allowed == raw.storage_take_columns or
                     allowed == raw.storage_remove_columns or allowed == raw.storage_release_columns)) return true;
-            // Final settlement or an empty finish takes the backing out of
-            // the consumed vector.
-            // The destructuring binding owns a local Storage header, which the
-            // selected settlement routine consumes. It grants no address or
-            // copy of the header and cannot replace it in the vector.
-            if ((allowed == raw.storage_finish_columns or allowed == raw.storage_dispose) and mir.tagOf(id) == .move_value) {
-                const transfer = mir.binaryOf(id);
-                const destination = transfer.lhs;
-                if (transfer.rhs == operand and self.instInRange(destination) and
-                    mir.tagOf(destination) == .addr_of and
-                    mir.localOf(destination).index() >= mir.param_count and
-                    mir.storageOf(destination).compatible(mir.storageOf(operand)) and
-                    mir.typeOf(id) == mir.typeOf(operand)) return true;
-            }
+            if ((allowed == raw.storage_finish_columns or allowed == raw.storage_dispose) and
+                self.movesColumnarBackingToLocal(id, operand)) return true;
             if (mir.tagOf(id) == .call) {
                 const call = mir.callOf(id);
                 if (call.func.index() < self.module.origins.len and call.args.len != 0 and call.args[0] == operand) {
@@ -2149,8 +2152,33 @@ const Function = struct {
                 }
             }
         }
+        if (self.reverseRelayoutOwnsBacking(field.base) and self.movesColumnarBackingToLocal(id, operand)) return true;
         try self.reportInstruction(id, "%{d} uses a columnar collection header address outside a length read", .{id.index()});
         return false;
+    }
+
+    fn reverseRelayoutOwnsBacking(self: *const Function, base: InstId) bool {
+        const mir = self.mir;
+        const relayout = self.module.types.raw_accesses.vec_to_rows;
+        if (relayout == .none or self.id.index() >= self.module.origins.len or mir.param_count != 1 or
+            mir.slotStorageOf(.at(0)).array != .columnar_vec or
+            (mir.tagOf(base) != .addr_of and mir.tagOf(base) != .load) or mir.localOf(base) != LocalId.at(0)) return false;
+        const body = self.module.originOf(self.id).body;
+        return body == .declaration and body.declaration == relayout;
+    }
+
+    // Settlement and consuming relayout take ownership of the header in a
+    // local. A lend, copy, or replacement of the vector's header is refused.
+    fn movesColumnarBackingToLocal(self: *const Function, id: InstId, operand: InstId) bool {
+        const mir = self.mir;
+        if (mir.tagOf(id) != .move_value) return false;
+        const transfer = mir.binaryOf(id);
+        const destination = transfer.lhs;
+        return transfer.rhs == operand and self.instInRange(destination) and
+            mir.tagOf(destination) == .addr_of and
+            mir.localOf(destination).index() >= mir.param_count and
+            mir.storageOf(destination).compatible(mir.storageOf(operand)) and
+            mir.typeOf(id) == mir.typeOf(operand);
     }
 
     fn columnarBackingRoutine(self: *const Function) ?@import("../syntax/node.zig").DeclId {
@@ -2267,6 +2295,28 @@ const Function = struct {
         const optional = types.columnarSumLayout(output) orelse return false;
         const collection = types.collectionOf(source.ty) orelse return false;
         return collection.kind == .slice and source.compatible(optional.payload);
+    }
+
+    fn columnarProjectionIsVerified(self: *const Function, id: InstId, column: mir_mod.Inst.ColumnProjection) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const owner = mir.storageOf(column.owner);
+        const destination = mir.storageOf(column.destination);
+        const collection = types.collectionOf(owner.ty) orelse return false;
+        const projected = types.collectionOf(destination.ty) orelse return false;
+        const write = mir.tagOf(id) == .columnar_view;
+        if (mir.typeOf(id) != .unit or
+            mir.resultRoleOf(column.owner) != .managed_address or
+            mir.resultRoleOf(column.destination) != .managed_address or
+            mir.tagOf(column.destination) != .addr_of or mir.localOf(column.destination).index() < mir.param_count or
+            destination.array != .ordinary or
+            (if (write) projected.kind != .view or collection.kind == .slice else projected.kind != .slice) or
+            types.columnarCollectionStorageLayout(owner) == null or
+            (collection.kind == .vec and types.columnarVectorHeader(owner) == null) or
+            column.ordinal >= types.fieldCount(collection.row)) return false;
+        const member = types.fieldStorage(collection.row, column.ordinal);
+        const fields = if (write) types.viewFields(destination.ty) else types.sliceFields(destination.ty);
+        return member.array == .ordinary and member.ty == projected.row and fields != null;
     }
 
     fn columnarTransferIsVerified(self: *const Function, id: InstId, field: mir_mod.Inst.ColumnTransfer) bool {
@@ -2688,7 +2738,7 @@ const Function = struct {
                     mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
                     mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == length.offset) return true;
             }
-            if (self.columnarBackingRoutine() != null) {
+            if (self.columnarBackingRoutine() != null or self.reverseRelayoutOwnsBacking(field.base)) {
                 if (types.columnarVectorSlots(base)) |member| {
                     if (@intFromEnum(field.part) == member.ordinal and mir.typeOf(id) == member.ty and
                         mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
@@ -2756,6 +2806,8 @@ const Function = struct {
                 .columnar_vec_range,
                 .columnar_subspan,
                 .columnar_split,
+                .columnar_slice,
+                .columnar_view,
                 .columnar_read,
                 .columnar_write,
                 .benchmark_barrier,
@@ -3002,6 +3054,15 @@ const Function = struct {
                         try self.writable(id, output, "initializes");
                         try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(half)).size, "initializes");
                     }
+                },
+                .columnar_slice, .columnar_view => {
+                    const column = mir.columnProjectionOf(id);
+                    const output = places[column.destination.index()];
+                    if (mir.tagOf(id) == .columnar_view and !writableColumnarOwner(self.module, mir, column.owner, places[column.owner.index()]))
+                        try self.reportInstruction(id, "%{d} lends a column without writable row storage", .{id.index()});
+                    try self.writable(id, output, "initializes");
+                    try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(column.destination)).size, "initializes");
+                    try self.through(id, places[column.owner.index()], self.module.layoutOfStorage(mir.storageOf(column.owner)).size, "borrows from");
                 },
                 .columnar_read, .columnar_write => {
                     const field = mir.columnTransferOf(id);
@@ -3257,6 +3318,86 @@ const Function = struct {
         }
     }
 
+    /// A writable column descriptor is only materialized for an inout call.
+    /// Check its uses once and compare columns of each known owner at that
+    /// call, even though the ordinary View arguments occupy different slots.
+    fn scopedColumnLoans(self: *Function, places: []const Place) std.mem.Allocator.Error!bool {
+        const mir = self.mir;
+        const Loan = struct { formed: InstId, column: mir_mod.Inst.ColumnProjection, used: bool = false };
+        var loans: std.AutoHashMapUnmanaged(LocalId, Loan) = .empty;
+        defer loans.deinit(self.gpa);
+        for (mir.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .columnar_view) continue;
+            const id = InstId.at(@intCast(index));
+            const column = mir.columnProjectionOf(id);
+            const entry = try loans.getOrPut(self.gpa, mir.localOf(column.destination));
+            if (entry.found_existing) {
+                try self.reportInstruction(id, "%{d} initializes a writable column slot twice", .{index});
+                return false;
+            }
+            entry.value_ptr.* = .{ .formed = id, .column = column };
+        }
+        if (loans.count() == 0) return true;
+
+        const Owner = union(enum) { local: Place.At, lent: Place.At, value: InstId };
+        const Column = struct { owner: Owner, ordinal: u32 };
+        var lent: std.AutoHashMapUnmanaged(Column, void) = .empty;
+        defer lent.deinit(self.gpa);
+        for (mir.insts.items(.tag), 0..) |tag, index| {
+            const id = InstId.at(@intCast(index));
+            switch (tag) {
+                .load, .store, .addr_of => {
+                    const local = if (tag == .store) mir.storeOf(id).local else mir.localOf(id);
+                    if (loans.get(local)) |loan| {
+                        if (id != loan.column.destination) {
+                            try self.reportInstruction(id, "%{d} accesses a writable column outside its scoped lend", .{index});
+                            return false;
+                        }
+                    }
+                },
+                else => {},
+            }
+            var scratch: [6]InstId = undefined;
+            const refs = mir.operandRefs(id, &scratch);
+            for (refs.fixed) |operand| {
+                if (operand == .none or mir.tagOf(operand) != .addr_of) continue;
+                if (loans.get(mir.localOf(operand))) |loan| {
+                    if (id != loan.formed) {
+                        try self.reportInstruction(id, "%{d} uses a writable column outside an inout argument", .{index});
+                        return false;
+                    }
+                }
+            }
+            if (refs.args.len == 0) continue;
+            lent.clearRetainingCapacity();
+            const signature = switch (tag) {
+                .call, .call_noreturn => self.module.types.get(self.module.functions[mir.callOf(id).func.index()].signature).callable,
+                .call_indirect, .call_indirect_noreturn => self.module.indirectSignatureOf(mir, id),
+                else => unreachable,
+            };
+            const params = self.module.types.callableParams(signature);
+            for (refs.args, params) |arg, param| {
+                if (mir.tagOf(arg) != .addr_of) continue;
+                const loan = loans.getPtr(mir.localOf(arg)) orelse continue;
+                if (loan.used or param.convention != .inout) {
+                    try self.reportInstruction(id, "%{d} can lend each writable column only once and only inout", .{index});
+                    return false;
+                }
+                loan.used = true;
+                const owner: Owner = switch (places[loan.column.owner.index()]) {
+                    .slot => |place| .{ .local = place },
+                    .lent => |place| .{ .lent = place },
+                    else => .{ .value = loan.column.owner },
+                };
+                if ((try lent.getOrPut(self.gpa, .{ .owner = owner, .ordinal = loan.column.ordinal })).found_existing) {
+                    try self.reportInstruction(id, "%{d} lends the same writable column twice", .{index});
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // -- Phase five: no address of this frame outlives it. --
 
     /// Checks that a frame's own storage does not leave with a value.
@@ -3482,7 +3623,14 @@ const Function = struct {
         try pending.append(self.gpa, b);
     }
 
-    fn formsEmptyColumnarVec(self: *const Function, id: InstId, target: FunctionId, callee: *const Mir) bool {
+    fn isPreparedColumnarConstructor(self: *const Function, target: FunctionId) bool {
+        const constructor = self.module.types.raw_accesses.vec_from_columns;
+        if (constructor == .none or target.index() >= self.module.origins.len) return false;
+        const body = self.module.originOf(target).body;
+        return body == .declaration and body.declaration == constructor;
+    }
+
+    fn formsColumnarVec(self: *const Function, id: InstId, target: FunctionId, callee: *const Mir) bool {
         const module = self.module;
         const storage = self.mir.storageOf(id);
         if (storage.array != .columnar_vec or callee.return_array != .ordinary or
@@ -3494,9 +3642,16 @@ const Function = struct {
 
         const collection = module.types.collectionOf(storage.ty) orelse return false;
         const allocator = collection.allocator orelse return false;
-        const parameters: []const TypeId = if (body.declaration == raw_accesses.vec_new) &.{} else &.{allocator};
-        if (callee.param_count != parameters.len or callee.locals.len < parameters.len or
-            !std.mem.eql(TypeId, callee.locals[0..parameters.len], parameters)) return false;
+        if (body.declaration == raw_accesses.vec_from_columns) {
+            if (callee.param_count != 1 or callee.locals.len == 0 or raw_accesses.columnar_storage == .none) return false;
+            const input = callee.slotStorageOf(.at(0));
+            if (input.array != .ordinary or module.types.declOfType(input.ty) != raw_accesses.columnar_storage or
+                !std.mem.eql(TypeId, module.types.appliedTo(input.ty), &.{ collection.row, allocator })) return false;
+        } else {
+            const parameters: []const TypeId = if (body.declaration == raw_accesses.vec_new) &.{} else &.{allocator};
+            if (callee.param_count != parameters.len or callee.locals.len < parameters.len or
+                !std.mem.eql(TypeId, callee.locals[0..parameters.len], parameters)) return false;
+        }
 
         const physical = module.types.columnarCollectionStorageLayout(storage) orelse return false;
         return std.meta.eql(physical, module.layoutOf(storage.ty));
@@ -3515,9 +3670,11 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} ordinary call targets a Never-returning function", .{id.index()});
         } else if (!is_noreturn and self.mir.typeOf(id) != result_type) {
             try self.reportInstruction(id, "%{d} call result type differs from its target", .{id.index()});
-        } else if (c.forms_empty_columnar_vec) {
-            if (!self.formsEmptyColumnarVec(id, c.func, callee))
-                try self.reportInstruction(id, "%{d} does not form a verified empty columnar vector", .{id.index()});
+        } else if (c.forms_columnar_vec) {
+            if (!self.formsColumnarVec(id, c.func, callee))
+                try self.reportInstruction(id, "%{d} does not form a verified columnar vector", .{id.index()});
+        } else if (self.isPreparedColumnarConstructor(c.func)) {
+            try self.reportInstruction(id, "%{d} must form a verified columnar vector from prepared storage", .{id.index()});
         } else if (!is_noreturn and self.mir.storageOf(id).array != callee.return_array) {
             try self.reportInstruction(id, "%{d} call result uses a different physical layout from its target", .{id.index()});
         }
@@ -7063,20 +7220,34 @@ test "columnar vector formation requires the canonical empty constructor" {
     try testing.expect(!unmarked.ok);
     try expectSaid(unmarked.said, "call result uses a different physical layout from its target");
 
-    functions[1].insts.items(.data)[call.index()].call.forms_empty_columnar_vec = true;
+    functions[1].insts.items(.data)[call.index()].call.forms_columnar_vec = true;
     try testing.expect((try h.run()).ok);
 
     origins[2].body = .{ .declaration = .at(10) };
     const ordinary_maker = try h.run();
     try testing.expect(!ordinary_maker.ok);
-    try expectSaid(ordinary_maker.said, "does not form a verified empty columnar vector");
+    try expectSaid(ordinary_maker.said, "does not form a verified columnar vector");
 
     origins[2].body = .{ .declaration = constructor };
     functions[1].return_array = .ordinary;
     functions[1].insts.items(.array_storage)[call.index()] = .ordinary;
     const erased_layout = try h.run();
     try testing.expect(!erased_layout.ok);
-    try expectSaid(erased_layout.said, "does not form a verified empty columnar vector");
+    try expectSaid(erased_layout.said, "does not form a verified columnar vector");
+
+    h.module.types.raw_accesses.vec_new = .none;
+    h.module.types.raw_accesses.vec_from_columns = constructor;
+    functions[1].insts.items(.data)[call.index()].call.forms_columnar_vec = false;
+    const erased_prepared_layout = try h.run();
+    try testing.expect(!erased_prepared_layout.ok);
+    try expectSaid(erased_prepared_layout.said, "must form a verified columnar vector from prepared storage");
+
+    functions[1].return_array = .columnar_vec;
+    functions[1].insts.items(.array_storage)[call.index()] = .columnar_vec;
+    functions[1].insts.items(.data)[call.index()].call.forms_columnar_vec = true;
+    const missing_prepared_input = try h.run();
+    try testing.expect(!missing_prepared_input.ok);
+    try expectSaid(missing_prepared_input.said, "does not form a verified columnar vector");
 }
 
 test "columnar collection fields verify the enclosing record's physical offsets" {

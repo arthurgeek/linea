@@ -202,6 +202,12 @@ pub const RawAccesses = struct {
     vec: DeclId = .none,
     vec_new: DeclId = .none,
     vec_new_in: DeclId = .none,
+    vec_from_columns: DeclId = .none,
+    vec_to_rows: DeclId = .none,
+    vec_to_columns: DeclId = .none,
+    vec_keep_columns: DeclId = .none,
+    vec_keep_rows: DeclId = .none,
+    columnar_storage: DeclId = .none,
     vec_allocator: DeclId = .none,
     storage_allocator: DeclId = .none,
     /// `mem.Kept`, the addresses that own a task body kept in bytes.
@@ -483,6 +489,12 @@ pub const RawAccesses = struct {
             .vec = structIn(program, ast, "mem", "Vec"),
             .vec_new = memberOf(program, ast, "mem", "Vec", "new"),
             .vec_new_in = memberOf(program, ast, "mem", "Vec", "new_in"),
+            .vec_from_columns = memberOf(program, ast, "mem", "Vec", "_from_columns"),
+            .vec_to_rows = memberOf(program, ast, "mem", "Vec", "_to_rows"),
+            .vec_to_columns = memberOf(program, ast, "mem", "Vec", "_to_columns"),
+            .vec_keep_columns = memberOf(program, ast, "mem", "Vec", "_keep_columns"),
+            .vec_keep_rows = memberOf(program, ast, "mem", "Vec", "_keep_rows"),
+            .columnar_storage = structIn(program, ast, "mem", "ColumnarStorage"),
             .kept = structIn(program, ast, "mem", "Kept"),
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
@@ -703,7 +715,7 @@ pub const RawAccesses = struct {
 
     pub fn contextualVectorConstructor(self: RawAccesses, target: types_mod.CallTarget) bool {
         return switch (target) {
-            .declared => |decl| decl != .none and (decl == self.vec_new or decl == self.vec_new_in),
+            .declared => |decl| decl != .none and (decl == self.vec_new or decl == self.vec_new_in or decl == self.vec_from_columns),
             else => false,
         };
     }
@@ -1077,6 +1089,8 @@ pub const RawAccesses = struct {
         if (d != .none and d == self.vec_remove and self.vec_remove_columnar != .none) return self.vec_remove_columnar;
         if (d != .none and d == self.vec_truncate and self.vec_truncate_columnar != .none) return self.vec_truncate_columnar;
         if (d != .none and d == self.vec_release and self.vec_release_columnar != .none) return self.vec_release_columnar;
+        if (d != .none and d == self.vec_to_columns and self.vec_keep_columns != .none) return self.vec_keep_columns;
+        if (d != .none and d == self.vec_keep_rows and self.vec_to_rows != .none) return self.vec_to_rows;
         return null;
     }
 

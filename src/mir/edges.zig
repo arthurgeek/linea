@@ -30,6 +30,8 @@ pub fn witnessOf(tag: Inst.Tag) []const u8 {
         .columnar_vec_range,
         .columnar_subspan,
         .columnar_split,
+        .columnar_slice,
+        .columnar_view,
         .columnar_read,
         .columnar_write,
         .columnar_field_addr,

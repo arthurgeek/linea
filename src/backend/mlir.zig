@@ -2962,6 +2962,7 @@ const FunctionEmitter = struct {
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
             .columnar_split => try self.columnarSplit(id),
+            .columnar_slice, .columnar_view => try self.columnarProjection(id),
             .columnar_read, .columnar_write, .columnar_field_addr => try self.columnarTransfer(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
@@ -3125,6 +3126,49 @@ const FunctionEmitter = struct {
         }
     }
 
+    /// Place a column from the previous column's end. The backing capacity
+    /// has already been checked against the complete row layout.
+    fn columnarOffset(self: *FunctionEmitter, n: usize, ordinal: usize, alignment: i64, stride: u64, advance: bool) std.Io.Writer.Error!void {
+        try self.w.print("    %vr{d}_pad{d} = arith.constant {d} : i64\n", .{ n, ordinal, alignment - 1 });
+        try self.w.print("    %vr{d}_mask{d} = arith.constant {d} : i64\n", .{ n, ordinal, -alignment });
+        try self.w.print("    %vr{d}_padded{d} = arith.addi %vr{d}_end{d}, %vr{d}_pad{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+        try self.w.print("    %vr{d}_offset{d} = arith.andi %vr{d}_padded{d}, %vr{d}_mask{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+        try self.w.print("    %vr{d}_stride{d} = arith.constant {d} : i64\n", .{ n, ordinal, stride });
+        if (advance) {
+            try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_capacity, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
+            try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
+        }
+    }
+
+    fn columnarCellOffset(self: *FunctionEmitter, n: usize, ordinal: usize, coordinate: []const u8) std.Io.Writer.Error!void {
+        try self.w.print("    %vr{d}_delta{d} = arith.muli %vr{d}_{s}, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, coordinate, n, ordinal });
+        try self.w.print("    %vr{d}_cell_offset{d} = arith.addi %vr{d}_offset{d}, %vr{d}_delta{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+    }
+
+    fn columnarProjection(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const column = self.mir.columnProjectionOf(id);
+        const n = id.index();
+        const types = &self.module.types;
+        const row = types.collectionOf(self.mir.typeOf(column.owner)).?.row;
+        const vector = self.mir.storageOf(column.owner).array == .columnar_vec;
+        if (vector) try self.columnarVectorWords(n, column.owner) else try self.columnarRangeWords(n, column.owner);
+        var placement: @import("../support/column_layout.zig").Placement = .{ .count = 0, .limit = std.math.maxInt(u64) };
+        try self.w.print("    %vr{d}_end0 = arith.constant 0 : i64\n", .{n});
+        for (0..@as(usize, column.ordinal) + 1) |ordinal| {
+            const field = self.module.layoutOfStorage(types.fieldStorage(row, @intCast(ordinal)));
+            const slot = placement.append(field.size, field.alignment).?;
+            try self.columnarOffset(n, ordinal, field.alignment, slot.stride, ordinal < column.ordinal);
+        }
+        try self.columnarCellOffset(n, column.ordinal, if (vector) "zero" else "start");
+        try self.w.print("    %vr{d}_slice_base = arith.addi %vr{d}_base, %vr{d}_cell_offset{d} : i64\n", .{ n, n, n, column.ordinal });
+        const descriptor = self.mir.typeOf(column.destination);
+        const fields = if (self.mir.tagOf(id) == .columnar_view) types.viewFields(descriptor).? else types.sliceFields(descriptor).?;
+        try self.rangeWordAddress(n, "slice_address", column.destination, fields.at.offset);
+        try self.rangeWordAddress(n, "slice_length", column.destination, fields.len.offset);
+        try self.w.print("    llvm.store %vr{d}_slice_base, %vr{d}_slice_address_at : i64, !llvm.ptr\n", .{ n, n });
+        try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_slice_length_at : i64, !llvm.ptr\n", .{ n, if (vector) "length" else "count", n });
+    }
+
     fn columnarTransfer(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
         const part = self.mir.columnTransferOf(id);
         const types = &self.module.types;
@@ -3163,20 +3207,10 @@ const FunctionEmitter = struct {
             const storage = types.fieldStorage(row, member);
             const field = self.module.layoutOfStorage(storage);
             const slot = placement.append(field.size, field.alignment).?;
-            const alignment: i64 = field.alignment;
-            try self.w.print("    %vr{d}_pad{d} = arith.constant {d} : i64\n", .{ n, ordinal, alignment - 1 });
-            try self.w.print("    %vr{d}_mask{d} = arith.constant {d} : i64\n", .{ n, ordinal, -alignment });
-            try self.w.print("    %vr{d}_padded{d} = arith.addi %vr{d}_end{d}, %vr{d}_pad{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
-            try self.w.print("    %vr{d}_offset{d} = arith.andi %vr{d}_padded{d}, %vr{d}_mask{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
-            try self.w.print("    %vr{d}_stride{d} = arith.constant {d} : i64\n", .{ n, ordinal, slot.stride });
-            if (ordinal + 1 < columns) {
-                try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_capacity, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
-                try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
-            }
+            try self.columnarOffset(n, ordinal, field.alignment, slot.stride, ordinal + 1 < columns);
             if ((field.size == 0 and !address) or (part.ordinal != null and part.ordinal.? != member)) continue;
 
-            try self.w.print("    %vr{d}_delta{d} = arith.muli %vr{d}_absolute, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
-            try self.w.print("    %vr{d}_cell_offset{d} = arith.addi %vr{d}_offset{d}, %vr{d}_delta{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+            try self.columnarCellOffset(n, ordinal, "absolute");
             if (address) {
                 try self.w.print("    %v{d} = llvm.getelementptr %vr{d}_backing[%vr{d}_cell_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, n, n, ordinal });
                 return;

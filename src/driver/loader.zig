@@ -4033,11 +4033,11 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
         const storage = function.storageOf(site.call).array;
         if (site.expr == constructor) {
             try testing.expect(storage == .columnar_vec);
-            try testing.expect(function.callOf(site.call).forms_empty_columnar_vec);
+            try testing.expect(function.callOf(site.call).forms_columnar_vec);
             formed = true;
         } else if (std.mem.indexOfScalar(node.ExprId, forwarding.items, site.expr) != null) {
             const call = function.callOf(site.call);
-            try testing.expect(!call.forms_empty_columnar_vec);
+            try testing.expect(!call.forms_columnar_vec);
             const callee = lowered.functionOf(call.func);
             try testing.expectEqual(storage, callee.slotStorageOf(.at(0)).array);
             try testing.expectEqual(storage, callee.returnStorage().array);
@@ -4240,7 +4240,7 @@ test "columnar Vec new_in retains its allocator parameter through MLIR emission"
         const collection = lowered.types.collectionOf(storage.ty) orelse return error.MissingColumnarCollection;
         const call = function.callOf(site.call);
         try testing.expectEqual(.columnar_vec, storage.array);
-        try testing.expect(call.forms_empty_columnar_vec);
+        try testing.expect(call.forms_columnar_vec);
         try testing.expectEqual(collection.allocator.?, function.typeOf(call.args[0]));
         formed = true;
     };
@@ -4580,6 +4580,71 @@ test "columnar borrowed range preserves its layout through a generic known call"
         try testing.expect(bad_split.term != .exited or bad_split.term.exited != 0);
         try testing.expect(std.mem.indexOf(u8, bad_split.stderr, "split index out of bounds") != null);
     }
+}
+
+test "columnar projections verify descriptor kind, element and field ordinal" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\import std.mem
+        \\@(copyable, derive(Release))
+        \\struct Row { id: UInt8, mass: Float64, acceleration: Float64 }
+        \\fn update(inout values: mem.View[Float64], inout second: mem.View[Float64]) {
+        \\    if values.length() != 0 {
+        \\        values[0] = 7.0
+        \\        second[0] = 2.0
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    defer var rows: @soa mem.Vec[Row] = mem.Vec.new()
+        \\    update(&rows.mass, &rows.acceleration)
+        \\    if rows.mass.length() == 0 { 0 } else { 1 }
+        \\}
+    ;
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    const verify = @import("../mir/verify.zig").verify;
+    try testing.expect(try verify(gpa, &lowered, &sink));
+
+    var saw_slice = false;
+    var saw_view = false;
+    for (lowered.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .columnar_slice and tag != .columnar_view) continue;
+            const column = &function.insts.items(.data)[index].column_projection;
+            const ordinal = column.ordinal;
+            try testing.expect(ordinal == 1 or ordinal == 2);
+            for ([_]u32{ 0, 3 }) |invalid| {
+                column.ordinal = invalid;
+                var corrupted = Sink.init(gpa);
+                try testing.expect(!try verify(gpa, &lowered, &corrupted));
+            }
+            column.ordinal = ordinal;
+            if (tag == .columnar_view) {
+                column.ordinal = if (ordinal == 1) 2 else 1;
+                var overlapping = Sink.init(gpa);
+                try testing.expect(!try verify(gpa, &lowered, &overlapping));
+                column.ordinal = ordinal;
+            }
+            const tags = @constCast(function.insts.items(.tag));
+            tags[index] = if (tag == .columnar_slice) .columnar_view else .columnar_slice;
+            var corrupted = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &corrupted));
+            tags[index] = tag;
+            saw_slice = saw_slice or tag == .columnar_slice;
+            saw_view = saw_view or tag == .columnar_view;
+        }
+    }
+    try testing.expect(saw_slice and saw_view);
 }
 
 test "columnar borrowed ranges refuse whole-row observations across a known call" {

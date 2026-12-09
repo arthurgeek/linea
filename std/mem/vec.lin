@@ -159,6 +159,136 @@ fn vec_initializer_must_not_run(_: UInt64) -> UInt64 {
     panic("initializer ran without a nonempty allocation")
 }
 
+// The live prefix and its prepared column backing travel together until
+// the compiler's checked columnar constructor receives both.
+@opaque
+struct ColumnarStorage[T, A: Allocator] {
+    storage: Storage[T, A],
+    length: UInt64,
+}
+
+// A refused row relayout retains the live columns and their allocator.
+// Recovering the vector moves that same backing into the verified descriptor.
+@opaque
+struct ColumnarRelayoutFailure[T: Copyable + Owned, A: Allocator] {
+    reason: Oom,
+    columns: ColumnarStorage[T, A],
+}
+
+impl[T: Copyable + Owned, A: Allocator] ColumnarRelayoutFailure[T, A] {
+    pub fn reason(self: Self) -> Oom {
+        self.reason
+    }
+
+    pub fn into_vec(sink self: Self) -> @soa Vec[T, A] where carries(self) {
+        let ColumnarRelayoutFailure { reason: _, columns } = self
+        Vec._from_columns(columns)
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Release for ColumnarRelayoutFailure[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
+}
+
+impl[T: Copyable + Owned, A: Allocator] Display for ColumnarRelayoutFailure[T, A] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        &w.write_str("could not relayout the vector: ")?
+        self.reason.fmt(&w)
+    }
+}
+
+impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
+    fn _from_columns(sink columns: ColumnarStorage[T, A]) -> Self where carries(columns) {
+        let ColumnarStorage { storage, length } = columns
+        .{ storage, len = length }
+    }
+
+    fn _to_columns(sink self: Self) -> Result[Self, PushFailure[Self]] where carries(.Ok: self), carries(.Err.value: self) {
+        let Vec { storage, len: length } = self
+        var owned = storage
+        match &owned.relayout_to_columns(length) {
+            Ok(_) => {},
+            Err(reason) => {
+                let value: Self = .{ storage = owned, len = length }
+                return .Err(.{ reason, value })
+            },
+        }
+        let prepared: ColumnarStorage[T, A] = .{ storage = owned, length }
+        let result: @soa Vec[T, A] = Vec._from_columns(prepared)
+        .Ok(result)
+    }
+
+    fn _keep_columns(sink self: @soa Vec[T, A]) -> Result[Self, PushFailure[Self]] where carries(.Ok: self), carries(.Err.value: self) {
+        .Ok(self)
+    }
+
+    fn _keep_rows(sink self: Self) -> Result[Self, ColumnarRelayoutFailure[T, A]] where carries(.Ok: self), carries(.Err: self) {
+        .Ok(self)
+    }
+
+    fn _to_rows(sink self: @soa Vec[T, A]) -> Result[Self, ColumnarRelayoutFailure[T, A]] where carries(.Ok: self), carries(.Err: self) {
+        let Vec { storage, len: length } = self
+        var owned = storage
+        match &owned.relayout_to_rows(length) {
+            Ok(_) => .Ok(.{ storage = owned, len = length }),
+            Err(reason) => {
+                let columns: ColumnarStorage[T, A] = .{ storage = owned, length }
+                .Err(.{ reason, columns })
+            },
+        }
+    }
+}
+
+test "vector relayout publishes verified columns only after acquiring backing" {
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    var rows: Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    let sample: UInt32 = 2143294004
+    &rows.push(.{ sample = float32_from_bits(sample), tag = 21, stamp = 111 }).unwrap()
+    let refused = rows._to_columns()
+    let original = match refused {
+        Err(PushFailure { reason: _, value: returned }) => returned,
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "relayout did not report allocator refusal")
+        },
+    }
+    let converted: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = original._to_columns().unwrap()
+    let attempts = log.attempts()
+    defer let columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = converted._to_columns().unwrap()
+    testing.assert_eq(log.attempts(), attempts, "same-layout conversion called the allocator")?
+    testing.assert_eq(log.outstanding(), UInt64(1), "relayout lost or duplicated the original backing")?
+    testing.assert_eq(columns.length(), UInt64(1), "relayout changed the live row count")?
+    testing.assert_eq(columns[0].tag, UInt8(21), "relayout changed the tag column")?
+    testing.assert_eq(columns[0].stamp, UInt64(111), "relayout changed the word column")?
+    testing.assert_eq(float32_to_bits(columns[0].sample), sample, "relayout changed the NaN payload")?
+}
+
+test "vector relayout returns the original columns on reverse refusal" {
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    var columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    let sample: UInt32 = 2147483648
+    &columns.push(.{ sample = float32_from_bits(sample), tag = 31, stamp = 211 }).unwrap()
+    let refused = columns._keep_rows()
+    let original: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = match refused {
+        Err(failure) => failure.into_vec(),
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "reverse relayout did not report allocator refusal")
+        },
+    }
+    let converted = original._keep_rows().unwrap()
+    let attempts = log.attempts()
+    defer let rows = converted._keep_rows().unwrap()
+    testing.assert_eq(log.attempts(), attempts, "same-layout reverse conversion called the allocator")?
+    testing.assert_eq(log.outstanding(), UInt64(1), "reverse relayout lost or duplicated the original backing")?
+    testing.assert_eq(rows.length(), UInt64(1), "reverse relayout changed the live row count")?
+    testing.assert_eq(rows[0].tag, UInt8(31), "reverse relayout changed the tag")?
+    testing.assert_eq(rows[0].stamp, UInt64(211), "reverse relayout changed the word")?
+    testing.assert_eq(float32_to_bits(rows[0].sample), sample, "reverse relayout changed signed zero")?
+}
+
 // Allocation initializes every byte. Transfer its live prefix without copying
 // or reserving storage; bytes beyond that prefix remain in the owned buffer.
 internal fn vector_from_buffer[A: Allocator](sink buffer: Buffer[A], length: UInt64) -> Vec[UInt8, A] where carries(buffer) {

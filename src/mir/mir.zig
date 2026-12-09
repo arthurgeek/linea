@@ -188,6 +188,10 @@ pub const Inst = struct {
         columnar_subspan,
         /// Forms two exclusive views partitioning the live rows at one index.
         columnar_split,
+        /// Initializes an ordinary Slice backed by one column's live rows.
+        columnar_slice,
+        /// Initializes a scoped ordinary View of one column.
+        columnar_view,
         /// Copies one indexed field or an explicitly copied whole row.
         columnar_read,
         /// Replaces one field or row of an owned columnar collection.
@@ -336,6 +340,7 @@ pub const Inst = struct {
                 .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
                 .columnar_subspan => .subspan,
                 .columnar_split => .columnar_split,
+                .columnar_slice, .columnar_view => .column_projection,
                 .columnar_read, .columnar_write, .columnar_field_addr => .column_transfer,
                 .field_addr => .field,
                 .store => .store,
@@ -356,7 +361,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, columnar_split, column_transfer, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, columnar_split, column_projection, column_transfer, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -437,9 +442,9 @@ pub const Inst = struct {
     pub const Call = struct {
         func: FunctionId,
         args: ExtraIndex,
-        /// A canonical Vec constructor builds the same empty header for both
-        /// layouts. This marks a contextual formation, before any rows exist.
-        forms_empty_columnar_vec: bool = false,
+        /// A canonical constructor forms a columnar Vec from an empty
+        /// header or from prepared, owned column storage.
+        forms_columnar_vec: bool = false,
         // The immediately following move into a fresh, unnameable slot, if
         // lowering offered that slot to the initializer. MIR still describes
         // the call and move separately.
@@ -448,6 +453,7 @@ pub const Inst = struct {
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
     pub const Subspan = struct { destination: InstId, source: InstId, start: InstId, count: InstId };
     pub const ColumnarSplit = struct { owner: InstId, index: InstId, left: InstId, right: InstId };
+    pub const ColumnProjection = struct { destination: InstId, owner: InstId, ordinal: u32 };
     pub const ColumnTransfer = struct { value: InstId, collection: InstId, row: InstId, bounds: InstId, ordinal: ?u32 };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
@@ -465,6 +471,7 @@ pub const Inst = struct {
         },
         subspan: Subspan,
         columnar_split: ColumnarSplit,
+        column_projection: ColumnProjection,
         column_transfer: ColumnTransfer,
         field: FieldAddr,
         float_math: FloatMath,
@@ -1505,7 +1512,7 @@ pub const Mir = struct {
         func: FunctionId,
         args: []const InstId,
         initializes: InstId,
-        forms_empty_columnar_vec: bool,
+        forms_columnar_vec: bool,
     } {
         self.expectPayload(i, .call);
         const c = self.insts.items(.data)[i.index()].call;
@@ -1515,7 +1522,7 @@ pub const Mir = struct {
             .func = c.func,
             .args = self.extra[at + 1 ..][0..n],
             .initializes = c.initializes,
-            .forms_empty_columnar_vec = c.forms_empty_columnar_vec,
+            .forms_columnar_vec = c.forms_columnar_vec,
         };
     }
 
@@ -1527,6 +1534,11 @@ pub const Mir = struct {
     pub fn columnarSplitOf(self: *const Mir, i: InstId) Inst.ColumnarSplit {
         self.expectPayload(i, .columnar_split);
         return self.insts.items(.data)[i.index()].columnar_split;
+    }
+
+    pub fn columnProjectionOf(self: *const Mir, i: InstId) Inst.ColumnProjection {
+        self.expectPayload(i, .column_projection);
+        return self.insts.items(.data)[i.index()].column_projection;
     }
 
     pub fn columnTransferOf(self: *const Mir, i: InstId) Inst.ColumnTransfer {
@@ -1768,6 +1780,11 @@ pub const Mir = struct {
                 scratch[0..4].* = .{ split.owner, split.index, split.left, split.right };
                 break :refs 4;
             },
+            .column_projection => refs: {
+                const column = self.columnProjectionOf(id);
+                scratch[0..2].* = .{ column.destination, column.owner };
+                break :refs 2;
+            },
             .column_transfer => refs: {
                 const field = self.columnTransferOf(id);
                 scratch[0..4].* = .{ field.collection, field.row, field.bounds, field.value };
@@ -1885,6 +1902,8 @@ pub const Mir = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_split,
+            .columnar_slice,
+            .columnar_view,
             .columnar_read,
             .columnar_write,
             .columnar_field_addr,
@@ -2040,7 +2059,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_read, .columnar_write => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_slice, .columnar_view, .columnar_read, .columnar_write => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());
