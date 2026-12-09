@@ -4080,6 +4080,85 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
     return error.MissingColumnarLengthRead;
 }
 
+test "columnar Vec reserve selects verified columnar backing growth" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { tag: UInt8, age: UInt64 }
+        \\fn main() -> UInt8 {
+        \\    var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    &particles.reserve(7).unwrap()
+        \\    var plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    &plain.reserve(7).unwrap()
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+
+    const mir_mod = @import("../mir/mir.zig");
+    var ordinary = false;
+    var columnar: ?*mir_mod.Mir = null;
+    var other_target: ?mir_mod.FunctionId = null;
+    for (lowered.functions, lowered.origins, 0..) |*function, origin, index| {
+        if (function.param_count == 0 or origin.body != .declaration) continue;
+        const ast = &semantics.expanded.ast;
+        const name = ast.tokenText(ast.declName(origin.body.declaration));
+        if (std.mem.eql(u8, name, "reserve"))
+            ordinary = ordinary or function.slotStorageOf(.at(0)).array == .ordinary;
+        if (std.mem.eql(u8, name, "_reserve_columnar")) {
+            try testing.expectEqual(.columnar_vec, function.slotStorageOf(.at(0)).array);
+            columnar = function;
+        }
+        if (std.mem.eql(u8, name, "grow_columns")) other_target = .at(@intCast(index));
+    }
+    try testing.expect(ordinary);
+    const function = columnar orelse return error.MissingColumnarReserve;
+    const unapproved = other_target orelse return error.MissingColumnarGrowth;
+    for (function.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        const call = function.callOf(.at(@intCast(index)));
+        const target = lowered.originOf(call.func).body;
+        if (target != .declaration or target.declaration != lowered.types.raw_accesses.storage_reserve_columns) continue;
+        const slot = call.args[0];
+        const field = function.fieldAddrOf(slot);
+        const offset = &function.insts.items(.data)[field.offset.index()].constant;
+        offset.* += 1;
+        var displaced = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &displaced));
+        try testing.expect(for (displaced.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "requires a verified growable columnar projection") != null) break true;
+        } else false);
+        offset.* -= 1;
+
+        function.insts.items(.data)[index].call.func = unapproved;
+        var escaped = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &escaped));
+        try testing.expect(for (escaped.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        return;
+    }
+    return error.MissingVerifiedStorageLoan;
+}
+
 test "columnar Vec new_in retains its allocator parameter through MLIR emission" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();

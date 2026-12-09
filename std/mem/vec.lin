@@ -1186,6 +1186,12 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
 }
 
 impl[T: Copyable, A: Allocator] Vec[T, A] {
+    // The selected columnar instance keeps the same logical Vec signature.
+    // Only this body lends the backing header to the columnar reserve code.
+    fn _reserve_columnar(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
+        &self.storage.reserve_columns(self.len, additional)
+    }
+
     // Repeat a Copyable value into independent slots. Copies retain any observations
     // carried by the value, so copying a view does not copy its backing storage.
     pub fn filled_in(allocator: A, count: UInt64, value: T) -> Result[Self, Oom] where carries(.Ok: allocator, value) {

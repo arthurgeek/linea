@@ -10179,6 +10179,19 @@ pub const Typing = struct {
         return null;
     }
 
+    /// The owned descriptor keeps its allocator and buffer in the standard
+    /// Storage header. Its length word holds rows for a columnar vector.
+    pub fn columnarVectorSlots(self: *const Typing, storage: StorageType) ?struct { ordinal: u32, offset: u32, ty: TypeId } {
+        if (storage.array != .columnar_vec or self.columnarCollectionStorageLayout(storage) == null) return null;
+        const vec = self.collectionOf(storage.ty) orelse return null;
+        const allocator = vec.allocator orelse return null;
+        const slots = self.lookupField(storage.ty, "storage") orelse return null;
+        if (self.raw_accesses.storage == .none or self.declOfType(slots.ty) != self.raw_accesses.storage or
+            !std.mem.eql(TypeId, self.appliedTo(slots.ty), &.{ vec.row, allocator }) or
+            self.fieldStorage(storage.ty, slots.index).array != .ordinary) return null;
+        return .{ .ordinal = slots.index, .offset = slots.offset, .ty = slots.ty };
+    }
+
     fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
         const logical = self.columnarReferent(ty) orelse return null;
         const collection = self.collectionOf(logical) orelse return null;

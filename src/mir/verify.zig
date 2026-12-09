@@ -666,6 +666,9 @@ const Members = struct {
             }
             const layout = types.columnarCollectionStorageLayout(storage) orelse return false;
             if (off == 0 and width == layout.size) return true;
+            if (types.columnarVectorSlots(storage)) |slots| {
+                if (off == slots.offset and width == self.module.layoutOf(slots.ty).size) return true;
+            }
             const length = types.columnarCollectionLength(storage) orelse return false;
             return width == self.module.layoutOf(.u64).size and off == length.offset;
         }
@@ -2039,8 +2042,24 @@ const Function = struct {
         // The validated header field supplies a value, never a borrow or
         // a writable place that could change the collection's live extent.
         if (mir.tagOf(id) == .load_indirect and mir.typeOf(id) == .u64) return true;
+        if (mir.tagOf(id) == .call and self.reservesColumnarStorage()) {
+            const call = mir.callOf(id);
+            if (call.func.index() < self.module.origins.len and call.args.len != 0 and call.args[0] == operand) {
+                const body = self.module.originOf(call.func).body;
+                const reserve = self.module.types.raw_accesses.storage_reserve_columns;
+                if (body == .declaration and reserve != .none and body.declaration == reserve) return true;
+            }
+        }
         try self.reportInstruction(id, "%{d} uses a columnar collection header address outside a length read", .{id.index()});
         return false;
+    }
+
+    fn reservesColumnarStorage(self: *const Function) bool {
+        if (self.id.index() >= self.module.origins.len) return false;
+        const reserve = self.module.types.raw_accesses.vec_reserve_columnar;
+        const body = self.module.originOf(self.id).body;
+        return reserve != .none and body == .declaration and body.declaration == reserve and
+            self.mir.param_count != 0 and self.mir.slotStorageOf(.at(0)).array == .columnar_vec;
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2423,6 +2442,13 @@ const Function = struct {
                 if (@intFromEnum(field.part) == length.ordinal and mir.typeOf(id) == .u64 and
                     mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
                     mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == length.offset) return true;
+            }
+            if (self.reservesColumnarStorage()) {
+                if (types.columnarVectorSlots(base)) |member| {
+                    if (@intFromEnum(field.part) == member.ordinal and mir.typeOf(id) == member.ty and
+                        mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
+                        mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == member.offset) return true;
+                }
             }
             try self.reportInstruction(id, "%{d} requires a verified growable columnar projection", .{id.index()});
             return false;

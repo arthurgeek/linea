@@ -2764,6 +2764,12 @@ fn settleArrayResults(
         const refused = flow.calls.items[index].refused;
         if (!refused) {
             key.parameter_layouts = layouts.items;
+            const raw = typing.raw_accesses;
+            if (key.body == .declaration and key.body.declaration == raw.vec_reserve and
+                raw.vec_reserve_columnar != .none and key.parameterStorage(0) == .columnar_vec)
+            {
+                key.body = .{ .declaration = raw.vec_reserve_columnar };
+            }
             const selected = try out.builder.intern(key, program, &out.pool);
             callee.* = selected.id;
             var next = flow.results.items.len;

@@ -251,6 +251,35 @@ test "columnar backing relocation preserves a nested qualified field's width" {
 }
 
 impl[T: Copyable, A: Allocator] Storage[T, A] {
+    fn reserve_columns(inout self: Self, live: UInt64, additional: UInt64) -> Result[(), Oom] where carries() {
+        if live > self.len || additional > UInt64.max - live {
+            return .Err(Oom.Exhausted)
+        }
+        let required = live + additional
+        if required <= self.len {
+            return .Ok(())
+        }
+        let preferred = if self.len == 0 {
+            UInt64(4)
+        } else if self.len > UInt64.max / 2 {
+            UInt64.max
+        } else {
+            self.len * 2
+        }
+        let candidate = if preferred < required {
+            required
+        } else {
+            preferred
+        }
+        let shape: SlotType[T] = .Type
+        let capacity = if slot_column_extent(shape, candidate).is_some() {
+            candidate
+        } else {
+            required
+        }
+        &self.grow_columns(live, capacity)
+    }
+
     // Columnar storage holds a capacity in rows in its len word. Its buffer
     // retains the exact byte extent needed to dispose it through its allocator.
     fn grow_columns(inout self: Self, live: UInt64, capacity: UInt64) -> Result[(), Oom] where carries() {
@@ -297,7 +326,11 @@ impl[T: Copyable, A: Allocator] Storage[T, A] {
         defer storage.dispose()
         storage.len = 3
 
-        let refused = &storage.grow_columns(live: 1, capacity: 11)
+        let overflow = &storage.reserve_columns(live: 1, additional: UInt64.max)
+        testing.assert(overflow.is_err(), "a reservation accepted length overflow")?
+        testing.assert_eq(log.attempts(), UInt64(1), "length overflow reached the allocator")?
+
+        let refused = &storage.reserve_columns(live: 1, additional: 10)
         testing.assert(refused.is_err(), "allocator refusal was lost")?
         testing.assert_eq(storage.len, UInt64(3), "refusal changed the capacity")?
         testing.assert_eq(log.outstanding(), UInt64(1), "refusal disposed the old buffer")?
@@ -309,7 +342,7 @@ impl[T: Copyable, A: Allocator] Storage[T, A] {
             None => return testing.assert(false, "refusal discarded the backing"),
         }
 
-        let accepted = &storage.grow_columns(live: 1, capacity: 11)
+        let accepted = &storage.reserve_columns(live: 1, additional: 10)
         testing.assert(accepted.is_ok(), "the next allocation was not accepted")?
         testing.assert_eq(storage.len, UInt64(11), "successful growth did not publish its capacity")?
         testing.assert_eq(log.disposed(), UInt64(1), "growth did not dispose the superseded buffer exactly once")?

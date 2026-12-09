@@ -330,6 +330,9 @@ pub const RawAccesses = struct {
     stride: DeclId = DeclId.none,
     slot_column_extent: DeclId = .none,
     slot_relocate_columns: DeclId = .none,
+    vec_reserve: DeclId = .none,
+    vec_reserve_columnar: DeclId = .none,
+    storage_reserve_columns: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -514,6 +517,9 @@ pub const RawAccesses = struct {
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
             .slot_column_extent = rawAccessDecl(program, ast, "slot_column_extent", 2),
             .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
+            .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
+            .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
+            .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
