@@ -169,7 +169,7 @@ pub const Region = struct {
     first: u64,
     /// Exact count for a fixed loop, upper bound for a runtime loop.
     count: u64,
-    runtime_bound: ?mir.LocalId = null,
+    runtime_bound: ?induction.RuntimeBound = null,
     header: mir.BlockId,
     exit: mir.BlockId,
     counter: ?mir.LocalId,
@@ -210,7 +210,7 @@ pub const Report = struct {
     pub fn matchesRecordOffset(self: *const Report, region: Region, field: FixedRecordField, access: Access) bool {
         const proof = self.record_affine orelse return false;
         const limit, const overflow = @addWithOverflow(region.first, region.count);
-        if (overflow != 0 or region.first != proof.first or limit != proof.limit or region.runtime_bound != proof.runtime_bound)
+        if (overflow != 0 or region.first != proof.first or limit != proof.limit or !std.meta.eql(region.runtime_bound, proof.runtime_bound))
             return false;
         const expression = proof.offsets.get(field.offset) orelse return false;
         return (field.affineOffset(expression, proof.first, proof.limit) orelse return false) == access.offset;
@@ -226,7 +226,7 @@ pub const Report = struct {
 const RecordAffine = struct {
     first: u64,
     limit: u64,
-    runtime_bound: ?mir.LocalId,
+    runtime_bound: ?induction.RuntimeBound,
     offsets: std.AutoHashMapUnmanaged(mir.InstId, Linear) = .empty,
 };
 const Linear = struct {
@@ -717,7 +717,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     if (f.tagOf(branch_id) != .branch) return refused(&report, .unsupported_induction, branch_id);
     const branch = f.branchOf(branch_id);
     var limit: u64 = undefined;
-    var runtime_bound: ?mir.LocalId = null;
+    var runtime_bound: ?induction.RuntimeBound = null;
     var counter: ?mir.LocalId = null;
     var position: mir.InstId = .none;
     var exit = branch.else_block;
@@ -734,10 +734,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         const proof = report.induction.?.outcome.accepted;
         limit = switch (proof.limit) {
             .known => |known_limit| known_limit,
-            .parameter => |parameter| bounded: {
+            .runtime => |runtime| bounded: {
                 const upper = proof.runtime_max orelse
                     return refused(&report, .unsupported_induction, branch.cond);
-                runtime_bound = parameter;
+                runtime_bound = runtime;
                 break :bounded upper;
             },
         };

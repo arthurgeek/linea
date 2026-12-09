@@ -73,7 +73,7 @@ pub const CountedLoop = struct {
     header: mir.BlockId,
     latch: mir.BlockId,
     first: u64,
-    limit: induction.Limit,
+    limit: union(enum) { known: u64, parameter: mir.LocalId },
     payloads: []const mir.InstId,
     omitted: []const bool,
 };
@@ -613,6 +613,15 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
     defer report.deinit();
     if (report.outcome != .accepted) return null;
     const proof = report.outcome.accepted;
+    const limit: @FieldType(CountedLoop, "limit") = switch (proof.limit) {
+        .known => |bound| .{ .known = bound },
+        .runtime => |bound| switch (bound) {
+            .parameter => |parameter| .{ .parameter = parameter },
+            // A lifted helper needs a proof that its computed bound is
+            // uniform across lanes.
+            .preheader_value => return null,
+        },
+    };
     if (proof.preheader != f.entry or proof.header == proof.latch) return null;
     const branch = f.branchOf(f.terminatorOf(proof.header));
     if (branch.then_block != proof.latch and branch.else_block != proof.latch) return null;
@@ -648,7 +657,7 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
         .header = proof.header,
         .latch = proof.latch,
         .first = proof.first,
-        .limit = proof.limit,
+        .limit = limit,
         .payloads = try gpa.dupe(mir.InstId, proof.payloads),
         .omitted = omitted,
     };

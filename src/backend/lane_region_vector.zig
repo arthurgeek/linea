@@ -422,7 +422,7 @@ pub const BorrowedCopy = struct {
     header: mir.BlockId,
     exit: mir.BlockId,
     count: u64,
-    runtime_bound: ?mir.LocalId,
+    runtime_bound: ?@import("lane_induction.zig").RuntimeBound,
     producer: mir.InstId,
     direct: bool = false,
 };
@@ -626,13 +626,20 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
     return "%direct_target";
 }
 
+fn runtimeBoundValue(bound: @import("lane_induction.zig").RuntimeBound) vector.Value {
+    return switch (bound) {
+        .parameter => |parameter| vector.Value.named("%a{d}", .{parameter.index()}, .u64, .uniform),
+        .preheader_value => |value| vector.Value.named("%v{d}", .{value.index()}, .u64, .uniform),
+    };
+}
+
 pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (Allocator.Error || std.Io.Writer.Error)!void {
     const n = plan.header.index();
     const id = plan.destination.instruction.index();
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = plan.header };
-    const runtime: ?IterationInterval = if (plan.runtime_bound) |parameter| interval: {
-        const count = vector.Value.named("%a{d}", .{parameter.index()}, .u64, .uniform);
+    const runtime: ?IterationInterval = if (plan.runtime_bound) |bound| interval: {
+        const count = runtimeBoundValue(bound);
         break :interval .{ .end = count, .count = count };
     } else null;
     const elements = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
@@ -669,13 +676,21 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (region.state_counter) |state| {
             if (state.local.index() >= f.locals.len or f.locals[state.local.index()] != state.root_type or state.ty != .u64 or f.slotRoleOf(state.local) != .value or @as(u64, state.offset) + 8 > module.layoutOf(state.root_type).size) return .{ .row = row, .reason = .entry };
         } else if (region.counter == null) return .{ .row = row, .reason = .entry };
-        if (region.runtime_bound) |parameter| {
+        if (region.runtime_bound) |bound| {
             const proof = selection.report.induction orelse return .{ .row = row, .reason = .entry };
-            if (proof.outcome != .accepted or proof.outcome.accepted.limit != .parameter or
-                proof.outcome.accepted.limit.parameter != parameter or parameter.index() >= f.param_count or
-                f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or
-                selection.stages != null) return .{ .row = row, .reason = .shape };
+            if (proof.outcome != .accepted or proof.outcome.accepted.limit != .runtime or
+                !std.meta.eql(proof.outcome.accepted.limit.runtime, bound) or selection.stages != null)
+                return .{ .row = row, .reason = .shape };
             const certified = proof.outcome.accepted;
+            switch (bound) {
+                .parameter => |parameter| if (parameter.index() >= f.param_count or
+                    f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value)
+                    return .{ .row = row, .reason = .shape },
+                .preheader_value => |value| if (certified.preheader != region.entry.? or
+                    value.index() >= f.insts.len or f.typeOf(value) != .u64 or f.resultRoleOf(value) != .value or
+                    std.mem.indexOfScalar(mir.InstId, f.instsOf(region.entry.?), value) == null)
+                    return .{ .row = row, .reason = .shape },
+            }
             const maximum = certified.runtime_max orelse return .{ .row = row, .reason = .shape };
             if (certified.first != region.first or maximum < region.first or maximum - region.first != region.count)
                 return .{ .row = row, .reason = .shape };
@@ -1254,7 +1269,8 @@ fn emitStreamingOr(context: anytype, selection: *const Selection) std.Io.Writer.
     try w.print("    %l{0d}_or_input = llvm.getelementptr %l{0d}_or_base[%l{0d}_or_start] : (!llvm.ptr, i64) -> !llvm.ptr, {1s}\n", .{ n, element_type });
     try w.print("    %l{0d}_first = arith.constant {1d} : i64\n    %l{0d}_width = arith.constant {2d} : i64\n", .{ n, @as(i64, @bitCast(region.first)), width });
     if (region.runtime_bound) |bound| {
-        try w.print("    %l{0d}_or_count = arith.subi %a{1d}, %l{0d}_first : i64\n", .{ n, bound.index() });
+        const end = runtimeBoundValue(bound);
+        try w.print("    %l{0d}_or_count = arith.subi {1s}, %l{0d}_first : i64\n", .{ n, end.text() });
         try w.print("    %l{0d}_packets = arith.divui %l{0d}_or_count, %l{0d}_width : i64\n", .{n});
     } else {
         try w.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, region.count / width });
@@ -1352,8 +1368,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     if (region.runtime_bound == null) try bindUniforms(context, region, values, loaded_slots);
     try writer.print("    %l{d}_zero = arith.constant 0 : i64\n    %l{d}_one = arith.constant 1 : i64\n", .{ n, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
-    const runtime: ?IterationInterval = if (region.runtime_bound) |parameter| interval: {
-        const end = Value.named("%a{d}", .{parameter.index()}, .u64, .uniform);
+    const runtime: ?IterationInterval = if (region.runtime_bound) |bound| interval: {
+        const end = runtimeBoundValue(bound);
         const count = if (region.first == 0) end else count: {
             const size = operations.fresh(.u64, .uniform);
             try writer.print("    {s} = arith.subi {s}, %l{d}_first : i64\n", .{ size.text(), end.text(), n });
