@@ -4281,6 +4281,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\struct Marker {}
         \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
         \\fn wrap[T](source: mem.Slice[T]) -> Option[mem.Slice[T]] where carries(.Some: source) { .Some(copy(source)) }
+        \\fn set_age(inout particles: mem.Vec[Particle], index: UInt64, age: UInt64) {
+        \\    particles[index].age = age
+        \\}
         \\fn main() -> UInt8 {
         \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    if particles.as_slice().length() != 0 { return 1 }
@@ -4297,7 +4300,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if last.length() != 1 { return 7 }
         \\    let gathered = copy(last[0])
         \\    if gathered.tag != 33 || gathered.age != 303 || gathered.x != 7.0 { return 14 }
-        \\    let probe = env.args().count() - 1
+        \\    let probe = (env.args().count() - 1) % 2
         \\    if last[probe].tag != 33 || last[0].age != 303 || last[0].x != 7.0 { return 12 }
         \\    if tail[0].x != 6.0 || forwarded[0].x != 5.0 { return 13 }
         \\    let endpoint = tail.subspan(start: 2, count: 0) else { return 8 }
@@ -4308,6 +4311,12 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    let removed = &particles.remove(1) else { return 15 }
         \\    if owned.tag != 22 || owned.age != 202 || owned.x != 6.0 { return 16 }
         \\    if removed.tag != 22 || particles[1].tag != 33 || particles[1].x != 7.0 { return 17 }
+        \\    particles[0] = copy(particles[1])
+        \\    set_age(&particles, 0, 804)
+        \\    particles[0] = copy(particles[0])
+        \\    if particles[0].tag != 33 || particles[0].age != 804 || particles[0].x != 7.0 { return 18 }
+        \\    if particles[1].age != 303 { return 19 }
+        \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
         \\    let marker_rows = markers.as_slice()
@@ -4376,6 +4385,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
     var formed = false;
     var narrowed = false;
     var checked_fields = false;
+    var refused_readonly_write = false;
     for (lowered.functions) |*function| {
         var first_bounds: ?@import("../mir/mir.zig").InstId = null;
         for (function.insts.items(.tag), 0..) |tag, index| {
@@ -4399,7 +4409,14 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     part.count = count;
                 },
                 .columnar_read => {
-                    const field = &function.insts.items(.data)[index].column_read;
+                    const field = &function.insts.items(.data)[index].column_transfer;
+                    if (!refused_readonly_write and function.storageOf(field.collection).array == .columnar_range) {
+                        function.insts.items(.tag)[index] = .columnar_write;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        function.insts.items(.tag)[index] = .columnar_read;
+                        refused_readonly_write = true;
+                    }
                     const bounds = field.bounds;
                     if (first_bounds) |previous| {
                         if (checked_fields) continue;
@@ -4414,7 +4431,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
             }
         }
     }
-    try testing.expect(formed and narrowed and checked_fields);
+    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write);
 
     const dump = @import("../mir/dump.zig");
     const explanation = "gather the explicitly copied row into ordinary storage";
@@ -4445,9 +4462,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
             std.debug.print("columnar range O{s}: {any}\n{s}", .{ level, ran.term, ran.stderr });
             return error.ColumnarRangeNativeExecutionFailed;
         }
-        const out_of_range = try std.process.run(gpa, testing.io, .{ .argv = &.{ executable, "past the live rows" } });
-        try testing.expect(out_of_range.term != .exited or out_of_range.term.exited != 0);
-        try testing.expect(std.mem.indexOf(u8, out_of_range.stderr, "index out of bounds") != null);
+        for ([_][]const []const u8{ &.{ executable, "past the live rows" }, &.{ executable, "past the live rows", "write" } }) |argv| {
+            const out_of_range = try std.process.run(gpa, testing.io, .{ .argv = argv });
+            try testing.expect(out_of_range.term != .exited or out_of_range.term.exited != 0);
+            try testing.expect(std.mem.indexOf(u8, out_of_range.stderr, "index out of bounds") != null);
+        }
     }
 }
 

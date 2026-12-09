@@ -188,6 +188,8 @@ pub const Inst = struct {
         columnar_subspan,
         /// Copies one indexed field or an explicitly copied whole row.
         columnar_read,
+        /// Replaces one field or row of an owned columnar collection.
+        columnar_write,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the
         /// address selects (`Part`), and, for a variant's payload, which
@@ -329,7 +331,7 @@ pub const Inst = struct {
                 .load_raw, .store_raw, .storage_addr => .raw_access,
                 .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
                 .columnar_subspan => .subspan,
-                .columnar_read => .column_read,
+                .columnar_read, .columnar_write => .column_transfer,
                 .field_addr => .field,
                 .store => .store,
                 .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
@@ -349,7 +351,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, column_read, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, column_transfer, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -440,7 +442,7 @@ pub const Inst = struct {
     };
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
     pub const Subspan = struct { destination: InstId, source: InstId, start: InstId, count: InstId };
-    pub const ColumnRead = struct { destination: InstId, source: InstId, row: InstId, bounds: InstId, ordinal: ?u32 };
+    pub const ColumnTransfer = struct { value: InstId, collection: InstId, row: InstId, bounds: InstId, ordinal: ?u32 };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
@@ -456,7 +458,7 @@ pub const Inst = struct {
             transfer_reason: TransferReason = .unspecified,
         },
         subspan: Subspan,
-        column_read: ColumnRead,
+        column_transfer: ColumnTransfer,
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1515,9 +1517,9 @@ pub const Mir = struct {
         return self.insts.items(.data)[i.index()].subspan;
     }
 
-    pub fn columnReadOf(self: *const Mir, i: InstId) Inst.ColumnRead {
-        self.expectPayload(i, .column_read);
-        return self.insts.items(.data)[i.index()].column_read;
+    pub fn columnTransferOf(self: *const Mir, i: InstId) Inst.ColumnTransfer {
+        self.expectPayload(i, .column_transfer);
+        return self.insts.items(.data)[i.index()].column_transfer;
     }
 
     /// The owned slot which consumes a call result in its initializer.
@@ -1749,9 +1751,9 @@ pub const Mir = struct {
                 scratch[0..4].* = .{ subspan.destination, subspan.source, subspan.start, subspan.count };
                 break :refs 4;
             },
-            .column_read => refs: {
-                const field = self.columnReadOf(id);
-                scratch[0..4].* = .{ field.destination, field.source, field.row, field.bounds };
+            .column_transfer => refs: {
+                const field = self.columnTransferOf(id);
+                scratch[0..4].* = .{ field.value, field.collection, field.row, field.bounds };
                 break :refs 4;
             },
             .store => ref: {
@@ -1866,6 +1868,7 @@ pub const Mir = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_read,
+            .columnar_write,
             .field_addr,
             .copy_value,
             .move_value,
@@ -2018,7 +2021,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_read => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_read, .columnar_write => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());

@@ -2961,7 +2961,7 @@ const FunctionEmitter = struct {
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
-            .columnar_read => try self.columnarRead(id),
+            .columnar_read, .columnar_write => try self.columnarTransfer(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -3087,21 +3087,22 @@ const FunctionEmitter = struct {
         try self.w.writeAll("    }\n");
     }
 
-    fn columnarRead(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
-        const part = self.mir.columnReadOf(id);
+    fn columnarTransfer(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const part = self.mir.columnTransferOf(id);
         const types = &self.module.types;
-        const row = types.collectionOf(self.mir.typeOf(part.source)).?.row;
-        const width = self.module.layoutOfStorage(self.mir.storageOf(part.destination)).size;
+        const row = types.collectionOf(self.mir.typeOf(part.collection)).?.row;
+        const width = self.module.layoutOfStorage(self.mir.storageOf(part.value)).size;
+        const write = self.mir.tagOf(id) == .columnar_write;
         if (width == 0) return;
         const n = id.index();
-        const vector = self.mir.storageOf(part.source).array == .columnar_vec;
+        const vector = self.mir.storageOf(part.collection).array == .columnar_vec;
         if (vector) {
-            try self.columnarVectorWords(n, part.source);
+            try self.columnarVectorWords(n, part.collection);
         } else {
             const layout = types.columnarRangeLayout();
             for ([_]types_mod.ColumnarRangeLayout.Field{ .base, .capacity, .start }) |field| {
                 const word = @tagName(field);
-                try self.rangeWordAddress(n, word, part.source, layout.offset(field));
+                try self.rangeWordAddress(n, word, part.collection, layout.offset(field));
                 try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
             }
         }
@@ -3141,13 +3142,15 @@ const FunctionEmitter = struct {
             const target_offset = if (part.ordinal == null) types.fieldOffset(row, member) else 0;
             if (target_offset != 0) {
                 try self.w.print("    %vr{d}_target{d} = llvm.getelementptr ", .{ n, ordinal });
-                try self.writeValue(part.destination);
+                try self.writeValue(part.value);
                 try self.w.print("[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{target_offset});
             }
             try self.w.print("    %vr{d}_width{d} = arith.constant {d} : i64\n", .{ n, ordinal, field.size });
             try self.w.writeAll("    \"llvm.intr.memcpy\"(");
-            if (target_offset == 0) try self.writeValue(part.destination) else try self.w.print("%vr{d}_target{d}", .{ n, ordinal });
-            try self.w.print(", %vr{d}_cell{d}, %vr{d}_width{d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ n, ordinal, n, ordinal });
+            if (write) try self.w.print("%vr{d}_cell{d}, ", .{ n, ordinal });
+            if (target_offset == 0) try self.writeValue(part.value) else try self.w.print("%vr{d}_target{d}", .{ n, ordinal });
+            if (!write) try self.w.print(", %vr{d}_cell{d}", .{ n, ordinal });
+            try self.w.print(", %vr{d}_width{d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ n, ordinal });
         }
     }
 

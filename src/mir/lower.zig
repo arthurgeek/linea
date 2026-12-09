@@ -1695,6 +1695,7 @@ const Lowerer = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_read,
+            .columnar_write,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
@@ -3494,6 +3495,17 @@ const Lowerer = struct {
     }
 
     fn readColumnarRow(self: *Lowerer, subscript: ExprId, field: ?u32, span: Span) std.mem.Allocator.Error!?InstId {
+        const position = try self.columnarRowPosition(subscript) orelse return null;
+        const storage = self.columnarRowValueStorage(position, field);
+        const local = try self.b.addStorageLocal(storage, .value);
+        const value = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
+        try self.transferGrowableColumnarRow(.columnar_read, position, field, value, span);
+        return try self.readThrough(value, storage.ty, span);
+    }
+
+    const ColumnarRowPosition = struct { owner: ExprId, index: ExprId, owner_storage: types_mod.StorageType, row: TypeId };
+
+    fn columnarRowPosition(self: *Lowerer, subscript: ExprId) std.mem.Allocator.Error!?ColumnarRowPosition {
         if (self.ast.exprTag(subscript) != .index) return null;
         const index = self.ast.binary(subscript);
         const owner_type = try self.typeAt(index.lhs);
@@ -3505,25 +3517,51 @@ const Lowerer = struct {
         };
         if (try self.knownValueStorage(index.lhs, owner_type) != mode or
             try self.typeAt(index.rhs) != .u64 or try self.typeAt(subscript) != owner.row) return null;
+        return .{ .owner = index.lhs, .index = index.rhs, .owner_storage = .{ .ty = owner_type, .array = mode }, .row = owner.row };
+    }
 
-        const source = try self.expr(index.lhs);
-        const row = try self.expr(index.rhs);
-        const length = self.types().columnarCollectionLength(.{ .ty = owner_type, .array = mode }).?;
-        const count_at = try self.fieldAddr(source, .u64, length.offset, .at(length.ordinal), span);
+    fn columnarRowValueStorage(self: *const Lowerer, position: ColumnarRowPosition, field: ?u32) types_mod.StorageType {
+        return if (field) |ordinal| self.types().fieldStorage(position.row, ordinal) else .{ .ty = position.row, .array = .ordinary };
+    }
+
+    fn transferGrowableColumnarRow(self: *Lowerer, tag: Inst.Tag, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!void {
+        const owner = try self.expr(position.owner);
+        const row = try self.expr(position.index);
+        const length = self.types().columnarCollectionLength(position.owner_storage).?;
+        const count_at = try self.fieldAddr(owner, .u64, length.offset, .at(length.ordinal), span);
         const count = try self.readThrough(count_at, .u64, span);
         const fits = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = row, .rhs = count } });
         const bounds = try self.check(fits, .bool_, span, .index_out_of_bounds);
-        const storage = if (field) |ordinal| self.types().fieldStorage(owner.row, ordinal) else types_mod.StorageType{ .ty = owner.row, .array = .ordinary };
-        const local = try self.b.addStorageLocal(storage, .value);
-        const destination = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
-        _ = try self.emit(.columnar_read, .unit, span, .{ .column_read = .{
-            .destination = destination,
-            .source = source,
+        _ = try self.emit(tag, .unit, span, .{ .column_transfer = .{
+            .value = value,
+            .collection = owner,
             .row = row,
             .bounds = bounds,
             .ordinal = field,
         } });
-        return try self.readThrough(destination, storage.ty, span);
+    }
+
+    fn writeGrowableColumnarRow(self: *Lowerer, target: ExprId, rhs: InstId, span: Span) std.mem.Allocator.Error!bool {
+        var subscript = target;
+        var field: ?u32 = null;
+        if (self.ast.exprTag(target) == .field) {
+            const projection = self.typing.placeProjection(target) orelse return false;
+            if (projection.column or projection.observations != 0) return false;
+            const member = projection.field orelse return false;
+            field = member.index();
+            subscript = self.ast.withoutGroups(projection.base);
+        }
+        const position = try self.columnarRowPosition(subscript) orelse return false;
+        if (position.owner_storage.array != .columnar_vec) return false;
+        const storage = self.columnarRowValueStorage(position, field);
+        const value = if (self.isAggregate(storage.ty)) rhs else temporary: {
+            const local = try self.b.addStorageLocal(storage, .value);
+            const at = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
+            try self.writeThrough(at, storage.ty, rhs, span);
+            break :temporary at;
+        };
+        try self.transferGrowableColumnarRow(.columnar_write, position, field, value, span);
+        return true;
     }
 
     fn swizzleBase(self: *Lowerer, swizzle: types_mod.Swizzle, span: Span) !InstId {
@@ -5817,6 +5855,7 @@ const Lowerer = struct {
                 try self.transferColumnarRow(subscript, value, .scatter, span);
                 return self.nothing(.unit, span);
             };
+            if (ty != .never and try self.writeGrowableColumnarRow(lhs, value, span)) return self.nothing(.unit, span);
             if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
                 const base = try self.swizzleBase(swizzle, span);
                 try self.writeSwizzle(swizzle, base, value, ty, span);

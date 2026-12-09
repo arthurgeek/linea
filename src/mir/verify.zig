@@ -1420,9 +1420,9 @@ const Function = struct {
                     return false;
                 }
             },
-            .column_read => {
-                const field = mir.columnReadOf(id);
-                for ([_]InstId{ field.destination, field.source, field.row, field.bounds }) |operand| {
+            .column_transfer => {
+                const field = mir.columnTransferOf(id);
+                for ([_]InstId{ field.value, field.collection, field.row, field.bounds }) |operand| {
                     if (!try self.operandInRange(id, operand)) return false;
                 }
             },
@@ -1703,6 +1703,7 @@ const Function = struct {
             .columnar_vec_range,
             .columnar_subspan,
             .columnar_read,
+            .columnar_write,
             .static_addr,
             .benchmark_barrier,
             .address_bits,
@@ -2147,26 +2148,27 @@ const Function = struct {
         return collection.kind == .slice and source.compatible(optional.payload);
     }
 
-    fn columnarReadIsVerified(self: *const Function, id: InstId, field: mir_mod.Inst.ColumnRead) bool {
+    fn columnarTransferIsVerified(self: *const Function, id: InstId, field: mir_mod.Inst.ColumnTransfer) bool {
         const mir = self.mir;
         const types = &self.module.types;
-        const source = mir.storageOf(field.source);
+        const source = mir.storageOf(field.collection);
+        const write = mir.tagOf(id) == .columnar_write;
         const collection = types.collectionOf(source.ty) orelse return false;
         const length = types.columnarCollectionLength(source) orelse return false;
         const represented = switch (collection.kind) {
             .vec => source.array == .columnar_vec and types.columnarVectorHeader(source) != null,
-            .slice => source.array == .columnar_range,
+            .slice => !write and source.array == .columnar_range,
             .view => false,
         };
         if (!represented or mir.typeOf(id) != .unit or
-            mir.resultRoleOf(field.source) != .managed_address or mir.tagOf(field.destination) != .addr_of or
-            mir.localOf(field.destination).index() < mir.param_count or mir.resultRoleOf(field.destination) != .managed_address or
+            mir.resultRoleOf(field.collection) != .managed_address or mir.resultRoleOf(field.value) != .managed_address or
             mir.typeOf(field.row) != .u64 or mir.resultRoleOf(field.row) != .value) return false;
+        if (!write and (mir.tagOf(field.value) != .addr_of or mir.localOf(field.value).index() < mir.param_count)) return false;
         const destination = if (field.ordinal) |ordinal| destination: {
             if (ordinal >= types.fieldCount(collection.row)) return false;
             break :destination types.fieldStorage(collection.row, ordinal);
         } else types_mod.StorageType{ .ty = collection.row, .array = .ordinary };
-        if (!mir.storageOf(field.destination).compatible(destination)) return false;
+        if (!mir.storageOf(field.value).compatible(destination)) return false;
         if (!self.precedes(field.bounds, id) or mir.tagOf(field.bounds) != .check or mir.typeOf(field.bounds) != .bool_) return false;
         const bounds = mir.checkOf(field.bounds);
         if (bounds.kind != .index_out_of_bounds or !self.precedes(bounds.value, field.bounds) or mir.tagOf(bounds.value) != .cmp_lt) return false;
@@ -2176,7 +2178,7 @@ const Function = struct {
         const count_at = mir.unaryOf(compare.rhs);
         if (!self.precedes(count_at, compare.rhs) or mir.tagOf(count_at) != .field_addr) return false;
         const count_field = mir.fieldAddrOf(count_at);
-        return count_field.base == field.source and @intFromEnum(count_field.part) == length.ordinal;
+        return count_field.base == field.collection and @intFromEnum(count_field.part) == length.ordinal;
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2628,6 +2630,7 @@ const Function = struct {
                 .columnar_vec_range,
                 .columnar_subspan,
                 .columnar_read,
+                .columnar_write,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2681,7 +2684,7 @@ const Function = struct {
                 if (tag == .trap and !try self.trapMessage(id)) return false;
                 if (tag == .field_addr and !try self.qualifiedFieldProjection(id)) return false;
                 if ((tag == .load_raw or tag == .store_raw or tag == .storage_addr) and !try self.checkedRawAccess(id)) return false;
-                if (tag == .columnar_read and !self.columnarReadIsVerified(id, mir.columnReadOf(id))) {
+                if ((tag == .columnar_read or tag == .columnar_write) and !self.columnarTransferIsVerified(id, mir.columnTransferOf(id))) {
                     try self.reportInstruction(id, "%{d} requires a matching column and a bounds check against its live row range", .{id.index()});
                     return false;
                 }
@@ -2859,12 +2862,23 @@ const Function = struct {
                     try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(part.destination)).size, "initializes");
                     try self.through(id, places[part.source.index()], self.module.layoutOfStorage(mir.storageOf(part.source)).size, "narrows");
                 },
-                .columnar_read => {
-                    const field = mir.columnReadOf(id);
-                    const output = places[field.destination.index()];
-                    try self.writable(id, output, "initializes");
-                    try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(field.destination)).size, "initializes");
-                    try self.through(id, places[field.source.index()], self.module.layoutOfStorage(mir.storageOf(field.source)).size, "reads from");
+                .columnar_read, .columnar_write => {
+                    const field = mir.columnTransferOf(id);
+                    const value = places[field.value.index()];
+                    const collection = places[field.collection.index()];
+                    const write = mir.tagOf(id) == .columnar_write;
+                    if (write) {
+                        try self.writable(id, collection, "writes to");
+                        if (collection == .lent) {
+                            const signature = self.module.types.get(mir.signature).callable;
+                            const parameters = self.module.types.callableParams(signature);
+                            const parameter = collection.lent.local.index();
+                            if (parameter >= parameters.len or parameters[parameter].convention != .inout)
+                                try self.reportInstruction(id, "%{d} writes through a columnar collection without an exclusive lend", .{id.index()});
+                        }
+                    } else try self.writable(id, value, "initializes");
+                    try self.through(id, value, self.module.layoutOfStorage(mir.storageOf(field.value)).size, if (write) "reads from" else "initializes");
+                    try self.through(id, collection, self.module.layoutOfStorage(mir.storageOf(field.collection)).size, if (write) "writes to" else "reads from");
                 },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);

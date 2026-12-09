@@ -1896,11 +1896,17 @@ pub const Phase = struct {
                 const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, placement, viewsRead(source)) else empty_set;
                 try self.writeFrom(id, part.destination, destination, mir.typeOf(part.destination), deps, marks);
             },
-            .columnar_read => {
-                const field = mir.columnReadOf(id);
-                const source = self.base[field.source.index()];
-                try self.use(id, field.source, source, mir.typeOf(field.source), false);
-                try self.writeFrom(id, field.destination, self.base[field.destination.index()], mir.typeOf(field.destination), empty_set, empty_set);
+            .columnar_read, .columnar_write => {
+                const field = mir.columnTransferOf(id);
+                const collection = self.base[field.collection.index()];
+                const collection_type = mir.typeOf(field.collection);
+                const value = self.base[field.value.index()];
+                const value_type = mir.typeOf(field.value);
+                try self.use(id, field.collection, collection, collection_type, false);
+                if (mir.tagOf(id) == .columnar_write) {
+                    try self.use(id, field.value, value, value_type, false);
+                    if (collection.root != no_entity) try self.invalidate(collection.root, self.accessOf(collection, collection_type), id);
+                } else try self.writeFrom(id, field.value, value, value_type, empty_set, empty_set);
             },
             .load_indirect => {
                 const a = mir.unaryOf(id);
