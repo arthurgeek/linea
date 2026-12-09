@@ -5976,7 +5976,20 @@ const Lowerer = struct {
             };
         }
         const held = try self.typeAt(projection.base);
-        const value = try self.expr(projection.base);
+        const value = value: {
+            // A named aggregate field remains a place as the path continues.
+            // Reading a field of a growable column can materialize a value,
+            // whose address would lose the original storage and its loan.
+            if (self.types().get(held) == .struct_ and self.slotAt(projection.base) == null and
+                self.slotAt(selected) == null and self.res.constantNamed(selected) == .none)
+            {
+                if (self.typing.placeProjection(selected)) |outer| {
+                    if (outer.field != null and !outer.column)
+                        break :value try self.selectedAddress(selected, span);
+                }
+            }
+            break :value try self.expr(projection.base);
+        };
         if (held == .never) return value;
         const address = try self.observeLayers(value, held, projection.observations, span);
         if (projection.field) |field| {

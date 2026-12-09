@@ -4273,7 +4273,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\import std.env
         \\import std.mem
         \\@copyable
-        \\struct Particle { tag: UInt8, age: UInt64, x: Float32 }
+        \\struct Position { heading: UInt64 }
+        \\@copyable
+        \\struct Particle { tag: UInt8, age: UInt64, x: Float32, position: Position }
         \\impl Release for Particle {
         \\    fn release(sink self: Self) { let _ = self }
         \\}
@@ -4298,9 +4300,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles.as_slice().length() != 0 { return 1 }
         \\    &particles.reserve(7).unwrap()
         \\    if particles.as_slice().length() != 0 { return 2 }
-        \\    &particles.push(.{ tag = 11, age = 101, x = 5.0 }).unwrap()
-        \\    &particles.push(.{ tag = 22, age = 202, x = 6.0 }).unwrap()
-        \\    &particles.push(.{ tag = 33, age = 303, x = 7.0 }).unwrap()
+        \\    &particles.push(.{ tag = 11, age = 101, x = 5.0, position = .{ heading = 121 } }).unwrap()
+        \\    &particles.push(.{ tag = 22, age = 202, x = 6.0, position = .{ heading = 242 } }).unwrap()
+        \\    &particles.push(.{ tag = 33, age = 303, x = 7.0, position = .{ heading = 363 } }).unwrap()
         \\    let rows = particles.as_slice()
         \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
         \\    if forwarded.length() != 3 { return 3 }
@@ -4330,6 +4332,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles[1].age != 303 { return 19 }
         \\    set_fields(&particles[0].tag, &particles[0].age)
         \\    if particles[0].tag != 44 || particles[0].age != 805 || particles[1].tag != 33 { return 25 }
+        \\    particles[0].position.heading = 607
+        \\    let nested = particles.as_slice().subspan(start: 1, count: 1).unwrap()
+        \\    if particles[0].position.heading != 607 || observed_age(borrow nested[0].position.heading) != 363 { return 26 }
+        \\    set_fields(&particles[0].tag, &particles[0].position.heading)
+        \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
