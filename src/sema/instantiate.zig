@@ -2463,7 +2463,10 @@ const ArrayResultFlow = struct {
                 },
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
-                        self.seed(fact, .unresolved);
+                        // A type-qualified variant is a fresh value, rather
+                        // than storage projected through a field.
+                        const variant = typecheck.constructedVariant(self.ast, self.resolution, self.typing, item.expr);
+                        self.seed(fact, if (variant != null) .ordinary else .unresolved);
                         continue;
                     };
                     if (projection.isGrowableColumn(self.typing)) {

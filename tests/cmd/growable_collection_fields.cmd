@@ -32,3 +32,10 @@ An enclosing record retains the dependency on the vector's live storage.
   $ linea check live_field.lin 2> live_field.err
   [1]
   $ grep -Fq 'error[O-Borrow]' live_field.err
+
+Fresh empty values in ordinary record fields keep the same layout whether
+the variant name is qualified or inferred from the field.
+
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Reading { value: UInt64 }\nalias Selection = Option[mem.Slice[Reading]]\nstruct Cursor { selection: Selection }\nfn main() -> UInt8 {\n    defer let rows: @soa mem.Vec[Reading] = mem.Vec.new()\n    let named = Cursor { selection = Selection.None }\n    let inferred = Cursor { selection = .None }\n    if rows.length() == 0 && named.selection.is_none() && inferred.selection.is_none() { 0 } else { 1 }\n}\n' > empty_variants.lin
+  $ linea run --check-storage -O0 empty_variants.lin
+  $ linea run --check-storage -O3 empty_variants.lin
