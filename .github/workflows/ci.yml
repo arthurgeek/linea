@@ -318,7 +318,7 @@ jobs:
         # list and the enum disagree, so no entry can be dropped by
         # forgetting.
         sanitizer: [address, thread]
-        part: [corpus, runtime]
+        part: [corpus, runtime, transcripts]
         # A sanitizer whose run `changes` found inherited, or not needed.
         exclude: ${{ fromJSON(needs.changes.outputs.sanitize-exclude) }}
     steps:
@@ -360,8 +360,10 @@ jobs:
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
-      # Give the program cases their own runner and budget. The second runner
-      # tests the runtime, command transcripts and examples under the same sanitizer.
+      # Keep native runtime tests and the corpus on separate runners. Examples
+      # and command transcripts share the same compiler, checked runtime and
+      # scratch directory. Run examples first to warm the checked libraries
+      # before the serial transcript walk.
       - name: Runtime C tests under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
         # The runtime's own C tests, built by `cc` with the sanitizer's
@@ -371,11 +373,15 @@ jobs:
         run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Examples under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
-        run: nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+        if: matrix.part == 'transcripts'
+        # A cold runner can run out of memory when two large examples compile together.
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Command transcripts under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
+        if: matrix.part == 'transcripts'
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
@@ -390,13 +396,13 @@ jobs:
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
-        # corpus and transcript worker pools. The address runner shut down
-        # during transcripts with less than 1 GB available at three walkers.
-        # Use the existing two-walker limit for both sanitizers.
+        # corpus and transcript worker pools. Two concurrent heavy HTTP cases
+        # can exhaust runner resources under either sanitizer, even with
+        # example and transcript execution in separate jobs.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
