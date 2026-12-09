@@ -451,6 +451,8 @@ pub fn lower(
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;
     pool.raw_accesses.storage_push_columns = typing.raw_accesses.storage_push_columns;
+    pool.raw_accesses.vec_pop_columnar = typing.raw_accesses.vec_pop_columnar;
+    pool.raw_accesses.storage_take_columns = typing.raw_accesses.storage_take_columns;
     owned_pool = pool;
 
     // Keep each transferred allocation owned until the final function handoff.
@@ -6633,6 +6635,19 @@ const Lowerer = struct {
                 .put => self.transferColumnarSlot(settled[0], all[1], all[2], all[2], all[3], all[4], span),
                 .take => self.transferColumnarSlot(settled[0], all[1], all[2], all[3], all[4], null, span),
             };
+        }
+        if (d == self.library.raw.slot_empty_columnar) {
+            const typing = self.types();
+            if (typing.get(ty) != .struct_ or typing.layoutOf(ty).size != 0 or typing.mayCarryDependencies(ty)) {
+                _ = try self.b.setTerminator(self.block, .{
+                    .tag = .trap,
+                    .ty = .unit,
+                    .span = span,
+                    .data = .{ .trap = .{ .kind = .unreachable_reached } },
+                });
+                _ = try self.afterNoreturn(span);
+            }
+            return self.readThrough(try self.baseFor(ty, span, null), ty, span);
         }
         if (d == self.library.raw.slot_release_is_empty) {
             const layout = self.types().layoutOf(settled[0]);

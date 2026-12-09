@@ -332,12 +332,16 @@ pub const RawAccesses = struct {
     slot_relocate_columns: DeclId = .none,
     slot_take_columnar: DeclId = .none,
     slot_put_columnar: DeclId = .none,
+    slot_empty_columnar: DeclId = .none,
     vec_reserve: DeclId = .none,
     vec_reserve_columnar: DeclId = .none,
     storage_reserve_columns: DeclId = .none,
     vec_push: DeclId = .none,
     vec_push_columnar: DeclId = .none,
     storage_push_columns: DeclId = .none,
+    vec_pop: DeclId = .none,
+    vec_pop_columnar: DeclId = .none,
+    storage_take_columns: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -524,12 +528,16 @@ pub const RawAccesses = struct {
             .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
             .slot_take_columnar = rawAccessDecl(program, ast, "slot_take_columnar", 5),
             .slot_put_columnar = rawAccessDecl(program, ast, "slot_put_columnar", 5),
+            .slot_empty_columnar = rawAccessDecl(program, ast, "slot_empty_columnar", 1),
             .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
             .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
             .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
             .vec_push = memberOf(program, ast, "mem", "Vec", "push"),
             .vec_push_columnar = memberOf(program, ast, "mem", "Vec", "_push_columnar"),
             .storage_push_columns = memberOf(program, ast, "mem", "Storage", "push_columns"),
+            .vec_pop = memberOf(program, ast, "mem", "Vec", "pop"),
+            .vec_pop_columnar = memberOf(program, ast, "mem", "Vec", "_pop_columnar"),
+            .storage_take_columns = memberOf(program, ast, "mem", "Storage", "take_columns"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
@@ -1023,6 +1031,7 @@ pub const RawAccesses = struct {
     pub fn columnarVectorMethod(self: RawAccesses, d: DeclId) ?DeclId {
         if (d != .none and d == self.vec_reserve and self.vec_reserve_columnar != .none) return self.vec_reserve_columnar;
         if (d != .none and d == self.vec_push and self.vec_push_columnar != .none) return self.vec_push_columnar;
+        if (d != .none and d == self.vec_pop and self.vec_pop_columnar != .none) return self.vec_pop_columnar;
         return null;
     }
 
@@ -1031,11 +1040,12 @@ pub const RawAccesses = struct {
     pub fn columnarVectorBacking(self: RawAccesses, d: DeclId) ?DeclId {
         if (d != .none and d == self.vec_reserve_columnar and self.storage_reserve_columns != .none) return self.storage_reserve_columns;
         if (d != .none and d == self.vec_push_columnar and self.storage_push_columns != .none) return self.storage_push_columns;
+        if (d != .none and d == self.vec_pop_columnar and self.storage_take_columns != .none) return self.storage_take_columns;
         return null;
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

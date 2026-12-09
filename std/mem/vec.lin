@@ -1111,6 +1111,16 @@ impl[T, A: Allocator] Vec[T, A] {
 }
 
 impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
+    fn _pop_columnar(inout self: Self) -> Option[T] where carries(.Some: self) {
+        if self.len == 0 {
+            return .None
+        }
+        let index = self.len - 1
+        let value = &self.storage.take_columns(self.len, index)
+        self.len = index
+        .Some(value)
+    }
+
     fn _push_columnar(inout self: Self, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
         &self.storage.push_columns(self.len, value)?
         self.len += 1

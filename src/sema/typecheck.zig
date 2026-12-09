@@ -24477,7 +24477,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24524,7 +24524,7 @@ const Checker = struct {
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
         if (d == raw.span or d == raw.buffer_span or d == raw.subspan or d == raw.slice_place or d == raw.view_place or raw.processText(d) != null) return self.validSpanSignature(d);
-        const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_release_is_empty or d == raw.slice_address or d == raw.number_address) 1 else 2;
+        const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.slice_address or d == raw.number_address) 1 else 2;
         const tps = self.ast.declTypeParams(d);
         if (tps.len != count or self.ast.declVisibility(d) != .private) return false;
         const result = try self.declaredResultType(d);
@@ -24583,7 +24583,7 @@ const Checker = struct {
                 buffer_args.len == 1 and buffer_args[0] == self.param_types[d.index()][1] and
                 try self.declaredParamType(d, 1) == .u64 and ps[1].convention == .read;
         }
-        if (d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_release_is_empty) {
+        if (d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty) {
             const shape = try self.declaredParamType(d, 0);
             const declared = self.program.libraryDeclIn("mem", "SlotType") orelse return false;
             const applied = self.builder.appliedTo(shape);
@@ -24591,6 +24591,8 @@ const Checker = struct {
             if (ps.len == 0 or ps[0].convention != .read or self.builder.view().declOfType(shape) != declared or
                 applied.len != 1 or applied[0] != element) return false;
             if (d == raw.stride) return ps.len == 1 and result == .u64;
+            if (d == raw.slot_empty_columnar)
+                return ps.len == 1 and tps[0].kind == .type and result == element and self.builder.get(element).parameter.requirement == .copyable;
             if (d == raw.slot_column_extent) {
                 const types = self.builder.view();
                 const payload = types.appliedTo(result);

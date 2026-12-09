@@ -5559,6 +5559,8 @@ The private `std.mem` primitives `slot_put_columnar` and
 value and the columns in an exclusive backing buffer. Insertion checks
 capacity. Taking a row checks the live count and cannot reach spare
 capacity. Both check the buffer geometry before moving any field.
+The private `slot_empty_columnar` primitive forms the owned value of a
+zero-sized row without a backing address.
 
 The private `std.mem` primitive `slot_release_is_empty` takes the element
 shape and a consuming function value. The compiler answers whether the
