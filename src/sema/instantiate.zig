@@ -2100,6 +2100,7 @@ const ArrayResultFlow = struct {
         body: @import("../ownership/cfg.zig").ValueFlow.Body,
         instance: InstanceId,
         result: ?Fact,
+        returns_growable_sum: bool,
         pool: *Typing.Builder,
         scope: types_mod.Instantiation,
     ) !void {
@@ -2155,6 +2156,9 @@ const ArrayResultFlow = struct {
                 if (source == .none) continue;
                 switch (tag) {
                     .returned => if (result) |destination| {
+                        // `?` constructs the failing variant in the enclosing
+                        // result's layout. Only the success payload chooses it.
+                        if (returns_growable_sum and self.ast.exprTag(operations.items(.expression)[index]) == .try_) continue;
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;
                         if (operations.items(.projection)[index] == .whole) {
@@ -2468,6 +2472,8 @@ const ArrayResultFlow = struct {
             defer self.table.gpa.free(scope.args);
             const ty = try scope.through(pool, source.returns);
             const result = if (self.canCarryColumnar(pool, ty)) try self.add() else null;
+            const returns_growable_sum = self.table.has_growable_construction and result != null and
+                pool.view().columnarSumSuccess(ty) != null;
             self.results.items[ordinal] = result;
             const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
                 .declaration => |decl| .{ .declaration = decl },
@@ -2475,7 +2481,7 @@ const ArrayResultFlow = struct {
                 else => unreachable,
             };
             if (execution.bodyFor(body_key)) |body|
-                try self.recordBody(execution, body, instance_id, result, pool, scope);
+                try self.recordBody(execution, body, instance_id, result, returns_growable_sum, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
             if (self.table.array_storage_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {

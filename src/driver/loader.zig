@@ -4192,6 +4192,10 @@ test "columnar Vec survives Result propagation and keeps an ordinary error" {
         \\struct Particle { x: Float32 }
         \\alias Answer = Result[mem.Vec[Particle], UInt8]
         \\fn wrap(sink value: mem.Vec[Particle]) -> Answer { .Ok(value) }
+        \\fn forward(sink answer: Answer) -> Answer {
+        \\    let value = answer?
+        \\    .Ok(value)
+        \\}
         \\fn count(sink answer: Answer) -> Result[UInt64, UInt8] {
         \\    let value = answer?
         \\    let _length = value.length()
@@ -4199,7 +4203,7 @@ test "columnar Vec survives Result propagation and keeps an ordinary error" {
         \\}
         \\fn main() -> UInt8 {
         \\    let value: mem.Vec[Particle] = mem.Vec.new()
-        \\    let _answer = count(wrap(value))
+        \\    let _answer = count(forward(wrap(value)))
         \\    panic("finished")
         \\}
     );

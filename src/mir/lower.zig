@@ -3160,6 +3160,12 @@ const Lowerer = struct {
         return base;
     }
 
+    fn columnarVariantDestination(self: *Lowerer, ty: TypeId, mode: types_mod.ArrayStorage, span: Span) std.mem.Allocator.Error!?Dest {
+        if (!mode.isGrowableColumnar()) return null;
+        const slot = try self.b.addStorageLocal(.{ .ty = ty, .array = mode }, .value);
+        return .{ .at = try self.emit(.addr_of, ty, span, .{ .local = slot }) };
+    }
+
     /// `Shape.Circle(3)`. Builds the variant rather than calling anything.
     fn construct(self: *Lowerer, id: ExprId, ty: TypeId, span: Span, dest: ?*Dest) std.mem.Allocator.Error!InstId {
         const c = self.ast.call(id);
@@ -3173,13 +3179,8 @@ const Lowerer = struct {
         const variant = self.variantIndex(self.ast.withoutGroups(c.callee));
         const carried: Carried = .{ .written = c.args };
         if (dest == null) {
-            const mode = try self.knownValueStorage(id, ty);
-            if (mode.isGrowableColumnar()) {
-                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
-                const slot = try self.b.addStorageLocal(storage, .value);
-                var owned: Dest = .{ .at = try self.emit(.addr_of, ty, span, .{ .local = slot }) };
-                return self.buildVariant(ty, variant, carried, span, &owned);
-            }
+            var owned = try self.columnarVariantDestination(ty, try self.knownValueStorage(id, ty), span);
+            if (owned) |*target| return self.buildVariant(ty, variant, carried, span, target);
         }
         return self.buildVariant(ty, variant, carried, span, dest);
     }
@@ -4092,7 +4093,9 @@ const Lowerer = struct {
         else
             &.{try self.carriedAt(carrier, value, bad, 0, self.types().variantFieldType(carrier, bad, 0), span)};
 
-        try self.returnFrom(try self.buildVariant(answers, answers_bad, .{ .values = carried }, span, null), span);
+        var owned = try self.columnarVariantDestination(answers, self.b.return_array, span);
+        const dest = if (owned) |*target| target else null;
+        try self.returnFrom(try self.buildVariant(answers, answers_bad, .{ .values = carried }, span, dest), span);
 
         // The width comes from the same variant the offset does. Read from
         // `ty` instead, an expression whose recorded type disagreed with the
