@@ -57,6 +57,18 @@ fn main() -> UInt8 {
     }
 }
 
+fn check_split_upload(device: gpu.Device, inout rows: @soa mem.View[Reading]) -> Bool {
+    let first = copy(rows[0])
+    let last = copy(rows[rows.length() - 1])
+    let job = gpu.submit_view_rows[Reading, Float32](device, rows, adjust_reading).unwrap()
+    rows[0].signal = -10.0
+    defer let result = job.wait().unwrap()
+    defer let host = gpu.download(result).unwrap()
+    host.length() == rows.length() &&
+        host[0].to_bits() == adjust_reading(first).to_bits() &&
+        host[host.length() - 1].to_bits() == adjust_reading(last).to_bits()
+}
+
 test "a narrowed growable column uploads and runs on the device" {
     defer let device = match gpu.Device.open() {
         Ok(opened) => opened,
@@ -65,7 +77,7 @@ test "a narrowed growable column uploads and runs on the device" {
             return .Err(testing.skip("GPU device unavailable"))
         },
     }
-    defer let rows = readings()
+    defer var rows = readings()
     let selected: @soa mem.Slice[Reading] = rows.as_slice().subspan(start: 2, count: 5).unwrap()
     let signals = selected.signal
     defer let input = device.upload(signals, [signals.length()]).unwrap()
@@ -81,4 +93,10 @@ test "a narrowed growable column uploads and runs on the device" {
         let row = copy(selected[i])
         testing.assert_eq(adjusted_host[i].to_bits(), adjust_reading(row).to_bits(), "device row result disagrees with the CPU")?
     }
+    var checked = false
+    var upload = inout [inout checked, read device] |inout _: mem.View[Reading], inout right: mem.View[Reading]| {
+        checked = check_split_upload(device, &right)
+    }
+    &rows.split(7, &upload)
+    testing.assert(checked && rows[6].signal == 6.0 && rows[7].signal == -10.0, "device split upload lost the row range or its snapshot")?
 }

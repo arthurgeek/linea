@@ -2880,14 +2880,14 @@ the row implements `Release`. Otherwise `finish()` can dispose an empty
 allocation and returns the original owner if rows remain live. An individual
 column cannot be handed off from the shared allocation.
 
-`gpu.submit_rows` takes a qualified borrowed slice and
-`gpu.submit_vector_rows` takes a qualified vector. A statically selected
-row callable can enter the typed binary GPU path when its only uses of the
-row are reads of two distinct scalar fields and the resulting computation
+`gpu.submit_rows` takes a qualified slice, `gpu.submit_vector_rows` takes a
+qualified vector, and `gpu.submit_view_rows` takes a qualified view. A
+statically selected row callable can enter the typed binary GPU path when
+its only uses of the row are reads of two distinct scalar fields and the computation
 passes device admission. The source layout and live range determine which
 elements are copied. The copy finishes before submission returns, so the
 pending job does not borrow the host collection. A refused callable
-returns `.UnsupportedFunction`; an admitted job follows the existing GPU
+returns `.UnsupportedFunction`. An admitted job follows the existing GPU
 ownership and settlement contracts.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector

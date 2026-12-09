@@ -109,9 +109,9 @@ completion or discard.
 
 Project a column from a growable `@soa` collection to pass a contiguous
 slice to `Device.upload`. To compute from two columns at once,
-`gpu.submit_rows` accepts a qualified slice, and
-`gpu.submit_vector_rows` accepts a qualified vector. Give either function a
-named numerical function that reads two scalar fields of one row. The
+`gpu.submit_rows` accepts a qualified slice, `gpu.submit_vector_rows` a
+qualified vector, and `gpu.submit_view_rows` a qualified writable range.
+Pass a named numerical function that reads two scalar fields of one row. The
 compiler identifies the columns, and the submission copies only their
 selected live rows. Call `wait()` to obtain the device tensor and
 `gpu.download` when the CPU needs its values.

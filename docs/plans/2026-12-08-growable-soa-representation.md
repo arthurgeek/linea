@@ -88,7 +88,10 @@ On arm64 macOS with an Apple M1 Pro, the standard-library test
 `projected uploads hold device inputs through pending zip settlement` passed
 with skips denied. It checks a narrowed slice and the complete live vector,
 releases the host owner before waiting, and compares every downloaded value.
-It also checks refusal of a function that forwards its complete row.
+It covers an empty range, abandoning a second queued job after releasing
+the same host vector, and refusal of a function that forwards its complete row.
 The `examples/growable_soa.lin` test passed with skips denied on the same
 device. It compares each narrowed device result with the ordinary function
-on the CPU. Physical GPU execution on other hardware remains unverified.
+on the CPU and verifies that a submission from a writable split snapshots
+that side's original field values. Physical GPU execution on other hardware
+remains unverified.

@@ -1533,6 +1533,7 @@ pub const TableBuilder = struct {
     discovery_visits: usize = 0,
     gpu_submit_rows: DeclId = .none,
     gpu_submit_vector_rows: DeclId = .none,
+    gpu_submit_view_rows: DeclId = .none,
     gpu_submit_columns: DeclId = .none,
     gpu_row_fields: ?std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = null,
     gpu_row_submissions: GpuRowSubmissions = .empty,
@@ -1819,6 +1820,7 @@ fn instantiateWithReceipts(
     errdefer out.deinit();
     out.builder.gpu_submit_rows = program.libraryDeclIn("gpu", "submit_rows") orelse .none;
     out.builder.gpu_submit_vector_rows = program.libraryDeclIn("gpu", "submit_vector_rows") orelse .none;
+    out.builder.gpu_submit_view_rows = program.libraryDeclIn("gpu", "submit_view_rows") orelse .none;
     out.builder.gpu_submit_columns = program.libraryDeclIn("gpu", "_submit_uploaded_columns") orelse .none;
     var constructions = typing.columnar_constructions.valueIterator();
     while (constructions.next()) |mode| {
@@ -4133,7 +4135,8 @@ const Discovery = struct {
                 return;
             },
         };
-        if (named == self.table.gpu_submit_rows and try self.prepareGpuRowSubmission(normal, .columnar_range)) return;
+        if ((named == self.table.gpu_submit_rows or named == self.table.gpu_submit_view_rows) and
+            try self.prepareGpuRowSubmission(normal, .columnar_range)) return;
         if (named == self.table.gpu_submit_vector_rows and try self.prepareGpuRowSubmission(normal, .columnar_vec)) return;
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
