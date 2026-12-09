@@ -590,7 +590,7 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
     const id = plan.destination.instruction.index();
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = .at(n) };
-    const count = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
+    const count = (try guardedBorrowedCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
     try w.print(
         \\    %direct_first = arith.constant {d} : i64
         \\    %direct_target = llvm.getelementptr %l{d}_slice_base{d}[%direct_first] : (!llvm.ptr, i64) -> !llvm.ptr, i8
@@ -642,7 +642,7 @@ pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (
         const count = runtimeBoundValue(bound);
         break :interval .{ .end = count, .count = count };
     } else null;
-    const elements = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
+    const elements = (try guardedBorrowedCount(gpa, null, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
     try w.print(
         \\    %copy_empty{0d} = arith.constant 0 : i64
         \\    %copy_nonempty{0d} = arith.cmpi ne, {1s}, %copy_empty{0d} : i64
@@ -702,7 +702,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (access.guarded and !region.conditional) return .{ .row = row, .reason = .access };
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
             if (access.borrowed) |fields| {
-                const size = module.layoutOf(f.locals[access.storage.index()]).size;
+                const size = module.layoutOfStorage(f.slotStorageOf(access.storage)).size;
                 if (access.origin != (if (access.writes) regions.Access.Origin.mutable_parameter else .readonly_parameter) or access.guarded or
                     selection.stages != null or access.firstBorrowedIndex(region.first, region.count) == null or
                     module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
@@ -1109,7 +1109,7 @@ fn guardDisjoint(operations: *vector.Operations, left: ByteRange, right: ByteRan
 
 /// A failed descriptor guard leaves the cursor untouched. The scalar loop
 /// keeps its original check and failure order in that case.
-fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses: []const regions.Access, first_index: u64, iteration_count: u64, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
+fn guardedBorrowedCount(gpa: Allocator, context: anytype, operations: *vector.Operations, accesses: []const regions.Access, first_index: u64, iteration_count: u64, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
     const w = operations.w;
     var interval = runtime;
     var all_fit: ?vector.Value = null;
@@ -1162,7 +1162,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
         const length_offset = operations.fresh(.u64, .uniform);
         const base_field = operations.fresh(.u64, .uniform);
         const length_field = operations.fresh(.u64, .uniform);
-        const base = operations.fresh(.u64, .uniform);
+        const backing = operations.fresh(.u64, .uniform);
         const length = operations.fresh(.u64, .uniform);
         const limit = operations.fresh(.u64, .uniform);
         const extent_fits = operations.fresh(.bool_, .uniform);
@@ -1172,8 +1172,13 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses
         try w.print("    {s} = arith.constant {d} : i64\n    {s} = arith.constant {d} : i64\n", .{ base_offset.text(), fields.base_offset, length_offset.text(), fields.length_offset });
         try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ base_field.text(), descriptor.text(), base_offset.text() });
         try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ length_field.text(), descriptor.text(), length_offset.text() });
-        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ base.text(), base_field.text() });
+        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ backing.text(), base_field.text() });
         try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ length.text(), length_field.text() });
+        const base = if (@TypeOf(context) == @TypeOf(null)) backing else if (access.record_column) |column| base: {
+            const address = operations.fresh(.u64, .uniform);
+            try context.borrowedColumnBase(access.instruction, access.address, descriptor.text(), backing.text(), address.text(), column);
+            break :base address;
+        } else backing;
         const row_stride: u64 = @intCast(access.stride);
         try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / row_stride)) });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
@@ -1382,7 +1387,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         };
         break :interval .{ .end = end, .count = count };
     } else null;
-    const borrowed_count = try guardedBorrowedCount(gpa, &operations, region.accesses, region.first, region.count, runtime, n);
+    const borrowed_count = try guardedBorrowedCount(gpa, context, &operations, region.accesses, region.first, region.count, runtime, n);
     const dynamic_count = borrowed_count orelse if (runtime) |interval| interval.count else null;
     if (dynamic_count) |count| {
         try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });

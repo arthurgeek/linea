@@ -17,7 +17,7 @@ pub const Sequential = union(enum) {
 };
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter, mutable_parameter };
-    pub const Cell = struct { storage: mir.LocalId, offset: i128 };
+    pub const Cell = struct { storage: mir.LocalId, offset: i128, column: ?u32 };
     pub const Borrowed = struct {
         base_offset: u64,
         length_offset: u64,
@@ -92,7 +92,7 @@ pub const Access = struct {
     }
 
     pub fn cell(self: Access) Cell {
-        return .{ .storage = self.storage, .offset = self.offset };
+        return .{ .storage = self.storage, .offset = self.offset, .column = self.record_column };
     }
 };
 pub const OrReduction = struct {
@@ -219,6 +219,13 @@ pub const Report = struct {
     }
 
     pub fn matchesBorrowedRecord(self: *const Report, region: Region, module: *const mir.Module, f: *const mir.Mir, access: Access) bool {
+        if (f.tagOf(access.address) == .columnar_field_addr) {
+            const column = borrowedColumn(module, f, access.address, access.writes) orelse return false;
+            return access.record_field and access.borrowed_field_offset == null and access.indexed == null and access.extent == 0 and
+                access.storage == column.storage and access.record_column == column.column and access.stride == column.stride and
+                std.meta.eql(access.borrowed, @as(?Access.Borrowed, column.fields)) and
+                self.matchesBorrowedDisplacement(region, column.index, column.stride, 0, access.offset);
+        }
         const record = borrowedRecord(module, f, access.address, access.storage) orelse return false;
         const fields = access.borrowed orelse return false;
         const raw = f.rawAddressOf(f.rawAccessOf(record.row_address)) orelse return false;
@@ -233,12 +240,16 @@ pub const Report = struct {
         if (base.local != access.storage or length.local != access.storage or base.offset != fields.base_offset or length.offset != fields.length_offset or
             f.tagOf(row.rhs) != .constant or f.constantOf(row.rhs) != record.stride or
             f.tagOf(extent.rhs) != .constant or f.constantOf(extent.rhs) != record.stride) return false;
+        return self.matchesBorrowedDisplacement(region, row.lhs, record.stride, record.field_offset, access.offset);
+    }
+
+    fn matchesBorrowedDisplacement(self: *const Report, region: Region, index: mir.InstId, stride: u64, field_offset: u32, offset: i128) bool {
         const proof = self.record_affine orelse return false;
         const limit, const overflow = @addWithOverflow(region.first, region.count);
         if (overflow != 0 or proof.first != region.first or proof.limit != limit or !std.meta.eql(proof.runtime_bound, region.runtime_bound)) return false;
-        const expression = proof.offsets.get(row.lhs) orelse return false;
-        const displacement = borrowedDisplacement(expression, record.stride, record.field_offset) orelse return false;
-        return expression.stride == 1 and access.offset == displacement;
+        const expression = proof.offsets.get(index) orelse return false;
+        const displacement = borrowedDisplacement(expression, stride, field_offset) orelse return false;
+        return expression.stride == 1 and offset == displacement;
     }
 
     pub fn deinit(self: *Report) void {
@@ -610,7 +621,8 @@ const BorrowedAccess = struct {
     storage: mir.LocalId,
     fields: Access.Borrowed,
     stride: u64,
-    field_offset: ?u32,
+    field_offset: ?u32 = null,
+    column: ?u32 = null,
     index: mir.InstId,
     control: [26]mir.InstId,
 };
@@ -670,6 +682,46 @@ fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.Local
     return .{ .local = local, .offset = std.math.cast(u64, f.constantOf(field.offset)) orelse return null, .address = address, .base = field.base };
 }
 
+fn borrowedColumn(module: *const mir.Module, f: *const mir.Mir, address: mir.InstId, writes: bool) ?BorrowedAccess {
+    const part = f.columnTransferOf(address);
+    const ordinal = part.ordinal orelse return null;
+    if (f.tagOf(part.collection) != .load or f.tagOf(part.bounds) != .check) return null;
+    const local = f.localOf(part.collection);
+    if (local.index() >= f.param_count or f.slotRoleOf(local) != .managed_address) return null;
+    const storage = f.slotStorageOf(local);
+    if (storage.array != .columnar_range or !storage.compatible(f.storageOf(part.collection))) return null;
+    const types = &module.types;
+    const collection = types.collectionOf(storage.ty) orelse return null;
+    if (collection.kind == .vec or (writes and collection.kind != .view) or ordinal >= types.fieldCount(collection.row)) return null;
+    const convention = types.callableParams(types.get(f.signature).callable)[local.index()].convention;
+    if (convention != .inout and (writes or convention != .read)) return null;
+    const member = types.fieldStorage(collection.row, ordinal);
+    if (member.array != .ordinary or !member.compatible(f.storageOf(address)) or !lanes.scalarValue(member.ty)) return null;
+    const stride = types.strideOf(member.ty);
+    if (stride == 0) return null;
+    const layout = types.columnarRangeLayout();
+    const check = f.checkOf(part.bounds);
+    if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt) return null;
+    const indices = f.binaryOf(check.value);
+    if (indices.lhs != part.row) return null;
+    const count = descriptorField(f, indices.rhs) orelse return null;
+    if (count.base != part.collection or count.offset != layout.offset(.count)) return null;
+    var result: BorrowedAccess = .{
+        .storage = local,
+        .fields = .{
+            .base_offset = layout.offset(.base),
+            .length_offset = layout.offset(.count),
+            .descriptor_bytes = layout.storage.size,
+        },
+        .stride = stride,
+        .column = ordinal,
+        .index = part.row,
+        .control = @splat(.none),
+    };
+    result.control[0..6].* = .{ address, part.collection, part.bounds, check.value, indices.rhs, count.address };
+    return result;
+}
+
 fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *const AddressChecks) ?struct { check: mir.InstId, input: mir.InstId } {
     const check = checks.overflow.get(product) orelse return null;
     if (f.tagOf(product) != .mul) return null;
@@ -706,6 +758,7 @@ fn shiftedIndex(f: *const mir.Mir, id: mir.InstId, checks: *const AddressChecks)
 fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, checks: *const AddressChecks) ?BorrowedAccess {
     const writes = f.tagOf(id) == .store_indirect;
     const address = if (writes) f.binaryOf(id).lhs else f.unaryOf(id);
+    if (f.tagOf(address) == .columnar_field_addr) return borrowedColumn(module, f, address, writes);
     const row_address = storageAddress(f, address) orelse return null;
     const raw = f.rawAccessOf(row_address);
     const parts = f.rawAddressOf(raw) orelse return null;
@@ -969,7 +1022,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 .store_indirect => f.binaryOf(id).lhs,
                 else => continue,
             };
-            if (storageAddress(f, address) == null) continue;
+            if (f.tagOf(address) != .columnar_field_addr and storageAddress(f, address) == null) continue;
             if (dominated_latches[block.index()] != latch_count)
                 return refused(&report, .unsupported_access, id);
             const proof = borrowedAccess(module, f, id, &address_checks) orelse return refused(&report, .unsupported_access, id);
@@ -1135,7 +1188,8 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                             .origin = if (writes) .mutable_parameter else .readonly_parameter,
                             .borrowed = proof.fields,
                             .borrowed_field_offset = proof.field_offset,
-                            .record_field = proof.field_offset != null,
+                            .record_field = proof.field_offset != null or proof.column != null,
+                            .record_column = proof.column,
                             .offset = displacement,
                             .stride = proof.stride,
                             .bytes = bytes,
@@ -1144,7 +1198,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                             .guarded = false,
                         };
                         if (access.firstBorrowedIndex(first, limit - first) == null) return refused(&report, .unsupported_access, id);
-                        if (proof.field_offset != null) {
+                        if (access.record_field) {
                             if (report.record_affine == null)
                                 report.record_affine = .{ .first = first, .limit = limit, .runtime_bound = runtime_bound };
                             try report.record_affine.?.offsets.put(retained, proof.index, expression);

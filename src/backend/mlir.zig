@@ -3145,6 +3145,34 @@ const FunctionEmitter = struct {
         try self.w.print("    %vr{d}_cell_offset{d} = arith.addi %vr{d}_offset{d}, %vr{d}_delta{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
     }
 
+    fn columnarPrefix(self: *FunctionEmitter, n: usize, row: TypeId, column: u32) std.Io.Writer.Error!void {
+        var placement: @import("../support/column_layout.zig").Placement = .{ .count = 0, .limit = std.math.maxInt(u64) };
+        try self.w.print("    %vr{d}_end0 = arith.constant 0 : i64\n", .{n});
+        for (0..@as(usize, column) + 1) |ordinal| {
+            const field = self.module.layoutOfStorage(self.module.types.fieldStorage(row, @intCast(ordinal)));
+            const slot = placement.append(field.size, field.alignment).?;
+            try self.columnarOffset(n, ordinal, field.alignment, slot.stride, ordinal < column);
+        }
+    }
+
+    /// The verified range retains the allocation's checked capacity and its
+    /// live origin. Use both before the packet loop computes relative rows.
+    pub fn borrowedColumnBase(self: *FunctionEmitter, instruction: InstId, address: InstId, descriptor: []const u8, backing: []const u8, base: []const u8, column: u32) std.Io.Writer.Error!void {
+        const part = self.mir.columnTransferOf(address);
+        const layout = self.module.types.columnarRangeLayout();
+        const row = self.module.types.collectionOf(self.mir.typeOf(part.collection)).?.row;
+        // Scalar cleanup emits the original instruction with its own names.
+        const n = self.mir.insts.len + instruction.index();
+        for ([_]types_mod.ColumnarRangeLayout.Field{ .capacity, .start }) |field| {
+            const word = @tagName(field);
+            try self.w.print("    %vr{d}_{s}_at = llvm.getelementptr {s}[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{ n, word, descriptor, layout.offset(field) });
+            try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ n, word, n, word });
+        }
+        try self.columnarPrefix(n, row, column);
+        try self.columnarCellOffset(n, column, "start");
+        try self.w.print("    {s} = arith.addi {s}, %vr{d}_cell_offset{d} : i64\n", .{ base, backing, n, column });
+    }
+
     fn columnarProjection(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
         const column = self.mir.columnProjectionOf(id);
         const n = id.index();
@@ -3152,13 +3180,7 @@ const FunctionEmitter = struct {
         const row = types.collectionOf(self.mir.typeOf(column.owner)).?.row;
         const vector = self.mir.storageOf(column.owner).array == .columnar_vec;
         if (vector) try self.columnarVectorWords(n, column.owner) else try self.columnarRangeWords(n, column.owner);
-        var placement: @import("../support/column_layout.zig").Placement = .{ .count = 0, .limit = std.math.maxInt(u64) };
-        try self.w.print("    %vr{d}_end0 = arith.constant 0 : i64\n", .{n});
-        for (0..@as(usize, column.ordinal) + 1) |ordinal| {
-            const field = self.module.layoutOfStorage(types.fieldStorage(row, @intCast(ordinal)));
-            const slot = placement.append(field.size, field.alignment).?;
-            try self.columnarOffset(n, ordinal, field.alignment, slot.stride, ordinal < column.ordinal);
-        }
+        try self.columnarPrefix(n, row, column.ordinal);
         try self.columnarCellOffset(n, column.ordinal, if (vector) "zero" else "start");
         try self.w.print("    %vr{d}_slice_base = arith.addi %vr{d}_base, %vr{d}_cell_offset{d} : i64\n", .{ n, n, n, column.ordinal });
         const descriptor = self.mir.typeOf(column.destination);
