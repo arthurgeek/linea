@@ -119,9 +119,11 @@ pub fn adapt(
     types: *const types_mod.Typing,
     body: *const Mir,
     scalar_signature: types_mod.TypeId,
+    fields: [2]FieldOrdinal,
 ) !?Mir {
     var plan = (try select(gpa, types, body)) orelse return null;
     defer plan.deinit(gpa);
+    for (fields, plan.inputs) |field, input| if (field != input.field) return null;
     const signature = switch (types.get(scalar_signature)) {
         .callable => |signature| signature,
         else => return null,

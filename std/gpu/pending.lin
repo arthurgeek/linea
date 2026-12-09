@@ -199,9 +199,22 @@ pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: Pen
     }
 }
 
+/// Copy the live columns used by a statically known row function and queue a
+/// result on the device. Only admitted numerical row functions have a kernel.
+pub fn submit_rows[Row, T: Element](
+    device: Device,
+    rows: @soa mem.Slice[Row],
+    body: fn(row: Row) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] {
+    let _ = borrow device
+    let _ = borrow rows
+    let _ = borrow body
+    .Err(.UnsupportedFunction)
+}
+
 // The projections describe live rows. Upload copies them before submission,
 // and the queued job owns native references to the temporary device inputs.
-internal fn submit_uploaded_columns[L: Element, R: Element, T: Element](
+internal fn _submit_uploaded_columns[L: Element, R: Element, T: Element](
     device: Device,
     left: mem.Slice[L],
     right: mem.Slice[R],
@@ -227,8 +240,12 @@ struct UploadReading {
     count: UInt32,
 }
 
-fn adjust_uploaded(baseline: Float32, count: UInt32) -> Float32 {
-    baseline + Float32(count)
+fn adjust_uploaded(reading: UploadReading) -> Float32 {
+    reading.baseline + Float32(reading.count)
+}
+
+fn forward_uploaded(reading: UploadReading) -> Float32 {
+    adjust_uploaded(reading) + reading.baseline + Float32(reading.count)
 }
 
 test "projected uploads hold device inputs through pending zip settlement" {
@@ -245,10 +262,18 @@ test "projected uploads hold device inputs through pending zip settlement" {
     &readings.push(.{ ignored = 98, baseline = -0.5, count = 4 }).unwrap()
     &readings.push(.{ ignored = 97, baseline = 2.25, count = 7 }).unwrap()
     let live: @soa mem.Slice[UploadReading] = readings.as_slice().subspan(start: 1, count: 2).unwrap()
-    let pending = submit_uploaded_columns[Float32, UInt32, Float32](device, live.baseline, live.count, adjust_uploaded).unwrap()
+    let refused = match submit_rows[UploadReading, Float32](device, live, forward_uploaded) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(job) => {
+            job.release()
+            false
+        },
+    }
+    let pending = submit_rows[UploadReading, Float32](device, live, adjust_uploaded).unwrap()
     readings.release()
     defer let result = pending.wait().unwrap()
     defer let actual = download(result).unwrap()
+    testing.assert(refused, "a whole-row forwarding callable entered the device ABI")?
     testing.assert_eq(actual.length(), UInt64(2), "device extent lost the selected range")?
     testing.assert_eq(actual[0].to_bits(), Float32(3.5).to_bits(), "first projected row differs")?
     testing.assert_eq(actual[1].to_bits(), Float32(9.25).to_bits(), "second projected row differs")?

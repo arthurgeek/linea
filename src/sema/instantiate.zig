@@ -1231,7 +1231,37 @@ const RequestSchemaInputs = struct {
     }
 };
 
+pub const GpuRowSubmission = struct {
+    submit_columns: DeclId,
+    inputs: [2]types_mod.FieldOrdinal,
+    slice_types: [2]TypeId,
+    arguments: [3]TypeId,
+    scalar_signature: TypeId,
+
+    const Fields = struct {
+        first: ?types_mod.FieldOrdinal = null,
+        second: ?types_mod.FieldOrdinal = null,
+        too_many: bool = false,
+
+        fn note(self: *Fields, field: types_mod.FieldOrdinal) void {
+            if (self.first == field or self.second == field) return;
+            if (self.first == null) self.first = field else if (self.second == null) self.second = field else self.too_many = true;
+        }
+
+        fn ordered(self: Fields) ?[2]types_mod.FieldOrdinal {
+            if (self.too_many) return null;
+            const first = self.first orelse return null;
+            const second = self.second orelse return null;
+            return if (first.index() < second.index()) .{ first, second } else .{ second, first };
+        }
+    };
+};
+
+const GpuRowSubmissions = std.AutoHashMapUnmanaged(ExprId, GpuRowSubmission);
+const empty_gpu_row_submissions: GpuRowSubmissions = .empty;
+
 pub const InstanceTable = struct {
+    gpu_row_submissions: *const GpuRowSubmissions = &empty_gpu_row_submissions,
     representation_facts: *const RepresentationMap = &no_representation_facts,
     representation_graph: ?*const RepresentationFacts.Graph = null,
 
@@ -1501,6 +1531,10 @@ pub const TableBuilder = struct {
     instances: std.ArrayList(Instance) = .empty,
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
+    gpu_submit_rows: DeclId = .none,
+    gpu_submit_columns: DeclId = .none,
+    gpu_row_fields: ?std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = null,
+    gpu_row_submissions: GpuRowSubmissions = .empty,
     /// Concrete request variants actually constructed, before publication.
     request_contexts_created: usize = 0,
     request_work: RequestWork = if (@import("builtin").is_test) .{} else {},
@@ -1538,6 +1572,8 @@ pub const TableBuilder = struct {
 
     pub fn deinit(self: *TableBuilder) void {
         self.roots.deinit(self.gpa);
+        if (self.gpu_row_fields) |*fields| fields.deinit(self.gpa);
+        self.gpu_row_submissions.deinit(self.gpa);
         self.reference_targets.deinit(self.gpa);
         self.reference_ranges.deinit(self.gpa);
         for (self.instances.items) |i| {
@@ -1687,7 +1723,7 @@ pub const TableBuilder = struct {
     /// The finished view. The builder still owns the memory; nothing about the
     /// view can grow it.
     pub fn table(self: *const TableBuilder) InstanceTable {
-        return .{ .representation_facts = &self.representation_facts, .representation_graph = if (self.representation_graph) |*graph| graph else null, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
+        return .{ .gpu_row_submissions = &self.gpu_row_submissions, .representation_facts = &self.representation_facts, .representation_graph = if (self.representation_graph) |*graph| graph else null, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
     }
 };
 
@@ -1780,6 +1816,8 @@ fn instantiateWithReceipts(
         .pool = try Typing.Builder.reopen(gpa, typing),
     };
     errdefer out.deinit();
+    out.builder.gpu_submit_rows = program.libraryDeclIn("gpu", "submit_rows") orelse .none;
+    out.builder.gpu_submit_columns = program.libraryDeclIn("gpu", "_submit_uploaded_columns") orelse .none;
     var constructions = typing.columnar_constructions.valueIterator();
     while (constructions.next()) |mode| {
         if (!mode.isGrowableColumnar()) continue;
@@ -3965,6 +4003,73 @@ const Discovery = struct {
         }
     }
 
+    fn prepareGpuRowSubmission(self: *Discovery, normal: types_mod.NormalizedCall) !bool {
+        const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(normal.args[2])) orelse return false;
+        if (value.target != .declared or value.implementation != null or value.type_args.len != 0) return false;
+        const callback = value.target.declared;
+        if (self.ast.declIsExtern(callback) or self.resolution.implEnclosing(callback) != .none) return false;
+        const bindings = self.resolution.parametersOf(callback);
+        if (bindings.len != 1) return false;
+        const fields = try self.gpuRowFields(bindings[0]) orelse return false;
+
+        const signature = self.typing.get(value.signature).callable;
+        const row = self.typing.callableParams(signature)[0].ty;
+        if (self.pool.get(row) != .struct_) return false;
+        const left = self.pool.view().fieldStorage(row, fields[0].index());
+        const right = self.pool.view().fieldStorage(row, fields[1].index());
+        if (left.array != .ordinary or right.array != .ordinary or !Typing.gpuElementType(left.ty) or
+            !Typing.gpuElementType(right.ty) or !Typing.gpuElementType(signature.result)) return false;
+
+        const submit_columns = self.table.gpu_submit_columns;
+        if (submit_columns == .none) return false;
+        const arguments = [3]TypeId{ left.ty, right.ty, signature.result };
+        const params = [_]types_mod.CallableParam{
+            .{ .spelling = "left", .convention = .read, .ty = left.ty, .default = .absent },
+            .{ .spelling = "right", .convention = .read, .ty = right.ty, .default = .absent },
+        };
+        const scalar_signature = try self.pool.internCallable(&params, signature.result, &.{}, .read);
+        const slice = self.raw_accesses.slice;
+        const slice_template = self.pool.typeOfDecl(slice) orelse return false;
+        const slices = [2]TypeId{
+            try self.pool.instantiate(slice_template, slice, &.{left.ty}),
+            try self.pool.instantiate(slice_template, slice, &.{right.ty}),
+        };
+        try self.table.gpu_row_submissions.put(self.gpa, normal.at, .{
+            .submit_columns = submit_columns,
+            .inputs = fields,
+            .slice_types = slices,
+            .arguments = arguments,
+            .scalar_signature = scalar_signature,
+        });
+        try self.retainStorageUse(.{ .at = normal.args[1], .array = normal.args[1], .required = .columnar_range, .kind = .callable_abi });
+        _ = try self.reference(.{ .body = .{ .declaration = submit_columns }, .args = &arguments, .self_ty = .poison });
+        return true;
+    }
+
+    // Build the candidate index once. MIR independently proves that the row
+    // is only used through those reads before constructing a device adapter.
+    fn gpuRowFields(self: *Discovery, binding: BindingId) !?[2]types_mod.FieldOrdinal {
+        if (self.table.gpu_row_fields == null) {
+            var fields: std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = .empty;
+            errdefer fields.deinit(self.gpa);
+            var projections = self.typing.place_projections.valueIterator();
+            while (projections.next()) |projection| {
+                const field = projection.field orelse continue;
+                if (projection.column or projection.observations != 0) continue;
+                const base = self.ast.withoutGroups(projection.base);
+                if (!self.ast.refersToBinding(base)) continue;
+                const source = self.resolution.targetOf(base);
+                if (source == .none or self.resolution.kindOf(source) != .parameter) continue;
+                const entry = try fields.getOrPut(self.gpa, source);
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                entry.value_ptr.note(field);
+            }
+            self.table.gpu_row_fields = fields;
+        }
+        const fields = self.table.gpu_row_fields.?.get(binding) orelse return null;
+        return fields.ordered();
+    }
+
     fn call(self: *Discovery, id: ExprId) std.mem.Allocator.Error!void {
         const call_node = self.ast.call(id);
         const normal = self.calls.callOf(self.typing, id) orelse {
@@ -4026,6 +4131,7 @@ const Discovery = struct {
                 return;
             },
         };
+        if (named == self.table.gpu_submit_rows and try self.prepareGpuRowSubmission(normal)) return;
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
 

@@ -145,6 +145,7 @@ pub fn lower(
         .gpa = gpa,
         .pool = discovery.pool,
         .instances = instances,
+        .gpu_adapter_base = instances.instances.len + @as(usize, @intFromBool(purpose != .program)),
     };
     discovery.pool = .{ .gpa = gpa };
     defer mono.deinit();
@@ -334,7 +335,16 @@ pub fn lower(
         entry = FunctionId.at(@intCast(lowered.items.len - 1));
     }
 
-    const extra: usize = if (dispatches) 1 else 0;
+    for (mono.gpu_adapters.keys(), mono.gpu_adapters.values()) |callback, submission| {
+        const view = mono.pool.view();
+        var adapter = (try @import("gpu_row_inputs.zig").adapt(gpa, &view, &lowered.items[callback.index()], submission.scalar_signature, submission.inputs)) orelse
+            try unsupportedGpuRowAdapter(gpa, &view, submission, lowered.items[callback.index()].file);
+        errdefer adapter.deinit(gpa);
+        try origins.append(gpa, .{ .decl = .none });
+        try lowered.append(gpa, adapter);
+    }
+
+    const extra = lowered.items.len - instances.instances.len;
 
     const names = try gpa.alloc([]const u8, instances.instances.len + extra);
     var named: usize = 0;
@@ -369,7 +379,12 @@ pub fn lower(
     // Without the prefix every defined symbol carries, which the backend writes
     // and which a name held here has never included.
     if (dispatches) {
-        names[names.len - 1] = try gpa.dupe(u8, "_h.dispatch");
+        names[entry.index()] = try gpa.dupe(u8, "_h.dispatch");
+        named += 1;
+    }
+
+    for (mono.gpu_adapters.keys(), mono.gpu_adapter_base..) |callback, i| {
+        names[i] = try std.fmt.allocPrint(gpa, "_h.gpu_row.{d}", .{callback.index()});
         named += 1;
     }
 
@@ -384,7 +399,7 @@ pub fn lower(
         .closure_release, .closure, .constructor, .erased_entry, .erased_settle, .built_in => false,
     };
     // Defined here, whatever else is not: this pass wrote its body.
-    if (dispatches) external[external.len - 1] = false;
+    @memset(external[instances.instances.len..], false);
 
     // What something outside may reach, which only a library has any of. A
     // program's every caller is in this module, so nothing in one is marked and
@@ -599,8 +614,31 @@ fn functionIfReached(instances: *const instantiate_mod.InstanceTable, declaratio
     return FunctionId.at(found.index());
 }
 
+// A candidate refused by the row proof has no device image. The ordinary
+// typed selector reports UnsupportedFunction before doing any upload. The
+// returned address is only a selector key and never runs as a host callable.
+fn unsupportedGpuRowAdapter(gpa: std.mem.Allocator, types: *const Typing, submission: instantiate_mod.GpuRowSubmission, file: FileId) !Mir {
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    builder.signature = submission.scalar_signature;
+    const signature = types.get(builder.signature).callable;
+    builder.param_count = signature.param_count;
+    builder.return_type = signature.result;
+    for (types.callableParams(signature)) |parameter| _ = try builder.addLocal(parameter.ty, .value);
+    const entry = try builder.addBlock();
+    _ = try builder.setTerminator(entry, .{
+        .tag = .trap,
+        .ty = .unit,
+        .span = .empty,
+        .data = .{ .trap = .{ .kind = .unreachable_reached } },
+    });
+    return builder.finish(entry, file);
+}
+
 const Mono = struct {
     gpa: std.mem.Allocator,
+    gpu_adapter_base: usize = 0,
+    gpu_adapters: std.AutoArrayHashMapUnmanaged(FunctionId, instantiate_mod.GpuRowSubmission) = .empty,
     column_layouts: mir_mod.ColumnLayouts = .{},
     /// Every distinct blob of bytes the module names, and where each sits.
     ///
@@ -674,6 +712,7 @@ const Mono = struct {
     }
 
     fn deinit(self: *Mono) void {
+        self.gpu_adapters.deinit(self.gpa);
         self.column_layouts.deinit(self.gpa);
         for (self.bytes.items) |bytes| self.gpa.free(bytes);
         self.bytes.deinit(self.gpa);
@@ -6633,6 +6672,34 @@ const Lowerer = struct {
         return if (try self.typeAt(arg) == .never) value else null;
     }
 
+    fn gpuRowSubmission(self: *Lowerer, normal: types_mod.NormalizedCall, submission: instantiate_mod.GpuRowSubmission, ty: TypeId, span: Span) !InstId {
+        var evaluated: std.ArrayList(InstId) = .empty;
+        defer evaluated.deinit(self.gpa);
+        const params = self.typing.callableParams(self.typing.get(normal.signature).callable);
+        for (normal.args[0..2], params[0..2]) |argument, param| {
+            if (try self.appendCallArgument(&evaluated, argument, param)) |stopped| return stopped;
+        }
+        const device = evaluated.items[0];
+        const rows = evaluated.items[1];
+        var columns: [2]InstId = undefined;
+        for (submission.inputs, submission.slice_types, &columns) |field, slice_type, *column| {
+            column.* = try self.baseFor(slice_type, span, null);
+            _ = try self.emit(.columnar_slice, .unit, span, .{ .column_projection = .{
+                .destination = column.*,
+                .owner = rows,
+                .ordinal = field.index(),
+            } });
+        }
+        const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(normal.args[2])).?;
+        const callback = try self.functionTarget(value);
+        const held = try self.mono.gpu_adapters.getOrPut(self.gpa, callback);
+        if (!held.found_existing) held.value_ptr.* = submission;
+        const adapter: FunctionId = .at(@intCast(self.mono.gpu_adapter_base + held.index));
+        const body = try self.b.addFunctionAddr(self.block, submission.scalar_signature, span, adapter);
+        const submit = self.mono.idFor(submission.submit_columns, &submission.arguments, .poison, &.{});
+        return self.directCall(ty, span, submit, &.{ device, columns[0], columns[1], body });
+    }
+
     /// `f(a, b)`. A call returning Never ends its block; every other call
     /// returns control to the following instruction.
     fn callExpr(self: *Lowerer, id: ExprId, ty: TypeId, span: Span, dest: ?*Dest) std.mem.Allocator.Error!InstId {
@@ -6676,6 +6743,8 @@ const Lowerer = struct {
         }
 
         const normal = self.calls.callOf(self.typing, id) orelse return self.poison(span);
+        if (self.mono.instances.gpu_row_submissions.get(id)) |submission|
+            return self.gpuRowSubmission(normal, submission, ty, span);
 
         switch (normal.target) {
             .array_view => {
@@ -10967,7 +11036,7 @@ test "GPU row inputs retain typed fields and refuse whole-row forwarding" {
     try testing.expectEqual(row_inputs.Input{ .field = @enumFromInt(1), .ty = .f32 }, plan.inputs[0]);
     try testing.expectEqual(row_inputs.Input{ .field = @enumFromInt(2), .ty = .u32 }, plan.inputs[1]);
 
-    var adapter = (try row_inputs.adapt(gpa, &module.types, body_mir, scalar_signature)) orelse return error.MissingRowAdapter;
+    var adapter = (try row_inputs.adapt(gpa, &module.types, body_mir, scalar_signature, .{ plan.inputs[0].field, plan.inputs[1].field })) orelse return error.MissingRowAdapter;
     defer adapter.deinit(gpa);
     try testing.expectEqualSlices(TypeId, &.{ .f32, .u32 }, adapter.locals);
     try testing.expectEqual(@as(usize, 0), countTag(&adapter, .field_addr));
