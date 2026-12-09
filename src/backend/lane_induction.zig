@@ -478,7 +478,10 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
         if (returns == 0) return b.fail(.unknown_transition, header.call);
         try checks(b, &evaluation, schema.outcome.accepted, &checked, &sites);
     }
-    return .{ .first = first, .limit = limit, .runtime_max = if (limit == .parameter) bounds.maximum else null, .checked = try b.retained.dupe(transfer.Site, checked.items) };
+    // The transition above was proved over the full UInt64 domain when no
+    // narrower upper bound was supplied. Retain that bound so a borrowed
+    // range can rely on the packet-entry extent guard.
+    return .{ .first = first, .limit = limit, .runtime_max = if (limit == .parameter) maximum else null, .checked = try b.retained.dupe(transfer.Site, checked.items) };
 }
 
 /// Work is bounded by the queried function's instruction/block/local domain,
