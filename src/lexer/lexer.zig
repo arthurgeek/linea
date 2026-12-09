@@ -563,6 +563,7 @@ const Lexer = struct {
             '/' => .{ .punct = .slash },
             '%' => .{ .punct = .percent },
             '^' => .{ .punct = .caret },
+            '~' => .{ .punct = .tilde },
             '@' => .{ .punct = .at_sign },
             '(' => .{ .punct = .l_paren },
             ')' => .{ .punct = .r_paren },
@@ -652,6 +653,8 @@ const Lexer = struct {
             const doubled: ?token.Tag = switch (ch) {
                 '&' => .ampersand_ampersand,
                 '|' => .pipe_pipe,
+                '<' => .less_less,
+                '>' => .greater_greater,
                 else => null,
             };
             if (doubled) |tag| {

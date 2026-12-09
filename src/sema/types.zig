@@ -271,6 +271,11 @@ pub const TypeId = enum(u32) {
         };
     }
 
+    pub fn isUnsignedInteger(self: TypeId) bool {
+        const info = self.integerInfo() orelse return false;
+        return !info.signed;
+    }
+
     /// The values a type can represent.
     ///
     /// Wide enough for `UInt64`'s maximum and `Int64`'s minimum together, which is
@@ -11296,6 +11301,8 @@ pub const Typing = struct {
             return switch (self.get(ty)) {
                 .parameter => |parameter| if (self.standinOf(ty) != null)
                     null
+                else if (parameter.length and parameter.owner == @intFromEnum(DeclId.none))
+                    ty // The alias's inferred count comes from its use, outside substitution.
                 else if (parameter.owner != decl)
                     ty
                 else if (parameter.index >= args.len)

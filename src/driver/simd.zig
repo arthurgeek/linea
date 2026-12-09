@@ -62,6 +62,16 @@ const Costs = struct {
             } else if (ty.integerInfo() != null) {
                 try self.add(@tagName(tag), .integer, 64, null, null);
             },
+            .bit_and => try self.add("and", .integer, 64, null, null),
+            .bit_or => try self.add("or", .integer, 64, null, null),
+            .bit_xor => try self.add("xor", .integer, 64, null, null),
+            .shift_left, .shift_right => {
+                try self.add("ult", .integer, 64, null, null);
+                try self.add("select", .integer, 64, null, null);
+                try self.add(if (tag == .shift_left) "shl" else "lshr", .integer, 64, null, null);
+                if (tag == .shift_left and ty != .u64) try self.add("and", .integer, 64, null, null);
+                try self.add("select", .integer, 64, null, null);
+            },
             .div, .rem => if (ty.integerInfo()) |integer| {
                 const name = if (tag == .div) (if (integer.signed) "sdiv" else "udiv") else (if (integer.signed) "srem" else "urem");
                 try self.add(name, .integer, 64, null, null);
@@ -253,6 +263,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     try body.add(operation, kind, @intCast(access.bytes * 8), @intCast(alignment), null);
                 }
             }
+            if (region.reduction) |reduction|
+                try body.add("or", .integer, function.locals[reduction.local.index()].integerInfo().?.bits, null, null);
             for (region.blocks) |block| for (function.instsOf(block)) |id| {
                 if (region.roles[id.index()] == null) continue;
                 if (selection.exact_count) |count| {
@@ -404,6 +416,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         if (candidate.vf == plan.vf) {
                             selection.scalar_affine = candidate.scalar_affine;
                             selection.packet_interleave = candidate.max_interleave;
+                            selection.or_packets = vectors.orPacketCount(selection.*, candidate.max_interleave);
                             break;
                         }
                     }

@@ -616,6 +616,10 @@ pub const Resolution = struct {
     /// parameter type is headed by no declaration and has no row. What a
     /// path, a call or a bound through an alias reaches is read here.
     alias_heads: std.AutoHashMapUnmanaged(DeclId, BindingId) = .empty,
+    /// The declaration writing the array at the end of each array alias
+    /// chain. Named arguments do not change the written storage qualifier or
+    /// whether that array needs a literal count.
+    array_aliases: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
     /// The names of the operations implementations refused for an alias
     /// head declare. The refusal is the report, so a call reaching none of
     /// its operations is not reported missing a second time.
@@ -1139,6 +1143,7 @@ pub const Resolution = struct {
     pub fn deinit(self: *Resolution, gpa: std.mem.Allocator) void {
         self.variant_ordinals.deinit(gpa);
         self.alias_heads.deinit(gpa);
+        self.array_aliases.deinit(gpa);
         self.refused_operations.deinit(gpa);
         self.integer_selections.deinit(gpa);
         self.trait_selections.deinit(gpa);
@@ -1385,6 +1390,20 @@ pub const Resolution = struct {
         const b = self.writtenAt(tok);
         if (b == BindingId.none or self.kindOf(b) != .type_alias) return null;
         return self.declaredBy(b);
+    }
+
+    /// The written array itself or the array reached through its alias head.
+    pub fn writtenArray(self: *const Resolution, ast: *const Ast, ref: node.TypeRef) ?node.TypeRef {
+        const written = ast.withoutTypeGroups(ref);
+        switch (written.kind) {
+            .array => return written,
+            .named, .selection => {
+                const alias = self.aliasReachedBy(written.name) orelse return null;
+                const array = self.array_aliases.get(alias) orelse return null;
+                return ast.withoutTypeGroups(ast.declReturnRef(array));
+            },
+            else => return null,
+        }
     }
 
     test "aliasReachedBy answers for a name that reached an alias and for no other" {
@@ -4236,6 +4255,7 @@ fn resolveInternal(
     errdefer r.refused_test_names.deinit(gpa);
     errdefer r.variant_ordinals.deinit(gpa);
     errdefer r.alias_heads.deinit(gpa);
+    errdefer r.array_aliases.deinit(gpa);
     errdefer r.refused_operations.deinit(gpa);
     errdefer r.refused_impls.deinit(gpa);
     errdefer r.keyless_impls.deinit(gpa);
@@ -5142,6 +5162,7 @@ fn resolveInternal(
     const resolution: Resolution = .{
         .variant_ordinals = r.variant_ordinals,
         .alias_heads = r.alias_heads,
+        .array_aliases = r.array_aliases,
         .refused_operations = r.refused_operations,
         .constraints = normalized_constraints,
         .closures = closures,
@@ -6755,6 +6776,7 @@ const Resolver = struct {
     /// parameter type is headed by no declaration and has no row. What a
     /// path, a call or a bound through an alias reaches is read here.
     alias_heads: std.AutoHashMapUnmanaged(DeclId, BindingId) = .empty,
+    array_aliases: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
     /// The names of the operations implementations refused for an alias
     /// head declare. The refusal is the report, so a call reaching none of
     /// its operations is not reported missing a second time.
@@ -14090,18 +14112,29 @@ const Resolver = struct {
                 chain.clearRetainingCapacity();
                 on_chain.restart();
                 var at = root;
+                var array: ?DeclId = null;
                 const head: BindingId = while (true) {
                     try chain.append(self.gpa, at);
                     try on_chain.put(self.gpa, at, {});
                     const b = self.writtenHead(at);
-                    if (b == BindingId.none or self.bindings.items[b.index()].kind != .type_alias) break b;
+                    if (b == BindingId.none) {
+                        if (self.ast.withoutTypeGroups(self.ast.declReturnRef(at)).kind == .array) array = at;
+                        break b;
+                    }
+                    if (self.bindings.items[b.index()].kind != .type_alias) break b;
                     const next = self.bindings.items[b.index()].decl;
-                    if (self.alias_heads.get(next)) |known| break known;
+                    if (self.alias_heads.get(next)) |known| {
+                        array = self.array_aliases.get(next);
+                        break known;
+                    }
                     // A cycle was refused where it was found, and heads nothing.
                     if (on_chain.contains(next)) break .none;
                     at = next;
                 };
-                for (chain.items) |alias| try self.alias_heads.put(self.gpa, alias, head);
+                for (chain.items) |alias| {
+                    try self.alias_heads.put(self.gpa, alias, head);
+                    if (array) |decl| try self.array_aliases.put(self.gpa, alias, decl);
+                }
             }
         }
     }
@@ -16384,7 +16417,7 @@ const Resolver = struct {
                 try self.place(b.lhs, .assigned);
             },
 
-            .grouped, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => try self.expr(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => try self.expr(self.ast.unaryOperand(id)),
             .loop_ => try self.ordinaryLoopBody(self.ast.unaryOperand(id)),
 
             // A pattern's names are fields and binders, neither of which is a
@@ -16735,7 +16768,7 @@ const Resolver = struct {
                 }
             },
 
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or, .panic_at => {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or, .panic_at => {
                 const b = self.ast.binary(id);
                 try self.expr(b.lhs);
                 try self.expr(b.rhs);
@@ -16865,7 +16898,7 @@ const Resolver = struct {
                 break :blk self.containsErr(c.cond) or self.containsErr(c.then) or
                     (c.otherwise != ExprId.none and self.containsErr(c.otherwise));
             },
-            .grouped, .negate, .not, .loop_, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.containsErr(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .not, .loop_, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.containsErr(self.ast.unaryOperand(id)),
             .break_, .return_ => blk: {
                 const value = self.ast.unaryOperand(id);
                 break :blk value != ExprId.none and self.containsErr(value);
@@ -16898,7 +16931,7 @@ const Resolver = struct {
                 }
                 break :blk false;
             },
-            .index, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => blk: {
+            .index, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .while_, .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .logical_and, .logical_or, .panic_at => blk: {
                 const b = self.ast.binary(id);
                 break :blk self.containsErr(b.lhs) or self.containsErr(b.rhs);
             },

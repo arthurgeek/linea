@@ -1075,11 +1075,10 @@ fn typecheckInternal(
             const run = try gpa.alloc(types_mod.Field, ast.declFields(d).len);
             defer gpa.free(run);
             for (ast.declFields(d), 0..) |f, k| {
-                const written = ast.withoutTypeGroups(f.written);
                 run[k] = .{
                     .name = ast.tokenText(f.name),
                     .ty = .poison,
-                    .layout = if (written.kind == .array and written.soa) .columnar else .ordinary,
+                    .layout = if (columnarWritten(ast, resolution, f.written)) .columnar else .ordinary,
                 };
                 if (ast.tokenName(f.name) != .none) try c.field_name_spellings.put(gpa, ast.tokenName(f.name), ast.tokenText(f.name));
             }
@@ -1609,8 +1608,7 @@ fn typecheckInternal(
         const d = resolution.declaredBy(b);
         c.current = program.moduleOf(d);
         c.generic = d;
-        const annotation = ast.declReturnRef(d);
-        if (annotation.wasWritten()) c.setBindingType(b, try c.bindingTypeCountingLiteral(annotation, ast.declInit(d), false));
+        if (!c.constant_taken[b.index()]) try c.installConstantType(b);
         c.generic = node.DeclId.none;
     }
     c.constants_typed = true;
@@ -1632,7 +1630,7 @@ fn typecheckInternal(
             const ordinal = resolution.paramIndexOf(binding);
             const ty = try c.parameterType(owner, ordinal);
             c.setBindingType(binding, ty);
-            if (ty != .poison and qualifiedParameter(ast, owner, ordinal))
+            if (ty != .poison and qualifiedParameter(ast, resolution, owner, ordinal))
                 try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
@@ -1647,7 +1645,7 @@ fn typecheckInternal(
             const ordinal = resolution.paramIndexOf(binding);
             const ty = try c.parameterType(plan.member, ordinal);
             c.setBindingType(binding, ty);
-            if (ty != .poison and qualifiedParameter(ast, plan.member, ordinal))
+            if (ty != .poison and qualifiedParameter(ast, resolution, plan.member, ordinal))
                 try c.columnar_bindings.put(gpa, binding, {});
         }
         c.self_at_call = null;
@@ -5351,25 +5349,27 @@ fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
         !ast.declIsExtern(d) and !ast.declIsExport(d);
 }
 
-pub fn qualifiedParameter(ast: *const Ast, d: DeclId, ordinal: usize) bool {
+fn columnarWritten(ast: *const Ast, res: *const Resolution, ref: node.TypeRef) bool {
+    return if (res.writtenArray(ast, ref)) |array| array.soa else false;
+}
+
+pub fn qualifiedParameter(ast: *const Ast, res: *const Resolution, d: DeclId, ordinal: usize) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
     const params = ast.declParams(d);
     if (ordinal >= params.len or params[ordinal].pattern != .none) return false;
-    const written = ast.withoutTypeGroups(params[ordinal].written);
-    return written.kind == .array and written.soa;
+    return columnarWritten(ast, res, params[ordinal].written);
 }
 
-pub fn qualifiedResult(ast: *const Ast, d: DeclId) bool {
+pub fn qualifiedResult(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
-    const written = ast.withoutTypeGroups(ast.declReturnRef(d));
-    return written.kind == .array and written.soa;
+    return columnarWritten(ast, res, ast.declReturnRef(d));
 }
 
-pub fn hasQualifiedArraySignature(ast: *const Ast, d: DeclId) bool {
-    if (qualifiedResult(ast, d)) return true;
+pub fn hasQualifiedArraySignature(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
+    if (qualifiedResult(ast, res, d)) return true;
     if (!supportsQualifiedSignature(ast, d)) return false;
     for (0..ast.declParams(d).len) |ordinal| {
-        if (qualifiedParameter(ast, d, ordinal)) return true;
+        if (qualifiedParameter(ast, res, d, ordinal)) return true;
     }
     return false;
 }
@@ -6605,6 +6605,7 @@ const Checker = struct {
     callable_default_sites: []?CallableDefaultSite,
     callable_defaults_checked: []bool,
     callable_defaults_ready: bool = false,
+    checking_width_default: bool = false,
     /// Whether every constant's written type has been read. Before that a
     /// name reaching a constant has no type, and the constant is not checked.
     constants_typed: bool = false,
@@ -7827,7 +7828,7 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
-        if (qualifiedResult(self.ast, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
+        if (qualifiedResult(self.ast, self.res, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -7925,12 +7926,8 @@ const Checker = struct {
         for (self.refused_parts.items) |seen| {
             if (seen == ref.at) return .poison;
         }
-        const written = self.ast.withoutTypeGroups(ref);
-        if (self.ast.declTag(part.decl) == .struct_ and written.kind == .array and written.soa) {
-            var ordinary = written;
-            ordinary.soa = false;
-            const logical = try self.typeOfRef(ordinary);
-            return self.checkWrittenArrayStorage(written, logical, .field);
+        if (self.ast.declTag(part.decl) == .struct_) {
+            return self.typeOfRefAt(self.current, self.generic, ref, .field);
         }
         // Whole, not rebuilt from its head and its arguments. An array has no
         // head, so a `TypeRef` reassembled from those two is a named type with
@@ -8960,10 +8957,11 @@ const Checker = struct {
         }
     }
 
-    const ArrayStorageSite = enum { local, field, signature, other };
+    const ArrayStorageSite = enum { alias, local, field, signature, other };
 
     fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, site: ArrayStorageSite) !TypeId {
         if (!ref.soa or array == .poison) return array;
+        if (self.builder.get(array) != .array) return .poison;
         const shape = self.builder.get(array).array;
         const element = shape.element;
         if (element == .poison) return .poison;
@@ -9010,7 +9008,39 @@ const Checker = struct {
         owner: node.DeclId,
         ref: node.TypeRef,
     ) std.mem.Allocator.Error!TypeId {
-        try self.noteRepresentationSource(owner, ref);
+        const site: ArrayStorageSite = if (owner != .none and
+            self.ast.declTag(owner) == .alias and self.ast.declReturnRef(owner).at == ref.at)
+            .alias
+        else
+            .other;
+        return self.typeOfRefAt(m, owner, ref, site);
+    }
+
+    fn typeOfRefAt(
+        self: *Checker,
+        m: ModuleId,
+        owner: DeclId,
+        source: node.TypeRef,
+        site: ArrayStorageSite,
+    ) std.mem.Allocator.Error!TypeId {
+        const ref = self.ast.withoutTypeGroups(source);
+        try self.noteRepresentationSource(owner, source);
+        if (ref.at != source.at) try self.noteRepresentationSource(owner, ref);
+        if (ref.kind == .array) return self.arrayTypeOf(m, owner, ref, site);
+        if (self.res.writtenArray(self.ast, ref)) |array| if (array.soa or array.inferred_length != .none) {
+            const alias = self.res.aliasReachedBy(ref.name).?;
+            const applied = try self.appliedAlias(m, owner, ref.name, alias, ref.args);
+            if (applied == .poison) return .poison;
+            var use = ref;
+            use.soa = array.soa;
+            if (array.inferred_length != .none and site != .alias) {
+                use.inferred_length = ref.name;
+                return self.refuseArrayInference(use, false);
+            }
+            const checked = try self.checkWrittenArrayStorage(use, applied, site);
+            self.recordWritten(owner, ref.name, checked);
+            return checked;
+        };
         switch (ref.kind) {
             .grouped => {
                 const arguments = self.ast.typeArgs(ref.args);
@@ -9029,7 +9059,7 @@ const Checker = struct {
             .named => if (self.namesADeclaredType(ref.name)) {
                 return self.declaredTypeOf(owner, ref);
             },
-            .array => return self.arrayTypeOf(m, owner, ref),
+            .array => unreachable,
             .length_argument => return self.lengthArgumentOf(ref),
             .callable => return self.callableTypeOf(m, owner, ref),
             .tuple => return self.tupleTypeOf(m, owner, ref),
@@ -9793,15 +9823,12 @@ const Checker = struct {
     fn parameterType(self: *Checker, d: DeclId, index: usize) !TypeId {
         const written = self.ast.declParams(d)[index].written;
         const module = self.program.moduleOf(d);
-        if (!qualifiedParameter(self.ast, d, index)) return self.typeOfRefOf(module, d, written);
+        if (!qualifiedParameter(self.ast, self.res, d, index)) return self.typeOfRefOf(module, d, written);
         return self.typeOfQualifiedSignatureArray(module, d, written);
     }
 
     fn typeOfQualifiedSignatureArray(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
-        const qualified = self.ast.withoutTypeGroups(written);
-        var ordinary = qualified;
-        ordinary.soa = false;
-        return self.checkWrittenArrayStorage(qualified, try self.typeOfRefOf(module, owner, ordinary), .signature);
+        return self.typeOfRefAt(module, owner, written, .signature);
     }
 
     /// Returns the binding a declaration's parameter declares, or null when its
@@ -9915,8 +9942,17 @@ const Checker = struct {
         const at = site.expr.index();
         if (self.callable_defaults_checked[at]) return;
         if (self.callable_defaults_ready) return self.checkCallableDefault(site);
-        if (self.callable_default_sites[at] == null) self.callable_default_sites[at] = site;
+        const requests = self.folded.width_requests;
         _ = try self.worth(site.expr);
+        // Structural callable identity needs its default value at signature
+        // construction. Check an initializer early if folding needs its type.
+        if (self.folded.width_requests != requests) {
+            const previous = self.checking_width_default;
+            self.checking_width_default = true;
+            defer self.checking_width_default = previous;
+            return self.checkCallableDefault(site);
+        }
+        if (self.callable_default_sites[at] == null) self.callable_default_sites[at] = site;
     }
 
     /// The type a parameter of `d` holds a default of when its declared type
@@ -11349,6 +11385,7 @@ const Checker = struct {
         m: ModuleId,
         owner: node.DeclId,
         ref: node.TypeRef,
+        site: ArrayStorageSite,
     ) std.mem.Allocator.Error!TypeId {
         const written = self.ast.typeArgs(ref.args);
         const element = if (written.len == 0)
@@ -11356,7 +11393,19 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), .other);
+        const array = if (site == .alias and ref.inferred_length != .none) blk: {
+            // This unnamed length is replaced at each binding. It has no
+            // declared owner, so substituting the alias's named arguments
+            // leaves it alone.
+            const context_owner = @intFromEnum(DeclId.none);
+            const length = self.builder.internedParameter(context_owner, 0) orelse new: {
+                const parameter = try self.builder.addParameter("_", context_owner, 0, .unrestricted, &.{});
+                self.builder.pool.items[parameter.index()].parameter.length = true;
+                break :new parameter;
+            };
+            break :blk try self.builder.arrayOfLength(element, length);
+        } else try self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, array, site);
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11367,16 +11416,30 @@ const Checker = struct {
     fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId, local: bool) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
         try self.noteRepresentationSource(self.generic, ref);
-        if (ref.kind != .array) return self.typeOfRef(ref);
-        const arguments = self.ast.typeArgs(ref.args);
-        if (arguments.len != 1) return .poison;
+        const shape = self.res.writtenArray(self.ast, ref) orelse return self.typeOfRef(ref);
+        const site: ArrayStorageSite = if (local) .local else .other;
         const literal = if (initializer == .none) ExprId.none else self.ast.withoutGroups(initializer);
         const items: ?[]const ExprId = if (literal != .none and self.ast.exprTag(literal) == .array_literal)
             self.ast.call(literal).args
         else
             null;
-        const inferred = ref.inferred_length != .none;
+        const inferred = shape.inferred_length != .none;
+        var use = ref;
+        use.soa = shape.soa;
+        if (ref.kind != .array) {
+            if (!inferred) return self.typeOfRefAt(self.current, self.generic, ref, site);
+            const alias = self.res.aliasReachedBy(ref.name).?;
+            const template = try self.appliedAlias(self.current, self.generic, ref.name, alias, ref.args);
+            if (template == .poison) return .poison;
+            use.inferred_length = ref.name;
+            if (items == null) return self.refuseArrayInference(use, true);
+            const array = try self.builder.arrayOf(self.builder.get(template).array.element, @intCast(items.?.len));
+            self.recordWritten(self.generic, ref.name, array);
+            return self.checkWrittenArrayStorage(use, array, site);
+        }
         if (inferred and items == null) return self.refuseArrayInference(ref, true);
+        const arguments = self.ast.typeArgs(ref.args);
+        if (arguments.len != 1) return .poison;
         const element_initializer = if (items) |elements|
             (if (elements.len == 0) ExprId.none else elements[0])
         else
@@ -11388,7 +11451,7 @@ const Checker = struct {
             try self.builder.arrayOf(element, @intCast(items.?.len))
         else
             try self.arrayTypeWithElement(ref, element);
-        return self.checkWrittenArrayStorage(ref, array, if (local) .local else .other);
+        return self.checkWrittenArrayStorage(ref, array, site);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`
@@ -11636,11 +11699,11 @@ const Checker = struct {
         if (expression == ExprId.none) return false;
         return switch (self.ast.exprTag(expression)) {
             .name_ref => self.lengthParameterOf(self.res.targetOf(expression)) != null,
-            .add, .sub, .mul, .div, .rem => blk: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => blk: {
                 const b = self.ast.binary(expression);
                 break :blk self.computedLengthParameter(b.lhs) or self.computedLengthParameter(b.rhs);
             },
-            .grouped, .negate => self.computedLengthParameter(self.ast.unaryOperand(expression)),
+            .grouped, .bit_not, .negate => self.computedLengthParameter(self.ast.unaryOperand(expression)),
             else => false,
         };
     }
@@ -15664,6 +15727,7 @@ const Checker = struct {
                     "the result is not representable",
                 ),
                 .array_operation => |operation| _ = try self.reportArrayOverflow(waiting.expr, t, operation.lane, operation.quotient),
+                .bitwise => _ = try self.reportBitwiseType(waiting.expr, t),
                 .float_literal => unreachable,
             }
         }
@@ -15833,6 +15897,7 @@ const Checker = struct {
             const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(literal)), bits).?;
             return rounded.refusal == null;
         }
+        if (waiting.rule == .bitwise) return t.isUnsignedInteger();
         if (waiting.rule == .array_operation and self.isSymbolicInteger(t)) return true;
         return self.integerLiteralFits(t, waiting.value);
     }
@@ -18642,7 +18707,7 @@ const Checker = struct {
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
             if (self.builder.get(bound) == .array and
-                ((d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) or self.isKnownColumnarValue(d.init)))
+                ((d.annotation.wasWritten() and columnarWritten(self.ast, self.res, d.annotation)) or self.isKnownColumnarValue(d.init)))
             {
                 try self.columnar_bindings.put(self.gpa, b, {});
             }
@@ -18683,7 +18748,7 @@ const Checker = struct {
         // A constant read before its written type is has nothing to be
         // checked against. It is checked once that type is read, and what it
         // is worth is folded without it.
-        if (!self.constants_typed) return;
+        if (!self.constants_typed and !self.checking_width_default) return;
         if (self.folded.isOpen(self.siteOf(b))) return self.reportRing(b);
 
         const floor = self.constant_ring.items.len;
@@ -18983,7 +19048,20 @@ const Checker = struct {
 
     /// What an expression is worth, remembered by the shared constant folder.
     fn worth(self: *Checker, id: ExprId) std.mem.Allocator.Error!constfold.Value {
-        return constfold.foldConstant(self.gpa, self.ast, self.res.nameSites(), &self.folded, id);
+        var names = self.res.nameSites();
+        names.scalar_ctx = self;
+        names.bitwise_max = bitwiseMaximum;
+        return constfold.foldConstant(self.gpa, self.ast, names, &self.folded, id);
+    }
+
+    fn bitwiseMaximum(context: *const anyopaque, id: ExprId) ?i128 {
+        const self: *Checker = @ptrCast(@alignCast(@constCast(context)));
+        const checked = self.arithmeticElement(self.builder.exprType(id));
+        const ty = switch (self.builder.get(checked)) {
+            .open_integer => |variable| self.open_types.settled(variable) orelse return null,
+            else => checked,
+        };
+        return if (ty.isUnsignedInteger()) ty.bounds().?.max else null;
     }
 
     /// Whether a folded value was admitted as a constant of a type, and where
@@ -19093,6 +19171,13 @@ const Checker = struct {
         }
     }
 
+    fn installConstantType(self: *Checker, binding: BindingId) std.mem.Allocator.Error!void {
+        const declaration = self.res.declaredBy(binding);
+        const annotation = self.ast.declReturnRef(declaration);
+        if (annotation.wasWritten())
+            self.setBindingType(binding, try self.bindingTypeCountingLiteral(annotation, self.ast.declInit(declaration), false));
+    }
+
     fn checkConstantOnce(self: *Checker, b: BindingId) std.mem.Allocator.Error!void {
         const d = self.res.declaredBy(b);
         const init_expr = self.ast.declInit(d);
@@ -19109,6 +19194,7 @@ const Checker = struct {
             self.generic = outer_generic;
         }
 
+        if (!self.constants_typed) try self.installConstantType(b);
         const annotation = self.ast.declReturnRef(d);
         const want = self.binding_types.get(b);
         // An annotation that was refused still gives the initialiser its
@@ -19316,7 +19402,7 @@ const Checker = struct {
             if (id == .none or (try self.refused_contexts.getOrPut(self.gpa, id)).found_existing) continue;
             switch (self.ast.exprTag(id)) {
                 .grouped, .negate, .copy_ => try pending.append(self.gpa, self.ast.unaryOperand(id)),
-                .add, .sub, .mul, .div, .rem => {
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => {
                     const two = self.ast.binary(id);
                     try pending.append(self.gpa, two.lhs);
                     try pending.append(self.gpa, two.rhs);
@@ -19426,9 +19512,9 @@ const Checker = struct {
     fn hasColumnarConstructionContext(self: *const Checker, want: Expected) bool {
         const source = want.source orelse return false;
         return switch (source) {
-            .written => |written| self.ast.withoutTypeGroups(written.reference).soa and
+            .written => |written| columnarWritten(self.ast, self.res, written.reference) and
                 (want.reason == .annotation or (want.reason == .return_type and
-                    qualifiedResult(self.ast, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
+                    qualifiedResult(self.ast, self.res, written.within) and self.ast.declReturnRef(written.within).at == written.reference.at)),
             .component => |component| switch (component.part) {
                 .field => |field| storage: {
                     const enclosing = self.builder.construction_types.items[component.construction.index()];
@@ -19534,6 +19620,7 @@ const Checker = struct {
             .from_end => self.checkFromEnd(id, expected),
             .logical_and, .logical_or => self.checkLogical(id, expected),
 
+            .bit_not, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right => self.checkBitwise(id, expected),
             .add, .sub, .mul, .div, .rem => self.checkBinary(id, expected),
 
             .range => self.checkRange(id, expected),
@@ -20654,8 +20741,8 @@ const Checker = struct {
                         else => return false,
                     }
                 },
-                .negate, .not => try pending.append(self.gpa, .{ .left = self.ast.unaryOperand(left), .right = self.ast.unaryOperand(right) }),
-                .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
+                .bit_not, .negate, .not => try pending.append(self.gpa, .{ .left = self.ast.unaryOperand(left), .right = self.ast.unaryOperand(right) }),
+                .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
                     const a = self.ast.binary(left);
                     const b = self.ast.binary(right);
                     try pending.appendSlice(self.gpa, &.{ .{ .left = a.lhs, .right = b.lhs }, .{ .left = a.rhs, .right = b.rhs } });
@@ -25642,7 +25729,7 @@ const Checker = struct {
         switch (self.ast.exprTag(id)) {
             .tuple_literal => for (self.ast.call(id).args) |component| try self.recordTypeWrittenAsIndex(component),
             .field, .grouped, .negate, .borrow => try self.recordTypeWrittenAsIndex(self.ast.unaryOperand(id)),
-            .index, .add, .sub, .mul, .div, .rem => {
+            .index, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => {
                 const b = self.ast.binary(id);
                 try self.recordTypeWrittenAsIndex(b.lhs);
                 try self.recordTypeWrittenAsIndex(b.rhs);
@@ -35858,6 +35945,7 @@ const Checker = struct {
             .caller_location,
             .err,
             .grouped,
+            .bit_not,
             .negate,
             .dereference,
             .not,
@@ -35865,6 +35953,11 @@ const Checker = struct {
             .field,
             .variant_ref,
             .index,
+            .bit_and,
+            .bit_xor,
+            .bit_or,
+            .shift_left,
+            .shift_right,
             .add,
             .sub,
             .mul,
@@ -39596,11 +39689,11 @@ const Checker = struct {
             } else true,
 
             // Written around another expression, and say what it says.
-            .grouped, .negate, .marked, .copy_ => self.determinesItsOwnType(self.ast.unaryOperand(id)),
+            .grouped, .bit_not, .negate, .marked, .copy_ => self.determinesItsOwnType(self.ast.unaryOperand(id)),
 
             // Arithmetic over two operands is whatever the operands are, and
             // one of them naming a type is enough: `n + 1` is `n`'s type.
-            .add, .sub, .mul, .div, .rem => blk: {
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => blk: {
                 const p2 = self.ast.binary(id);
                 break :blk self.determinesItsOwnType(p2.lhs) or self.determinesItsOwnType(p2.rhs);
             },
@@ -42632,6 +42725,65 @@ const Checker = struct {
         return self.expect(id, result, expected);
     }
 
+    fn reportBitwiseType(self: *Checker, id: ExprId, ty: TypeId) std.mem.Allocator.Error!TypeId {
+        return self.reportAtOp(.t_operands, id, "bitwise operations are not defined for `{s}`", .{try self.typeName(ty)}, "use the same built-in unsigned integer type for each operand or array element");
+    }
+
+    fn checkBitwise(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
+        const op = self.ast.exprTag(id);
+        const unary = op == .bit_not;
+        const first, const second = if (unary) .{ self.ast.unaryOperand(id), ExprId.none } else .{ self.ast.binary(id).lhs, self.ast.binary(id).rhs };
+        const context = if (expected) |want| blk: {
+            const element = self.arithmeticElement(want.ty);
+            if (!element.isUnsignedInteger() and self.builder.get(element) != .open_integer) break :blk null;
+            var operand = want;
+            operand.elementwise_operand = true;
+            break :blk operand;
+        } else null;
+        const left = try self.check(first, context);
+        const right = if (unary) left else try self.check(second, if (left == .never) context else .{
+            .ty = left,
+            .at = .{ .file = self.ast.fileOfExpr(first), .span = self.ast.exprSpan(first) },
+            .reason = .operand,
+            .elementwise_operand = true,
+        });
+        const lhs = try self.builder.resolveOpen(left, &self.open_types);
+        const rhs = try self.builder.resolveOpen(right, &self.open_types);
+        if (lhs == .poison or rhs == .poison) return self.record(id, .poison);
+        if (lhs == .never or rhs == .never) return self.expect(id, .never, expected);
+
+        const left_array = self.builder.get(lhs) == .array;
+        const right_array = self.builder.get(rhs) == .array;
+        const left_element = if (left_array) self.builder.get(lhs).array.element else lhs;
+        const right_element = if (right_array) self.builder.get(rhs).array.element else rhs;
+        if (!try self.meet(left_element, right_element, self.literalSite(id)) or
+            (left_array and right_array and !try self.meet(lhs, rhs, self.literalSite(id))))
+            return self.reportAtOp(.t_operands, id, "bitwise operands have incompatible types", .{}, "use the same unsigned element type and array length");
+        const element = try self.builder.resolveOpen(left_element, &self.open_types);
+        switch (self.builder.get(element)) {
+            .open_integer => |v| {
+                try self.open_types.awaitRange(self.gpa, .{ .v = v, .expr = id, .value = 0, .rule = .bitwise });
+                self.foldFailed(id, if (unary) &.{first} else &.{ first, second });
+                return self.expect(id, if (right_array) rhs else lhs, expected);
+            },
+            else => if (!element.isUnsignedInteger()) return self.reportBitwiseType(id, element),
+        }
+
+        const a = try self.worth(first);
+        const b = if (unary) null else try self.worth(second);
+        const result = try self.folded.recordBitwise(self.gpa, id, op, a, b, if (element.bounds()) |range| range.max else null);
+        self.folds.set(id, .of(result));
+        return self.expect(id, if (right_array) rhs else lhs, expected);
+    }
+
+    /// The sibling operand can settle the width of a previously open bitwise
+    /// expression. Revisit its constant value after checking both operands.
+    fn integerOperandWorth(self: *Checker, id: ExprId) std.mem.Allocator.Error!?i128 {
+        const fold = self.folds.get(id);
+        if (fold == .absent) return (try self.worth(id)).number();
+        return fold.valueOf();
+    }
+
     fn checkBinary(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
         const b = self.ast.binary(id);
 
@@ -42711,8 +42863,8 @@ const Checker = struct {
             return self.expect(id, result_type, expected);
         }
 
-        if (self.folds.get(b.lhs).valueOf()) |a| {
-            if (self.folds.get(b.rhs).valueOf()) |c| {
+        if (try self.integerOperandWorth(b.lhs)) |a| {
+            if (try self.integerOperandWorth(b.rhs)) |c| {
                 const result = constfold.arithmetic(self.ast.exprTag(id), a, c);
 
                 if (result == null and c == 0) {

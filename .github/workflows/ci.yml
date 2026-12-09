@@ -753,7 +753,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Leave room for a cold release build before the timed sweep starts.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
