@@ -2961,7 +2961,7 @@ const FunctionEmitter = struct {
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
-            .columnar_read_field => try self.columnarReadField(id),
+            .columnar_read => try self.columnarRead(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -3083,8 +3083,8 @@ const FunctionEmitter = struct {
         try self.w.writeAll("    }\n");
     }
 
-    fn columnarReadField(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
-        const part = self.mir.columnFieldOf(id);
+    fn columnarRead(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const part = self.mir.columnReadOf(id);
         const types = &self.module.types;
         const row = types.collectionOf(self.mir.typeOf(part.source)).?.row;
         const width = self.module.layoutOfStorage(self.mir.storageOf(part.destination)).size;
@@ -3102,12 +3102,16 @@ const FunctionEmitter = struct {
 
         // Allocation already checked this capacity against the complete
         // layout. MIR proves the index is within the retained live window.
-        // Emit the declaration-order placement for this one named column.
+        // Place columns in declaration order once, reading the selected
+        // column or gathering all fields into the ordinary record.
         const geometry = @import("../support/column_layout.zig");
         var placement: geometry.Placement = .{ .count = 0, .limit = std.math.maxInt(u64) };
+        const columns = if (part.ordinal) |ordinal| ordinal + 1 else types.fieldCount(row);
+        try self.w.print("    %vr{d}_backing = llvm.inttoptr %vr{d}_base : i64 to !llvm.ptr\n", .{ n, n });
         try self.w.print("    %vr{d}_end0 = arith.constant 0 : i64\n", .{n});
-        for (0..@as(usize, part.ordinal) + 1) |ordinal| {
-            const storage = types.fieldStorage(row, @intCast(ordinal));
+        for (0..columns) |ordinal| {
+            const member: u32 = @intCast(ordinal);
+            const storage = types.fieldStorage(row, member);
             const field = self.module.layoutOfStorage(storage);
             const slot = placement.append(field.size, field.alignment).?;
             const alignment: i64 = field.alignment;
@@ -3116,16 +3120,26 @@ const FunctionEmitter = struct {
             try self.w.print("    %vr{d}_padded{d} = arith.addi %vr{d}_end{d}, %vr{d}_pad{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
             try self.w.print("    %vr{d}_offset{d} = arith.andi %vr{d}_padded{d}, %vr{d}_mask{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
             try self.w.print("    %vr{d}_stride{d} = arith.constant {d} : i64\n", .{ n, ordinal, slot.stride });
-            const count = if (ordinal == part.ordinal) "absolute" else "capacity";
-            try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_{s}, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, count, n, ordinal });
-            try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
+            if (ordinal + 1 < columns) {
+                try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_capacity, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
+                try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
+            }
+            if (field.size == 0 or (part.ordinal != null and part.ordinal.? != member)) continue;
+
+            try self.w.print("    %vr{d}_delta{d} = arith.muli %vr{d}_absolute, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, n, ordinal });
+            try self.w.print("    %vr{d}_cell_offset{d} = arith.addi %vr{d}_offset{d}, %vr{d}_delta{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+            try self.w.print("    %vr{d}_cell{d} = llvm.getelementptr %vr{d}_backing[%vr{d}_cell_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, ordinal, n, n, ordinal });
+            const target_offset = if (part.ordinal == null) types.fieldOffset(row, member) else 0;
+            if (target_offset != 0) {
+                try self.w.print("    %vr{d}_target{d} = llvm.getelementptr ", .{ n, ordinal });
+                try self.writeValue(part.destination);
+                try self.w.print("[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n", .{target_offset});
+            }
+            try self.w.print("    %vr{d}_width{d} = arith.constant {d} : i64\n", .{ n, ordinal, field.size });
+            try self.w.writeAll("    \"llvm.intr.memcpy\"(");
+            if (target_offset == 0) try self.writeValue(part.destination) else try self.w.print("%vr{d}_target{d}", .{ n, ordinal });
+            try self.w.print(", %vr{d}_cell{d}, %vr{d}_width{d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ n, ordinal, n, ordinal });
         }
-        try self.w.print("    %vr{d}_backing = llvm.inttoptr %vr{d}_base : i64 to !llvm.ptr\n", .{ n, n });
-        try self.w.print("    %vr{d}_cell = llvm.getelementptr %vr{d}_backing[%vr{d}_end{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, n, n, @as(usize, part.ordinal) + 1 });
-        try self.w.print("    %vr{d}_width = arith.constant {d} : i64\n", .{ n, width });
-        try self.w.writeAll("    \"llvm.intr.memcpy\"(");
-        try self.writeValue(part.destination);
-        try self.w.print(", %vr{d}_cell, %vr{d}_width) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ n, n });
     }
 
     fn writeFunctionType(self: *FunctionEmitter, target: FunctionId) std.Io.Writer.Error!void {

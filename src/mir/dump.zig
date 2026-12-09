@@ -148,8 +148,8 @@ fn writeInst(
         try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.binaryOf(id).lhs)) });
     } else if (tag == .columnar_subspan) {
         try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.subspanOf(id).destination)) });
-    } else if (tag == .columnar_read_field) {
-        try w.print("  {s} {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.columnFieldOf(id).destination)) });
+    } else if (tag == .columnar_read) {
+        try w.print("  {s} {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.columnReadOf(id).destination)) });
     } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value) {
         const aggregate_transfer = tag == .copy_value or tag == .move_value;
         const qualifier = if (aggregate_transfer and mir.transferStorageOf(id).array.isGrowableColumnar()) "@soa " else "";
@@ -180,9 +180,12 @@ fn writeInst(
             const part = mir.subspanOf(id);
             try w.print(" %{d}, %{d}, %{d}, %{d}", .{ part.destination.index(), part.source.index(), part.start.index(), part.count.index() });
         },
-        .columnar_read_field => {
-            const field = mir.columnFieldOf(id);
-            try w.print(" %{d}, %{d}[%{d}].{d} checked by %{d}", .{ field.destination.index(), field.source.index(), field.row.index(), field.ordinal, field.bounds.index() });
+        .columnar_read => {
+            const field = mir.columnReadOf(id);
+            try w.print(" %{d}, %{d}[%{d}]", .{ field.destination.index(), field.source.index(), field.row.index() });
+            if (field.ordinal) |ordinal| try w.print(".{d}", .{ordinal});
+            try w.print(" checked by %{d}", .{field.bounds.index()});
+            if (explain_transfers and field.ordinal == null) try w.writeAll(" // gather the explicitly copied row into ordinary storage");
         },
         .store => {
             const s = mir.storeOf(id);

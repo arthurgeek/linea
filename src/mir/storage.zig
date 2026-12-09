@@ -1896,8 +1896,8 @@ pub const Phase = struct {
                 const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, placement, viewsRead(source)) else empty_set;
                 try self.writeFrom(id, part.destination, destination, mir.typeOf(part.destination), deps, marks);
             },
-            .columnar_read_field => {
-                const field = mir.columnFieldOf(id);
+            .columnar_read => {
+                const field = mir.columnReadOf(id);
                 const source = self.base[field.source.index()];
                 try self.use(id, field.source, source, mir.typeOf(field.source), false);
                 try self.writeFrom(id, field.destination, self.base[field.destination.index()], mir.typeOf(field.destination), empty_set, empty_set);

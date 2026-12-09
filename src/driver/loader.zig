@@ -4295,6 +4295,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    let tail = forwarded.subspan(start: 1, count: 2) else { return 5 }
         \\    let last = tail.subspan(start: 1, count: 1) else { return 6 }
         \\    if last.length() != 1 { return 7 }
+        \\    let gathered = copy(last[0])
+        \\    if gathered.tag != 33 || gathered.age != 303 || gathered.x != 7.0 { return 14 }
         \\    let probe = env.args().count() - 1
         \\    if last[probe].tag != 33 || last[0].age != 303 || last[0].x != 7.0 { return 12 }
         \\    if tail[0].x != 6.0 || forwarded[0].x != 5.0 { return 13 }
@@ -4304,7 +4306,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if tail.subspan(start: UInt64.max, count: 0).is_some() { return 11 }
         \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
-        \\    if markers.as_slice().length() == 1 { 0 } else { 4 }
+        \\    let marker_rows = markers.as_slice()
+        \\    let _marker = copy(marker_rows[0])
+        \\    if marker_rows.length() == 1 { 0 } else { 4 }
         \\}
     ;
     var files: FileTable = .empty;
@@ -4386,8 +4390,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     try testing.expect(!try verify(gpa, &lowered, &corrupted));
                     part.count = count;
                 },
-                .columnar_read_field => {
-                    const field = &function.insts.items(.data)[index].column_field;
+                .columnar_read => {
+                    const field = &function.insts.items(.data)[index].column_read;
                     const bounds = field.bounds;
                     if (first_bounds) |previous| {
                         if (checked_fields) continue;
@@ -4403,6 +4407,14 @@ test "columnar borrowed range preserves its layout through a generic known call"
         }
     }
     try testing.expect(formed and narrowed and checked_fields);
+
+    const dump = @import("../mir/dump.zig");
+    const explanation = "gather the explicitly copied row into ordinary storage";
+    for ([_]bool{ false, true }) |explain| {
+        var report: std.Io.Writer.Allocating = .init(gpa);
+        try dump.dumpModuleSelected(&report.writer, &lowered, null, null, explain);
+        try testing.expectEqual(explain, std.mem.indexOf(u8, report.written(), explanation) != null);
+    }
 
     const mlir = @import("../backend/mlir.zig");
     const tools = @import("toolchain.zig");

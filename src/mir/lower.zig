@@ -1694,7 +1694,7 @@ const Lowerer = struct {
             .move_value,
             .columnar_vec_range,
             .columnar_subspan,
-            .columnar_read_field,
+            .columnar_read,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
@@ -2770,6 +2770,7 @@ const Lowerer = struct {
     /// already written to it.
     fn copyExpr(self: *Lowerer, id: ExprId, ty: TypeId, span: Span) !InstId {
         const operand = self.ast.unaryOperand(id);
+        if (try self.readColumnarRange(self.ast.withoutGroups(operand), null, span)) |row| return row;
         const value = try self.expr(operand);
         if (try self.typeAt(operand) == .never) return value;
         if (!self.isAggregate(ty)) return value;
@@ -3488,13 +3489,17 @@ const Lowerer = struct {
     fn readColumnarRangeField(self: *Lowerer, id: ExprId, span: Span) std.mem.Allocator.Error!?InstId {
         const projection = self.typing.placeProjection(id) orelse return null;
         const field = projection.field orelse return null;
-        const selected = self.ast.withoutGroups(projection.base);
-        if (projection.column or projection.observations != 0 or self.ast.exprTag(selected) != .index) return null;
-        const index = self.ast.binary(selected);
+        if (projection.column or projection.observations != 0) return null;
+        return self.readColumnarRange(self.ast.withoutGroups(projection.base), field.index(), span);
+    }
+
+    fn readColumnarRange(self: *Lowerer, subscript: ExprId, field: ?u32, span: Span) std.mem.Allocator.Error!?InstId {
+        if (self.ast.exprTag(subscript) != .index) return null;
+        const index = self.ast.binary(subscript);
         const owner_type = try self.typeAt(index.lhs);
         const owner = self.types().collectionOf(owner_type) orelse return null;
         if (owner.kind != .slice or try self.knownValueStorage(index.lhs, owner_type) != .columnar_range or
-            try self.typeAt(index.rhs) != .u64) return null;
+            try self.typeAt(index.rhs) != .u64 or try self.typeAt(subscript) != owner.row) return null;
 
         const source = try self.expr(index.lhs);
         const row = try self.expr(index.rhs);
@@ -3503,15 +3508,15 @@ const Lowerer = struct {
         const count = try self.readThrough(count_at, .u64, span);
         const fits = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = row, .rhs = count } });
         const bounds = try self.check(fits, .bool_, span, .index_out_of_bounds);
-        const storage = self.types().fieldStorage(owner.row, field.index());
+        const storage = if (field) |ordinal| self.types().fieldStorage(owner.row, ordinal) else types_mod.StorageType{ .ty = owner.row, .array = .ordinary };
         const local = try self.b.addStorageLocal(storage, .value);
         const destination = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
-        _ = try self.emit(.columnar_read_field, .unit, span, .{ .column_field = .{
+        _ = try self.emit(.columnar_read, .unit, span, .{ .column_read = .{
             .destination = destination,
             .source = source,
             .row = row,
             .bounds = bounds,
-            .ordinal = field.index(),
+            .ordinal = field,
         } });
         return try self.readThrough(destination, storage.ty, span);
     }
