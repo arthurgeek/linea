@@ -2250,7 +2250,20 @@ const ArrayResultFlow = struct {
         };
     }
 
-    fn finishSources(self: *ArrayResultFlow) !void {
+    fn isGrowableSuccessCarrier(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, operand: ExprId) !bool {
+        if (!self.table.has_growable_construction) return false;
+        const written = self.typing.exprType(operand);
+        if (self.typing.columnarSumSuccess(written) == null) return false;
+        const key = self.table.instances.items[instance.index()].key;
+        const source = sourceBody(self.ast, self.resolution, self.typing, key) orelse return false;
+        const parameters = typecheck.bodyParametersOf(self.ast, self.resolution, self.typing, source.decl);
+        const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+        defer self.table.gpa.free(scope.args);
+        const carrier = try scope.through(pool, written);
+        return columnarVecCandidate(pool.view(), carrier);
+    }
+
+    fn finishSources(self: *ArrayResultFlow, pool: *Typing.Builder) !void {
         while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
             const item = self.pending.items[self.processed_values];
             const fact = self.values.get(item).?;
@@ -2271,9 +2284,15 @@ const ArrayResultFlow = struct {
                 },
                 .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
                 .struct_literal => self.seed(fact, .ordinary),
-                // Success extracts the fixed ordinary payload. For an
-                // `else` the ownership graph supplies the other incoming edge.
-                .try_, .unwrap_else => self.seed(fact, .ordinary),
+                .try_ => {
+                    const operand = self.ast.unaryOperand(item.expr);
+                    if (try self.isGrowableSuccessCarrier(pool, item.instance, operand))
+                        try self.connectValue(item.instance, operand, fact)
+                    else
+                        self.seed(fact, .ordinary);
+                },
+                // The ownership graph supplies the fallback edge.
+                .unwrap_else => self.seed(fact, .ordinary),
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
                         self.seed(fact, .unresolved);
@@ -2466,7 +2485,7 @@ const ArrayResultFlow = struct {
                 }
             }
         }
-        try self.finishSources();
+        try self.finishSources(pool);
         for (first_fact..self.nodes.items.len) |ordinal| {
             self.nodes.items[ordinal].built = true;
             try self.enqueue(@enumFromInt(ordinal));
@@ -6173,7 +6192,9 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
         // Physical discovery can replace tentative targets even when no
         // body requests SIMD. Publish those targets without a SIMD graph.
-        if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result) {
+        if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or
+            out.builder.reaches_physical_result or out.builder.has_growable_construction)
+        {
             const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
             defer gpa.free(identity);
             for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));

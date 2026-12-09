@@ -4179,6 +4179,64 @@ test "columnar Vec survives canonical Option and Result construction and matchin
     }
 }
 
+test "columnar Vec survives Result propagation and keeps an ordinary error" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Answer = Result[mem.Vec[Particle], UInt8]
+        \\fn wrap(sink value: mem.Vec[Particle]) -> Answer { .Ok(value) }
+        \\fn count(sink answer: Answer) -> Result[UInt64, UInt8] {
+        \\    let value = answer?
+        \\    let _length = value.length()
+        \\    panic("finished reading")
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let value: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _answer = count(wrap(value))
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+
+    const ast = &semantics.expanded.ast;
+    for (lowered.origins, lowered.functions) |origin, *function| {
+        if (origin.body != .declaration or origin.body.declaration == .none or
+            !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "count") or
+            function.slotStorageOf(.at(0)).array != .columnar_vec) continue;
+        try testing.expect(function.returnStorage().array == .ordinary);
+        for (function.call_sites) |site| {
+            const call = function.callOf(site.call);
+            const callee = lowered.origins[call.func.index()].body;
+            if (callee != .declaration or callee.declaration == .none or
+                !std.mem.eql(u8, ast.tokenText(ast.declName(callee.declaration)), "length")) continue;
+            try testing.expect(function.storageOf(call.args[0]).array == .columnar_vec);
+            try testing.expect(lowered.functionOf(call.func).slotStorageOf(.at(0)).array == .columnar_vec);
+            return;
+        }
+    }
+    return error.MissingColumnarLengthCall;
+}
+
 // Mutate the carried library itself: a program cannot redeclare these confined
 // primitives, and malformed library declarations must fail before MIR exists.
 
