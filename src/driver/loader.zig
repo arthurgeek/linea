@@ -4614,6 +4614,8 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
         \\    let _last = particles.last()
         \\    let _get = rows.get(0)
         \\    let _generic = first_row(rows)
+        \\    for read row in rows { let _age = row.age }
+        \\    for row in copy(rows) { let _age = (*row).age }
         \\    let observed = borrow rows[0]
         \\    if observed.age == rows[0].age_of() { 0 } else { 1 }
         \\}
@@ -4627,6 +4629,7 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
     const ast = &semantics.expanded.ast;
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var refused: usize = 0;
+    var refused_walks: usize = 0;
     var refused_indirect_split = false;
     for (sink.items()) |item| {
         if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) {
@@ -4637,8 +4640,13 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
             try testing.expectEqual(entry_file, item.primaryLabel().?.file);
             refused_indirect_split = true;
         }
+        if (std.mem.eql(u8, item.message, "a columnar collection cannot lend whole rows during iteration")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_walks += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 7), refused);
+    try testing.expectEqual(@as(usize, 2), refused_walks);
     try testing.expect(refused_indirect_split);
 }
 

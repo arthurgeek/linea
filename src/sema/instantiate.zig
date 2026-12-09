@@ -2846,7 +2846,7 @@ fn settleArrayResults(
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
             .row_observation => if (columnar or growable) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
-            .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
+            .row_walk => if (growable) "a columnar collection cannot lend whole rows during iteration" else if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => if (growable) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
             .element => if (growable) "an array element must match its declared collection layout" else "an array element must match its declared array layout",
@@ -2857,7 +2857,7 @@ fn settleArrayResults(
         const help = switch (tracked.use.kind) {
             .row_slice => typecheck.columnar_row_slice_help,
             .row_observation => typecheck.columnar_row_observation_help,
-            .row_walk => typecheck.columnar_row_walk_help,
+            .row_walk => if (growable) "iterate over indices and read fields or explicitly copy each row" else typecheck.columnar_row_walk_help,
             .callable_abi => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
             .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
                 .ordinary => if (growable) "supply a collection with ordinary storage" else "supply an ordinary array or convert with `mem.to_aos`",
@@ -3794,7 +3794,7 @@ const Discovery = struct {
         } else {
             if (!self.table.has_growable_construction) return;
             switch (kind) {
-                .field, .element, .variant_payload, .newtype_base, .capture => {},
+                .field, .element, .variant_payload, .newtype_base, .capture, .row_walk => {},
                 else => return,
             }
             if (!columnarCollectionCandidate(types, storage.ty)) return;
@@ -4201,7 +4201,12 @@ const Discovery = struct {
     fn walkFor(self: *Discovery, id: ExprId, tag: node.Expr.Tag, head: ExprId) std.mem.Allocator.Error!void {
         const walked = try self.through(self.typing.exprType(head));
         try self.expr(head);
-        if (tag != .for_) try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
+        const slice_sequence = self.table.has_growable_construction and slice: {
+            const collection = self.pool.view().collectionOf(walked) orelse break :slice false;
+            break :slice collection.kind == .slice;
+        };
+        if (tag != .for_ or slice_sequence)
+            try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
 
         switch (self.pool.view().get(walked)) {
             // A walk whose head diverges never asks what it yields.
