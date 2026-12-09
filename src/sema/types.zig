@@ -10252,7 +10252,7 @@ pub const Typing = struct {
         };
     }
 
-    fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?struct { variant: u32, ty: TypeId } {
+    pub fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?struct { variant: u32, ty: TypeId } {
         if (ty.index() >= self.pool.len or self.get(ty) != .enum_) return null;
         const declaration = self.declOfType(ty) orelse return null;
         const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;

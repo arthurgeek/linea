@@ -1940,7 +1940,9 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
 }
 
 fn columnarVecCandidate(types: Typing, ty: TypeId) bool {
-    const collection = types.collectionOf(types.observedReceiver(ty).receiver) orelse return false;
+    const receiver = types.observedReceiver(ty).receiver;
+    const held = if (types.columnarSumSuccess(receiver)) |success| success.ty else receiver;
+    const collection = types.collectionOf(held) orelse return false;
     return collection.kind == .vec and types.get(collection.row) == .struct_;
 }
 
@@ -2128,7 +2130,7 @@ const ArrayResultFlow = struct {
                 }
                 switch (self.typing.get(ty)) {
                     .array, .borrow, .parameter => {},
-                    .struct_ => if (!self.table.has_growable_construction) continue,
+                    .struct_, .enum_ => if (!self.table.has_growable_construction) continue,
                     else => continue,
                 }
                 if (!self.canCarryColumnar(pool, try scope.through(pool, ty))) continue;
@@ -2183,7 +2185,7 @@ const ArrayResultFlow = struct {
                         const ty = self.typing.bindingType(binding);
                         switch (self.typing.get(ty)) {
                             .array, .borrow, .parameter => {},
-                            .struct_ => if (!self.table.has_growable_construction) continue,
+                            .struct_, .enum_ => if (!self.table.has_growable_construction) continue,
                             else => continue,
                         }
                         const concrete = try scope.through(pool, ty);
@@ -2292,6 +2294,19 @@ const ArrayResultFlow = struct {
                     if (self.typing.columnar_constructions.get(item.expr) == .columnar_vec) {
                         self.seed(fact, .columnar_vec);
                         continue;
+                    }
+                    if (self.table.has_growable_construction) {
+                        if (self.typing.columnarSumSuccess(self.typing.exprType(item.expr))) |success| {
+                            const call = self.ast.call(item.expr);
+                            const callee = self.ast.withoutGroups(call.callee);
+                            if (types_mod.variantOrdinalOf(&self.resolution.variant_ordinals, &self.typing.variant_uses, callee)) |variant| {
+                                if (variant == success.variant and call.args.len == 1)
+                                    try self.connectValue(item.instance, call.args[0], fact)
+                                else
+                                    self.seed(fact, .ordinary);
+                                continue;
+                            }
+                        }
                     }
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
                         if (call.target == .declared) {

@@ -4110,6 +4110,61 @@ test "columnar Vec cannot reach an ordinary indirect callable through a known he
     try testing.expectEqualStrings("a columnar collection cannot cross this callable ABI", sink.items()[0].message);
 }
 
+test "columnar Vec survives canonical Option and Result construction" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    for ([_]struct { carrier: []const u8, constructor: []const u8 }{
+        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some" },
+        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok" },
+    }) |example| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        const source = try std.fmt.allocPrint(gpa,
+            \\import std.mem
+            \\@copyable
+            \\struct Particle {{ x: Float32 }}
+            \\fn wrap(sink value: mem.Vec[Particle]) -> {s} {{ .{s}(value) }}
+            \\fn main() -> UInt8 {{
+            \\    let value: mem.Vec[Particle] = mem.Vec.new()
+            \\    let _wrapped = wrap(value)
+            \\    panic("finished")
+            \\}}
+        , .{ example.carrier, example.constructor });
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+        defer semantics.deinit(gpa);
+        if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        try testing.expect(!sink.hasErrors());
+        _ = try markColumnarVecConstructor(gpa, &semantics);
+
+        var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.SourceRejected;
+        };
+        defer lowered.deinit(gpa);
+        if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.VerificationFailed;
+        }
+
+        const ast = &semantics.expanded.ast;
+        var found = false;
+        for (lowered.functions) |*function| for (function.call_sites) |site| {
+            const call = function.callOf(site.call);
+            const origin = lowered.origins[call.func.index()];
+            if (origin.body != .declaration or origin.body.declaration == .none or
+                !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "wrap")) continue;
+            const result = function.storageOf(site.call);
+            try testing.expect(result.array == .columnar_vec);
+            try testing.expect(lowered.types.columnarSumLayout(result) != null);
+            try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
+            found = true;
+        };
+        try testing.expect(found);
+    }
+}
+
 // Mutate the carried library itself: a program cannot redeclare these confined
 // primitives, and malformed library declarations must fail before MIR exists.
 

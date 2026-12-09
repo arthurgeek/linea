@@ -3170,7 +3170,18 @@ const Lowerer = struct {
             }
             return self.poison(span);
         }
-        return self.buildVariant(ty, self.variantIndex(self.ast.withoutGroups(c.callee)), .{ .written = c.args }, span, dest);
+        const variant = self.variantIndex(self.ast.withoutGroups(c.callee));
+        const carried: Carried = .{ .written = c.args };
+        if (dest == null) {
+            const mode = try self.knownValueStorage(id, ty);
+            if (mode.isGrowableColumnar()) {
+                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
+                const slot = try self.b.addStorageLocal(storage, .value);
+                var owned: Dest = .{ .at = try self.emit(.addr_of, ty, span, .{ .local = slot }) };
+                return self.buildVariant(ty, variant, carried, span, &owned);
+            }
+        }
+        return self.buildVariant(ty, variant, carried, span, dest);
     }
 
     /// What a variant carries at one position, read out of the value.
