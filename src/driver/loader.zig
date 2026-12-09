@@ -10687,20 +10687,22 @@ test "simd indexed ancestry has output sized work on ordinary source" {
             defer arena.deinit();
             const gpa = arena.allocator();
             var text: std.ArrayList(u8) = .empty;
+            // Vary the number of bodies while keeping their signature and
+            // type pool shape fixed. Type interning has its own work gates.
+            try text.appendSlice(gpa, "struct Holder { values: [UInt8; 2] }\n");
             for (0..count) |i| try text.print(gpa,
-                \\struct Holder{d} {{ values: [UInt8; 2] }}
-                \\fn inspect{d}(holder: borrow Holder{d}) -> UInt8 {{
+                \\fn inspect{d}(holder: borrow Holder) -> UInt8 {{
                 \\    let doubled = holder.values + holder.values
                 \\    doubled[0]
                 \\}}
                 \\
-            , .{ i, i, i });
+            , .{i});
             try text.appendSlice(gpa, "fn main() -> UInt8 {\n");
             for (0..count) |i| try text.print(gpa,
-                \\    let holder{d} = Holder{d} {{ values = [0, 1] }}
+                \\    let holder{d} = Holder {{ values = [0, 1] }}
                 \\    let _answer{d} = inspect{d}(borrow holder{d})
                 \\
-            , .{ i, i, i, i, i });
+            , .{ i, i, i, i });
             try text.appendSlice(gpa, "    0\n}\n");
             var sink = Sink.init(gpa);
             var table: FileTable = .empty;
@@ -13963,7 +13965,7 @@ test "slow: ordinary request absence scales with actual source calls without top
     }
 }
 
-test "slow: ordinary request absence keeps authored test and benchmark roots" {
+test "slow: request discovery keeps authored test and benchmark roots" {
     try slow_tests.skipUnlessRun();
     const source =
         \\import std.bench
@@ -13987,18 +13989,26 @@ test "slow: ordinary request absence keeps authored test and benchmark roots" {
         if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
         try testing.expect(!sink.hasErrors());
         try testing.expectEqual(@as(usize, 1), semantics.res.tests.len);
-        for (0..2) |control| {
+        const source_owners = semantics.typing.representationSourceOwners().?;
+        var reached_source = false;
+        for ([_]bool{ true, false }) |force_full| {
             var unknown = semantics.typing;
             unknown.representation_source_owners = null;
-            const typing = if (control == 0) &semantics.typing else &unknown;
+            const typing = if (force_full) &unknown else &semantics.typing;
             var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, typing, &semantics.disposals, &sink, purpose);
             defer instances.deinit();
             try testing.expect(!sink.hasErrors());
-            try testing.expectEqual(control != 0, instances.table().representation_graph != null);
-            if (control == 0) try testing.expectEqual(@as(usize, 0), instances.builder.request_work.values);
+            try testing.expectEqual(force_full or reached_source, instances.table().representation_graph != null);
+            if (!force_full and !reached_source) try testing.expectEqual(@as(usize, 0), instances.builder.request_work.values);
             var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, typing, &instances, &semantics.disposals, &sink, purpose);
             defer module.deinit(gpa);
             const ast = &semantics.expanded.ast;
+            // Reporting can call a qualified library body even when neither
+            // authored root requests a layout. Use the forced walk's MIR
+            // to check what the selected root reaches before testing absence.
+            if (force_full) for (module.origins) |owner| {
+                if (source_owners.contains(owner.decl)) reached_source = true;
+            };
             const expected = if (purpose == .tests) "test_value" else "bench_value";
             const omitted = if (purpose == .tests) "bench_value" else "test_value";
             var selected: usize = 0;
@@ -20502,6 +20512,7 @@ test "request source domains bound independent ordinary roots and preserve share
         const ast = &semantics.expanded.ast;
         var ordinary: usize = 0;
         var requested: usize = 0;
+        var scalar_requested: usize = 0;
         for (module.functions, module.origins) |function, owner| {
             if (owner.decl == .none) continue;
             const name = ast.tokenText(ast.declName(owner.decl));
@@ -20510,18 +20521,27 @@ test "request source domains bound independent ordinary roots and preserve share
             for (function.call_sites) |site| {
                 const target = function.insts.items(.data)[site.call.index()].call.func;
                 const origin = module.origins[target.index()];
-                if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "shift")) continue;
+                if (origin.decl == .none) continue;
+                const target_name = ast.tokenText(ast.declName(origin.decl));
+                if (std.mem.eql(u8, target_name, "scalar_from_array")) {
+                    try testing.expect(wanted.?);
+                    try testing.expectEqual(@as(usize, 1), requestedArrayLoopCount(module.functions[target.index()]));
+                    scalar_requested += 1;
+                    continue;
+                }
+                if (!std.mem.eql(u8, target_name, "shift")) continue;
                 try testing.expectEqual(@as(usize, @intFromBool(wanted.?)), requestedArrayLoopCount(module.functions[target.index()]));
                 if (wanted.?) requested += 1 else ordinary += 1;
             }
         }
         try testing.expectEqual(@as(usize, 1), ordinary);
         try testing.expectEqual(@as(usize, 1), requested);
+        try testing.expectEqual(@as(usize, 1), scalar_requested);
         const values = instances.builder.request_work.values;
         std.debug.print("request domains known={} values={d} body_values={d}\n", .{ control == 0, values, instances.builder.request_work.body_values });
-        // The requested root also reaches scalar assertion/formatting code.
-        // Bound the total by the fixture's actual body domain; the ordinary
-        // forwarding tree must not replicate all of its unused field words.
+        // The fixture keeps its comparisons local so library formatting does
+        // not enter the graph measured here. The ordinary forwarding tree
+        // must not replicate all of its unused field words.
         if (control == 0) bounded = values <= instances.builder.request_work.body_values * 3;
     }
     try testing.expect(bounded);

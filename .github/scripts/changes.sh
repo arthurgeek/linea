@@ -178,11 +178,14 @@ find_greens() {
       name=$(check_name "$lane")
       for suite in $(awk -F'\t' -v n="$name" -v t="$dry_as_of" \
         '$2 == n && $3 == "success" && (t == "" || $5 < t) { print $1 }' "$runs" | sort -u); do
-        # A sanitizer passes only when the same suite also passed its native
-        # runtime, examples and transcripts. A green corpus alone is insufficient.
+        # All three sanitizer jobs must have passed in the same suite.
         if [[ "$lane" == sanitize-* ]] && ! awk -F'\t' \
-          -v s="$suite" -v n="sanitize (${lane#sanitize-}, runtime)" -v t="$dry_as_of" \
-          '$1 == s && $2 == n && $3 == "success" && (t == "" || $5 < t) { ok = 1 } END { exit !ok }' "$runs"; then
+          -v s="$suite" -v n="sanitize (${lane#sanitize-}, " -v t="$dry_as_of" '
+          $1 == s && $3 == "success" && (t == "" || $5 < t) {
+            if ($2 == n "runtime)") runtime = 1
+            if ($2 == n "transcripts)") transcripts = 1
+          }
+          END { exit !(runtime && transcripts) }' "$runs"; then
           continue
         fi
         recorded=$(suite_base "$suite") || { : > "$greens"; return 1; }

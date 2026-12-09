@@ -16,7 +16,7 @@ divergent loop with checked integer arithmetic to assembly.
   > cat "$LINEA_TEST_REPLY"
   > WRAPPER
   $ chmod +x cross-tools/cc cross-tools/linea-target-plan
-  $ source="$LINEA_ROOT/examples/simd_arrays.lin"
+  $ source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/planner_recurrence.lin"
   $ divergent="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/divergent_checked.lin"
   $ for variant in arm x86; do
   >     case "$variant" in
@@ -24,7 +24,7 @@ divergent loop with checked integer arithmetic to assembly.
   >         x86) triple=x86_64-unknown-linux-gnu; cpu=-march=haswell; feature=+avx2;;
   >     esac
   >     LINEA_TEST_TRIPLE="$triple" LINEA_TEST_CPU="$cpu" LINEA_TEST_REPLY="$PWD/$variant.json" PATH="$PWD/cross-tools:$PATH" \
-  >         linea dump-mlir --benchmarks --function=transform "$source" > "$variant.mlir" || exit 1
+  >         linea emit-mlir "$source" > "$variant.mlir" || exit 1
   >     grep -Fq "\"triple\":\"$triple\"" "$variant.json" || exit 1
   >     grep -Fq "$feature" "$variant.json" || exit 1
   >     width=$(awk -F '"minimum_lanes":' 'NF == 2 { sub(/[^0-9].*$/, "", $2); print $2 }' "$variant.json")

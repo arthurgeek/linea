@@ -184,6 +184,8 @@ jobs:
       # compiles and rewrites the generated programs in process, which takes
       # about 4.7 minutes in a Debug runner and 42 seconds in a ReleaseSafe
       # one. The compiler under test and the unit tests stay Debug.
+      # Leave one vCPU free during pull-request conformance. Concurrent large
+      # HTTP cases need a separate worker limit from build parallelism.
       #
       # On a pull request `optimised-unit` runs the guide, the library's own
       # tests and the unit tests named `slow:`, which take ten seconds or more
@@ -192,7 +194,7 @@ jobs:
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 3 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case
@@ -298,7 +300,7 @@ jobs:
         # list and the enum disagree, so no entry can be dropped by
         # forgetting.
         sanitizer: [address, thread]
-        part: [corpus, runtime]
+        part: [corpus, runtime, transcripts]
         # A sanitizer whose run `changes` found inherited, or not needed.
         exclude: ${{ fromJSON(needs.changes.outputs.sanitize-exclude) }}
     steps:
@@ -340,8 +342,10 @@ jobs:
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
-      # Give the program cases their own runner and budget. The second runner
-      # tests the runtime, command transcripts and examples under the same sanitizer.
+      # Keep native runtime tests and the corpus on separate runners. Examples
+      # and command transcripts share the same compiler, checked runtime and
+      # scratch directory. Run examples first to warm the checked libraries
+      # before the serial transcript walk.
       - name: Runtime C tests under ${{ matrix.sanitizer }}
         if: matrix.part == 'runtime'
         # The runtime's own C tests, built by `cc` with the sanitizer's
@@ -351,11 +355,15 @@ jobs:
         run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Examples under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
-        run: nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+        if: matrix.part == 'transcripts'
+        # A cold runner can run out of memory when two large examples compile together.
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=examples -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       - name: Command transcripts under ${{ matrix.sanitizer }}
-        if: matrix.part == 'runtime'
+        if: matrix.part == 'transcripts'
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
@@ -370,13 +378,13 @@ jobs:
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
-        # corpus and transcript worker pools. The address runner shut down
-        # during transcripts with less than 1 GB available at three walkers.
-        # Use the existing two-walker limit for both sanitizers.
+        # corpus and transcript worker pools. Two concurrent heavy HTTP cases
+        # can exhaust runner resources under either sanitizer, even with
+        # example and transcript execution in separate jobs.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=cases -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
@@ -504,11 +512,10 @@ jobs:
           trap 'kill "$follower" 2>/dev/null || true' EXIT
           nice -n 10 nix develop --command zig build test-unit --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
-      # These run with the Debug compiler, as they do in `check` on main,
-      # because a trap in an optimised compiler is a silent miscompile instead.
-      # Both use the same Debug compiler build.
+      # Use the same safety-checked optimization mode as the unit tests.
+      # Two walkers bound concurrent compiler memory for the HTTP examples.
       - name: The guide's programs print what it shows
-        run: nix develop --command zig build guide -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+        run: nix develop --command zig build guide --release=safe -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case
@@ -596,12 +603,14 @@ jobs:
       # `-Dsequential` for the reasons given on the `check` job's test step:
       # the compiles of the compiler and the runner, and the walk with the
       # compilers it starts, each hold several gigabytes and wait for one
-      # another.
+      # another. Two walkers bound concurrent case state. The default
+      # four walkers brought a 16 GiB runner below 300 MiB available
+      # during the HTTP cases in PR #221.
       - name: Conformance suite, optimised
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
@@ -738,12 +747,9 @@ jobs:
   #
   # It asserts a ratio across a doubling rather than a duration: about two is
   # linear, about four is quadratic, and a slow runner divides out of both
-  # sides. Nothing else runs in this job, and a failure names a dimension.
-  sweep:
-    # A ready pull request, manual runs and the weekly schedule run it beside
-    # the other lanes. No other lane waits for it and `merge-ready` does not
-    # read it: it times passes against a clock, and a slow shared runner can
-    # fail it without a regression. A failure stays visible on the run.
+  # sides. Build the runner separately so compilation uses none of the
+  # measurement job's time budget.
+  sweep-build:
     needs: changes
     if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
@@ -765,12 +771,55 @@ jobs:
       #
       # No outcome cache here on purpose. A pass that gets slower emits the
       # same bytes, so a cached answer is exactly what a regression produces.
+      # Build for baseline x86-64 because the measuring runner can use a
+      # different CPU generation from the runner that compiles the artifact.
       - name: Build the release sweep runner
         shell: bash
-        run: nix develop --command zig build conformance-runner -Drelease 2>&1 | tee "$RUNNER_TEMP/sweep-build.log"
+        run: nix develop --command zig build conformance-runner -Drelease -Dcpu=baseline 2>&1 | tee "$RUNNER_TEMP/sweep-build.log"
+
+      - name: Pass the release runner to the measurement job
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-runner
+          path: zig-out/bin/conformance
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Keep sweep build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-build-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sweep-build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  sweep:
+    # The advisory result stays visible. No required lane depends on it.
+    needs: [changes, sweep-build]
+    if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sweep-runner
+          path: zig-out/bin
+
+      - name: Make the runner executable
+        run: chmod +x zig-out/bin/conformance
 
       - name: What each input dimension costs
-        continue-on-error: true
         shell: bash
         run: |
           read_optional() {
@@ -812,7 +861,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sweep-diagnostics-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/sweep*.log
+          path: ${{ runner.temp }}/sweep.log
           if-no-files-found: warn
           retention-days: 30
 

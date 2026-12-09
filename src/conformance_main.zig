@@ -1161,11 +1161,17 @@ fn checkCommandOptimisation(
     const root = try std.Io.Dir.cwd().realPathFileAlloc(io, directory, a);
     const bin = try std.fs.path.join(a, &.{ root, "bin" });
     try std.Io.Dir.cwd().createDirPath(io, bin);
+    const path = environ.getPosix("PATH");
+    const real_cc = (try toolchain.Tool.cc.resolve(a, io, path)) orelse return error.MissingCCompiler;
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(a, &.{ bin, "cc" }),
         .flags = .{ .permissions = .executable_file },
         .data =
         \\#!/bin/sh
+        \\if [ "$#" = 8 ] && [ "$1" = -O0 ] && [ "$2" = -S ] && [ "$3" = -emit-llvm ] &&
+        \\    [ "$4" = -x ] && [ "$5" = c ] && [ "$6" = -o ] && [ "$7" = - ] && [ "$8" = - ]; then
+        \\    exec "$LINEA_REAL_CC" "$@"
+        \\fi
         \\for argument do
         \\    case "$argument" in -O*) printf '%s\n' "$argument" >&2 ;; esac
         \\done
@@ -1185,8 +1191,9 @@ fn checkCommandOptimisation(
     });
     var child_environ = try environ.createMap(a);
     defer child_environ.deinit();
+    try child_environ.put("LINEA_REAL_CC", real_cc);
     try child_environ.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{
-        bin, environ.getPosix("PATH") orelse "",
+        bin, path orelse "",
     }));
     if (runtime) |rt| try child_environ.put(toolchain.runtime_override, rt);
 
@@ -18516,7 +18523,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // built, so the count is what multiplies the largest one -- and a
             // run told to use one walker was still starting eight of these,
             // which is why asking for fewer walkers moved nothing.
-            const cmd_workers = @min(commands.items.len, walkers);
+            // Sanitized builds can hold several gigabytes each during native
+            // compilation. Serialize their transcripts, while leaving the
+            // separately joined corpus walk at the requested concurrency.
+            const cmd_workers = @min(commands.items.len, if (sanitize != null) 1 else walkers);
             if (cmd_workers > 0) {
                 // A transcript names the checkout as `LINEA_ROOT`; the runner
                 // runs from the checkout root.
@@ -18560,6 +18570,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                             defer zone.end();
                             zone.setText(items[at].display_path);
                             zone.setValue(at);
+                            if (sanitize_ != null) std.debug.print("conformance: running sanitized transcript {s}\n", .{items[at].display_path});
                             checkTranscript(per_command.allocator(), io_, &w.failures, compiler_, environ_, runtime_, sanitize_, root_, scratch_, items[at], update_) catch |err| {
                                 std.debug.print("conformance: {s}: {s}\n", .{ items[at].display_path, @errorName(err) });
                                 std.process.exit(1);
@@ -23495,6 +23506,11 @@ fn checkCase(
     // instances can settle, so a case can still be rejected below.
     var rejected = sink.hasErrors();
     var lowered: ?MirModule = null;
+    // The source check outlives emission, but the original lowering does not.
+    // A walk rewrite lowers the whole module again and can need comparable
+    // scratch, so release the original lowering's arena first.
+    var lowering = std.heap.ArenaAllocator.init(scratch_parent);
+    defer lowering.deinit();
 
     // The dumps print syntax IDs and the order types were minted in, which
     // a check resumed from the checked library numbers after the whole
@@ -23542,7 +23558,7 @@ fn checkCase(
         }
 
         const lower_zone = tracy.beginZone(@src(), "case.lower");
-        lowered = try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program);
+        lowered = try lower(lowering.allocator(), &settled.expanded, res, typing, disposals, &sink, .program);
         lower_zone.end();
         rejected = sink.hasErrors();
 
@@ -24268,6 +24284,7 @@ fn checkCase(
         }
     }
     backend_zone.end();
+    _ = lowering.reset(.free_all);
 
     // Property: every float literal in a materialized case body reaches the
     // backend as the double it means. Checked where the case emitted one;

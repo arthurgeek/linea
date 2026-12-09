@@ -1773,6 +1773,10 @@ const BorrowContainment = struct {
         address: DeclId,
         carried: DeclId,
         closure_entry: DeclId,
+        buffer: DeclId,
+        endpoint: DeclId,
+        closure: DeclId,
+        foreign_views: [3]DeclId,
 
         fn of(source: anytype) Certified {
             if (@TypeOf(source) == *Typing.Builder) return .{
@@ -1781,11 +1785,72 @@ const BorrowContainment = struct {
                 .address = source.certified_address,
                 .carried = source.certified_carried,
                 .closure_entry = source.certified_closure_entry,
+                .buffer = source.certified_buffer,
+                .endpoint = source.certified_endpoint,
+                .closure = source.certified_closure,
+                .foreign_views = .{ source.certified_foreign_bytes, source.certified_c_text, source.certified_c_text_list },
             };
             const raw = source.raw_accesses;
-            return .{ .storage = raw.storage, .slice = raw.slice, .address = raw.address, .carried = raw.carried, .closure_entry = raw.closure_entry_type };
+            return .{
+                .storage = raw.storage,
+                .slice = raw.slice,
+                .address = raw.address,
+                .carried = raw.carried,
+                .closure_entry = raw.closure_entry_type,
+                .buffer = raw.buffer,
+                .endpoint = raw.endpoint,
+                .closure = raw.closure,
+                .foreign_views = raw.foreignViews(),
+            };
         }
     };
+
+    /// The immediate reason for containment, before walking any parts.
+    /// An open builder and a settled typing use the same seed rules.
+    fn isSeed(source: anytype, ty: TypeId, mode: Mode) bool {
+        const shape = source.get(ty);
+        const closures = if (@TypeOf(source) == *Typing.Builder) source.closure_descriptors else source.closures;
+        switch (mode) {
+            .writers => return switch (shape) {
+                .closure, .callable, .parameter, .open_type => true,
+                else => false,
+            },
+            .unshareable => return switch (shape) {
+                .parameter => |p| !(p.shareable or p.integer),
+                .open_type => true,
+                .closure => |closure| closure.closure.index() >= closures.len or
+                    closures[closure.closure.index()].invocation == .inout or
+                    closures[closure.closure.index()].lends,
+                .struct_ => |record| record.unshareable,
+                .enum_ => |sum| sum.unshareable,
+                .newtype => |nominal| nominal.unshareable or nominal.foreign,
+                else => false,
+            },
+            .connected => switch (shape) {
+                .parameter => |p| return !(p.isolated or p.integer),
+                .open_type => return true,
+                .callable => return false,
+                .closure => |closure| return closure.closure.index() >= closures.len,
+                else => {},
+            },
+            .raw_carriers => switch (shape) {
+                .borrow => return true,
+                // Owned and integer bounds exclude borrowed storage.
+                .parameter => |p| return !(p.owned or p.integer),
+                else => {},
+            },
+        }
+        const declaration = source.declOfType(ty) orelse return false;
+        if (declaration == .none) return false;
+        const certified = Certified.of(source);
+        if (mode == .connected) return declaration == certified.endpoint or declaration == certified.closure;
+        // An address or view carries the backing dependency it was made from.
+        if (declaration == certified.slice or declaration == certified.buffer or declaration == certified.address) return true;
+        for (certified.foreign_views) |view| {
+            if (declaration == view) return true;
+        }
+        return declaration == certified.storage and source.instanceOf(ty) == null;
+    }
 
     /// Every part `ty` holds whose dependencies `ty` holds too, in `mode`,
     /// handed to `visit.child(step, part)`. The containment table is built
@@ -1964,17 +2029,8 @@ const BorrowContainment = struct {
         }
         if (self.recorded.items[at] == .parts) return;
         self.recorded.items[at] = .parts;
-        const view = builder.view();
         try eachChild(builder, ty, mode, Edges{ .containment = self, .builder = builder, .owner = ty, .mode = mode });
-        switch (mode) {
-            .writers => switch (builder.get(ty)) {
-                .closure, .callable, .parameter, .open_type => try self.mark(gpa, ty),
-                else => {},
-            },
-            .unshareable => if (view.unshareableSeed(ty)) try self.mark(gpa, ty),
-            .connected => if (view.connectedSeed(ty)) try self.mark(gpa, ty),
-            .raw_carriers => if (view.directDependencySeed(ty)) try self.mark(gpa, ty),
-        }
+        if (isSeed(builder, ty, mode)) try self.mark(gpa, ty);
     }
 };
 
@@ -2051,19 +2107,7 @@ fn WitnessSearch(comptime Source: type) type {
 
         /// Whether `ty` itself explains the answer.
         fn isSeed(search: *const Search, ty: TypeId) bool {
-            if (open) {
-                const view = search.source.view();
-                return seedIn(&view, search.mode, ty);
-            }
-            return seedIn(search.source, search.mode, ty);
-        }
-
-        fn seedIn(typing: *const Typing, mode: BorrowContainment.Mode, ty: TypeId) bool {
-            return switch (mode) {
-                .unshareable => typing.unshareableSeed(ty),
-                .connected => typing.connectedSeed(ty),
-                else => typing.directDependencySeed(ty),
-            };
+            return BorrowContainment.isSeed(search.source, ty, search.mode);
         }
 
         /// The seed reached from `ty`, with `steps` holding the path to it.
@@ -7468,6 +7512,11 @@ const TypeDisplay = struct {
         if (self.shortened) try self.text.appendSlice(gpa, ellipsis);
         return self.text.toOwnedSlice(gpa);
     }
+
+    fn writtenBytes(self: *TypeDisplay) []const u8 {
+        if (self.shortened) self.text.appendSliceAssumeCapacity(ellipsis);
+        return self.text.items;
+    }
 };
 
 /// What an interpolation literal does with the value piece it was written
@@ -8314,7 +8363,11 @@ pub const Typing = struct {
     /// message uses wherever one is to hand. `TypeId.nameOf` answers for the
     /// builtins alone, and says `<compound>` for anything else.
     pub fn nameOf(self: *const Typing, t: TypeId) []const u8 {
-        return switch (self.get(t)) {
+        return spellingOf(self.get(t), t);
+    }
+
+    fn spellingOf(entry: Type, t: TypeId) []const u8 {
+        return switch (entry) {
             .enum_ => |e| e.name,
             .struct_ => |x| x.name,
             .newtype => |n| n.name,
@@ -8871,8 +8924,12 @@ pub const Typing = struct {
     ///
     /// **Bound:** the seven arities a tuple may have.
     pub fn isTupleDecl(self: *const Typing, decl: DeclId) bool {
+        return containsTupleDecl(&self.tuple_decls, decl);
+    }
+
+    fn containsTupleDecl(tuple_decls: []const DeclId, decl: DeclId) bool {
         if (decl == DeclId.none) return false;
-        for (self.tuple_decls) |tuple| if (tuple == decl) return true;
+        for (tuple_decls) |tuple| if (tuple == decl) return true;
         return false;
     }
 
@@ -9059,26 +9116,31 @@ pub const Typing = struct {
     /// Nominal identity and generic representation are checked together. The
     /// template parameters distinguish storage order even for square matrices.
     pub fn matrixInfo(self: *const Typing, t: TypeId) ?MatrixInfo {
-        const instance = self.instanceOf(t) orelse return null;
-        if (self.matrix_decl == .none or instance.decl != self.matrix_decl) return null;
-        const args = self.argsOf(instance);
+        return matrixInfoIn(self, t);
+    }
+
+    fn matrixInfoIn(pool: anytype, t: TypeId) ?MatrixInfo {
+        if (pool.matrix_decl == .none) return null;
+        const instance = pool.instanceOf(t) orelse return null;
+        if (instance.decl != pool.matrix_decl) return null;
+        const args = pool.argsOf(instance);
         if (args.len != 3) return null;
-        const structure = switch (self.get(instance.template)) {
+        const structure = switch (pool.get(instance.template)) {
             .struct_ => |value| value,
             else => return null,
         };
         if (structure.field_count != 1) return null;
-        const outer = switch (self.get(self.fields.items(.ty)[structure.first_field])) {
+        const outer = switch (pool.get(pool.fields.items(.ty)[structure.first_field])) {
             .array => |value| value,
             else => return null,
         };
-        const inner = switch (self.get(outer.element)) {
+        const inner = switch (pool.get(outer.element)) {
             .array => |value| value,
             else => return null,
         };
-        const element = self.get(inner.element);
-        const first = self.get(outer.length);
-        const second = self.get(inner.length);
+        const element = pool.get(inner.element);
+        const first = pool.get(outer.length);
+        const second = pool.get(inner.length);
         if (element != .parameter or first != .parameter or second != .parameter) return null;
         for ([_]Type{ element, first, second }) |part|
             if (part.parameter.owner != instance.decl.index()) return null;
@@ -9407,18 +9469,7 @@ pub const Typing = struct {
     /// family, all of which is shareable. A function value names a function
     /// and holds nothing, so it is shareable.
     pub fn unshareableSeed(self: *const Typing, t: TypeId) bool {
-        return switch (self.get(t)) {
-            .parameter => |p| !(p.shareable or p.integer),
-            .open_type => true,
-            .callable => false,
-            .closure => |closure| closure.closure.index() >= self.closures.len or
-                self.closureOf(closure.closure).invocation == .inout or
-                self.closureOf(closure.closure).lends,
-            .struct_ => |record| record.unshareable,
-            .enum_ => |sum| sum.unshareable,
-            .newtype => |nominal| nominal.unshareable or nominal.foreign,
-            else => false,
-        };
+        return BorrowContainment.isSeed(self, t, .unshareable);
     }
 
     /// Whether `t` is a handle to an object C holds that its declaration does
@@ -9438,37 +9489,11 @@ pub const Typing = struct {
     /// bounds promise neither `Isolated` nor the integer family. A function
     /// value names a function and holds nothing, so it is isolated.
     pub fn connectedSeed(self: *const Typing, t: TypeId) bool {
-        switch (self.get(t)) {
-            .parameter => |p| return !(p.isolated or p.integer),
-            .open_type => return true,
-            .callable => return false,
-            .closure => |closure| return closure.closure.index() >= self.closures.len,
-            else => {},
-        }
-        const declaration = self.declOfType(t) orelse return false;
-        return declaration != .none and
-            (declaration == self.raw_accesses.endpoint or declaration == self.raw_accesses.closure);
+        return BorrowContainment.isSeed(self, t, .connected);
     }
 
     fn directDependencySeed(self: *const Typing, t: TypeId) bool {
-        switch (self.get(t)) {
-            .borrow => return true,
-            // An instantiation may supply any type, so a parameter carries
-            // unless its bounds admit only types that carry nothing: `Owned`,
-            // or the integer family, all of which are Owned.
-            .parameter => |p| return !(p.owned or p.integer),
-            else => {},
-        }
-        const declaration = self.declOfType(t) orelse return false;
-        if (self.raw_accesses.slice != .none and declaration == self.raw_accesses.slice) return true;
-        for (self.raw_accesses.foreignViews()) |view| {
-            if (view != .none and declaration == view) return true;
-        }
-        if (self.raw_accesses.buffer != .none and declaration == self.raw_accesses.buffer) return true;
-        // An address is made from a buffer or a slice and carries what its
-        // source carries, so it lives no longer than what owns its bytes.
-        if (self.raw_accesses.address != .none and declaration == self.raw_accesses.address) return true;
-        return self.raw_accesses.storage != .none and declaration == self.raw_accesses.storage and self.instanceOf(t) == null;
+        return BorrowContainment.isSeed(self, t, .raw_carriers);
     }
 
     /// Whether a value of `t` may hold storage of its own, a buffer somewhere
@@ -10762,6 +10787,8 @@ pub const Typing = struct {
         /// type's name is source text and is borrowed; an instantiation's is
         /// built, so someone has to give it back.
         owned_names: std.ArrayList([]const u8) = .empty,
+        clipped_instance_names: std.StringHashMapUnmanaged(void) = .empty,
+        recent_clipped_instance_name: []const u8 = &.{},
         owned_contracts: std.ArrayList([]const CallableContract) = .empty,
         owned_bounds: std.ArrayList([]const BoundTrait) = .empty,
         owned_callable_bounds: std.ArrayList([]const TypeId) = .empty,
@@ -10974,8 +11001,7 @@ pub const Typing = struct {
         }
 
         pub fn matrixInfo(self: *const Builder, t: TypeId) ?Typing.MatrixInfo {
-            const typing = self.view();
-            return typing.matrixInfo(t);
+            return matrixInfoIn(self, t);
         }
 
         /// The declaration a type came from, as `Typing.declOfType` answers it.
@@ -11398,21 +11424,18 @@ pub const Typing = struct {
 
             const origin = self.instanceOf(ty) orelse return ty;
 
-            // Copied, not borrowed. `argsOf` is a slice into the arguments
-            // list, and the recursion below interns -- which appends to that
-            // list and may move it, leaving the loop reading through a pointer
-            // to freed memory. It survives today only because this pass is
-            // handed an arena that never releases the old buffer.
-            const inner = try self.gpa.dupe(TypeId, self.argsOf(origin));
-            defer self.gpa.free(inner);
-
-            const mapped = try self.gpa.alloc(TypeId, inner.len);
-            defer self.gpa.free(mapped);
+            var inline_args: [8]TypeId = undefined;
+            const count = origin.arg_count;
+            const mapped = if (count <= inline_args.len) inline_args[0..count] else try self.gpa.alloc(TypeId, count);
+            defer if (count > inline_args.len) self.gpa.free(mapped);
 
             var moved = false;
-            for (inner, 0..) |a, k| {
-                mapped[k] = try substitution.apply(self, a);
-                if (mapped[k] != a) moved = true;
+            for (mapped, 0..) |*replacement, index| {
+                // Recursion can grow the argument table. The instance's
+                // range stays valid, so read each argument before recursing.
+                const argument = self.argsOf(origin)[index];
+                replacement.* = try substitution.apply(self, argument);
+                moved = moved or replacement.* != argument;
             }
             if (!moved) return ty;
 
@@ -11462,24 +11485,28 @@ pub const Typing = struct {
         ) std.mem.Allocator.Error![]const u8 {
             var out: TypeDisplay = .{};
             errdefer out.text.deinit(self.gpa);
-            try out.appendSlice(self.gpa, head);
-            // A name applied to nothing is written bare. A pair of empty
-            // brackets is a spelling the grammar has no place for, so a
-            // reader shown one is shown something they cannot write.
-            if (args.len > 0) {
-                try out.appendSlice(self.gpa, "[");
-                for (args, 0..) |a, i| {
-                    if (i > 0) try out.appendSlice(self.gpa, ", ");
-                    try out.appendSlice(self.gpa, self.nameOf(a));
-                }
-                try out.appendSlice(self.gpa, "]");
-            }
+            try self.writeInstanceDisplay(&out, self.gpa, head, args, false);
             return out.finish(self.gpa);
+        }
+
+        fn writeInstanceDisplay(self: *const Builder, out: *TypeDisplay, gpa: std.mem.Allocator, head: []const u8, args: []const TypeId, tuple: bool) !void {
+            if (!tuple) {
+                try out.appendSlice(gpa, head);
+                // A name applied to nothing is written bare.
+                if (args.len == 0) return;
+            }
+            try out.append(gpa, if (tuple) '(' else '[');
+            for (args, 0..) |argument, index| {
+                if (out.shortened) break;
+                if (index != 0) try out.appendSlice(gpa, ", ");
+                try out.appendSlice(gpa, self.nameOf(argument));
+            }
+            try out.append(gpa, if (tuple) ')' else ']');
         }
 
         /// `Typing.isTupleDecl`, asked of a pool still being built.
         pub fn isTupleDecl(self: *const Builder, decl: DeclId) bool {
-            return self.view().isTupleDecl(decl);
+            return containsTupleDecl(&self.tuple_decls, decl);
         }
 
         test "a builder answers which declarations are tuples as its view does" {
@@ -11505,12 +11532,7 @@ pub const Typing = struct {
         ) std.mem.Allocator.Error![]const u8 {
             var out: TypeDisplay = .{};
             errdefer out.text.deinit(self.gpa);
-            try out.appendSlice(self.gpa, "(");
-            for (args, 0..) |a, i| {
-                if (i > 0) try out.appendSlice(self.gpa, ", ");
-                try out.appendSlice(self.gpa, self.nameOf(a));
-            }
-            try out.appendSlice(self.gpa, ")");
+            try self.writeInstanceDisplay(&out, self.gpa, "", args, true);
             return out.finish(self.gpa);
         }
 
@@ -11584,6 +11606,31 @@ pub const Typing = struct {
             try testing.expectEqual(@as(?TypeId, null), try b.closureEntrySignature(consuming));
         }
 
+        /// Diagnostic spellings can coincide when a long type is clipped.
+        /// Keep one copy of those bytes while nominal keys remain distinct.
+        fn keepInstanceName(self: *Builder, head: []const u8, args: []const TypeId, tuple: bool) ![]const u8 {
+            var scratch: [TypeDisplay.byte_limit]u8 = undefined;
+            var display: TypeDisplay = .{ .text = .initBuffer(&scratch) };
+            try self.writeInstanceDisplay(&display, .failing, head, args, tuple);
+            const rendered = display.writtenBytes();
+            if (display.shortened) {
+                if (std.mem.eql(u8, self.recent_clipped_instance_name, rendered)) return self.recent_clipped_instance_name;
+                if (self.clipped_instance_names.getKey(rendered)) |existing| {
+                    self.recent_clipped_instance_name = existing;
+                    return existing;
+                }
+                try self.clipped_instance_names.ensureUnusedCapacity(self.gpa, 1);
+            }
+            const name = try self.gpa.dupe(u8, rendered);
+            errdefer self.gpa.free(name);
+            try self.owned_names.append(self.gpa, name);
+            if (display.shortened) {
+                self.clipped_instance_names.putAssumeCapacityNoClobber(name, {});
+                self.recent_clipped_instance_name = name;
+            }
+            return name;
+        }
+
         /// The type `Name[args]` names, interned so it is one handle wherever
         /// it is written.
         ///
@@ -11618,14 +11665,7 @@ pub const Typing = struct {
             // to be freed again. A tuple declaration's instance is spelled as
             // the tuple syntax that names it, `(A, B)`, rather than as
             // `Tuple2[A, B]`.
-            const name = if (self.isTupleDecl(decl))
-                try self.spellTuple(args)
-            else
-                try self.spellInstance(self.nameOf(template), args);
-            self.owned_names.append(self.gpa, name) catch |err| {
-                self.gpa.free(name);
-                return err;
-            };
+            const name = try self.keepInstanceName(self.nameOf(template), args, self.isTupleDecl(decl));
 
             const first_arg: u32 = @intCast(self.instance_args.items.len);
             try self.instance_args.appendSlice(self.gpa, args);
@@ -13390,6 +13430,7 @@ pub const Typing = struct {
             self.construction_types.deinit(self.gpa);
             self.templates.deinit(self.gpa);
             self.template_of.deinit(self.gpa);
+            self.clipped_instance_names.deinit(self.gpa);
             for (self.owned_names.items) |n| self.gpa.free(n);
             self.owned_names.deinit(self.gpa);
             for (self.owned_contracts.items) |contracts| freeContracts(self.gpa, contracts);
@@ -14274,7 +14315,7 @@ pub const Typing = struct {
 
         /// How a type is spelled in a diagnostic, using the pool as it stands.
         pub fn nameOf(self: *const Builder, t: TypeId) []const u8 {
-            return self.view().nameOf(t);
+            return spellingOf(self.get(t), t);
         }
 
         /// What a parameter of the pool is interned under: the declaration
@@ -15881,6 +15922,11 @@ pub const Typing = struct {
             self.minted.deinit(self.gpa);
             self.deinitAlikeWatch();
             self.minted = .empty;
+            // The finished pool takes the spellings, while the builder's
+            // lookup table stops here and is rebuilt if the pool reopens.
+            self.clipped_instance_names.deinit(self.gpa);
+            self.clipped_instance_names = .empty;
+            self.recent_clipped_instance_name = &.{};
             self.parameters.deinit(self.gpa);
             self.parameters = .empty;
             // The chain over the standins goes the same way and for the same
@@ -16264,6 +16310,10 @@ pub const Typing = struct {
             }
             for (t.instances, 0..) |i, at| {
                 try b.noteMinted(@intCast(at), i.decl.index(), t.instance_args[i.first_arg..][0..i.arg_count]);
+                const name = t.nameOf(i.ty);
+                if (std.mem.endsWith(u8, name, TypeDisplay.ellipsis)) {
+                    try b.clipped_instance_names.put(gpa, name, {});
+                }
             }
             for (t.standins, 0..) |s, at| {
                 const args = t.standin_args[s.first_arg..][0..s.arg_count];
@@ -18986,9 +19036,9 @@ test "shared type DAG substitution bounds allocation work per query" {
 
     const before = counted.allocations;
     try testing.expectEqual(shared, try builder.substitute(shared, owner + 1, &.{.u8}));
-    // Each distinct node needs bounded scratch; duplicated child edges do not
-    // justify another traversal or another allocation subtree.
-    try testing.expect(counted.allocations - before < depth * 64);
+    // Two-argument nodes need no individually allocated buffers. Only the
+    // replacement key and the growing traversal memo need heap storage.
+    try testing.expect(counted.allocations - before < depth);
     const first = try builder.substitute(shared, owner, &.{.u8});
     const second = try builder.substitute(shared, owner, &.{.u16});
     try testing.expect(first != second);
@@ -19096,6 +19146,7 @@ test "bounded type displays preserve exact instance identity and symbols" {
     try testing.expect(builder.nameOf(first).len <= TypeDisplay.byte_limit);
     try testing.expect(std.mem.indexOf(u8, builder.nameOf(first), TypeDisplay.ellipsis) != null);
     try testing.expectEqualStrings(builder.nameOf(first), builder.nameOf(second));
+    try testing.expect(builder.nameOf(first).ptr == builder.nameOf(second).ptr);
     const first_symbol = try builder.view().mangledName(gpa, first);
     defer gpa.free(first_symbol);
     const second_symbol = try builder.view().mangledName(gpa, second);
@@ -19104,6 +19155,16 @@ test "bounded type displays preserve exact instance identity and symbols" {
     try testing.expect(std.mem.endsWith(u8, first_symbol, ",UInt8]"));
     try testing.expect(std.mem.endsWith(u8, second_symbol, ",UInt16]"));
     try testing.expect(std.mem.indexOf(u8, first_symbol, TypeDisplay.ellipsis) == null);
+
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), builder.clipped_instance_names.capacity());
+    try testing.expectEqualStrings("", builder.recent_clipped_instance_name);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    const third = try reopened.instantiate(template, declaration, &.{ shared, .u32 });
+    try testing.expect(third != first and third != second);
+    try testing.expect(reopened.nameOf(third).ptr == typing.nameOf(first).ptr);
 }
 
 test "bounded type displays end at a UTF8 boundary" {

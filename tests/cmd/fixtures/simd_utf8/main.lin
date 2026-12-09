@@ -1,0 +1,49 @@
+import std.bench
+import std.mem
+import std.text
+
+fn rejects_at(bytes: mem.Slice[UInt8], expected: UInt64) -> Bool {
+    match text.validate_utf8(bytes) {
+        Ok(_) => false,
+        Err(error) => error.offset == expected,
+    }
+}
+
+fn main() -> UInt8 {
+    // Leave the first byte out to exercise an unaligned borrowed slice.
+    var storage: [UInt8; 134] = mem.filled(bench.black_box(UInt8(127)))
+    for length in UInt64(0)..134 {
+        text.validate_utf8(storage.as_slice().subspan(start: 1, count: length).unwrap()).unwrap()
+    }
+    for index in UInt64(1)..134 {
+        storage[index] = 128
+        if !rejects_at(storage.as_slice().subspan(start: 1, count: 133).unwrap(), index - 1) {
+            return 1
+        }
+        storage[index] = 240
+        if !rejects_at(storage.as_slice().subspan(start: 1, count: index).unwrap(), index - 1) {
+            return 2
+        }
+        storage[index] = 127
+    }
+    for index in UInt64(1)..132 {
+        storage[index] = 226
+        storage[index + 1] = 130
+        storage[index + 2] = 172
+        text.validate_utf8(storage.as_slice().subspan(start: 1, count: 133).unwrap()).unwrap()
+        storage[index + 2] = 255
+        if !rejects_at(storage.as_slice().subspan(start: 1, count: 133).unwrap(), index - 1) {
+            return 3
+        }
+        storage[index] = 127
+        storage[index + 1] = 127
+        storage[index + 2] = 127
+    }
+    storage[65] = 226
+    storage[66] = 130
+    storage[129] = 255
+    if !rejects_at(storage.as_slice().subspan(start: 1, count: 133).unwrap(), 64) {
+        return 4
+    }
+    0
+}
