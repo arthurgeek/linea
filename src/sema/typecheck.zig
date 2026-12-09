@@ -8976,7 +8976,7 @@ const Checker = struct {
     fn columnarCollectionRowRefusal(self: *const Checker, row: TypeId) ?[]const u8 {
         if (!self.columnarRowCandidate(row)) return "a columnar collection requires an owned, copyable struct row";
         if (self.builder.get(row) == .struct_ and
-            self.builder.view().placeColumnarRecord(row, 1, std.math.maxInt(u64), null) == null)
+            !self.builder.view().columnarRowFitsBuffer(row))
             return "this collection's row fields have no representable column layout";
         return null;
     }

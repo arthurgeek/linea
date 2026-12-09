@@ -10181,7 +10181,8 @@ pub const Typing = struct {
         const row = collection.row;
         if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
             row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
-            self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row)) return null;
+            self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row) or
+            !self.columnarRowFitsBuffer(row)) return null;
         const allocator = collection.allocator orelse return .columnar_range;
         if (allocator.index() >= self.pool.len) return null;
         return switch (self.get(allocator)) {
@@ -10265,6 +10266,13 @@ pub const Typing = struct {
 
     pub fn columnarRangeLayout(self: *const Typing) ColumnarRangeLayout {
         return self.arrangement().columnarRangeLayout();
+    }
+
+    /// A row can be gathered into its ordinary layout. Its maximum field
+    /// alignment must also fit Buffer's word-aligned allocation guarantee.
+    pub fn columnarRowFitsBuffer(self: *const Typing, row: TypeId) bool {
+        const layout = self.layoutOf(row);
+        return !layout.too_wide and layout.alignment <= Layout.word;
     }
 
     /// Places one buffer for a concrete record at the supplied capacity.
@@ -18099,15 +18107,21 @@ test "columnar Vec keeps the allocator layout and a distinct storage identity" {
     const wide_allocator = try builder.arrayOf(.u64, 4);
     const wide = try builder.instantiate(template, declaration, &.{ row, wide_allocator });
     const open_allocator = try builder.instantiate(template, declaration, &.{ row, allocator });
+    const large_field = try builder.arrayOf(.u64, Layout.max_size / Layout.word + 1);
+    const large_row = try builder.addStruct("LargeRow", .copyable, &.{.{ .name = "field", .ty = large_field }});
+    const large = try builder.instantiate(template, declaration, &.{ large_row, .u8 });
     try builder.ensureFilled(small);
     try builder.ensureFilled(wide);
     _ = try builder.capabilityOf(row);
     _ = try builder.mayCarryDependencies(row);
+    _ = try builder.capabilityOf(large_row);
+    _ = try builder.mayCarryDependencies(large_row);
     const pool = builder.view();
     try testing.expectEqual(@as(?TypeId, .u8), pool.collectionOf(small).?.allocator);
     try testing.expectEqual(@as(?TypeId, wide_allocator), pool.collectionOf(wide).?.allocator);
     try testing.expectEqual(@as(?TypeId, allocator), pool.collectionOf(open_allocator).?.allocator);
     try testing.expect(pool.growableColumnarMode(open_allocator) == null);
+    try testing.expect(pool.growableColumnarMode(large) == null);
     try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
     for ([_]TypeId{ small, wide }) |logical| {
         try testing.expectEqual(@as(?ArrayStorage, .columnar_vec), pool.growableColumnarMode(logical));
