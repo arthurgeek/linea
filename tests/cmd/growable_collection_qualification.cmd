@@ -15,12 +15,12 @@ admission. Scalar rows cannot use columnar storage.
   $ grep -Fc 'a columnar collection requires an owned, copyable struct row' scalar_rows.err
   3
 
-A suitable row reaches the representation gate.
+A qualified function parameter requires a columnar argument.
 
-  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\npub fn vector(_value: @soa mem.Vec[Particle]) {}\nfn main() -> UInt8 { 0 }\n' > record_rows.lin
+  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\nfn only_columnar(rows: @soa mem.Slice[Particle]) -> UInt64 { rows.length() }\nfn main() -> UInt8 {\n    let rows = [Particle { x = 3.0 }]\n    if only_columnar(rows.as_slice()) == 1 { 0 } else { 1 }\n}\n' > record_rows.lin
   $ linea check record_rows.lin 2> record_rows.err
   [1]
-  $ grep -Fq 'this collection type use has no verified columnar representation' record_rows.err
+  $ grep -Fq 'this parameter requires a columnar row range' record_rows.err
 
 The annotation establishes columnar storage for the two canonical constructors.
 Ordinary makers retain their own result representation.
@@ -56,3 +56,16 @@ A qualified slice binding checks the storage the initializer supplies.
   $ linea check ordinary_slice.lin 2> ordinary_slice.err
   [1]
   $ grep -Fq 'this binding requires a columnar row range' ordinary_slice.err
+
+A qualified function result retains the borrowed row range through a call.
+
+  $ printf 'import std.mem\n@(copyable, derive(Release))\nstruct Particle { x: Float32 }\nfn tail(rows: @soa mem.Slice[Particle]) -> @soa mem.Slice[Particle] where carries(rows) {\n    rows.subspan(start: 1, count: 1).unwrap()\n}\nfn main() -> UInt8 {\n    defer var source: @soa mem.Vec[Particle] = mem.Vec.new()\n    &source.push(Particle { x = 2.0 }).unwrap()\n    &source.push(Particle { x = 5.5 }).unwrap()\n    let result = tail(source.as_slice())\n    if result.length() == 1 && result[0].x == 5.5 { 0 } else { 1 }\n}\n' > qualified_call.lin
+  $ linea run -O0 qualified_call.lin
+  $ linea run -O3 qualified_call.lin
+  $ linea dump-mir qualified_call.lin > qualified_call.mir
+  $ grep -Fq 'result @soa Slice[Particle' qualified_call.mir
+
+  $ printf 'import std.mem\n@copyable\nstruct Particle { x: Float32 }\nfn forward(rows: mem.Slice[Particle]) -> @soa mem.Slice[Particle] where carries(rows) { copy(rows) }\nfn main() -> UInt8 {\n    let rows = [Particle { x = 3.0 }]\n    if forward(rows.as_slice()).length() == 1 { 0 } else { 1 }\n}\n' > ordinary_result.lin
+  $ linea check ordinary_result.lin 2> ordinary_result.err
+  [1]
+  $ grep -Fq 'this result requires a columnar row range on every returning path' ordinary_result.err

@@ -1637,7 +1637,7 @@ fn typecheckInternal(
             const ty = try c.parameterType(owner, ordinal);
             c.setBindingType(binding, ty);
             if (ty != .poison and qualifiedParameter(ast, resolution, owner, ordinal))
-                try c.columnar_bindings.put(gpa, binding, .columnar);
+                try c.columnar_bindings.put(gpa, binding, writtenColumnarStorage(c.raw_accesses, c.builder.view(), ty).?);
         }
         c.self_at_call = null;
         c.generic = node.DeclId.none;
@@ -1652,7 +1652,7 @@ fn typecheckInternal(
             const ty = try c.parameterType(plan.member, ordinal);
             c.setBindingType(binding, ty);
             if (ty != .poison and qualifiedParameter(ast, resolution, plan.member, ordinal))
-                try c.columnar_bindings.put(gpa, binding, .columnar);
+                try c.columnar_bindings.put(gpa, binding, writtenColumnarStorage(c.raw_accesses, c.builder.view(), ty).?);
         }
         c.self_at_call = null;
         c.symbolic_self_owner = node.DeclId.none;
@@ -5349,7 +5349,7 @@ fn readHolders(builder: *Typing.Builder, holders: *std.AutoHashMapUnmanaged(Type
     }
 }
 
-/// Direct Linea bodies can fix array representations in their signatures.
+/// Direct Linea bodies can fix storage representations in their signatures.
 fn supportsQualifiedSignature(ast: *const Ast, d: DeclId) bool {
     return d != .none and ast.declTag(d) == .function and ast.declBody(d) != .none and
         !ast.declIsExtern(d) and !ast.declIsExport(d);
@@ -5359,19 +5359,33 @@ fn columnarWritten(ast: *const Ast, res: *const Resolution, ref: node.TypeRef) b
     return if (res.writtenArray(ast, ref)) |array| array.soa else false;
 }
 
+fn columnarSignatureWritten(ast: *const Ast, res: *const Resolution, source: node.TypeRef) bool {
+    const ref = ast.withoutTypeGroups(source);
+    return columnarWritten(ast, res, ref) or ((ref.kind == .named or ref.kind == .selection) and ref.soa);
+}
+
+/// The representation requested by a qualified signature, before checking
+/// whether the concrete row and allocator can support it.
+pub fn writtenColumnarStorage(raw: RawAccesses, types: Typing, ty: TypeId) ?types_mod.ArrayStorage {
+    const referent = types.observedReceiver(ty).receiver;
+    if (types.get(referent) == .array) return .columnar;
+    const collection = raw.collectionOf(&types, referent) orelse return null;
+    return if (collection.kind == .vec) .columnar_vec else .columnar_range;
+}
+
 pub fn qualifiedParameter(ast: *const Ast, res: *const Resolution, d: DeclId, ordinal: usize) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
     const params = ast.declParams(d);
     if (ordinal >= params.len or params[ordinal].pattern != .none) return false;
-    return columnarWritten(ast, res, params[ordinal].written);
+    return columnarSignatureWritten(ast, res, params[ordinal].written);
 }
 
 pub fn qualifiedResult(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
     if (!supportsQualifiedSignature(ast, d)) return false;
-    return columnarWritten(ast, res, ast.declReturnRef(d));
+    return columnarSignatureWritten(ast, res, ast.declReturnRef(d));
 }
 
-pub fn hasQualifiedArraySignature(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
+pub fn hasQualifiedStorageSignature(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
     if (qualifiedResult(ast, res, d)) return true;
     if (!supportsQualifiedSignature(ast, d)) return false;
     for (0..ast.declParams(d).len) |ordinal| {
@@ -7846,7 +7860,7 @@ const Checker = struct {
     fn declResultOf(self: *Checker, m: ModuleId, d: node.DeclId) !TypeId {
         const ref = self.ast.declReturnRef(d);
         if (self.ast.declTag(d) != .function) return self.typeOfRefOf(m, d, ref);
-        if (qualifiedResult(self.ast, self.res, d)) return self.typeOfQualifiedSignatureArray(m, d, ref);
+        if (qualifiedResult(self.ast, self.res, d)) return self.typeOfQualifiedSignature(m, d, ref);
         return self.resultOfRef(m, d, ref);
     }
 
@@ -9070,14 +9084,18 @@ const Checker = struct {
         site: ArrayStorageSite,
     ) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(source);
-        // Collection syntax is retained for tooling. Until its storage and
-        // execution contracts reach MIR, a named type cannot lower under
-        // its ordinary representation with either request discarded.
+        // Only known signatures can establish a physical callable ABI here.
+        // A qualifier on an unsupported named type use must still diagnose.
         if ((ref.kind == .named or ref.kind == .selection) and (ref.soa or ref.simd)) {
             var unqualified = ref;
             unqualified.soa = false;
             unqualified.simd = false;
             const logical = try self.typeOfRefAt(m, owner, unqualified, site);
+            if (site == .signature and ref.soa and !ref.simd) {
+                if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
+                    if (self.columnarCollectionRowRefusal(collection.row) == null) return logical;
+                }
+            }
             return self.checkWrittenCollectionQualification(ref, logical);
         }
         try self.noteRepresentationSource(owner, source);
@@ -9880,10 +9898,10 @@ const Checker = struct {
         const written = self.ast.declParams(d)[index].written;
         const module = self.program.moduleOf(d);
         if (!qualifiedParameter(self.ast, self.res, d, index)) return self.typeOfRefOf(module, d, written);
-        return self.typeOfQualifiedSignatureArray(module, d, written);
+        return self.typeOfQualifiedSignature(module, d, written);
     }
 
-    fn typeOfQualifiedSignatureArray(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
+    fn typeOfQualifiedSignature(self: *Checker, module: ModuleId, owner: DeclId, written: node.TypeRef) !TypeId {
         return self.typeOfRefAt(module, owner, written, .signature);
     }
 

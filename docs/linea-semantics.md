@@ -2825,6 +2825,13 @@ record admission proves affine accesses through a fixed array lent
 accesses or effects cannot be proved is subject to [T-SimdExecution]
 ([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
 
+A known Linea function may qualify a `std.mem` `Vec`, `Slice` or `View`
+parameter or result with `@soa`. The qualification requires the matching
+columnar descriptor at each call or returning path. A borrowed result
+preserves its backing dependency under the ordinary callable contract.
+Taking a function value with such a signature requires a callable ABI
+that preserves the physical descriptor.
+
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
 be lowered while preserving their scalar semantics, compilation diagnoses the

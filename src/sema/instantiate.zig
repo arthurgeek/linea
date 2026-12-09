@@ -1952,6 +1952,24 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
     return if (types.get(referent) == .struct_) referent else null;
 }
 
+fn qualifiedResultStorage(ast: *const Ast, resolution: *const Resolution, typing: *const Typing, key: InstanceKey) ?types_mod.ArrayStorage {
+    if (key.body != .declaration or !typecheck.qualifiedResult(ast, resolution, key.body.declaration)) return null;
+    return typecheck.writtenColumnarStorage(typing.raw_accesses, typing.*, typing.declReturn(key.body.declaration));
+}
+
+fn prepareQualifiedSignatureStorage(pool: *Typing.Builder, typing: *const Typing, ty: TypeId, required: types_mod.ArrayStorage) !bool {
+    if (required == .columnar) return pool.prepareColumnarArray(ty);
+    const types = pool.view();
+    const collection = typing.raw_accesses.collectionOf(&types, types.observedReceiver(ty).receiver) orelse return false;
+    const row = collection.row;
+    return pool.get(row) == .struct_ and pool.get(row).struct_.ownership_policy == .copyable and
+        try pool.mayCopy(row) and !try pool.mayCarryDependencies(row) and pool.view().columnarRowFitsBuffer(row);
+}
+
+fn qualifiedSignatureHelp(required: types_mod.ArrayStorage) []const u8 {
+    return if (required == .columnar) "use a fixed array of owned, copyable records" else "use a collection of owned, copyable records";
+}
+
 fn columnarCollectionCandidate(types: Typing, ty: TypeId) bool {
     const receiver = types.observedReceiver(ty).receiver;
     const held = if (types.columnarSumPayload(receiver)) |payload| payload.ty else receiver;
@@ -2021,7 +2039,7 @@ const ArrayResultFlow = struct {
             };
         }
     };
-    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
+    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, required: ?types_mod.ArrayStorage };
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
     const QualifiedBinding = struct { source: Value, array: Fact, required: Mode };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
@@ -2033,7 +2051,7 @@ const ArrayResultFlow = struct {
         remaining: usize = 0,
         selected: bool = false,
         refused: bool = false,
-        layout_mismatch: ExprId = .none,
+        layout_mismatch: ?Argument = null,
         collection_refusal: enum { none, row_observation, split_abi, contiguous_rows } = .none,
         split_has_indirect_callback: bool = false,
     };
@@ -2293,9 +2311,9 @@ const ArrayResultFlow = struct {
         if (result) |destination| if (!returns_value) {
             // A body with no value-producing exit still has a callable ABI.
             // Use its declared layout, with the ordinary ABI as the default.
-            const declaration = self.table.instances.items[instance.index()].key.body;
-            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, self.resolution, declaration.declaration);
-            self.seed(destination, if (qualified) .columnar else .ordinary);
+            const key = self.table.instances.items[instance.index()].key;
+            const required = qualifiedResultStorage(self.ast, self.resolution, self.typing, key) orelse .ordinary;
+            self.seed(destination, Mode.forStorage(required));
         };
     }
 
@@ -2427,7 +2445,7 @@ const ArrayResultFlow = struct {
         const callee = targets.calls.get(site.expr) orelse {
             const normal = self.typing.call_index.callOf(self.typing, site.expr);
             const ordinary = if (normal) |call| switch (call.target) {
-                .indirect, .erased => true,
+                .indirect, .erased, .array_view => true,
                 .generic_callable => self.table.fixed_generic_calls.contains(site),
                 else => false,
             } else false;
@@ -2491,7 +2509,10 @@ const ArrayResultFlow = struct {
                 .ordinal = @intCast(ordinal),
                 .expression = arg,
                 .fact = fact,
-                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal),
+                .required = if (target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal))
+                    typecheck.writtenColumnarStorage(self.typing.raw_accesses, pool.view(), ty)
+                else
+                    null,
             });
         }
         if (arguments.items.len == 0) return;
@@ -2819,9 +2840,9 @@ fn settleArrayResults(
                     continue;
                 }
             }
-            if (argument.columnar_required and storage != .columnar) {
+            if (argument.required != null and storage != argument.required.?) {
                 selected.refused = true;
-                if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
+                if (selected.layout_mismatch == null) selected.layout_mismatch = argument;
             } else if (storage != .ordinary) {
                 try layouts.append(flow.scratch, .{ .ordinal = argument.ordinal, .storage = storage });
             }
@@ -2902,9 +2923,14 @@ fn settleArrayResults(
             }
             continue;
         }
-        if (call.layout_mismatch != .none) {
-            const argument = call.layout_mismatch;
-            try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument), program.ast.exprSpan(argument), "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`");
+        if (call.layout_mismatch) |argument| {
+            const message, const help = switch (argument.required.?) {
+                .columnar => .{ "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`" },
+                .columnar_vec => .{ "this parameter requires a columnar vector", "pass a vector with columnar storage" },
+                .columnar_range => .{ "this parameter requires a columnar row range", "pass a range borrowed from a columnar owner" },
+                .ordinary => unreachable,
+            };
+            try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument.expression), program.ast.exprSpan(argument.expression), message, help);
             continue;
         }
         const expression = call.site.expr;
@@ -2921,13 +2947,18 @@ fn settleArrayResults(
         const result = flow.results.items[id.index()] orelse continue;
         const fact = flow.nodes.items[result.index()];
         const storage = fact.storage();
-        const declaration = instance.key.body;
-        if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, flow.resolution, declaration.declaration) and
-            storage != .columnar)
-        {
-            const written = flow.ast.declReturnRef(declaration.declaration).at;
-            try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`");
-            continue;
+        if (qualifiedResultStorage(flow.ast, flow.resolution, typing, instance.key)) |required| {
+            if (storage != required) {
+                const message, const help = switch (required) {
+                    .columnar => .{ "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`" },
+                    .columnar_vec => .{ "this result requires a columnar vector on every returning path", "return a vector with columnar storage" },
+                    .columnar_range => .{ "this result requires a columnar row range on every returning path", "return a range borrowed from a columnar owner" },
+                    .ordinary => unreachable,
+                };
+                const written = flow.ast.declReturnRef(instance.key.body.declaration).at;
+                try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), message, help);
+                continue;
+            }
         }
         if (storage) |layout| {
             instance.array_result = layout;
@@ -2965,7 +2996,7 @@ fn settleArrayResults(
             if (typing.call_index.functionValueOf(typing, expression) == null) continue;
             const target = out.builder.instances.items[entry.value_ptr.index()];
             const body = target.key.body;
-            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, flow.resolution, body.declaration);
+            const written = body == .declaration and typecheck.hasQualifiedStorageSignature(flow.ast, flow.resolution, body.declaration);
             if (!written and target.key.parameter_layouts.len == 0 and target.array_result == .ordinary) continue;
             if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
@@ -3355,11 +3386,12 @@ fn discoverReporting(
     // both halves here so the sealed pool already contains every handle the
     // function header names.
     const answer = try walk.through(source.returns);
-    if (key.body == .declaration and typecheck.qualifiedResult(ast, resolution, source.decl) and answer != .poison) {
+    if (qualifiedResultStorage(ast, resolution, typing, key)) |required| {
         builder.reaches_physical_result = true;
-        if (!try pool.prepareColumnarArray(answer)) {
+        if (required.isGrowableColumnar()) builder.has_growable_construction = true;
+        if (answer != .poison and !try prepareQualifiedSignatureStorage(pool, typing, answer, required)) {
             const written = ast.declReturnRef(source.decl);
-            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
         }
     }
     _ = try walk.through(source.signature);
@@ -3375,10 +3407,13 @@ fn discoverReporting(
         const concrete = try walk.through(typing.bindingType(parameter));
         const ordinal = resolution.paramIndexOf(parameter);
         if (key.body == .declaration and typecheck.qualifiedParameter(ast, resolution, source.decl, ordinal) and
-            concrete != .poison and !try pool.prepareColumnarArray(concrete))
+            concrete != .poison)
         {
-            const written = ast.declParams(source.decl)[ordinal].written;
-            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+            const required = typecheck.writtenColumnarStorage(typing.raw_accesses, pool.view(), concrete).?;
+            if (!try prepareQualifiedSignatureStorage(pool, typing, concrete, required)) {
+                const written = ast.declParams(source.decl)[ordinal].written;
+                try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
+            }
         }
     }
 
@@ -3447,11 +3482,13 @@ const Discovery = struct {
             (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration) and !self.ast.declIsExport(key.body.declaration))))
         {
             if (self.calls.callOf(self.typing, expression)) |normal| {
+                const parameters = self.typing.callableParams(self.typing.get(normal.signature).callable);
                 for (normal.args, 0..) |argument, ordinal| {
                     const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, key.body.declaration, ordinal);
-                    const storage: types_mod.ArrayStorage = if (required)
-                        .columnar
-                    else if (argument != .none)
+                    const storage = if (required) required: {
+                        const ty = try self.through(parameters[ordinal].ty);
+                        break :required typecheck.writtenColumnarStorage(self.typing.raw_accesses, self.pool.view(), ty) orelse continue;
+                    } else if (argument != .none)
                         self.knownColumnarArgument(argument) orelse continue
                     else
                         continue;
