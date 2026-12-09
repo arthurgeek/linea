@@ -49,7 +49,8 @@
 - [x] Verify formatter and editor qualification handling. Commit without enabling any unresolved physical ABI.
 - [x] Test resolved collection identities, a user-defined lookalike, invalid scalar rows, and a record row that reaches the representation gate. Resolve the actual collection and row argument before qualification checks.
 - [x] Type resolved calls in a directly qualified local against the written row and allocator. Identify `Vec.new` and `Vec.new_in` as contextual candidates and diagnose the ordinary user-defined result in the constructor transcript.
-- [ ] Implement physical contextual formation for local and return annotations. Replace the temporary constructor refusal with positive run cases when the physical ABI can be verified.
+- [x] Verify empty descriptor formation for both canonical constructor identities. Check `Vec.new_in` with a borrowed arena allocator through emitted MLIR. The source qualification gate stays in place while ownership and settlement operations are implemented.
+- [ ] Connect local and return annotations to verified physical formation. Replace the temporary constructor refusal with positive run cases that exercise the complete lifecycle of the supported vector.
 
 ## Task 3. Carry collection representations into aggregate and callable ABI
 
@@ -73,6 +74,7 @@
 - [x] Share the payload placement query between MIR lowering and verification. Allow named projections from canonical sum addresses, and reject erased qualification, incorrect offsets, and unnamed displacements.
 - [x] Verify construction and direct-call return of a canonical Result from an existing checked collection descriptor. Treat the discriminant as an ordinary word, and require compatible physical layouts for the payload transfer and result buffer.
 - [x] Verify that both Option alternatives use the qualified result buffer. None carries no payload. Some carries a layout-checked collection descriptor.
+- [x] Verify owned Vec payload transport through known calls, matching, `?`, `let … else` and explicit early failure returns. Refuse an incompatible `else` fallback and a columnar payload written into an ordinary failure slot.
 - [ ] Add MIR cases for equal-sized incompatible descriptors, generic identity, `Some` and `None`, successful and refused `Result` payloads, qualified record field offsets after substitution, and matching/mismatching indirect signatures. Add adversarial mutation checks for an ordinary result substituted at a columnar ABI.
 - [x] Add a `dump-mir` command transcript for ordinary, storage-only, execution-only and combined fixed-array cases. Show settled storage on parameters, local slots and results and show SIMD requests where MIR records them. Inherited facts appear even when the callee wrote no qualifiers.
 - [x] Verify that MIR inspection shows settled growable layouts on parameters, results, descriptor moves and direct call results using checked vector and range descriptors.
