@@ -2179,21 +2179,27 @@ const Function = struct {
         const types = &self.module.types;
         if (self.id.index() >= self.module.origins.len) return false;
         const origin = self.module.originOf(self.id).body;
-        if (origin != .declaration or origin.declaration != types.raw_accesses.vec_split or mir.param_count != 3 or
-            mir.blocks.len != 1 or mir.typeOf(id) != .unit) return false;
+        if (origin != .declaration or mir.param_count != 3 or mir.typeOf(id) != .unit) return false;
+        const block = self.locations[id.index()].block orelse return false;
+        if (mir.tagOf(mir.blocks[block.index()].terminator) != .ret) return false;
         const split = mir.columnarSplitOf(id);
         if (mir.tagOf(split.owner) != .load or mir.localOf(split.owner) != LocalId.at(0) or
             mir.tagOf(split.index) != .load or mir.localOf(split.index) != LocalId.at(1) or mir.typeOf(split.index) != .u64) return false;
         const owner = mir.storageOf(split.owner);
-        const vector = types.collectionOf(owner.ty) orelse return false;
-        if (types.columnarVectorHeader(owner) == null or split.left == split.right) return false;
+        const collection = types.collectionOf(owner.ty) orelse return false;
+        if (types.raw_accesses.columnarSplitSource(origin.declaration) != owner.array or split.left == split.right) return false;
+        switch (collection.kind) {
+            .vec => if (types.columnarVectorHeader(owner) == null) return false,
+            .view => if (owner.array != .columnar_range or types.columnarCollectionLength(owner) == null) return false,
+            .slice => return false,
+        }
         const signature = types.get(mir.signature).callable;
         if (types.callableParams(signature)[0].convention != .inout) return false;
         for ([_]InstId{ split.left, split.right }) |destination| {
             if (mir.tagOf(destination) != .addr_of or mir.localOf(destination).index() < mir.param_count) return false;
             const storage = mir.storageOf(destination);
             const view = types.collectionOf(storage.ty) orelse return false;
-            if (storage.array != .columnar_range or view.kind != .view or view.row != vector.row) return false;
+            if (storage.array != .columnar_range or view.kind != .view or view.row != collection.row) return false;
         }
         if (mir.localOf(split.left) == mir.localOf(split.right)) return false;
         const body_type = types.get(mir.locals[2]);
@@ -2204,6 +2210,10 @@ const Function = struct {
         // resolved callback. Neither half can escape or be lent twice here.
         for (mir.insts.items(.tag), 0..) |tag, at| {
             const operation: InstId = .at(@intCast(at));
+            if (self.locations[at].block != block) {
+                if (tag == .columnar_split) return false;
+                continue;
+            }
             switch (tag) {
                 .load, .constant, .field_addr, .ret => {},
                 .addr_of => if (operation != split.left and operation != split.right) return false,

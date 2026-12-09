@@ -2462,7 +2462,7 @@ const ArrayResultFlow = struct {
         if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) return;
         const caller = self.table.instances.items[site.instance.index()].key;
         const columnar_split = target == .closure and caller.body == .declaration and
-            caller.body.declaration == self.typing.raw_accesses.vec_split and caller.parameterStorage(0) == .columnar_vec;
+            self.typing.raw_accesses.columnarSplitSource(caller.body.declaration) == caller.parameterStorage(0);
         var arguments: std.ArrayList(Argument) = .empty;
         for (args, 0..) |arg, ordinal| {
             if (arg == .none) continue;
@@ -2489,7 +2489,7 @@ const ArrayResultFlow = struct {
         const index = self.calls.items.len;
         if (protocol == null) try self.by_call.put(self.scratch, site, index);
         var call: Call = .{ .site = site, .protocol = protocol, .arguments = arguments.items };
-        if (target == .declaration and target.declaration == self.typing.raw_accesses.vec_split) {
+        if (target == .declaration and self.typing.raw_accesses.columnarSplitSource(target.declaration) != null) {
             const callback = try scope.through(pool, self.typing.exprType(args[2]));
             call.split_has_indirect_callback = pool.get(callback) != .closure;
         }

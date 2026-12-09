@@ -4303,6 +4303,10 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    defer let arena = mem.Arena.open(mem.system(), 4096)
         \\    defer var particles: mem.Vec[Particle, mem.Handle] = mem.Vec.new_in(arena.handle())
         \\    if particles.as_slice().length() != 0 { return 1 }
+        \\    var empty_halves = inout [] |inout left: mem.View[Particle], inout right: mem.View[Particle]| {
+        \\        if left.length() != 0 || right.length() != 0 { panic("empty vector split has live rows") }
+        \\    }
+        \\    &particles.split(0, &empty_halves)
         \\    &particles.reserve(7).unwrap()
         \\    if particles.as_slice().length() != 0 { return 2 }
         \\    &particles.push(.{ tag = 11, age = 101, x = 5.0, position = .{ heading = 121 } }).unwrap()
@@ -4347,8 +4351,14 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    var update_halves = inout [inout split_calls] |inout left: mem.View[Particle], inout right: mem.View[Particle]| {
         \\        split_calls += 1
         \\        left[0].age = 901
-        \\        right[0].position.heading = 904
+        \\        var update_suffix = inout [] |inout prefix: mem.View[Particle], inout suffix: mem.View[Particle]| {
+        \\            if prefix.length() != 0 || suffix.length() != 1 { panic("wrong nested split lengths") }
+        \\            suffix[0].position.heading = 904
+        \\        }
+        \\        let at = right.length() - 1
+        \\        &right.split(at, &update_suffix)
         \\    }
+        \\    if env.args().count() > 4 { &particles.split(UInt64.max, &update_halves) }
         \\    &particles.split(1 + probe, &update_halves)
         \\    if split_calls != 1 || particles[0].age != 901 || particles[1].age != 303 ||
         \\        particles[0].position.heading != 805 || particles[1].position.heading != 904 { return 30 }
@@ -4566,6 +4576,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
             try testing.expect(out_of_range.term != .exited or out_of_range.term.exited != 0);
             try testing.expect(std.mem.indexOf(u8, out_of_range.stderr, "index out of bounds") != null);
         }
+        const bad_split = try std.process.run(gpa, testing.io, .{ .argv = &.{ executable, "split", "past", "the", "end" } });
+        try testing.expect(bad_split.term != .exited or bad_split.term.exited != 0);
+        try testing.expect(std.mem.indexOf(u8, bad_split.stderr, "split index out of bounds") != null);
     }
 }
 

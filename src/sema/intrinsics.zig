@@ -1098,6 +1098,13 @@ pub const RawAccesses = struct {
         return d != .none and d == self.slice_subspan_method;
     }
 
+    pub fn columnarSplitSource(self: RawAccesses, d: DeclId) ?types_mod.ArrayStorage {
+        if (d == .none) return null;
+        if (d == self.vec_split) return .columnar_vec;
+        if (d == self.view_split) return .columnar_range;
+        return null;
+    }
+
     /// These collection methods promise an observation of a whole row.
     pub fn observesCollectionRow(self: RawAccesses, d: DeclId) bool {
         return d != .none and (d == self.vec_first or d == self.vec_last or

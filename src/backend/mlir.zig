@@ -3042,16 +3042,12 @@ const FunctionEmitter = struct {
         try self.w.print("      scf.yield %vr{d}_zero : i64\n    }}\n", .{n});
     }
 
-    fn columnarSubspan(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
-        const part = self.mir.subspanOf(id);
-        const types = &self.module.types;
-        const sum = types.columnarSumLayout(self.mir.storageOf(part.destination)).?;
-        const layout = types.columnarRangeLayout();
-        const n = id.index();
+    fn columnarRangeWords(self: *FunctionEmitter, n: usize, source: InstId) std.Io.Writer.Error!void {
+        const layout = self.module.types.columnarRangeLayout();
         const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
         for (fields) |field| {
             const word = @tagName(field);
-            try self.rangeWordAddress(n, word, part.source, layout.offset(field));
+            try self.rangeWordAddress(n, word, source, layout.offset(field));
             try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
         }
         try self.w.print("    %vr{d}_origin_fits = arith.cmpi ule, %vr{d}_start, %vr{d}_capacity : i64\n", .{ n, n, n });
@@ -3059,6 +3055,15 @@ const FunctionEmitter = struct {
         try self.w.print("    %vr{d}_extent_fits = arith.cmpi ule, %vr{d}_count, %vr{d}_available : i64\n", .{ n, n, n });
         try self.w.print("    %vr{d}_parent_fits = arith.andi %vr{d}_origin_fits, %vr{d}_extent_fits : i1\n", .{ n, n, n });
         try self.w.print("    cf.assert %vr{d}_parent_fits, \"columnar range exceeds backing capacity\"\n", .{n});
+    }
+
+    fn columnarSubspan(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const part = self.mir.subspanOf(id);
+        const types = &self.module.types;
+        const sum = types.columnarSumLayout(self.mir.storageOf(part.destination)).?;
+        const layout = types.columnarRangeLayout();
+        const n = id.index();
+        try self.columnarRangeWords(n, part.source);
         try self.w.print("    %vr{d}_start_fits = arith.cmpi ule, ", .{n});
         try self.writeValue(part.start);
         try self.w.print(", %vr{d}_count : i64\n", .{n});
@@ -3079,6 +3084,7 @@ const FunctionEmitter = struct {
         try self.writeValue(part.start);
         try self.w.writeAll(" : i64\n");
         const targets = [4][]const u8{ "base_result", "capacity_result", "start_result", "count_result" };
+        const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
         for (fields, targets, [4][]const u8{ "base", "capacity", "narrowed_start", "" }) |field, word, value| {
             try self.rangeWordAddress(n, word, part.destination, sum.offset + layout.offset(field));
             try self.w.writeAll("      llvm.store ");
@@ -3092,17 +3098,28 @@ const FunctionEmitter = struct {
         const split = self.mir.columnarSplitOf(id);
         const layout = self.module.types.columnarRangeLayout();
         const n = id.index();
-        try self.columnarVectorWords(n, split.owner);
-        try self.w.print("    %vr{d}_split_at = arith.addi %vr{d}_zero, ", .{ n, n });
+        const vector = self.mir.storageOf(split.owner).array == .columnar_vec;
+        if (vector) try self.columnarVectorWords(n, split.owner) else try self.columnarRangeWords(n, split.owner);
+        const start = if (vector) "zero" else "start";
+        const length = if (vector) "length" else "count";
+        try self.w.print("    %vr{d}_split_fits = arith.cmpi ule, ", .{n});
+        try self.writeValue(split.index);
+        try self.w.print(", %vr{d}_{s} : i64\n", .{ n, length });
+        try self.w.print("    cf.assert %vr{d}_split_fits, \"split: split index out of bounds\"\n", .{n});
+        try self.w.print("    %vr{d}_right_len = arith.subi %vr{d}_{s}, ", .{ n, n, length });
         try self.writeValue(split.index);
         try self.w.writeAll(" : i64\n");
-        try self.w.print("    %vr{d}_split_fits = arith.cmpi ule, %vr{d}_split_at, %vr{d}_length : i64\n", .{ n, n, n });
-        try self.w.print("    cf.assert %vr{d}_split_fits, \"split: split index out of bounds\"\n", .{n});
-        try self.w.print("    %vr{d}_right_len = arith.subi %vr{d}_length, %vr{d}_split_at : i64\n", .{ n, n, n });
+        try self.w.print("    %vr{d}_right_start = arith.addi %vr{d}_{s}, ", .{ n, n, start });
+        try self.writeValue(split.index);
+        try self.w.writeAll(" : i64\n");
         const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
-        for (fields, [4][]const u8{ "base", "capacity", "zero", "split_at" }, [4][]const u8{ "left_base", "left_cap", "left_start", "left_len" }, [4][]const u8{ "base", "capacity", "split_at", "right_len" }, [4][]const u8{ "right_base", "right_cap", "right_start", "right_count" }) |field, left, left_at, right, right_at| {
+        const left_names = [4][]const u8{ "left_base", "left_cap", "left_origin", "left_len" };
+        const right_names = [4][]const u8{ "right_base", "right_cap", "right_origin", "right_count" };
+        for (fields, [4][]const u8{ "base", "capacity", start, "" }, left_names, [4][]const u8{ "base", "capacity", "right_start", "right_len" }, right_names) |field, left, left_at, right, right_at| {
             try self.rangeWordAddress(n, left_at, split.left, layout.offset(field));
-            try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, left, n, left_at });
+            try self.w.writeAll("    llvm.store ");
+            if (field == .count) try self.writeValue(split.index) else try self.w.print("%vr{d}_{s}", .{ n, left });
+            try self.w.print(", %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, left_at });
             try self.rangeWordAddress(n, right_at, split.right, layout.offset(field));
             try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, right, n, right_at });
         }
