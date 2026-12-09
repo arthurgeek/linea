@@ -550,7 +550,7 @@ test "CI sweep reserves its job for fresh measurements" {
     const measure = try workflowJob(workflow, "sweep");
     try testing.expectEqualStrings("needs: [changes, sweep-build]", try onlyLineWith(measure, "    needs:"));
     try testing.expectEqualStrings("timeout-minutes: 30", try onlyLineWith(measure, "    timeout-minutes:"));
-    try testing.expect(std.mem.indexOf(u8, build, "zig build conformance-runner -Drelease") != null);
+    try testing.expect(std.mem.indexOf(u8, build, "zig build conformance-runner -Drelease -Dcpu=baseline") != null);
     try testing.expect(std.mem.indexOf(u8, build, "name: sweep-runner\n") != null);
     try testing.expect(std.mem.indexOf(u8, measure, "uses: actions/download-artifact@v4") != null);
     try testing.expect(std.mem.indexOf(u8, measure, "name: sweep-runner\n") != null);

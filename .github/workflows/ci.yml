@@ -770,9 +770,11 @@ jobs:
       #
       # No outcome cache here on purpose. A pass that gets slower emits the
       # same bytes, so a cached answer is exactly what a regression produces.
+      # Build for baseline x86-64 because the measuring runner can use a
+      # different CPU generation from the runner that compiles the artifact.
       - name: Build the release sweep runner
         shell: bash
-        run: nix develop --command zig build conformance-runner -Drelease 2>&1 | tee "$RUNNER_TEMP/sweep-build.log"
+        run: nix develop --command zig build conformance-runner -Drelease -Dcpu=baseline 2>&1 | tee "$RUNNER_TEMP/sweep-build.log"
 
       - name: Pass the release runner to the measurement job
         uses: actions/upload-artifact@v4
