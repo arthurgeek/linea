@@ -10924,6 +10924,72 @@ test "columnar callable argument cannot cross an ordinary indirect ABI through a
     try testing.expectEqualStrings("a columnar array cannot cross this callable ABI", result.reports[0].message);
 }
 
+test "GPU row inputs retain typed fields and refuse whole-row forwarding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@copyable
+        \\struct Reading { ignored: UInt8, baseline: Float32, count: UInt32 }
+        \\
+        \\fn projected(reading: Reading) -> Float32 { Float32(reading.count) + reading.baseline }
+        \\fn scalar(baseline: Float32, count: UInt32) -> Float32 { Float32(count) + baseline }
+        \\fn forwarded(reading: Reading) -> Float32 { projected(reading) }
+        \\fn repeated(reading: Reading) -> Float32 { reading.baseline * reading.baseline }
+        \\
+        \\fn main() -> UInt8 {
+        \\    let reading = Reading { ignored = 9, baseline = 2.0, count = 7 }
+        \\    if projected(reading) == scalar(2.0, 7) && forwarded(reading) == 9.0 && repeated(reading) == 4.0 { 0 } else { 1 }
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+    var baseline = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &baseline));
+
+    const row_inputs = @import("gpu_row_inputs.zig");
+    var projected: ?*Mir = null;
+    var scalar_signature: TypeId = .poison;
+    var refused: usize = 0;
+    for (@constCast(module.functions), module.names) |*body_mir, name| {
+        if (std.mem.endsWith(u8, name, "projected")) {
+            projected = body_mir;
+        } else if (std.mem.endsWith(u8, name, "scalar")) {
+            scalar_signature = body_mir.signature;
+        } else if (std.mem.endsWith(u8, name, "forwarded") or std.mem.endsWith(u8, name, "repeated")) {
+            try testing.expect(try row_inputs.select(gpa, &module.types, body_mir) == null);
+            refused += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), refused);
+    const body_mir = projected orelse return error.MissingProjectedKernel;
+    var plan = (try row_inputs.select(gpa, &module.types, body_mir)) orelse return error.MissingRowInputs;
+    defer plan.deinit(gpa);
+    try testing.expectEqual(row_inputs.Input{ .field = @enumFromInt(1), .ty = .f32 }, plan.inputs[0]);
+    try testing.expectEqual(row_inputs.Input{ .field = @enumFromInt(2), .ty = .u32 }, plan.inputs[1]);
+
+    var adapter = (try row_inputs.adapt(gpa, &module.types, body_mir, scalar_signature)) orelse return error.MissingRowAdapter;
+    defer adapter.deinit(gpa);
+    try testing.expectEqualSlices(TypeId, &.{ .f32, .u32 }, adapter.locals);
+    try testing.expectEqual(@as(usize, 0), countTag(&adapter, .field_addr));
+    try testing.expectEqual(@as(usize, 2), countTag(&adapter, .load));
+
+    var adapted_module = module;
+    adapted_module.functions = try std.mem.concat(gpa, Mir, &.{ module.functions, &.{adapter} });
+    adapted_module.external = try std.mem.concat(gpa, bool, &.{ module.external, &.{false} });
+    adapted_module.names = try std.mem.concat(gpa, []const u8, &.{ module.names, &.{"test.row_adapter"} });
+    adapted_module.origins = try std.mem.concat(gpa, mir_mod.Origin, &.{ module.origins, &.{.{ .decl = .none }} });
+    var adapted = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &adapted_module, &adapted));
+
+    for (body_mir.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .field_addr) continue;
+        body_mir.insts.items(.data)[index].field.part = .none;
+        try testing.expect(try row_inputs.select(gpa, &module.types, body_mir) == null);
+        return;
+    }
+    return error.MissingRowFieldAddress;
+}
+
 test "columnar callable rejects ordinary arguments and unqualified result erasure" {
     const cases = [_][]const u8{
         \\fn first(particles: @soa [Particle; 2]) -> UInt8 { particles[0].id }
