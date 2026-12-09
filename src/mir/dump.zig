@@ -131,7 +131,8 @@ fn writeInst(
             try w.print("%{d}", .{arg.index()});
         }
         if (tag == .call_indirect) {
-            try w.print(") : {s}\n", .{module.types.nameOf(ty)});
+            const qualification = if (mir.storageOf(id).array == .ordinary) "" else "@soa ";
+            try w.print(") : {s}{s}\n", .{ qualification, module.types.nameOf(ty) });
         } else {
             try w.writeAll(")\n");
         }

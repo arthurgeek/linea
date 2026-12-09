@@ -2829,8 +2829,13 @@ A known Linea function may qualify a `std.mem` `Vec`, `Slice` or `View`
 parameter or result with `@soa`. The qualification requires the matching
 columnar descriptor at each call or returning path. A borrowed result
 preserves its backing dependency under the ordinary callable contract.
-Taking a function value with such a signature requires a callable ABI
-that preserves the physical descriptor. The canonical `Vec.new()` and
+A written callable type may qualify the same parameters and result. The
+callable type fixes their physical ABI, including the layout of any
+caller-owned return buffer. A function value must match these qualifications
+when stored, passed, or returned under that callable type. An indirect call
+requires each argument to supply its declared representation and preserves
+the result's declared representation and backing dependency.
+The canonical `Vec.new()` and
 `Vec.new_in()` constructors can form columnar storage in a qualified binding
 or return. Other functions supply the representation of their own result.
 A qualified binding or result checks that representation. A record may declare

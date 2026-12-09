@@ -644,7 +644,8 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
             },
             .call_indirect => blk: {
                 if (!module.indirectReturnsByAddress(mir, id)) break :blk .{ .carrier = .{ .inst = id } };
-                break :blk .{ .origin = .{ .returned = .{ .ty = module.indirectSignatureOf(mir, id).result, .off = 0 } }, .carrier = .{ .inst = id } };
+                const result = module.indirectSignatureOf(mir, id).physicalResult(&module.types);
+                break :blk .{ .origin = .{ .returned = .{ .ty = result.ty, .off = 0, .array = result.array } }, .carrier = .{ .inst = id } };
             },
             .check => out[mir.checkOf(id).value.index()],
             else => .{ .carrier = .{ .inst = id } },
@@ -1614,7 +1615,7 @@ const Function = struct {
                     return false;
                 }
                 const body = self.module.functionOf(function);
-                if (!body.hasOrdinaryCallableLayout()) {
+                if (!self.codePointerStorageMatches(body, mir.typeOf(id), self.module.isExternal(function))) {
                     try self.reportInstruction(id, "%{d} code pointer cannot erase a columnar function ABI", .{id.index()});
                     return false;
                 }
@@ -1885,6 +1886,28 @@ const Function = struct {
         return self.module.representationOf(ty).computation == .code_pointer;
     }
 
+    fn codePointerStorageMatches(self: *const Function, body: *const Mir, signature_type: TypeId, external: bool) bool {
+        const types = &self.module.types;
+        const signature = switch (types.get(signature_type)) {
+            .callable => |signature| signature,
+            else => return false,
+        };
+        if (signature.first_param > types.callable_params.len or
+            signature.param_count > types.callable_params.len - signature.first_param) return false;
+        if (external) {
+            if (signature.result_storage != .ordinary or !body.hasOrdinaryCallableLayout()) return false;
+            for (types.callableParams(signature)) |param| if (param.storage != .ordinary) return false;
+            return true;
+        }
+        if (body.return_array != signature.result_storage or
+            body.param_count != signature.param_count or
+            body.param_count > body.slot_arrays.len) return false;
+        for (body.slot_arrays[0..body.param_count], types.callableParams(signature)) |mode, param| {
+            if (mode != param.storage) return false;
+        }
+        return true;
+    }
+
     fn indirectSignatureDataInRange(
         self: *Function,
         id: InstId,
@@ -1899,11 +1922,20 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} indirect call signature result is out of range", .{id.index()});
             return false;
         }
-        if (self.mir.indirectCallOf(id).args.len != signature.param_count) return true;
-        for (self.module.types.callableParams(signature)) |param| {
-            if (self.covers(param.ty)) continue;
-            try self.reportInstruction(id, "%{d} indirect call signature parameter type is out of range", .{id.index()});
+        const types = &self.module.types;
+        if (self.module.findStorageLayout(signature.physicalResult(types)) == null) {
+            try self.reportInstruction(id, "%{d} indirect call signature result has no physical layout", .{id.index()});
             return false;
+        }
+        for (self.module.types.callableParams(signature)) |param| {
+            if (!self.covers(param.ty)) {
+                try self.reportInstruction(id, "%{d} indirect call signature parameter type is out of range", .{id.index()});
+                return false;
+            }
+            if (self.module.findStorageLayout(param.physicalStorage(types)) == null) {
+                try self.reportInstruction(id, "%{d} indirect call signature parameter has no physical layout", .{id.index()});
+                return false;
+            }
         }
         return true;
     }
@@ -3308,7 +3340,7 @@ const Function = struct {
             if (param.convention == .inout) try self.writable(id, places[arg.index()], "lends for writing");
             const arrives_by_address = self.module.parameterByAddress(param);
             if (!arrives_by_address) continue;
-            const needed = self.layoutOf(param.ty).size;
+            const needed = self.module.layoutOfStorage(param.physicalStorage(&self.module.types)).size;
             const place = places[arg.index()];
             const object = self.objectOf(place) orelse continue;
             const off = place.offset();
@@ -3762,9 +3794,10 @@ const Function = struct {
             const loss = if (wants_address) null else self.pointerTransportLoss(param.ty, self.mir.typeOf(arg));
             if (wants_address and self.mir.typeOf(arg) != self.module.types.erased(param.ty)) {
                 try self.reportInstruction(id, "%{d} managed argument {d} has the wrong type", .{ id.index(), i });
-            } else if (self.mir.storageOf(arg).array != .ordinary) {
+            } else if (self.mir.storageOf(arg).array != param.storage) {
                 const kind = if (wants_address) "managed" else "value";
-                try self.reportInstruction(id, "%{d} {s} argument {d} does not have ordinary callable layout", .{ id.index(), kind, i });
+                const layout = if (param.storage == .ordinary) "ordinary" else @tagName(param.storage);
+                try self.reportInstruction(id, "%{d} {s} argument {d} does not have {s} callable layout", .{ id.index(), kind, i, layout });
             } else if (loss) |lost| {
                 try self.reportInstruction(id, "%{d} passes {s} argument {d} with a different {s}", .{
                     id.index(), lost.pointer, i, lost.identity,
@@ -3785,13 +3818,14 @@ const Function = struct {
         } else if (!is_noreturn and result_type == .never) {
             try self.reportInstruction(id, "%{d} ordinary indirect call targets a Never-returning signature", .{id.index()});
         } else if (!is_noreturn) {
-            const wants_role: mir_mod.ResultRole = if (self.module.returnsByAddress(signature.result)) .managed_address else .value;
+            const wants_role: mir_mod.ResultRole = if (self.module.indirectReturnsByAddress(self.mir, id)) .managed_address else .value;
             if (self.mir.resultRoleOf(id) != wants_role) {
                 try self.reportInstruction(id, "%{d} indirect call result does not follow its signature", .{id.index()});
             } else if (self.mir.typeOf(id) != result_type) {
                 try self.reportInstruction(id, "%{d} indirect call result has the wrong representation", .{id.index()});
-            } else if (self.mir.storageOf(id).array != .ordinary) {
-                try self.reportInstruction(id, "%{d} indirect result does not have ordinary callable layout", .{id.index()});
+            } else if (self.mir.storageOf(id).array != signature.result_storage) {
+                const layout = if (signature.result_storage == .ordinary) "ordinary" else @tagName(signature.result_storage);
+                try self.reportInstruction(id, "%{d} indirect result does not have {s} callable layout", .{ id.index(), layout });
             }
         }
     }

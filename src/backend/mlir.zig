@@ -561,7 +561,7 @@ pub fn writeCallableCoverage(w: *std.Io.Writer, module: *const Module) std.Io.Wr
                 .call_indirect, .call_indirect_noreturn => {
                     const signature = module.indirectSignatureOf(mir, id);
                     const params = module.types.callableParams(signature);
-                    const by_address = module.returnsByAddress(signature.result);
+                    const by_address = module.indirectReturnsByAddress(mir, id);
                     try w.writeAll("// callable-site\t@");
                     try writeSymbol(w, module, FunctionId.at(@intCast(function_index)));
                     try w.writeAll("\t(");
@@ -3477,7 +3477,7 @@ const FunctionEmitter = struct {
         const indirect_call = self.mir.indirectCallOf(id);
         const signature = self.module.indirectSignatureOf(self.mir, id);
         const params = self.module.types.callableParams(signature);
-        const returns_by_address = self.module.returnsByAddress(signature.result);
+        const returns_by_address = self.module.indirectReturnsByAddress(self.mir, id);
         const n = id.index();
         const span = self.mir.spanOf(id);
 

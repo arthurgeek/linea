@@ -2935,12 +2935,18 @@ pub const CallableParam = struct {
     ty: TypeId,
     default: CallableDefault,
     stable_address: bool = false,
+    /// The representation required at this position in a fixed callable ABI.
+    storage: ArrayStorage = .ordinary,
+
+    pub fn physicalStorage(self: CallableParam, types: *const Typing) StorageType {
+        return .{ .ty = types.erased(self.ty), .array = self.storage };
+    }
 
     /// Positional metadata shared by contextual conversion and bound matching.
     /// Types are compared by the caller after any required substitution.
     pub fn samePosition(a: CallableParam, b: CallableParam) bool {
         return a.convention == b.convention and a.stable_address == b.stable_address and
-            a.default.eql(b.default);
+            a.storage == b.storage and a.default.eql(b.default);
     }
 };
 
@@ -2972,6 +2978,7 @@ fn renderCallable(
     invocation: Convention,
     independent: bool,
     names: ?[]const []const u8,
+    result_storage: ArrayStorage,
 ) !void {
     if (invocation != .read) {
         try rendered.appendSlice(gpa, @tagName(invocation));
@@ -2986,6 +2993,7 @@ fn renderCallable(
             try rendered.appendSlice(gpa, spelled[i]);
             try rendered.appendSlice(gpa, ": ");
         };
+        if (param.storage != .ordinary) try rendered.appendSlice(gpa, "@soa ");
         try rendered.appendSlice(gpa, pool.nameOf(param.ty));
         switch (param.default) {
             .absent => {},
@@ -3003,6 +3011,7 @@ fn renderCallable(
     // without one.
     if (result != .unit) {
         try rendered.appendSlice(gpa, " -> ");
+        if (result_storage != .ordinary) try rendered.appendSlice(gpa, "@soa ");
         try rendered.appendSlice(gpa, pool.nameOf(result));
     }
     try appendContractText(gpa, rendered, contracts, names, false);
@@ -3019,12 +3028,17 @@ pub const CallableSignature = struct {
     first_param: u32,
     param_count: u32,
     result: TypeId,
+    result_storage: ArrayStorage = .ordinary,
     name: []const u8,
     /// For a signature of more parameters than a shape packs, the callable
     /// type that stands for its shape: the same invocation and conventions
     /// over `Unit`, answering `Unit`. Every signature of one shape names the
     /// same one, which is what numbers the shape. Poison otherwise.
     shape_of: TypeId = .poison,
+
+    pub fn physicalResult(self: CallableSignature, types: *const Typing) StorageType {
+        return .{ .ty = types.erased(self.result), .array = self.result_storage };
+    }
 };
 
 /// A lambda source identity applied to its enclosing type arguments.
@@ -5756,6 +5770,7 @@ pub const ImplIndex = struct {
             else => return false,
         };
         if (if (demand) !invocationCompatible(got.invocation, want.invocation) else got.invocation != want.invocation) return false;
+        if (got.result_storage != want.result_storage) return false;
         const got_params = pool.callableParams(got);
         const want_params = pool.callableParams(want);
         if (got_params.len != want_params.len or !try self.callableContractsMatch(impls, pool, decided, got, want, owner, bindings, demand)) return false;
@@ -5912,7 +5927,7 @@ pub const ImplIndex = struct {
             },
             .callable => |want| switch (pool.get(actual)) {
                 .callable => |got| blk: {
-                    if (got.invocation != want.invocation) break :blk false;
+                    if (got.invocation != want.invocation or got.result_storage != want.result_storage) break :blk false;
                     const wanted = pool.callableParams(want);
                     const given = pool.callableParams(got);
                     if (wanted.len != given.len) break :blk false;
@@ -8770,6 +8785,7 @@ pub const Typing = struct {
                     if (i > 0) try out.append(gpa, ',');
                     try out.appendSlice(gpa, @tagName(param.convention));
                     if (param.stable_address) try out.appendSlice(gpa, "@address");
+                    if (param.storage != .ordinary) try out.print(gpa, "@{s}", .{@tagName(param.storage)});
                     try out.append(gpa, ':');
                     try self.appendMangledWith(gpa, out, param.ty, shared);
                     switch (param.default) {
@@ -8785,6 +8801,7 @@ pub const Typing = struct {
                 }
                 try out.appendSlice(gpa, ")->");
 
+                if (signature.result_storage != .ordinary) try out.print(gpa, "@{s}:", .{@tagName(signature.result_storage)});
                 try self.appendMangledWith(gpa, out, signature.result, shared);
                 try appendContractText(gpa, out, signature.contracts, null, true);
                 return;
@@ -9480,7 +9497,7 @@ pub const Typing = struct {
             else => return false,
         };
         return (if (demand) invocationCompatible(got.invocation, want.invocation) else got.invocation == want.invocation) and
-            got.result == want.result and
+            got.result == want.result and got.result_storage == want.result_storage and
             callableContractsSatisfy(got.contracts, want.contracts) and
             callableParamsMatch(self.callableParams(got), self.callableParams(want));
     }
@@ -10686,7 +10703,7 @@ pub const Typing = struct {
         const signature = self.get(ty).callable;
         var rendered: TypeDisplay = .{};
         errdefer rendered.text.deinit(gpa);
-        try renderCallable(gpa, &rendered, self.*, self.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.independent, names);
+        try renderCallable(gpa, &rendered, self.*, self.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.independent, names, signature.result_storage);
         return rendered.finish(gpa);
     }
 
@@ -11215,7 +11232,7 @@ pub const Typing = struct {
                     .default = .absent,
                     .stable_address = true,
                 };
-                body = try self.internCallable(params, signature.result, signature.contracts, signature.invocation);
+                body = try self.internCallableWithStorage(params, signature.result, signature.contracts, signature.invocation, signature.result_storage);
             }
             self.pool.items[ty.index()].closure.body_signature = body;
         }
@@ -11684,7 +11701,7 @@ pub const Typing = struct {
                     }
                     const result = try substitution.apply(self, signature.result);
                     if (!moved and result == signature.result) return ty;
-                    return self.internCallable(replaced, result, signature.contracts, signature.invocation);
+                    return self.internCallableWithStorage(replaced, result, signature.contracts, signature.invocation, signature.result_storage);
                 },
                 .closure => |closure| {
                     const held = try self.gpa.dupe(TypeId, self.closureArgs(closure));
@@ -11883,7 +11900,7 @@ pub const Typing = struct {
             @memcpy(params[0..held.len], held);
             params[held.len] = .{ .spelling = "at", .convention = .read, .ty = .u64, .default = .absent };
             params[held.len + 1] = .{ .spelling = "len", .convention = .read, .ty = .u64, .default = .absent };
-            return try self.internCallable(params, signature.result, signature.contracts, .read);
+            return try self.internCallableWithStorage(params, signature.result, signature.contracts, .read, signature.result_storage);
         }
 
         test "an entry signature appends the stored callable's address and length" {
@@ -13892,7 +13909,7 @@ pub const Typing = struct {
             try contracts.append(self.gpa, .{ .kind = .carries, .source = .{ .root = .callee, .spelling = "callee" } });
             const params = try self.gpa.dupe(CallableParam, self.callableParams(signature));
             defer self.gpa.free(params);
-            return self.internCallable(params, signature.result, contracts.items, signature.invocation);
+            return self.internCallableWithStorage(params, signature.result, contracts.items, signature.invocation, signature.result_storage);
         }
 
         test "a callable requirement's result carries its callee" {
@@ -14363,6 +14380,10 @@ pub const Typing = struct {
         /// for spelling the type in a message. A call reads the labels it
         /// names arguments by from where its callee was declared.
         pub fn internCallable(self: *Builder, params: []const CallableParam, result: TypeId, declared_contracts: []const CallableContract, invocation: Convention) std.mem.Allocator.Error!TypeId {
+            return self.internCallableWithStorage(params, result, declared_contracts, invocation, .ordinary);
+        }
+
+        pub fn internCallableWithStorage(self: *Builder, params: []const CallableParam, result: TypeId, declared_contracts: []const CallableContract, invocation: Convention, result_storage: ArrayStorage) std.mem.Allocator.Error!TypeId {
             var effective: std.ArrayList(CallableContract) = .empty;
             defer effective.deinit(self.gpa);
             const contracts = filtered: {
@@ -14376,11 +14397,11 @@ pub const Typing = struct {
                 }
                 break :filtered declared_contracts;
             };
-            const key = callableKey(params, result, contracts, invocation);
+            const key = callableKey(params, result, contracts, invocation, result_storage);
             var candidates = self.interned_callables.walk(key);
             while (candidates.next()) |i| {
                 const signature = self.pool.items[i].callable;
-                if (signature.invocation != invocation or signature.result != result or signature.param_count != params.len or !sameContracts(signature.contracts, contracts)) continue;
+                if (signature.invocation != invocation or signature.result != result or signature.result_storage != result_storage or signature.param_count != params.len or !sameContracts(signature.contracts, contracts)) continue;
                 const held = self.callable_params.items[signature.first_param..][0..signature.param_count];
                 if (!callableParamsMatch(held, params)) continue;
                 // An interning stopped by a refused allocation may have
@@ -14396,7 +14417,7 @@ pub const Typing = struct {
             const independent = try self.spellsIndependence(params, result, contracts);
             var rendered: TypeDisplay = .{};
             errdefer rendered.text.deinit(self.gpa);
-            try renderCallable(self.gpa, &rendered, self.view(), params, result, contracts, invocation, independent, null);
+            try renderCallable(self.gpa, &rendered, self.view(), params, result, contracts, invocation, independent, null, result_storage);
             const name = try rendered.finish(self.gpa);
             self.owned_names.append(self.gpa, name) catch |err| {
                 self.gpa.free(name);
@@ -14433,8 +14454,8 @@ pub const Typing = struct {
             // The type that stands for a long shape is the shape of itself,
             // and says so from the moment it exists: interning it again to
             // find its shape would otherwise never end.
-            const own_shape = long and result == .unit and contracts.len == 0 and for (stable_params) |param| {
-                if (param.ty != .unit or param.stable_address or param.default != .absent) break false;
+            const own_shape = long and result == .unit and result_storage == .ordinary and contracts.len == 0 and for (stable_params) |param| {
+                if (param.ty != .unit or param.storage != .ordinary or param.stable_address or param.default != .absent) break false;
             } else true;
             try self.laid_out.append(self.gpa, .{});
             try self.pool.append(self.gpa, .{ .callable = .{
@@ -14444,6 +14465,7 @@ pub const Typing = struct {
                 .first_param = first,
                 .param_count = @intCast(params.len),
                 .result = result,
+                .result_storage = result_storage,
                 .name = name,
                 .shape_of = if (own_shape) id else .poison,
             } });
@@ -14469,16 +14491,18 @@ pub const Typing = struct {
             return self.internCallable(standing, .unit, &.{}, invocation);
         }
 
-        fn callableKey(params: []const CallableParam, result: TypeId, contracts: []const CallableContract, invocation: Convention) u64 {
+        fn callableKey(params: []const CallableParam, result: TypeId, contracts: []const CallableContract, invocation: Convention, result_storage: ArrayStorage) u64 {
             var h: std.hash.Wyhash = .init(@intFromEnum(result));
             const invocation_tag: u8 = @intFromEnum(invocation);
             h.update(std.mem.asBytes(&invocation_tag));
+            h.update(&.{@intFromEnum(result_storage)});
             for (params) |param| {
                 const convention: u8 = @intFromEnum(param.convention);
                 const ty: u32 = @intFromEnum(param.ty);
                 const default_tag: u8 = @intFromEnum(std.meta.activeTag(param.default));
                 h.update(std.mem.asBytes(&convention));
                 h.update(std.mem.asBytes(&param.stable_address));
+                h.update(&.{@intFromEnum(param.storage)});
                 h.update(std.mem.asBytes(&ty));
                 h.update(std.mem.asBytes(&default_tag));
                 switch (param.default) {
@@ -16561,7 +16585,7 @@ pub const Typing = struct {
             for (t.pool, 0..) |entry, i| switch (entry) {
                 .callable => |signature| try b.interned_callables.note(
                     gpa,
-                    callableKey(t.callableParams(signature), signature.result, signature.contracts, signature.invocation),
+                    callableKey(t.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.result_storage),
                     @intCast(i),
                 ),
                 .closure => |closure| {
@@ -16921,16 +16945,15 @@ pub fn unifyWitness(
         if (tx == .callable and ty_ == .callable) {
             const x_params = pool.callableParams(tx.callable);
             const y_params = pool.callableParams(ty_.callable);
-            if (tx.callable.invocation != ty_.callable.invocation or x_params.len != y_params.len) return null;
+            if (tx.callable.invocation != ty_.callable.invocation or
+                tx.callable.result_storage != ty_.callable.result_storage or x_params.len != y_params.len) return null;
             // A contract a signature writes over a parameter of the
             // implementation stands only where that parameter settles to a
             // type that can carry a dependency, so two contract lists that
             // differ as written are compared once the substitution is known.
             if (!sameContracts(tx.callable.contracts, ty_.callable.contracts)) try contracts_to_compare.append(gpa, .{ .x = x, .y = y });
             for (x_params, y_params) |x_param, y_param| {
-                if (x_param.convention != y_param.convention or
-                    x_param.stable_address != y_param.stable_address or
-                    !x_param.default.eql(y_param.default)) return null;
+                if (!x_param.samePosition(y_param)) return null;
                 try worklist.append(gpa, .{ .x = x_param.ty, .y = y_param.ty });
             }
             try worklist.append(gpa, .{ .x = tx.callable.result, .y = ty_.callable.result });
@@ -17192,7 +17215,7 @@ fn resolveDeepOnce(
             }
             const result = try resolveDeep(gpa, pool, subst, resolved, signature.result);
             if (!moved and result == signature.result) return r;
-            return pool.internCallable(mapped, result, signature.contracts, signature.invocation);
+            return pool.internCallableWithStorage(mapped, result, signature.contracts, signature.invocation, signature.result_storage);
         },
         else => {},
     }

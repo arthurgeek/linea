@@ -800,7 +800,7 @@ pub const ColumnLayouts = struct {
                 // A borrow of a verified address carries that address and
                 // its checked referent layout through the value ABI.
                 const forwards_observation = tag == .borrow and role == .value;
-                if ((tag == .load or tag == .call or forwards_observation) and
+                if ((tag == .load or tag == .call or tag == .call_indirect or forwards_observation) and
                     collectionForwardingRole(typing, storage) == role) continue;
                 // The verifier checks the base, named variant and displacement
                 // of a projected payload against the canonical sum layout.
@@ -1038,7 +1038,7 @@ pub const Module = struct {
             std.debug.panic("compiler defect: type {d} has no {s} storage layout", .{ storage.ty.index(), @tagName(storage.array) });
     }
 
-    fn findStorageLayout(self: *const Module, storage: types_mod.StorageType) ?Layout {
+    pub fn findStorageLayout(self: *const Module, storage: types_mod.StorageType) ?Layout {
         if (storage.array.isGrowableColumnar()) return self.types.storageLayout(storage);
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
@@ -1184,8 +1184,7 @@ pub const Module = struct {
     }
 
     /// Whether a callable whose result is `result` hands it back through
-    /// storage the caller owns. An indirect call reads the ordinary ABI of
-    /// its signature; a direct call reads the body's physical result layout.
+    /// storage the caller owns under the ordinary ABI for that type.
     pub fn returnsByAddress(self: *const Module, result: TypeId) bool {
         return valueRole(self.layoutOf(result)) == .managed_address;
     }
@@ -1195,7 +1194,7 @@ pub const Module = struct {
     /// module holds. A call through a callable value reads it from the
     /// signature, because it has no function to ask.
     pub fn parameterByAddress(self: *const Module, param: types_mod.CallableParam) bool {
-        return parameterArrivesByAddress(param, self.layoutOf(param.ty).isAggregate());
+        return parameterArrivesByAddress(param, self.layoutOfStorage(param.physicalStorage(&self.types)).isAggregate());
     }
 
     /// The role required by a direct body's parameter and physical slot.
@@ -1212,7 +1211,8 @@ pub const Module = struct {
 
     /// Whether an indirect call's result comes back through caller storage.
     pub fn indirectReturnsByAddress(self: *const Module, f: *const Mir, id: InstId) bool {
-        return self.returnsByAddress(self.indirectSignatureOf(f, id).result);
+        const storage = self.indirectSignatureOf(f, id).physicalResult(&self.types);
+        return valueRole(self.layoutOfStorage(storage)) == .managed_address;
     }
 
     /// What the outside world links against for this function, or null where

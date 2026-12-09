@@ -5390,15 +5390,6 @@ pub fn qualifiedResult(ast: *const Ast, res: *const Resolution, d: DeclId) bool 
     return columnarSignatureWritten(ast, res, ast.declReturnRef(d));
 }
 
-pub fn hasQualifiedStorageSignature(ast: *const Ast, res: *const Resolution, d: DeclId) bool {
-    if (qualifiedResult(ast, res, d)) return true;
-    if (!supportsQualifiedSignature(ast, d)) return false;
-    for (0..ast.declParams(d).len) |ordinal| {
-        if (qualifiedParameter(ast, res, d, ordinal)) return true;
-    }
-    return false;
-}
-
 fn reportOversized(sink: *Sink, file: FileId, span: Span, name: []const u8) !void {
     try sink.addErrorFmt(
         .l_size,
@@ -9351,7 +9342,11 @@ const Checker = struct {
         var invalid = false;
 
         for (self.ast.params[written.params.start..written.params.end]) |param| {
-            const ty = try self.typeOfRefOf(m, owner, param.written);
+            const qualified = columnarSignatureWritten(self.ast, self.res, param.written);
+            const ty = if (qualified)
+                try self.typeOfQualifiedSignature(m, owner, param.written)
+            else
+                try self.typeOfRefOf(m, owner, param.written);
             var default: types_mod.CallableDefault = .absent;
             if (param.default != ExprId.none and self.ast.exprTag(param.default) == .caller_location) {
                 // A written callable type is called, so each call through a
@@ -9379,10 +9374,15 @@ const Checker = struct {
                 .convention = param.convention,
                 .ty = ty,
                 .default = default,
+                .storage = self.callableStorage(ty, qualified),
             });
         }
 
-        const result = try self.resultOfRef(m, owner, written.result);
+        const qualified_result = columnarSignatureWritten(self.ast, self.res, written.result);
+        const result = if (qualified_result)
+            try self.typeOfQualifiedSignature(m, owner, written.result)
+        else
+            try self.resultOfRef(m, owner, written.result);
         if (invalid or result == .poison) {
             try self.noteContractRoots(self.ast.params[written.params.start..written.params.end], self.ast.contracts[written.contracts.start..written.contracts.end]);
             return .poison;
@@ -9393,7 +9393,7 @@ const Checker = struct {
         else
             &.{};
         defer types_mod.freeContracts(self.gpa, contracts);
-        const settled = try self.builder.internCallable(params.items, result, contracts, written.invocation);
+        const settled = try self.builder.internCallableWithStorage(params.items, result, contracts, written.invocation, self.callableStorage(result, qualified_result));
         self.recordWritten(owner, ref.at, settled);
         return settled;
     }
@@ -9923,6 +9923,11 @@ const Checker = struct {
         return self.typeOfRefAt(module, owner, written, .signature);
     }
 
+    fn callableStorage(self: *Checker, ty: TypeId, qualified: bool) types_mod.ArrayStorage {
+        if (!qualified or ty == .poison) return .ordinary;
+        return writtenColumnarStorage(self.raw_accesses, self.builder.view(), ty) orelse .ordinary;
+    }
+
     /// Returns the binding a declaration's parameter declares, or null when its
     /// name did not parse. Bindings are recorded in parameter order, one per
     /// named parameter, so a declaration whose every name parsed is indexed
@@ -9990,6 +9995,7 @@ const Checker = struct {
                 .convention = param.convention,
                 .ty = ty,
                 .default = default,
+                .storage = self.callableStorage(ty, qualifiedParameter(self.ast, self.res, d, i)),
             };
         }
         // The signature's own reading of its result, in the scope its
@@ -9999,6 +10005,7 @@ const Checker = struct {
             try self.noteContractRoots(params, self.ast.declContracts(d));
             return .poison;
         }
+        const result_storage = self.callableStorage(result, qualifiedResult(self.ast, self.res, d));
         const written = self.ast.declContracts(d);
         // A member supplying a trait signature and writing no clause promises
         // what the signature promises; every other function infers.
@@ -10006,14 +10013,14 @@ const Checker = struct {
             try self.adopted_contracts.put(self.gpa, d, sig);
             const adopted = (try self.adoptedContracts(callable_params, sig)) orelse {
                 try self.declined_contracts.put(self.gpa, d, {});
-                return self.builder.internCallable(callable_params, result, &.{}, .read);
+                return self.builder.internCallableWithStorage(callable_params, result, &.{}, .read, result_storage);
             };
             defer types_mod.freeContracts(self.gpa, adopted);
-            return self.builder.internCallable(callable_params, result, adopted, .read);
+            return self.builder.internCallableWithStorage(callable_params, result, adopted, .read, result_storage);
         };
         if (written.len == 0 and self.refused_owned_promises.contains(d)) {
             try self.declined_contracts.put(self.gpa, d, {});
-            return self.builder.internCallable(callable_params, result, &.{}, .read);
+            return self.builder.internCallableWithStorage(callable_params, result, &.{}, .read, result_storage);
         }
         var outcome: ContractOutcome = .{ .decl = d };
         const contracts = try self.normalizeContracts(callable_params, params, result, written, self.ast.declName(d), null, &outcome);
@@ -10027,7 +10034,7 @@ const Checker = struct {
         if (self.ast.declIsExtern(d)) for (callable_params) |*param| {
             param.stable_address = false;
         };
-        return self.builder.internCallable(callable_params, result, contracts, .read);
+        return self.builder.internCallableWithStorage(callable_params, result, contracts, .read, result_storage);
     }
 
     fn noteCallableDefault(self: *Checker, site: CallableDefaultSite) std.mem.Allocator.Error!void {
@@ -41519,7 +41526,7 @@ const Checker = struct {
         if (kept.items.len == signature.contracts.len) return signature_ty;
         const params = try self.gpa.dupe(types_mod.CallableParam, self.builder.callableParams(signature));
         defer self.gpa.free(params);
-        return self.builder.internCallable(params, signature.result, kept.items, signature.invocation);
+        return self.builder.internCallableWithStorage(params, signature.result, kept.items, signature.invocation, signature.result_storage);
     }
 
     /// The structural signature a value of type `ty` is called as: a

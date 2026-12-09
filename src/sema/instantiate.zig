@@ -2455,12 +2455,16 @@ const ArrayResultFlow = struct {
         const targets = self.table.representation_facts.get(site.instance).?;
         const callee = targets.calls.get(site.expr) orelse {
             const normal = self.typing.call_index.callOf(self.typing, site.expr);
-            const ordinary = if (normal) |call| switch (call.target) {
-                .indirect, .erased, .array_view => true,
-                .generic_callable => self.table.fixed_generic_calls.contains(site),
-                else => false,
-            } else false;
-            self.seed(destination, if (ordinary) .ordinary else .unresolved);
+            const mode: Mode = if (normal) |call| switch (call.target) {
+                .indirect, .erased => Mode.forStorage(self.typing.get(call.signature).callable.result_storage),
+                .array_view => .ordinary,
+                .generic_callable => if (self.table.fixed_generic_calls.contains(site))
+                    Mode.forStorage(self.typing.get(call.signature).callable.result_storage)
+                else
+                    .unresolved,
+                else => .unresolved,
+            } else .unresolved;
+            self.seed(destination, mode);
             return;
         };
         if (self.results.items[callee.index()]) |result| {
@@ -2907,7 +2911,7 @@ fn settleArrayResults(
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
             .row_observation => if (columnar or growable) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (growable) "a columnar collection cannot lend whole rows during iteration" else if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
-            .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+            .callable_abi => if (tracked.use.required != .ordinary) "this argument does not match the callable's columnar storage layout" else if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
             .field => if (growable or tracked.use.required.isGrowableColumnar()) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
             .element => if (growable) "an array element must match its declared collection layout" else "an array element must match its declared array layout",
             .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
@@ -2918,7 +2922,12 @@ fn settleArrayResults(
             .row_slice => typecheck.columnar_row_slice_help,
             .row_observation => typecheck.columnar_row_observation_help,
             .row_walk => if (growable) "iterate over indices and read fields or explicitly copy each row" else typecheck.columnar_row_walk_help,
-            .callable_abi => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
+            .callable_abi => switch (tracked.use.required) {
+                .ordinary => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
+                .columnar => "pass an array with columnar storage",
+                .columnar_range => "pass a range borrowed from a columnar owner",
+                .columnar_vec => "pass a vector with columnar storage",
+            },
             .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
                 .ordinary => if (growable) "supply a collection with ordinary storage" else "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
@@ -3013,11 +3022,13 @@ fn settleArrayResults(
         var calls = facts.calls.iterator();
         while (calls.next()) |entry| {
             const expression = entry.key_ptr.*;
-            if (typing.call_index.functionValueOf(typing, expression) == null) continue;
+            const value = typing.call_index.functionValueOf(typing, expression) orelse continue;
             const target = out.builder.instances.items[entry.value_ptr.index()];
-            const body = target.key.body;
-            const written = body == .declaration and typecheck.hasQualifiedStorageSignature(flow.ast, flow.resolution, body.declaration);
-            if (!written and target.key.parameter_layouts.len == 0 and target.array_result == .ordinary) continue;
+            const signature = typing.get(value.signature).callable;
+            const matches = target.array_result == signature.result_storage and for (typing.callableParams(signature), 0..) |param, ordinal| {
+                if (target.key.parameterStorage(@intCast(ordinal)) != param.storage) break false;
+            } else true;
+            if (matches) continue;
             if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
         }
@@ -3517,6 +3528,14 @@ const Discovery = struct {
                 formed.parameter_layouts = layouts.items;
             }
         }
+        if (self.calls.functionValueOf(self.typing, expression)) |value| {
+            const signature = self.typing.get(value.signature).callable;
+            for (self.typing.callableParams(signature), 0..) |param, ordinal| {
+                if (param.storage == .ordinary) continue;
+                try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = param.storage });
+            }
+            formed.parameter_layouts = layouts.items;
+        }
         const target = try self.table.intern(formed, self.program, self.pool);
         const facts = self.table.representation_facts.get(self.owner).?;
         try facts.calls.put(self.gpa, expression, target.id);
@@ -3885,15 +3904,16 @@ const Discovery = struct {
     }
 
     fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
-        for (call_row.args) |argument| {
+        const signature = self.typing.get(call_row.signature).callable;
+        for (call_row.args, self.typing.callableParams(signature)) |argument, param| {
             if (argument == .none) continue;
             const held = try self.through(self.typing.exprType(argument));
             const types = self.pool.view();
             const receiver = types.observedReceiver(held).receiver;
             if (self.table.has_growable_construction and columnarCollectionCandidate(types, receiver)) {
-                try self.retainStorageUse(.{ .at = argument, .array = argument, .kind = .callable_abi });
+                try self.retainStorageUse(.{ .at = argument, .array = argument, .required = param.storage, .kind = .callable_abi });
             } else {
-                try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
+                try self.requireArrayStorage(argument, .{ .ty = receiver, .array = param.storage }, .callable_abi);
             }
         }
     }

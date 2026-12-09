@@ -883,8 +883,10 @@ fn lowerErasedBody(
         typing.get(typing.declSignature(placed)).callable.result
     else
         (try mono.pool.closureEntrySignature(signature)).?;
-    const params = mono.pool.callableParams(mono.pool.get(b.signature).callable);
-    b.return_type = mono.pool.get(b.signature).callable.result;
+    const entry_signature = mono.pool.get(b.signature).callable;
+    const params = mono.pool.callableParams(entry_signature);
+    b.return_type = entry_signature.result;
+    b.return_array = entry_signature.result_storage;
 
     // Each parameter takes the slot a body of that signature gives it, so an
     // argument arrives exactly as a direct call passes it.
@@ -892,7 +894,9 @@ fn lowerErasedBody(
     defer gpa.free(slots);
     for (params, slots) |param, *slot| {
         const slot_ty = mir_mod.parameterSlotType(mono.pool.erased(param.ty));
-        slot.* = try b.addLocal(slot_ty, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
+        const storage: types_mod.StorageType = .{ .ty = slot_ty, .array = param.storage };
+        const layout = try mono.storageLayout(storage);
+        slot.* = try b.addStorageLocal(storage, mir_mod.parameterSlotRole(param, layout.isAggregate()));
     }
     b.param_count = @intCast(params.len);
     const forwarded = slots[0 .. slots.len - 2];
@@ -962,7 +966,7 @@ fn lowerErasedBody(
                     _ = try b.setIndirectCallNoreturn(l.block, span, code, args.items);
                     break :blk try l.afterNoreturn(span);
                 }
-                break :blk try b.addIndirectCall(l.block, mono.callResultRole(result_ty), result_ty, span, code, args.items);
+                break :blk try l.emitIndirectValue(result_ty, span, code, args.items);
             },
             // Only a closure and a function value satisfy a callable bound.
             else => @panic("compiler defect: an erased closure stores a callable of no known kind"),
@@ -7190,19 +7194,22 @@ const Lowerer = struct {
             }
         }{ .targets = choice.targets, .args = args.items, .ty = ty, .span = span, .normal = normal });
         if (ty != .never) {
-            const call = try self.b.addIndirectCall(
-                self.block,
-                self.mono.callResultRole(ty),
-                ty,
-                span,
-                callee,
-                args.items,
-            );
+            const call = try self.emitIndirectValue(ty, span, callee, args.items);
             try self.retainLoopCall(normal, call, ty, if (args.items.len != 0) args.items[0] else .none);
             return call;
         }
         _ = try self.b.setIndirectCallNoreturn(self.block, span, callee, args.items);
         return self.afterNoreturn(span);
+    }
+
+    fn emitIndirectValue(self: *Lowerer, ty: TypeId, span: Span, callee: InstId, args: []const InstId) !InstId {
+        const signature = self.mono.pool.get(self.b.insts.items(.ty)[callee.index()]).callable;
+        const view = self.mono.pool.view();
+        const storage = signature.physicalResult(&view);
+        const layout = try self.mono.storageLayout(storage);
+        const call = try self.b.addIndirectCall(self.block, mir_mod.valueRole(layout), ty, span, callee, args);
+        self.b.insts.items(.array_storage)[call.index()] = storage.array;
+        return call;
     }
 
     /// A call through a `mem.Closure`: its entry, given the arguments and then
@@ -7233,7 +7240,7 @@ const Lowerer = struct {
         try args.append(self.gpa, at);
         try args.append(self.gpa, len);
         if (ty != .never) {
-            const call = try self.b.addIndirectCall(self.block, self.mono.callResultRole(ty), ty, span, entry, args.items);
+            const call = try self.emitIndirectValue(ty, span, entry, args.items);
             try self.retainLoopCall(normal, call, ty, if (args.items.len != 0) args.items[0] else .none);
             return call;
         }
@@ -7252,7 +7259,9 @@ const Lowerer = struct {
     }
 
     fn functionTarget(self: *Lowerer, value: types_mod.FunctionValue) std.mem.Allocator.Error!FunctionId {
-        if ((value.target == .declared or value.target == .closure) and self.instance_id != .none and self.mono.instances.representation_graph != null) {
+        if (self.instance_id != .none and
+            (value.target == .declared or (value.target == .closure and self.mono.instances.representation_graph != null)))
+        {
             const selected = self.mono.instances.callAt(self.instance_id, value.at, self.placement) orelse
                 @panic("compiler defect: known function value has no sealed target");
             return FunctionId.at(selected.index());
@@ -11042,6 +11051,46 @@ test "columnar callable MIR rejects an equal-width address or indirect argument 
     for (incorrect_argument.items()) |said|
         refused_argument = refused_argument or std.mem.endsWith(u8, said.message, "managed argument 0 does not have ordinary callable layout");
     try testing.expect(refused_argument);
+}
+
+test "columnar callable MIR verifies the layout of a fixed indirect result" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\alias Forward = fn(sink rows: @soa [Particle; 2]) -> @soa [Particle; 2]
+        \\fn forward(sink rows: @soa [Particle; 2]) -> @soa [Particle; 2] { rows }
+        \\fn apply(body: Forward, sink rows: @soa [Particle; 2]) -> @soa [Particle; 2] { body(rows) }
+        \\fn main() -> UInt8 {
+        \\    let rows: @soa [Particle; 2] = [.{ id = 1, kind = 2 }, .{ id = 3, kind = 4 }]
+        \\    let result = apply(forward, rows)
+        \\    result[1].id
+        \\}
+    , .no_prelude);
+    defer module.deinit(gpa);
+
+    const verify = @import("verify.zig").verify;
+    var baseline = Sink.init(gpa);
+    try testing.expect(try verify(gpa, &module, &baseline));
+    for (@constCast(module.functions)) |*body| {
+        for (body.insts.items(.tag), 0..) |tag, i| {
+            if (tag != .call_indirect) continue;
+            const call = InstId.at(@intCast(i));
+            try testing.expectEqual(types_mod.ArrayStorage.columnar, body.storageOf(call).array);
+            try testing.expect(module.indirectReturnsByAddress(body, call));
+
+            body.insts.items(.array_storage)[i] = .ordinary;
+            var incorrect = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &module, &incorrect));
+            for (incorrect.items()) |said| {
+                if (std.mem.endsWith(u8, said.message, "indirect result does not have columnar callable layout")) return;
+            }
+            return error.MissingCallableLayoutDiagnostic;
+        }
+    }
+    return error.MissingIndirectCall;
 }
 
 test "columnar local join preserves an agreed layout across conditional and loop storage" {
