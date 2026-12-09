@@ -117,6 +117,40 @@ impl[T, A: Allocator] Storage[T, A] {
 // them and is aligned.
 extern fn slot_stride[T](shape: SlotType[T]) -> UInt64
 
+// The bytes a columnar record buffer needs for this capacity. The result
+// is None when the extent cannot be represented as a target pointer offset.
+extern fn slot_column_extent[T](shape: SlotType[T], capacity: UInt64) -> Option[UInt64]
+
+@copyable
+struct ColumnExtentTestRow {
+    tag: UInt8,
+    value: UInt64,
+}
+
+@copyable
+struct ColumnExtentTestTail {
+    value: UInt64,
+    payload: [UInt8; 15],
+}
+
+@copyable
+struct ColumnExtentTestMarker {}
+
+test "columnar slot extent checks runtime capacity and alignment" {
+    let row: SlotType[ColumnExtentTestRow] = .Type
+    testing.assert_eq(slot_column_extent(row, 0), .Some(0), "empty capacity needs bytes")?
+    testing.assert_eq(slot_column_extent(row, 3), .Some(32), "mixed alignment changed the extent")?
+    testing.assert_eq(slot_column_extent(row, 5), .Some(48), "non-power-of-two capacity changed column placement")?
+    testing.assert_eq(slot_column_extent(row, 1024819115206086200), .Some(9223372036854775800), "last aligned capacity was refused")?
+    testing.assert_eq(slot_column_extent(row, 1024819115206086201), .None, "first unrepresentable capacity was accepted")?
+    testing.assert_eq(slot_column_extent(row, UInt64.max), .None, "overflowing capacity was accepted")?
+    let tail: SlotType[ColumnExtentTestTail] = .Type
+    testing.assert_eq(slot_column_extent(tail, 3), .Some(72), "final alignment changed the extent")?
+    testing.assert_eq(slot_column_extent(tail, 401016175515425035), .None, "overflowing final alignment was accepted")?
+    let marker: SlotType[ColumnExtentTestMarker] = .Type
+    testing.assert_eq(slot_column_extent(marker, UInt64.max), .Some(0), "zero-sized rows require allocation")?
+}
+
 // A directly selected empty releaser can share the highest slot's checks
 // across the aligned range. Unknown and effectful releasers visit every slot.
 extern fn slot_release_is_empty[T](shape: SlotType[T], releaser: fn(sink self: T)) -> Bool

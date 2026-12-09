@@ -5541,6 +5541,12 @@ from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
 
+The private `std.mem` primitive `slot_column_extent` takes a row shape and
+a capacity. It answers the padded byte extent of the columns, or `.None`
+if the row cannot be laid out in the backing buffer or the extent exceeds
+the target's signed pointer offset range. The query forms no address and
+acquires no storage.
+
 The private `std.mem` primitive `slot_release_is_empty` takes the element
 shape and a consuming function value. The compiler answers whether the
 function directly names an empty body and the slot stride is aligned for

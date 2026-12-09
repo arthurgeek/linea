@@ -3177,6 +3177,60 @@ const Lowerer = struct {
         return .{ .at = try self.emit(.addr_of, ty, span, .{ .local = slot }) };
     }
 
+    /// Emit the column placement recurrence at a runtime capacity. The type
+    /// pool supplies the same field strides and alignments as fixed storage.
+    /// An extent beyond the signed pointer offset range answers None before
+    /// the caller acquires a buffer.
+    fn columnarSlotExtent(self: *Lowerer, ty: TypeId, row: TypeId, capacity: InstId, span: Span) std.mem.Allocator.Error!InstId {
+        const typing = self.types();
+        const refused = typing.failureVariantOf(ty).?;
+        if (typing.get(row) != .struct_ or !typing.columnarRowFitsBuffer(row))
+            return self.buildVariant(ty, refused, .{ .values = &.{} }, span, null);
+        const columns = try self.gpa.alloc(types_mod.ColumnarRecordColumn, typing.fieldCount(row));
+        defer self.gpa.free(columns);
+        const geometry = typing.placeColumnarRecord(row, 1, std.math.maxInt(i64), columns) orelse
+            return self.buildVariant(ty, refused, .{ .values = &.{} }, span, null);
+
+        var dest: Dest = .{ .at = try self.baseFor(ty, span, null) };
+        const fail = try self.b.addBlock();
+        const done = try self.b.addBlock();
+        const limit = try self.emit(.constant, .u64, span, .{ .constant = std.math.maxInt(i64) });
+        var end = try self.emit(.constant, .u64, span, .{ .constant = 0 });
+        for (columns) |column| {
+            const alignment = typing.storageLayout(column.element).?.alignment;
+            end = try self.alignColumnExtent(end, alignment, limit, fail, span);
+            if (column.stride == 0) continue;
+            const remaining = try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = limit, .rhs = end } });
+            const stride = try self.emit(.constant, .u64, span, .{ .constant = column.stride });
+            const fits_count = try self.emit(.div, .u64, span, .{ .binary = .{ .lhs = remaining, .rhs = stride } });
+            const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = capacity, .rhs = fits_count } });
+            try self.branchOn(fits, fail, span);
+            const bytes = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = capacity, .rhs = stride } });
+            end = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = end, .rhs = bytes } });
+        }
+        end = try self.alignColumnExtent(end, geometry.alignment, limit, fail, span);
+        _ = try self.buildVariant(ty, typing.successVariantOf(ty).?, .{ .values = &.{end} }, span, &dest);
+        try self.jumpTo(done, span);
+        self.block = fail;
+        _ = try self.buildVariant(ty, refused, .{ .values = &.{} }, span, &dest);
+        try self.jumpTo(done, span);
+        self.block = done;
+        return dest.at;
+    }
+
+    fn alignColumnExtent(self: *Lowerer, end: InstId, alignment: u32, limit: InstId, fail: BlockId, span: Span) std.mem.Allocator.Error!InstId {
+        if (alignment == 1) return end;
+        // end <= maxInt(i64), so adding a u32 alignment mask fits in u64.
+        const mask: u64 = alignment - 1;
+        const padding = try self.emit(.constant, .u64, span, .{ .constant = mask });
+        const padded = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = end, .rhs = padding } });
+        const aligned_mask = try self.emit(.constant, .u64, span, .{ .constant = ~mask });
+        const aligned = try self.emit(.bit_and, .u64, span, .{ .binary = .{ .lhs = padded, .rhs = aligned_mask } });
+        const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = aligned, .rhs = limit } });
+        try self.branchOn(fits, fail, span);
+        return aligned;
+    }
+
     fn returnedVariantDestination(self: *Lowerer, value: ExprId, span: Span) std.mem.Allocator.Error!?Dest {
         if (value == .none or !self.b.return_array.isGrowableColumnar() or
             self.types().columnarSumPayload(self.answers) == null or
@@ -6414,6 +6468,8 @@ const Lowerer = struct {
         if (d == self.library.raw.stride) {
             return self.emit(.constant, .u64, span, .{ .constant = @max(self.types().layoutOf(settled[0]).size, 1) });
         }
+        if (d == self.library.raw.slot_column_extent)
+            return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
         if (d == self.library.raw.slot_release_is_empty) {
             const layout = self.types().layoutOf(settled[0]);
             const aligned_stride = @max(layout.size, 1) % layout.alignment == 0;
