@@ -23665,7 +23665,7 @@ fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8
                 if (report.outcome == .refused) std.debug.print("runtime induction refused: {s}\n", .{@tagName(report.outcome.refused.reason)});
                 try testing.expect(report.outcome == .accepted);
                 try testing.expectEqual(@as(u64, 0), report.outcome.accepted.first);
-                try testing.expectEqual(induction.Limit{ .parameter = .at(1) }, report.outcome.accepted.limit);
+                try testing.expectEqual(induction.Limit{ .runtime = .{ .parameter = .at(1) } }, report.outcome.accepted.limit);
             },
             .accepted => |bounds| {
                 if (report.outcome == .refused) std.debug.print("induction {s}/{s}: {s} at f{d}/i{d}\n", .{ fixture, name, @tagName(report.outcome.refused.reason), report.outcome.refused.site.function.index(), report.outcome.refused.site.instruction.index() });
