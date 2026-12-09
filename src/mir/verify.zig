@@ -570,7 +570,16 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
         const id = InstId.at(@intCast(i));
         out[i] = switch (mir.tagOf(id)) {
             .addr_of => .{ .origin = .{ .slot = .{ .local = mir.localOf(id), .off = 0 } }, .carrier = .{ .slot = mir.localOf(id) } },
-            .observe => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array, .readonly = true } }, .carrier = .{ .inst = mir.unaryOf(id) } },
+            .observe => observation: {
+                const pointer = mir.unaryOf(id);
+                const mode = mir.storageOf(id).array;
+                const source = if (mir.tagOf(pointer) == .borrow) out[mir.unaryOf(pointer).index()].origin else .none;
+                const readonly = mode.isGrowableColumnar() or (source == .heap and source.heap.readonly);
+                break :observation .{
+                    .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mode, .readonly = readonly } },
+                    .carrier = .{ .inst = pointer },
+                };
+            },
             .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = id } },
             .columnar_field_addr => field: {
                 const owner = mir.columnTransferOf(id).collection;
@@ -1451,6 +1460,12 @@ const Function = struct {
                     return false;
                 }
             },
+            .columnar_split => {
+                const split = mir.columnarSplitOf(id);
+                for ([_]InstId{ split.owner, split.index, split.left, split.right }) |operand| {
+                    if (!try self.operandInRange(id, operand)) return false;
+                }
+            },
             .column_transfer => {
                 const field = mir.columnTransferOf(id);
                 for ([_]InstId{ field.collection, field.row, field.bounds }) |operand| {
@@ -1734,6 +1749,7 @@ const Function = struct {
             .storage_addr,
             .columnar_vec_range,
             .columnar_subspan,
+            .columnar_split,
             .columnar_read,
             .columnar_write,
             .columnar_field_addr,
@@ -2156,6 +2172,62 @@ const Function = struct {
         const collection = types.collectionOf(vector.ty) orelse return false;
         const borrowed = types.collectionOf(range.ty) orelse return false;
         return borrowed.kind == .slice and borrowed.row == collection.row;
+    }
+
+    fn columnarSplit(self: *const Function, id: InstId) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        if (self.id.index() >= self.module.origins.len) return false;
+        const origin = self.module.originOf(self.id).body;
+        if (origin != .declaration or origin.declaration != types.raw_accesses.vec_split or mir.param_count != 3 or
+            mir.blocks.len != 1 or mir.typeOf(id) != .unit) return false;
+        const split = mir.columnarSplitOf(id);
+        if (mir.tagOf(split.owner) != .load or mir.localOf(split.owner) != LocalId.at(0) or
+            mir.tagOf(split.index) != .load or mir.localOf(split.index) != LocalId.at(1) or mir.typeOf(split.index) != .u64) return false;
+        const owner = mir.storageOf(split.owner);
+        const vector = types.collectionOf(owner.ty) orelse return false;
+        if (types.columnarVectorHeader(owner) == null or split.left == split.right) return false;
+        const signature = types.get(mir.signature).callable;
+        if (types.callableParams(signature)[0].convention != .inout) return false;
+        for ([_]InstId{ split.left, split.right }) |destination| {
+            if (mir.tagOf(destination) != .addr_of or mir.localOf(destination).index() < mir.param_count) return false;
+            const storage = mir.storageOf(destination);
+            const view = types.collectionOf(storage.ty) orelse return false;
+            if (storage.array != .columnar_range or view.kind != .view or view.row != vector.row) return false;
+        }
+        if (mir.localOf(split.left) == mir.localOf(split.right)) return false;
+        const body_type = types.get(mir.locals[2]);
+        if (body_type != .closure) return false;
+        const closure = body_type.closure;
+        var invoked = false;
+        // This scoped formation can only hand each descriptor once to the
+        // resolved callback. Neither half can escape or be lent twice here.
+        for (mir.insts.items(.tag), 0..) |tag, at| {
+            const operation: InstId = .at(@intCast(at));
+            switch (tag) {
+                .load, .constant, .field_addr, .ret => {},
+                .addr_of => if (operation != split.left and operation != split.right) return false,
+                .columnar_split => if (operation != id) return false,
+                .call => {
+                    const call = mir.callOf(operation);
+                    const argc: usize = if (closure.environment == .unit) 2 else 3;
+                    if (invoked or !self.precedes(id, operation) or call.args.len != argc or
+                        call.args[0] != split.left or call.args[1] != split.right or call.func.index() >= self.module.origins.len) return false;
+                    const target = self.module.originOf(call.func).body;
+                    if (target != .closure or target.closure != closure.closure) return false;
+                    if (argc == 3) {
+                        const context = call.args[2];
+                        if (!self.instInRange(context) or mir.tagOf(context) != .field_addr or mir.typeOf(context) != closure.environment) return false;
+                        const field = mir.fieldAddrOf(context);
+                        if (!self.instInRange(field.base) or mir.tagOf(field.base) != .load or mir.localOf(field.base) != LocalId.at(2) or
+                            !self.instInRange(field.offset) or mir.tagOf(field.offset) != .constant or mir.constantOf(field.offset) != 0) return false;
+                    }
+                    invoked = true;
+                },
+                else => return false,
+            }
+        }
+        return invoked;
     }
 
     fn columnarSubspan(self: *const Function, id: InstId, part: mir_mod.Inst.Subspan) bool {
@@ -2668,6 +2740,7 @@ const Function = struct {
                 .move_value,
                 .columnar_vec_range,
                 .columnar_subspan,
+                .columnar_split,
                 .columnar_read,
                 .columnar_write,
                 .benchmark_barrier,
@@ -2722,6 +2795,10 @@ const Function = struct {
                 }
                 if (tag == .trap and !try self.trapMessage(id)) return false;
                 if (tag == .field_addr and !try self.qualifiedFieldProjection(id)) return false;
+                if (tag == .columnar_split and !self.columnarSplit(id)) {
+                    try self.reportInstruction(id, "%{d} does not form two disjoint scoped columnar views", .{id.index()});
+                    return false;
+                }
                 if ((tag == .load_raw or tag == .store_raw or tag == .storage_addr) and !try self.checkedRawAccess(id)) return false;
                 if (tag.payload() == .column_transfer and !self.columnarTransferIsVerified(id, mir.columnTransferOf(id))) {
                     try self.reportInstruction(id, "%{d} requires a matching column and a bounds check against its live row range", .{id.index()});
@@ -2900,6 +2977,16 @@ const Function = struct {
                     try self.writable(id, output, "initializes");
                     try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(part.destination)).size, "initializes");
                     try self.through(id, places[part.source.index()], self.module.layoutOfStorage(mir.storageOf(part.source)).size, "narrows");
+                },
+                .columnar_split => {
+                    const split = mir.columnarSplitOf(id);
+                    const owner = places[split.owner.index()];
+                    try self.through(id, owner, self.module.layoutOfStorage(mir.storageOf(split.owner)).size, "borrows from");
+                    for ([_]InstId{ split.left, split.right }) |half| {
+                        const output = places[half.index()];
+                        try self.writable(id, output, "initializes");
+                        try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(half)).size, "initializes");
+                    }
                 },
                 .columnar_read, .columnar_write => {
                     const field = mir.columnTransferOf(id);

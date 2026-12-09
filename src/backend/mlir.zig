@@ -2961,6 +2961,7 @@ const FunctionEmitter = struct {
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
+            .columnar_split => try self.columnarSplit(id),
             .columnar_read, .columnar_write, .columnar_field_addr => try self.columnarTransfer(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
@@ -3085,6 +3086,26 @@ const FunctionEmitter = struct {
             try self.w.print(", %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, word });
         }
         try self.w.writeAll("    }\n");
+    }
+
+    fn columnarSplit(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const split = self.mir.columnarSplitOf(id);
+        const layout = self.module.types.columnarRangeLayout();
+        const n = id.index();
+        try self.columnarVectorWords(n, split.owner);
+        try self.w.print("    %vr{d}_split_at = arith.addi %vr{d}_zero, ", .{ n, n });
+        try self.writeValue(split.index);
+        try self.w.writeAll(" : i64\n");
+        try self.w.print("    %vr{d}_split_fits = arith.cmpi ule, %vr{d}_split_at, %vr{d}_length : i64\n", .{ n, n, n });
+        try self.w.print("    cf.assert %vr{d}_split_fits, \"split: split index out of bounds\"\n", .{n});
+        try self.w.print("    %vr{d}_right_len = arith.subi %vr{d}_length, %vr{d}_split_at : i64\n", .{ n, n, n });
+        const fields: [4]types_mod.ColumnarRangeLayout.Field = .{ .base, .capacity, .start, .count };
+        for (fields, [4][]const u8{ "base", "capacity", "zero", "split_at" }, [4][]const u8{ "left_base", "left_cap", "left_start", "left_len" }, [4][]const u8{ "base", "capacity", "split_at", "right_len" }, [4][]const u8{ "right_base", "right_cap", "right_start", "right_count" }) |field, left, left_at, right, right_at| {
+            try self.rangeWordAddress(n, left_at, split.left, layout.offset(field));
+            try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, left, n, left_at });
+            try self.rangeWordAddress(n, right_at, split.right, layout.offset(field));
+            try self.w.print("    llvm.store %vr{d}_{s}, %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, right, n, right_at });
+        }
     }
 
     fn columnarTransfer(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {

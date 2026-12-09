@@ -2026,7 +2026,8 @@ const ArrayResultFlow = struct {
         selected: bool = false,
         refused: bool = false,
         layout_mismatch: ExprId = .none,
-        row_observation: bool = false,
+        collection_refusal: enum { none, row_observation, split_abi } = .none,
+        split_has_indirect_callback: bool = false,
     };
 
     scratch: std.mem.Allocator,
@@ -2459,15 +2460,28 @@ const ArrayResultFlow = struct {
     fn recordCall(self: *ArrayResultFlow, pool: *Typing.Builder, scope: types_mod.Instantiation, site: Value, protocol: ?ProtocolRole, callee: InstanceId, args: []const ExprId) !void {
         const target = self.table.instances.items[callee.index()].key.body;
         if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) return;
+        const caller = self.table.instances.items[site.instance.index()].key;
+        const columnar_split = target == .closure and caller.body == .declaration and
+            caller.body.declaration == self.typing.raw_accesses.vec_split and caller.parameterStorage(0) == .columnar_vec;
         var arguments: std.ArrayList(Argument) = .empty;
         for (args, 0..) |arg, ordinal| {
             if (arg == .none) continue;
             const ty = try scope.through(pool, self.typing.exprType(arg));
             if (!self.canCarryColumnar(pool, ty)) continue;
+            const fact = if (columnar_split) split: {
+                // The canonical split callback receives the two checked
+                // ranges of the same columnar owner.
+                const types = pool.view();
+                const range = types.collectionOf(types.observedReceiver(ty).receiver) orelse continue;
+                if (range.kind != .view) continue;
+                const range_fact = try self.add();
+                self.seed(range_fact, .columnar_range);
+                break :split range_fact;
+            } else try self.value(site.instance, arg);
             try arguments.append(self.scratch, .{
                 .ordinal = @intCast(ordinal),
                 .expression = arg,
-                .fact = try self.value(site.instance, arg),
+                .fact = fact,
                 .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal),
             });
         }
@@ -2475,6 +2489,10 @@ const ArrayResultFlow = struct {
         const index = self.calls.items.len;
         if (protocol == null) try self.by_call.put(self.scratch, site, index);
         var call: Call = .{ .site = site, .protocol = protocol, .arguments = arguments.items };
+        if (target == .declaration and target.declaration == self.typing.raw_accesses.vec_split) {
+            const callback = try scope.through(pool, self.typing.exprType(args[2]));
+            call.split_has_indirect_callback = pool.get(callback) != .closure;
+        }
         for (arguments.items) |argument| {
             const fact = &self.nodes.items[argument.fact.index()];
             if (fact.ready) continue;
@@ -2770,12 +2788,19 @@ fn settleArrayResults(
                 selected.refused = true;
                 continue;
             };
-            if (argument.ordinal == 0 and storage.isGrowableColumnar() and key.body == .declaration and
-                typing.raw_accesses.observesCollectionRow(key.body.declaration))
-            {
-                selected.refused = true;
-                selected.row_observation = true;
-            } else if (argument.columnar_required and storage != .columnar) {
+            if (argument.ordinal == 0 and storage.isGrowableColumnar() and key.body == .declaration) {
+                if (typing.raw_accesses.observesCollectionRow(key.body.declaration)) {
+                    selected.refused = true;
+                    selected.collection_refusal = .row_observation;
+                    continue;
+                }
+                if (call.split_has_indirect_callback) {
+                    selected.refused = true;
+                    selected.collection_refusal = .split_abi;
+                    continue;
+                }
+            }
+            if (argument.columnar_required and storage != .columnar) {
                 selected.refused = true;
                 if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
             } else if (storage != .ordinary) {
@@ -2845,10 +2870,16 @@ fn settleArrayResults(
     }
     for (flow.calls.items) |call| {
         if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
-        if (call.row_observation) {
+        if (call.collection_refusal != .none) {
             const expression = call.site.expr;
-            if (!(try refused_uses.getOrPut(flow.scratch, expression)).found_existing)
-                try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), typecheck.columnar_row_observation_message, typecheck.columnar_row_observation_help);
+            if (!(try refused_uses.getOrPut(flow.scratch, expression)).found_existing) {
+                const message, const help = switch (call.collection_refusal) {
+                    .row_observation => .{ typecheck.columnar_row_observation_message, typecheck.columnar_row_observation_help },
+                    .split_abi => .{ "a columnar split needs a callback with a verified columnar View ABI", "pass a statically resolved closure" },
+                    .none => unreachable,
+                };
+                try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
+            }
             continue;
         }
         if (call.layout_mismatch != .none) {

@@ -462,6 +462,7 @@ pub fn lower(
     pool.raw_accesses.vec_finish = typing.raw_accesses.vec_finish;
     pool.raw_accesses.storage_dispose = typing.raw_accesses.storage_dispose;
     pool.raw_accesses.vec_as_slice = typing.raw_accesses.vec_as_slice;
+    pool.raw_accesses.vec_split = typing.raw_accesses.vec_split;
     pool.raw_accesses.vec_allocator = typing.raw_accesses.vec_allocator;
     pool.raw_accesses.storage_allocator = typing.raw_accesses.storage_allocator;
     pool.raw_accesses.slice_subspan_method = typing.raw_accesses.slice_subspan_method;
@@ -1422,7 +1423,10 @@ fn lowerFunction(
         const range = try l.emit(.addr_of, b.return_type, span, .{ .local = local });
         _ = try l.emit(.columnar_vec_range, .unit, span, .{ .binary = .{ .lhs = range, .rhs = owner } });
         break :columnar_range range;
-    } else if (instance.body == .declaration and key.parameterStorage(0) == .columnar_range and
+    } else if (instance.body == .declaration and key.parameterStorage(0) == .columnar_vec and
+        instance.body.declaration == library.raw.vec_split and mono.pool.get(param_types[2]) == .closure)
+        try l.columnarVectorSplit(body, param_types, span)
+    else if (instance.body == .declaration and key.parameterStorage(0) == .columnar_range and
         library.raw.columnarSliceSubspan(instance.body.declaration))
     columnar_subspan: {
         const input = try l.emit(.load, param_types[0], span, .{ .local = .at(0) });
@@ -1698,6 +1702,7 @@ const Lowerer = struct {
             .move_value,
             .columnar_vec_range,
             .columnar_subspan,
+            .columnar_split,
             .columnar_read,
             .columnar_write,
             .benchmark_barrier,
@@ -3496,6 +3501,32 @@ const Lowerer = struct {
         const field = projection.field orelse return null;
         if (projection.column or projection.observations != 0) return null;
         return self.readColumnarRow(self.ast.withoutGroups(projection.base), field.index(), span);
+    }
+
+    fn columnarVectorSplit(self: *Lowerer, body: ExprId, param_types: []const TypeId, span: Span) std.mem.Allocator.Error!InstId {
+        const invocation = self.ast.blockOf(body).tail;
+        const normal = self.calls.callOf(self.typing, invocation) orelse
+            @panic("compiler defect: the canonical vector split has no callback invocation");
+        var arguments: [3]InstId = undefined;
+        for (normal.args, arguments[0..2]) |argument, *address| {
+            const ty = try self.typeAt(argument);
+            const local = try self.b.addStorageLocal(.{ .ty = ty, .array = .columnar_range }, .value);
+            address.* = try self.emit(.addr_of, ty, span, .{ .local = local });
+        }
+        const owner = try self.emit(.load, param_types[0], span, .{ .local = .at(0) });
+        const index = try self.loadLocal(.at(1), .u64, span);
+        _ = try self.emit(.columnar_split, .unit, span, .{ .columnar_split = .{
+            .owner = owner,
+            .index = index,
+            .left = arguments[0],
+            .right = arguments[1],
+        } });
+        const closure = self.mono.pool.get(param_types[2]).closure;
+        if (closure.environment != .unit) {
+            const callable = try self.emit(.load, param_types[2], span, .{ .local = .at(2) });
+            arguments[2] = try self.fieldAddr(callable, closure.environment, 0, .none, span);
+        }
+        return self.sourceCall(invocation, .unit, span, .{ .closure = closure }, arguments[0..@as(usize, if (closure.environment == .unit) 2 else 3)]);
     }
 
     fn readColumnarRow(self: *Lowerer, subscript: ExprId, field: ?u32, span: Span) std.mem.Allocator.Error!?InstId {

@@ -148,6 +148,8 @@ fn writeInst(
         try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.binaryOf(id).lhs)) });
     } else if (tag == .columnar_subspan) {
         try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.subspanOf(id).destination)) });
+    } else if (tag == .columnar_split) {
+        try w.print("  {s} @soa {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.columnarSplitOf(id).left)) });
     } else if (tag == .columnar_read or tag == .columnar_write) {
         try w.print("  {s} {s}", .{ @tagName(tag), module.types.nameOf(mir.typeOf(mir.columnTransferOf(id).value)) });
     } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value) {
@@ -179,6 +181,10 @@ fn writeInst(
         .columnar_subspan => {
             const part = mir.subspanOf(id);
             try w.print(" %{d}, %{d}, %{d}, %{d}", .{ part.destination.index(), part.source.index(), part.start.index(), part.count.index() });
+        },
+        .columnar_split => {
+            const split = mir.columnarSplitOf(id);
+            try w.print(" %{d} at %{d} into %{d}, %{d}", .{ split.owner.index(), split.index.index(), split.left.index(), split.right.index() });
         },
         .columnar_read, .columnar_write, .columnar_field_addr => {
             const field = mir.columnTransferOf(id);

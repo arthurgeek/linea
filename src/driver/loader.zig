@@ -4343,6 +4343,15 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    set_fields(&particles[0].tag, &particles[0].position.heading)
         \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
         \\    if observe_vector(borrow particles) != 1108 { return 28 }
+        \\    var split_calls: UInt64 = 0
+        \\    var update_halves = inout [inout split_calls] |inout left: mem.View[Particle], inout right: mem.View[Particle]| {
+        \\        split_calls += 1
+        \\        left[0].age = 901
+        \\        right[0].position.heading = 904
+        \\    }
+        \\    &particles.split(1 + probe, &update_halves)
+        \\    if split_calls != 1 || particles[0].age != 901 || particles[1].age != 303 ||
+        \\        particles[0].position.heading != 805 || particles[1].position.heading != 904 { return 30 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    let built: Result[mem.Vec[UInt64, mem.Handle], mem.Oom] = mem.Vec.filled_in(particles.allocator(), 3, UInt64(59))
         \\    defer let ordinary = built.unwrap()
@@ -4429,6 +4438,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
     }
     var formed = false;
     var narrowed = false;
+    var verified_split = false;
     var checked_fields = false;
     var refused_readonly_write = false;
     var refused_observed_vector_write = false;
@@ -4455,6 +4465,15 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     var corrupted = Sink.init(gpa);
                     try testing.expect(!try verify(gpa, &lowered, &corrupted));
                     part.count = count;
+                },
+                .columnar_split => {
+                    const split = &function.insts.items(.data)[index].columnar_split;
+                    const right = split.right;
+                    split.right = split.left;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    split.right = right;
+                    verified_split = true;
                 },
                 .columnar_read => {
                     const field = &function.insts.items(.data)[index].column_transfer;
@@ -4510,7 +4529,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
             }
         }
     }
-    try testing.expect(formed and narrowed and checked_fields and refused_readonly_write and
+    try testing.expect(formed and narrowed and verified_split and checked_fields and refused_readonly_write and
         refused_observed_vector_write and refused_write_through_loan);
 
     const dump = @import("../mir/dump.zig");
@@ -4568,10 +4587,15 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
         \\fn first_row[T](rows: mem.Slice[T]) -> Option[borrow T] where carries(rows) {
         \\    rows.first()
         \\}
+        \\fn update(inout left: mem.View[Particle], inout right: mem.View[Particle]) {
+        \\    left[0].age = right[0].age
+        \\}
         \\fn main() -> UInt8 {
         \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.push(.{ age = 17 }).unwrap()
         \\    &particles[0].update()
+        \\    var callback: fn(inout left: mem.View[Particle], inout right: mem.View[Particle]) = update
+        \\    &particles.split(1, &callback)
         \\    let rows = particles.as_slice()
         \\    let _first = particles.first()
         \\    let _last = particles.last()
@@ -4590,13 +4614,19 @@ test "columnar borrowed ranges refuse whole-row observations across a known call
     const ast = &semantics.expanded.ast;
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var refused: usize = 0;
+    var refused_indirect_split = false;
     for (sink.items()) |item| {
         if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) {
             try testing.expectEqual(entry_file, item.primaryLabel().?.file);
             refused += 1;
         }
+        if (std.mem.eql(u8, item.message, "a columnar split needs a callback with a verified columnar View ABI")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_indirect_split = true;
+        }
     }
     try testing.expectEqual(@as(usize, 7), refused);
+    try testing.expect(refused_indirect_split);
 }
 
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
