@@ -4304,6 +4304,10 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if endpoint.length() != 0 { return 9 }
         \\    if tail.subspan(start: 2, count: 1).is_some() { return 10 }
         \\    if tail.subspan(start: UInt64.max, count: 0).is_some() { return 11 }
+        \\    let owned = copy(particles[1])
+        \\    let removed = &particles.remove(1) else { return 15 }
+        \\    if owned.tag != 22 || owned.age != 202 || owned.x != 6.0 { return 16 }
+        \\    if removed.tag != 22 || particles[1].tag != 33 || particles[1].x != 7.0 { return 17 }
         \\    defer var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
         \\    let marker_rows = markers.as_slice()
@@ -4328,7 +4332,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
     for (0..ast.exprCount()) |i| {
         const expr = node.ExprId.at(@intCast(i));
         if (ast.fileOfExpr(expr) != entry_file) continue;
-        if (ast.exprTag(expr) == .unwrap_else) unwrapping = expr;
+        if (ast.exprTag(expr) == .unwrap_else) {
+            if (semantics.typing.collectionOf(semantics.typing.exprType(expr))) |collection| {
+                if (collection.kind == .slice) unwrapping = expr;
+            }
+        }
         if (ast.exprTag(expr) != .call) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expr) orelse continue;
         switch (call.target) {

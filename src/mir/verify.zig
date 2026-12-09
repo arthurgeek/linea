@@ -2153,7 +2153,12 @@ const Function = struct {
         const source = mir.storageOf(field.source);
         const collection = types.collectionOf(source.ty) orelse return false;
         const length = types.columnarCollectionLength(source) orelse return false;
-        if (collection.kind != .slice or source.array != .columnar_range or mir.typeOf(id) != .unit or
+        const represented = switch (collection.kind) {
+            .vec => source.array == .columnar_vec and types.columnarVectorHeader(source) != null,
+            .slice => source.array == .columnar_range,
+            .view => false,
+        };
+        if (!represented or mir.typeOf(id) != .unit or
             mir.resultRoleOf(field.source) != .managed_address or mir.tagOf(field.destination) != .addr_of or
             mir.localOf(field.destination).index() < mir.param_count or mir.resultRoleOf(field.destination) != .managed_address or
             mir.typeOf(field.row) != .u64 or mir.resultRoleOf(field.row) != .value) return false;
