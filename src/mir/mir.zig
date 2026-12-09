@@ -796,11 +796,11 @@ pub const ColumnLayouts = struct {
                     typing.columnarCollectionStorageLayout(storage) != null) continue;
                 if (tag == .addr_of and role == .managed_address and
                     collectionForwardingRole(typing, storage) == .managed_address) continue;
-                // Observing a sum reads the address already carried by its
+                // Observing a collection reads the address already carried by its
                 // typed pointer. The verifier checks referent type and layout
                 // against the operand before the address can be used.
                 if (tag == .observe and role == .managed_address and
-                    typing.columnarSumLayout(storage) != null) continue;
+                    collectionForwardingRole(typing, storage) == .managed_address) continue;
                 try self.require(gpa, typing, storage);
             }
         }

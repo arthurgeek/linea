@@ -4295,6 +4295,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    tag = 44
         \\    age = 805
         \\}
+        \\fn observe_vector(owner: borrow mem.Vec[Particle]) -> UInt64 {
+        \\    (*owner)[0].position.heading
+        \\}
         \\fn main() -> UInt8 {
         \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    if particles.as_slice().length() != 0 { return 1 }
@@ -4337,6 +4340,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles[0].position.heading != 607 || observed_age(borrow nested[0].position.heading) != 363 { return 26 }
         \\    set_fields(&particles[0].tag, &particles[0].position.heading)
         \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
+        \\    if observe_vector(borrow particles) != 805 { return 28 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
         \\    &markers.push(Marker {}).unwrap()
