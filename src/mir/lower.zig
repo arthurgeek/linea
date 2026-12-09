@@ -3551,6 +3551,12 @@ const Lowerer = struct {
     fn readColumnarRow(self: *Lowerer, subscript: ExprId, field: ?u32, span: Span) std.mem.Allocator.Error!?InstId {
         const position = try self.columnarRowPosition(subscript) orelse return null;
         const storage = self.columnarRowValueStorage(position, field);
+        if (field) |ordinal| {
+            if (!self.isAggregate(storage.ty)) {
+                const address = try self.columnarRowFieldAddress(position, ordinal, storage, span);
+                return try self.readThrough(address, storage.ty, span);
+            }
+        }
         const local = try self.b.addStorageLocal(storage, .value);
         const value = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
         try self.transferGrowableColumnarRow(.columnar_read, position, field, value, span);
@@ -3594,6 +3600,13 @@ const Lowerer = struct {
         };
     }
 
+    fn columnarRowFieldAddress(self: *Lowerer, position: ColumnarRowPosition, field: u32, storage: types_mod.StorageType, span: Span) std.mem.Allocator.Error!InstId {
+        const transfer = try self.checkedColumnarRow(position, field, .none, span);
+        const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
+        self.b.insts.items(.array_storage)[address.index()] = storage.array;
+        return address;
+    }
+
     fn transferGrowableColumnarRow(self: *Lowerer, tag: Inst.Tag, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!void {
         const transfer = try self.checkedColumnarRow(position, field, value, span);
         _ = try self.emit(tag, .unit, span, .{ .column_transfer = transfer });
@@ -3612,6 +3625,13 @@ const Lowerer = struct {
         const position = try self.columnarRowPosition(subscript) orelse return false;
         if (self.types().collectionOf(position.owner_storage.ty).?.kind == .slice) return false;
         const storage = self.columnarRowValueStorage(position, field);
+        if (field) |ordinal| {
+            if (!self.isAggregate(storage.ty)) {
+                const address = try self.columnarRowFieldAddress(position, ordinal, storage, span);
+                try self.writeThrough(address, storage.ty, rhs, span);
+                return true;
+            }
+        }
         const value = if (self.isAggregate(storage.ty)) rhs else temporary: {
             const local = try self.b.addStorageLocal(storage, .value);
             const at = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
@@ -6011,10 +6031,7 @@ const Lowerer = struct {
         if (!projection.column and projection.observations == 0) {
             if (projection.field) |field| if (try self.columnarRowPosition(selected)) |position| {
                 const storage = self.columnarRowValueStorage(position, field.index());
-                const transfer = try self.checkedColumnarRow(position, field.index(), .none, span);
-                const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
-                self.b.insts.items(.array_storage)[address.index()] = storage.array;
-                return address;
+                return self.columnarRowFieldAddress(position, field.index(), storage, span);
             };
             if (projection.field) |field| if (try self.columnarRow(selected)) |subscript| {
                 const array = try self.typeAt(subscript.array);

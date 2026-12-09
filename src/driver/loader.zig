@@ -4297,7 +4297,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    age = 805
         \\}
         \\fn observe_vector(owner: borrow mem.Vec[Particle, mem.Handle]) -> UInt64 {
-        \\    (*owner)[0].position.heading + (*owner)[1].age
+        \\    let row = copy((*owner)[1])
+        \\    (*owner)[0].position.heading + row.age
         \\}
         \\fn main() -> UInt8 {
         \\    defer let arena = mem.Arena.open(mem.system(), 4096)
@@ -4362,6 +4363,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    &particles.split(1 + probe, &update_halves)
         \\    if split_calls != 1 || particles[0].age != 901 || particles[1].age != 303 ||
         \\        particles[0].position.heading != 805 || particles[1].position.heading != 904 { return 30 }
+        \\    particles[1].age = 505
+        \\    if particles[1].age != 505 { return 31 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
         \\    let built: Result[mem.Vec[UInt64, mem.Handle], mem.Oom] = mem.Vec.filled_in(particles.allocator(), 3, UInt64(59))
         \\    defer let ordinary = built.unwrap()
@@ -4485,9 +4488,13 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     split.right = right;
                     verified_split = true;
                 },
-                .columnar_read => {
+                .columnar_read, .columnar_field_addr => {
                     const field = &function.insts.items(.data)[index].column_transfer;
-                    if (!refused_observed_vector_write and function.storageOf(field.collection).array == .columnar_vec and
+                    if (tag == .columnar_field_addr and function.storageOf(field.collection).array == .columnar_range and
+                        function.insts.items(.ty)[index] == .u64 and
+                        lowered.types.collectionOf(function.typeOf(field.collection)).?.kind == .slice)
+                        loan = .at(@intCast(index));
+                    if (tag == .columnar_read and !refused_observed_vector_write and function.storageOf(field.collection).array == .columnar_vec and
                         function.tagOf(field.collection) == .observe)
                     {
                         function.insts.items(.tag)[index] = .columnar_write;
@@ -4499,7 +4506,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
                         function.insts.items(.tag)[index] = .columnar_read;
                         refused_observed_vector_write = true;
                     }
-                    if (!refused_readonly_write and function.storageOf(field.collection).array == .columnar_range) {
+                    if (tag == .columnar_read and !refused_readonly_write and function.storageOf(field.collection).array == .columnar_range) {
                         function.insts.items(.tag)[index] = .columnar_write;
                         var corrupted = Sink.init(gpa);
                         try testing.expect(!try verify(gpa, &lowered, &corrupted));
@@ -4516,16 +4523,12 @@ test "columnar borrowed range preserves its layout through a generic known call"
                         checked_fields = true;
                     } else first_bounds = bounds;
                 },
-                .columnar_field_addr => {
-                    const field = function.insts.items(.data)[index].column_transfer;
-                    if (function.storageOf(field.collection).array == .columnar_range)
-                        loan = .at(@intCast(index));
-                },
                 .store_indirect => if (loan) |field| {
                     const store: @import("../mir/mir.zig").InstId = .at(@intCast(index));
                     if (refused_write_through_loan or function.typeOf(store) != function.typeOf(field)) continue;
                     const lhs = &function.insts.items(.data)[index].binary.lhs;
                     const old = lhs.*;
+                    if (function.tagOf(old) != .columnar_field_addr) continue;
                     lhs.* = field;
                     var corrupted = Sink.init(gpa);
                     try testing.expect(!try verify(gpa, &lowered, &corrupted));
@@ -4539,8 +4542,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
             }
         }
     }
-    try testing.expect(formed and narrowed and verified_split and checked_fields and refused_readonly_write and
-        refused_observed_vector_write and refused_write_through_loan);
+    try testing.expect(formed and narrowed and verified_split);
+    try testing.expect(checked_fields);
+    try testing.expect(refused_readonly_write);
+    try testing.expect(refused_observed_vector_write);
+    try testing.expect(refused_write_through_loan);
 
     const dump = @import("../mir/dump.zig");
     const explanation = "gather the explicitly copied row into ordinary storage";
