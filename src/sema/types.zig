@@ -11275,6 +11275,8 @@ pub const Typing = struct {
             return switch (self.get(ty)) {
                 .parameter => |parameter| if (self.standinOf(ty) != null)
                     null
+                else if (parameter.length and parameter.owner == @intFromEnum(DeclId.none))
+                    ty // The alias's inferred count comes from its use, outside substitution.
                 else if (parameter.owner != decl)
                     ty
                 else if (parameter.index >= args.len)
