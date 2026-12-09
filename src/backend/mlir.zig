@@ -2961,6 +2961,7 @@ const FunctionEmitter = struct {
             .storage_addr => try self.rawPointer(id, "v"),
             .columnar_vec_range => try self.columnarVectorRange(id),
             .columnar_subspan => try self.columnarSubspan(id),
+            .columnar_read_field => try self.columnarReadField(id),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -3080,6 +3081,51 @@ const FunctionEmitter = struct {
             try self.w.print(", %vr{d}_{s}_at : i64, !llvm.ptr\n", .{ n, word });
         }
         try self.w.writeAll("    }\n");
+    }
+
+    fn columnarReadField(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        const part = self.mir.columnFieldOf(id);
+        const types = &self.module.types;
+        const row = types.collectionOf(self.mir.typeOf(part.source)).?.row;
+        const width = self.module.layoutOfStorage(self.mir.storageOf(part.destination)).size;
+        if (width == 0) return;
+        const n = id.index();
+        const layout = types.columnarRangeLayout();
+        for ([_]types_mod.ColumnarRangeLayout.Field{ .base, .capacity, .start }) |field| {
+            const word = @tagName(field);
+            try self.rangeWordAddress(n, word, part.source, layout.offset(field));
+            try self.w.print("    %vr{d}_{s} = llvm.load %vr{d}_{s}_at : !llvm.ptr -> i64\n", .{ n, word, n, word });
+        }
+        try self.w.print("    %vr{d}_absolute = arith.addi %vr{d}_start, ", .{ n, n });
+        try self.writeValue(part.row);
+        try self.w.writeAll(" : i64\n");
+
+        // Allocation already checked this capacity against the complete
+        // layout. MIR proves the index is within the retained live window.
+        // Emit the declaration-order placement for this one named column.
+        const geometry = @import("../support/column_layout.zig");
+        var placement: geometry.Placement = .{ .count = 0, .limit = std.math.maxInt(u64) };
+        try self.w.print("    %vr{d}_end0 = arith.constant 0 : i64\n", .{n});
+        for (0..@as(usize, part.ordinal) + 1) |ordinal| {
+            const storage = types.fieldStorage(row, @intCast(ordinal));
+            const field = self.module.layoutOfStorage(storage);
+            const slot = placement.append(field.size, field.alignment).?;
+            const alignment: i64 = field.alignment;
+            try self.w.print("    %vr{d}_pad{d} = arith.constant {d} : i64\n", .{ n, ordinal, alignment - 1 });
+            try self.w.print("    %vr{d}_mask{d} = arith.constant {d} : i64\n", .{ n, ordinal, -alignment });
+            try self.w.print("    %vr{d}_padded{d} = arith.addi %vr{d}_end{d}, %vr{d}_pad{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+            try self.w.print("    %vr{d}_offset{d} = arith.andi %vr{d}_padded{d}, %vr{d}_mask{d} : i64\n", .{ n, ordinal, n, ordinal, n, ordinal });
+            try self.w.print("    %vr{d}_stride{d} = arith.constant {d} : i64\n", .{ n, ordinal, slot.stride });
+            const count = if (ordinal == part.ordinal) "absolute" else "capacity";
+            try self.w.print("    %vr{d}_bytes{d} = arith.muli %vr{d}_{s}, %vr{d}_stride{d} : i64\n", .{ n, ordinal, n, count, n, ordinal });
+            try self.w.print("    %vr{d}_end{d} = arith.addi %vr{d}_offset{d}, %vr{d}_bytes{d} : i64\n", .{ n, ordinal + 1, n, ordinal, n, ordinal });
+        }
+        try self.w.print("    %vr{d}_backing = llvm.inttoptr %vr{d}_base : i64 to !llvm.ptr\n", .{ n, n });
+        try self.w.print("    %vr{d}_cell = llvm.getelementptr %vr{d}_backing[%vr{d}_end{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, n, n, @as(usize, part.ordinal) + 1 });
+        try self.w.print("    %vr{d}_width = arith.constant {d} : i64\n", .{ n, width });
+        try self.w.writeAll("    \"llvm.intr.memcpy\"(");
+        try self.writeValue(part.destination);
+        try self.w.print(", %vr{d}_cell, %vr{d}_width) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n", .{ n, n });
     }
 
     fn writeFunctionType(self: *FunctionEmitter, target: FunctionId) std.Io.Writer.Error!void {

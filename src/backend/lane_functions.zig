@@ -488,7 +488,7 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
         .check => if (packetCheck(f, id)) null else .trapping_operation,
         .float_to_int => if (ty.integerInfo() == null) .trapping_operation else null,
         .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
-        .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits, .columnar_vec_range, .columnar_subspan => .unsupported_memory,
+        .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits, .columnar_vec_range, .columnar_subspan, .columnar_read_field => .unsupported_memory,
         else => .unsupported_operation,
     };
 }
@@ -532,7 +532,7 @@ fn confinedObservationInstruction(module: *const mir.Module, f: *const mir.Mir, 
         // Named stores modify a frame slot. A write through an address
         // instead needs to prove the origin of the destination storage.
         .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
-        .store_raw, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .trap, .call_noreturn, .call_indirect_noreturn => false,
+        .store_raw, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_read_field, .trap, .call_noreturn, .call_indirect_noreturn => false,
         .call, .call_indirect => unreachable,
         .constant, .bytes_addr, .source_site, .static_addr, .address_bits, .load, .store, .addr_of, .borrow, .observe, .load_indirect, .load_raw, .storage_addr, .field_addr, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast, .float_math, .check, .function_addr, .foreign_function_addr, .ret, .jump, .branch => true,
     };

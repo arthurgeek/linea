@@ -1420,6 +1420,12 @@ const Function = struct {
                     return false;
                 }
             },
+            .column_field => {
+                const field = mir.columnFieldOf(id);
+                for ([_]InstId{ field.destination, field.source, field.row, field.bounds }) |operand| {
+                    if (!try self.operandInRange(id, operand)) return false;
+                }
+            },
             .binary, .field => {
                 const p = mir.binaryOf(id);
                 if (!try self.operandInRange(id, p.lhs)) return false;
@@ -1696,6 +1702,7 @@ const Function = struct {
             .storage_addr,
             .columnar_vec_range,
             .columnar_subspan,
+            .columnar_read_field,
             .static_addr,
             .benchmark_barrier,
             .address_bits,
@@ -2138,6 +2145,30 @@ const Function = struct {
         const optional = types.columnarSumLayout(output) orelse return false;
         const collection = types.collectionOf(source.ty) orelse return false;
         return collection.kind == .slice and source.compatible(optional.payload);
+    }
+
+    fn columnarFieldRead(self: *const Function, id: InstId, field: mir_mod.Inst.ColumnField) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const source = mir.storageOf(field.source);
+        const collection = types.collectionOf(source.ty) orelse return false;
+        const length = types.columnarCollectionLength(source) orelse return false;
+        if (collection.kind != .slice or source.array != .columnar_range or mir.typeOf(id) != .unit or
+            mir.resultRoleOf(field.source) != .managed_address or mir.tagOf(field.destination) != .addr_of or
+            mir.localOf(field.destination).index() < mir.param_count or mir.resultRoleOf(field.destination) != .managed_address or
+            mir.typeOf(field.row) != .u64 or mir.resultRoleOf(field.row) != .value or
+            field.ordinal >= types.fieldCount(collection.row) or
+            !mir.storageOf(field.destination).compatible(types.fieldStorage(collection.row, field.ordinal))) return false;
+        if (!self.precedes(field.bounds, id) or mir.tagOf(field.bounds) != .check or mir.typeOf(field.bounds) != .bool_) return false;
+        const bounds = mir.checkOf(field.bounds);
+        if (bounds.kind != .index_out_of_bounds or !self.precedes(bounds.value, field.bounds) or mir.tagOf(bounds.value) != .cmp_lt) return false;
+        const compare = mir.binaryOf(bounds.value);
+        if (compare.lhs != field.row or !self.precedes(compare.rhs, bounds.value) or
+            mir.tagOf(compare.rhs) != .load_indirect or mir.typeOf(compare.rhs) != .u64) return false;
+        const count_at = mir.unaryOf(compare.rhs);
+        if (!self.precedes(count_at, compare.rhs) or mir.tagOf(count_at) != .field_addr) return false;
+        const count_field = mir.fieldAddrOf(count_at);
+        return count_field.base == field.source and @intFromEnum(count_field.part) == length.ordinal;
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2588,6 +2619,7 @@ const Function = struct {
                 .move_value,
                 .columnar_vec_range,
                 .columnar_subspan,
+                .columnar_read_field,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2641,6 +2673,10 @@ const Function = struct {
                 if (tag == .trap and !try self.trapMessage(id)) return false;
                 if (tag == .field_addr and !try self.qualifiedFieldProjection(id)) return false;
                 if ((tag == .load_raw or tag == .store_raw or tag == .storage_addr) and !try self.checkedRawAccess(id)) return false;
+                if (tag == .columnar_read_field and !self.columnarFieldRead(id, mir.columnFieldOf(id))) {
+                    try self.reportInstruction(id, "%{d} requires a matching column and a bounds check against its live row range", .{id.index()});
+                    return false;
+                }
                 if (got != .none and self.module.representationOf(mir.typeOf(id)).computation == .no_value) {
                     try self.reportInstruction(id, "%{d} produces a value of type Never", .{id.index()});
                 }
@@ -2814,6 +2850,13 @@ const Function = struct {
                     try self.writable(id, output, "initializes");
                     try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(part.destination)).size, "initializes");
                     try self.through(id, places[part.source.index()], self.module.layoutOfStorage(mir.storageOf(part.source)).size, "narrows");
+                },
+                .columnar_read_field => {
+                    const field = mir.columnFieldOf(id);
+                    const output = places[field.destination.index()];
+                    try self.writable(id, output, "initializes");
+                    try self.through(id, output, self.module.layoutOfStorage(mir.storageOf(field.destination)).size, "initializes");
+                    try self.through(id, places[field.source.index()], self.module.layoutOfStorage(mir.storageOf(field.source)).size, "reads from");
                 },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);

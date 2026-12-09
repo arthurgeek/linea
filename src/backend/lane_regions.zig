@@ -567,7 +567,7 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
                     if (f.tagOf(address) != .addr_of or !observed[address.index()] or module.types.get(f.typeOf(address)) == .array or
                         f.slotRoleOf(f.localOf(address)) != .value) return null;
                 },
-                .load_raw, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan => return null,
+                .load_raw, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_read_field => return null,
                 else => {},
             }
         }

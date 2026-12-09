@@ -1694,6 +1694,7 @@ const Lowerer = struct {
             .move_value,
             .columnar_vec_range,
             .columnar_subspan,
+            .columnar_read_field,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
@@ -1796,7 +1797,7 @@ const Lowerer = struct {
                 if (self.mono.instances.arrayValueLayout(self.instance_id, at)) |layout| return layout;
             }
             if (self.typing.columnar_constructions.get(at)) |storage| return storage;
-            if (!fixed_array) return .ordinary;
+            if (!fixed_array and self.types().collectionOf(self.types().observedReceiver(ty).receiver) == null) return .ordinary;
             // Named constants are materialized in their declared static layout.
             if (self.typing.constantValue(self.res.targetOf(at)) != null) return .ordinary;
             switch (tag) {
@@ -1811,7 +1812,7 @@ const Lowerer = struct {
                         return self.typing.fieldStorage(receiver, field.index()).array;
                     }
                 },
-                .index => if (self.calls.projectionOf(self.typing, at) == null and
+                .index => if (fixed_array and self.calls.projectionOf(self.typing, at) == null and
                     self.calls.rangePlaceOf(self.typing, at) == null)
                 {
                     const base = self.ast.binary(at).lhs;
@@ -1839,6 +1840,7 @@ const Lowerer = struct {
                 },
                 else => {},
             }
+            if (!fixed_array) return .ordinary;
             // Synthetic and unreachable code has no instance layout to carry.
             if (self.instance_id != .none and !self.unreached.contains(self.block)) {
                 const span = self.ast.exprSpan(expression);
@@ -3477,9 +3479,41 @@ const Lowerer = struct {
             return self.readSwizzle(swizzle, base, ty, span, dest);
         }
 
+        if (ty != .never) if (try self.readColumnarRangeField(id, span)) |value| return value;
         const address = try self.selectedAddress(id, span);
         if (ty == .never) return address;
         return self.readThrough(address, ty, span);
+    }
+
+    fn readColumnarRangeField(self: *Lowerer, id: ExprId, span: Span) std.mem.Allocator.Error!?InstId {
+        const projection = self.typing.placeProjection(id) orelse return null;
+        const field = projection.field orelse return null;
+        const selected = self.ast.withoutGroups(projection.base);
+        if (projection.column or projection.observations != 0 or self.ast.exprTag(selected) != .index) return null;
+        const index = self.ast.binary(selected);
+        const owner_type = try self.typeAt(index.lhs);
+        const owner = self.types().collectionOf(owner_type) orelse return null;
+        if (owner.kind != .slice or try self.knownValueStorage(index.lhs, owner_type) != .columnar_range or
+            try self.typeAt(index.rhs) != .u64) return null;
+
+        const source = try self.expr(index.lhs);
+        const row = try self.expr(index.rhs);
+        const length = self.types().columnarCollectionLength(.{ .ty = owner_type, .array = .columnar_range }).?;
+        const count_at = try self.fieldAddr(source, .u64, length.offset, .at(length.ordinal), span);
+        const count = try self.readThrough(count_at, .u64, span);
+        const fits = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = row, .rhs = count } });
+        const bounds = try self.check(fits, .bool_, span, .index_out_of_bounds);
+        const storage = self.types().fieldStorage(owner.row, field.index());
+        const local = try self.b.addStorageLocal(storage, .value);
+        const destination = try self.emit(.addr_of, storage.ty, span, .{ .local = local });
+        _ = try self.emit(.columnar_read_field, .unit, span, .{ .column_field = .{
+            .destination = destination,
+            .source = source,
+            .row = row,
+            .bounds = bounds,
+            .ordinal = field.index(),
+        } });
+        return try self.readThrough(destination, storage.ty, span);
     }
 
     fn swizzleBase(self: *Lowerer, swizzle: types_mod.Swizzle, span: Span) !InstId {

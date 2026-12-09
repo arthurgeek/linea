@@ -4270,9 +4270,10 @@ test "columnar borrowed range preserves its layout through a generic known call"
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
     const source =
+        \\import std.env
         \\import std.mem
         \\@copyable
-        \\struct Particle { x: Float32 }
+        \\struct Particle { tag: UInt8, age: UInt64, x: Float32 }
         \\impl Release for Particle {
         \\    fn release(sink self: Self) { let _ = self }
         \\}
@@ -4285,15 +4286,18 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles.as_slice().length() != 0 { return 1 }
         \\    &particles.reserve(7).unwrap()
         \\    if particles.as_slice().length() != 0 { return 2 }
-        \\    &particles.push(.{ x = 5.0 }).unwrap()
-        \\    &particles.push(.{ x = 6.0 }).unwrap()
-        \\    &particles.push(.{ x = 7.0 }).unwrap()
+        \\    &particles.push(.{ tag = 11, age = 101, x = 5.0 }).unwrap()
+        \\    &particles.push(.{ tag = 22, age = 202, x = 6.0 }).unwrap()
+        \\    &particles.push(.{ tag = 33, age = 303, x = 7.0 }).unwrap()
         \\    let rows = particles.as_slice()
         \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
         \\    if forwarded.length() != 3 { return 3 }
         \\    let tail = forwarded.subspan(start: 1, count: 2) else { return 5 }
         \\    let last = tail.subspan(start: 1, count: 1) else { return 6 }
         \\    if last.length() != 1 { return 7 }
+        \\    let probe = env.args().count() - 1
+        \\    if last[probe].tag != 33 || last[0].age != 303 || last[0].x != 7.0 { return 12 }
+        \\    if tail[0].x != 6.0 || forwarded[0].x != 5.0 { return 13 }
         \\    let endpoint = tail.subspan(start: 2, count: 0) else { return 8 }
         \\    if endpoint.length() != 0 { return 9 }
         \\    if tail.subspan(start: 2, count: 1).is_some() { return 10 }
@@ -4359,7 +4363,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
     }
     var formed = false;
     var narrowed = false;
+    var checked_fields = false;
     for (lowered.functions) |*function| {
+        var first_bounds: ?@import("../mir/mir.zig").InstId = null;
         for (function.insts.items(.tag), 0..) |tag, index| {
             switch (tag) {
                 .columnar_vec_range => {
@@ -4380,11 +4386,23 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     try testing.expect(!try verify(gpa, &lowered, &corrupted));
                     part.count = count;
                 },
+                .columnar_read_field => {
+                    const field = &function.insts.items(.data)[index].column_field;
+                    const bounds = field.bounds;
+                    if (first_bounds) |previous| {
+                        if (checked_fields) continue;
+                        field.bounds = previous;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        field.bounds = bounds;
+                        checked_fields = true;
+                    } else first_bounds = bounds;
+                },
                 else => {},
             }
         }
     }
-    try testing.expect(formed and narrowed);
+    try testing.expect(formed and narrowed and checked_fields);
 
     const mlir = @import("../backend/mlir.zig");
     const tools = @import("toolchain.zig");
@@ -4407,6 +4425,9 @@ test "columnar borrowed range preserves its layout through a generic known call"
             std.debug.print("columnar range O{s}: {any}\n{s}", .{ level, ran.term, ran.stderr });
             return error.ColumnarRangeNativeExecutionFailed;
         }
+        const out_of_range = try std.process.run(gpa, testing.io, .{ .argv = &.{ executable, "past the live rows" } });
+        try testing.expect(out_of_range.term != .exited or out_of_range.term.exited != 0);
+        try testing.expect(std.mem.indexOf(u8, out_of_range.stderr, "index out of bounds") != null);
     }
 }
 
