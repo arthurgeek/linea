@@ -4069,7 +4069,10 @@ test "columnar Vec construction reaches MIR and survives generic forwarding" {
         tag.* = .load_indirect;
 
         const offset = &function.insts.items(.data)[field.offset.index()].constant;
-        offset.* += 1;
+        const header = lowered.types.columnarVectorHeader(function.storageOf(field.base)) orelse return error.MissingColumnarVectorHeader;
+        try testing.expectEqual(@as(i128, header.length), offset.*);
+        try testing.expect(header.capacity != header.length);
+        offset.* = header.capacity;
         var shifted = Sink.init(gpa);
         try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &shifted));
         try testing.expect(for (shifted.items()) |item| {
@@ -4453,6 +4456,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
     var narrowed = false;
     var verified_split = false;
     var checked_fields = false;
+    var checked_range_bounds = false;
     var refused_readonly_write = false;
     var refused_observed_vector_write = false;
     var refused_write_through_loan = false;
@@ -4473,11 +4477,15 @@ test "columnar borrowed range preserves its layout through a generic known call"
                 .columnar_subspan => {
                     narrowed = true;
                     const part = &function.insts.items(.data)[index].subspan;
-                    const count = part.count;
-                    part.count = part.start;
-                    var corrupted = Sink.init(gpa);
-                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
-                    part.count = count;
+                    const original = part.*;
+                    part.start = original.count;
+                    var wrong_start = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &wrong_start));
+                    part.* = original;
+                    part.count = original.start;
+                    var wrong_count = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &wrong_count));
+                    part.* = original;
                 },
                 .columnar_split => {
                     const split = &function.insts.items(.data)[index].columnar_split;
@@ -4514,6 +4522,21 @@ test "columnar borrowed range preserves its layout through a generic known call"
                         refused_readonly_write = true;
                     }
                     const bounds = field.bounds;
+                    if (!checked_range_bounds and function.storageOf(field.collection).array == .columnar_range) {
+                        const comparison = function.binaryOf(function.checkOf(bounds).value);
+                        const address = function.fieldAddrOf(function.unaryOf(comparison.rhs));
+                        const offset = &function.insts.items(.data)[address.offset.index()].constant;
+                        const layout = lowered.types.columnarRangeLayout();
+                        const live_count = offset.*;
+                        try testing.expectEqual(@as(i128, layout.offset(.count)), live_count);
+                        for ([_]u32{ layout.offset(.start), layout.offset(.capacity) }) |wrong_offset| {
+                            offset.* = wrong_offset;
+                            var corrupted = Sink.init(gpa);
+                            try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        }
+                        offset.* = live_count;
+                        checked_range_bounds = true;
+                    }
                     if (first_bounds) |previous| {
                         if (checked_fields) continue;
                         field.bounds = previous;
@@ -4543,7 +4566,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
         }
     }
     try testing.expect(formed and narrowed and verified_split);
-    try testing.expect(checked_fields);
+    try testing.expect(checked_fields and checked_range_bounds);
     try testing.expect(refused_readonly_write);
     try testing.expect(refused_observed_vector_write);
     try testing.expect(refused_write_through_loan);
