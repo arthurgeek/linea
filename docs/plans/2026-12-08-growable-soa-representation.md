@@ -81,3 +81,14 @@
 - [ ] Extend MIR inspection coverage to source-level growable formations and to their execution requests as those paths reach lowering.
 - [ ] Run the focused MIR tests, then implement canonical settlement, layout, reachability and ABI verification. Extend emission only for verified descriptors.
 - [ ] Run the focused MIR and representation tests, including unchanged ordinary callables and arrays. Enable the supported formation paths and commit. Continue with the numbered storage, borrowing, interoperability and qualification milestones in the spec.
+
+## Native GPU evidence
+
+On arm64 macOS with an Apple M1 Pro, the standard-library test
+`projected uploads hold device inputs through pending zip settlement` passed
+with skips denied. It checks a narrowed slice and the complete live vector,
+releases the host owner before waiting, and compares every downloaded value.
+It also checks refusal of a function that forwards its complete row.
+The `examples/growable_soa.lin` test passed with skips denied on the same
+device. It compares each narrowed device result with the ordinary function
+on the CPU. Physical GPU execution on other hardware remains unverified.

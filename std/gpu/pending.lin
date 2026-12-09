@@ -212,6 +212,19 @@ pub fn submit_rows[Row, T: Element](
     .Err(.UnsupportedFunction)
 }
 
+/// Copy the live columns read by an admitted numerical row function and
+/// queue a result for every live row of the vector.
+pub fn submit_vector_rows[Row, A: mem.Allocator, T: Element](
+    device: Device,
+    rows: @soa mem.Vec[Row, A],
+    body: fn(row: Row) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] {
+    let _ = borrow device
+    let _ = borrow rows
+    let _ = borrow body
+    .Err(.UnsupportedFunction)
+}
+
 // The projections describe live rows. Upload copies them before submission,
 // and the queued job owns native references to the temporary device inputs.
 internal fn _submit_uploaded_columns[L: Element, R: Element, T: Element](
@@ -270,9 +283,16 @@ test "projected uploads hold device inputs through pending zip settlement" {
         },
     }
     let pending = submit_rows[UploadReading, Float32](device, live, adjust_uploaded).unwrap()
+    let all_pending = submit_vector_rows[UploadReading, mem.SystemAllocator, Float32](device, readings, adjust_uploaded).unwrap()
     readings.release()
     defer let result = pending.wait().unwrap()
     defer let actual = download(result).unwrap()
+    defer let all_result = all_pending.wait().unwrap()
+    defer let all_rows = download(all_result).unwrap()
+    testing.assert_eq(all_rows.length(), UInt64(3), "device extent included spare capacity")?
+    testing.assert_eq(all_rows[0].to_bits(), Float32(150.0).to_bits(), "first vector row differs")?
+    testing.assert_eq(all_rows[1].to_bits(), Float32(3.5).to_bits(), "second vector row differs")?
+    testing.assert_eq(all_rows[2].to_bits(), Float32(9.25).to_bits(), "third vector row differs")?
     testing.assert(refused, "a whole-row forwarding callable entered the device ABI")?
     testing.assert_eq(actual.length(), UInt64(2), "device extent lost the selected range")?
     testing.assert_eq(actual[0].to_bits(), Float32(3.5).to_bits(), "first projected row differs")?

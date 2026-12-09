@@ -1532,6 +1532,7 @@ pub const TableBuilder = struct {
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
     gpu_submit_rows: DeclId = .none,
+    gpu_submit_vector_rows: DeclId = .none,
     gpu_submit_columns: DeclId = .none,
     gpu_row_fields: ?std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = null,
     gpu_row_submissions: GpuRowSubmissions = .empty,
@@ -1817,6 +1818,7 @@ fn instantiateWithReceipts(
     };
     errdefer out.deinit();
     out.builder.gpu_submit_rows = program.libraryDeclIn("gpu", "submit_rows") orelse .none;
+    out.builder.gpu_submit_vector_rows = program.libraryDeclIn("gpu", "submit_vector_rows") orelse .none;
     out.builder.gpu_submit_columns = program.libraryDeclIn("gpu", "_submit_uploaded_columns") orelse .none;
     var constructions = typing.columnar_constructions.valueIterator();
     while (constructions.next()) |mode| {
@@ -4003,7 +4005,7 @@ const Discovery = struct {
         }
     }
 
-    fn prepareGpuRowSubmission(self: *Discovery, normal: types_mod.NormalizedCall) !bool {
+    fn prepareGpuRowSubmission(self: *Discovery, normal: types_mod.NormalizedCall, mode: types_mod.ArrayStorage) !bool {
         const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(normal.args[2])) orelse return false;
         if (value.target != .declared or value.implementation != null or value.type_args.len != 0) return false;
         const callback = value.target.declared;
@@ -4041,7 +4043,7 @@ const Discovery = struct {
             .arguments = arguments,
             .scalar_signature = scalar_signature,
         });
-        try self.retainStorageUse(.{ .at = normal.args[1], .array = normal.args[1], .required = .columnar_range, .kind = .callable_abi });
+        try self.retainStorageUse(.{ .at = normal.args[1], .array = normal.args[1], .required = mode, .kind = .callable_abi });
         _ = try self.reference(.{ .body = .{ .declaration = submit_columns }, .args = &arguments, .self_ty = .poison });
         return true;
     }
@@ -4131,7 +4133,8 @@ const Discovery = struct {
                 return;
             },
         };
-        if (named == self.table.gpu_submit_rows and try self.prepareGpuRowSubmission(normal)) return;
+        if (named == self.table.gpu_submit_rows and try self.prepareGpuRowSubmission(normal, .columnar_range)) return;
+        if (named == self.table.gpu_submit_vector_rows and try self.prepareGpuRowSubmission(normal, .columnar_vec)) return;
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
 
