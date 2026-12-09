@@ -4154,10 +4154,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\@copyable
         \\struct Particle { x: Float32 }
         \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
+        \\fn wrap[T](source: mem.Slice[T]) -> Option[mem.Slice[T]] where carries(.Some: source) { .Some(copy(source)) }
         \\fn main() -> UInt8 {
         \\    let particles: [Particle; 1] = [.{ x = 5.0 }]
         \\    let rows = particles.as_slice()
-        \\    let forwarded = forward(rows)
+        \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
         \\    if forwarded.length() == 1 { 0 } else { 1 }
         \\}
     );
@@ -4169,28 +4170,37 @@ test "columnar borrowed range preserves its layout through a generic known call"
     const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
     var formation: node.ExprId = .none;
     var forwarding: node.ExprId = .none;
+    var wrapping: node.ExprId = .none;
+    var unwrapping: node.ExprId = .none;
     for (0..ast.exprCount()) |i| {
         const expr = node.ExprId.at(@intCast(i));
-        if (ast.exprTag(expr) != .call or ast.fileOfExpr(expr) != entry_file) continue;
+        if (ast.fileOfExpr(expr) != entry_file) continue;
+        if (ast.exprTag(expr) == .unwrap_else) unwrapping = expr;
+        if (ast.exprTag(expr) != .call) continue;
         const call = semantics.typing.call_index.callOf(&semantics.typing, expr) orelse continue;
         switch (call.target) {
             .array_view => formation = expr,
-            .declared => |decl| if (std.mem.eql(u8, ast.tokenText(ast.declName(decl)), "forward")) {
-                forwarding = expr;
+            .declared => |decl| {
+                const name = ast.tokenText(ast.declName(decl));
+                if (std.mem.eql(u8, name, "forward")) forwarding = expr;
+                if (std.mem.eql(u8, name, "wrap")) wrapping = expr;
             },
             else => {},
         }
     }
-    try testing.expect(formation != .none and forwarding != .none);
+    try testing.expect(formation != .none and forwarding != .none and wrapping != .none and unwrapping != .none);
     // Supply the fact that a verified borrowed-range producer will publish.
     try semantics.typing.columnar_constructions.put(gpa, formation, .columnar_range);
     var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
     defer instances.deinit();
     try testing.expect(!sink.hasErrors());
     const table = instances.table();
-    const callee = table.callAt(.at(0), forwarding, null) orelse return error.MissingRangeForwarder;
-    try testing.expectEqual(.columnar_range, table.instances[callee.index()].key.parameterStorage(0));
-    try testing.expectEqual(.columnar_range, table.instances[callee.index()].array_result);
+    for ([_]node.ExprId{ forwarding, wrapping }) |call| {
+        const callee = table.callAt(.at(0), call, null) orelse return error.MissingRangeForwarder;
+        try testing.expectEqual(.columnar_range, table.instances[callee.index()].key.parameterStorage(0));
+        try testing.expectEqual(.columnar_range, table.instances[callee.index()].array_result);
+    }
+    try testing.expectEqual(.columnar_range, table.arrayValueLayout(.at(0), unwrapping) orelse return error.MissingUnwrappedRange);
 }
 
 test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
