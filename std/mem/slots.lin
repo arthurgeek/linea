@@ -1,4 +1,5 @@
 import std.io.core
+import std.mem.address
 import std.testing
 
 // A SlotType names the element type the private typed-storage operations work
@@ -247,6 +248,98 @@ test "columnar backing relocation preserves a nested qualified field's width" {
     testing.assert_eq(next.load(16), UInt64(901), "the second nested word changed")?
     testing.assert_eq(next.load_byte(24), UInt8(0), "relocation wrote into a spare nested field")?
     testing.assert_eq(next.load_byte(48), UInt8(73), "the trailing field did not move to the new column")?
+}
+
+impl[T: Copyable, A: Allocator] Storage[T, A] {
+    // Columnar storage holds a capacity in rows in its len word. Its buffer
+    // retains the exact byte extent needed to dispose it through its allocator.
+    fn grow_columns(inout self: Self, live: UInt64, capacity: UInt64) -> Result[(), Oom] where carries() {
+        if live > self.len {
+            return .Err(Oom.Exhausted)
+        }
+        if capacity <= self.len {
+            return .Ok(())
+        }
+
+        let shape: SlotType[T] = .Type
+        let acquired = acquire_column_buffer(shape, self.allocator(), capacity)?
+        let next: Self = match acquired {
+            Some(buffer) => {
+                var replacement = buffer
+                if live != 0 {
+                    let moved = match read self.buffer {
+                        Some(previous) => slot_relocate_columns(shape, &replacement, previous, capacity, self.len, live),
+                        None => false,
+                    }
+                    if !moved {
+                        replacement.release()
+                        return .Err(Oom.Exhausted)
+                    }
+                }
+                var storage: Self = Storage.from_buffer(replacement)
+                storage.len = capacity
+                storage
+            },
+            None => .{ buffer = .None, allocator = self.allocator(), at = address.nowhere(), len = capacity },
+        }
+        let previous = exchange(&self, next)
+        previous.dispose()
+        .Ok(())
+    }
+
+    test "columnar storage growth keeps the original backing on allocator refusal" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+        let row: SlotType[ColumnExtentTestRow] = .Type
+        var buffer = acquire_column_buffer(row, log.handle(), 3).unwrap().unwrap()
+        &buffer.store_byte(0, 71)
+        &buffer.store(8, 900)
+        var storage: Storage[ColumnExtentTestRow, TestHandle[SystemAllocator]] = Storage.from_buffer(buffer)
+        defer storage.dispose()
+        storage.len = 3
+
+        let refused = &storage.grow_columns(live: 1, capacity: 11)
+        testing.assert(refused.is_err(), "allocator refusal was lost")?
+        testing.assert_eq(storage.len, UInt64(3), "refusal changed the capacity")?
+        testing.assert_eq(log.outstanding(), UInt64(1), "refusal disposed the old buffer")?
+        match read storage.buffer {
+            Some(previous) => {
+                testing.assert_eq(previous.load_byte(0), UInt8(71), "refusal changed the first field")?
+                testing.assert_eq(previous.load(8), UInt64(900), "refusal changed the second field")?
+            },
+            None => return testing.assert(false, "refusal discarded the backing"),
+        }
+
+        let accepted = &storage.grow_columns(live: 1, capacity: 11)
+        testing.assert(accepted.is_ok(), "the next allocation was not accepted")?
+        testing.assert_eq(storage.len, UInt64(11), "successful growth did not publish its capacity")?
+        testing.assert_eq(log.disposed(), UInt64(1), "growth did not dispose the superseded buffer exactly once")?
+        match read storage.buffer {
+            Some(next) => {
+                testing.assert_eq(next.load_byte(0), UInt8(71), "growth changed the first field")?
+                testing.assert_eq(next.load(16), UInt64(900), "growth did not move the second field to its new offset")?
+            },
+            None => return testing.assert(false, "growth did not publish the new backing"),
+        }
+        .Ok(())
+    }
+
+    test "columnar storage growth gives zero-sized rows capacity without allocation" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(1)).unwrap()
+        var storage: Storage[ColumnExtentTestMarker, TestHandle[SystemAllocator]] = .{
+            buffer = .None,
+            allocator = log.handle(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        defer storage.dispose()
+        let first = &storage.grow_columns(live: 0, capacity: 3)
+        testing.assert(first.is_ok(), "zero-sized initial reservation was refused")?
+        let second = &storage.grow_columns(live: 2, capacity: 7)
+        testing.assert(second.is_ok(), "zero-sized growth was refused")?
+        testing.assert_eq(storage.len, UInt64(7), "zero-sized growth did not change capacity")?
+        testing.assert(storage.buffer.is_none(), "zero-sized growth created a backing buffer")?
+        testing.assert_eq(log.attempts(), UInt64(0), "zero-sized growth invoked the allocator")?
+    }
 }
 
 // A directly selected empty releaser can share the highest slot's checks
