@@ -220,11 +220,19 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
     // with safety checks, on every other event, and a pull request cannot
     // merge without it. A weekly or manual run also runs them ReleaseFast.
     const check = try workflowJob(workflow, "check");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, workflow, " -Dslow-tests="));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, workflow, " -Dslow-tests="));
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 2 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
+        "nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"",
         try onlyLineWith(check, "zig build test "),
     );
+    for ([_]struct { name: []const u8, command: []const u8 }{
+        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+        .{ .name = "Pull request checked corpus", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+    }) |lane| {
+        const step = try stepText(check, lane.name);
+        try testing.expectEqualStrings("if: ${{ github.event_name == 'pull_request' }}", try onlyLineWith(step, "if: "));
+        try testing.expectEqualStrings(lane.command, try onlyLineWith(step, "zig build test-"));
+    }
     const unit = try workflowJob(workflow, "optimised-unit");
     // The whole step, so a step-level `if:` or `continue-on-error:` cannot
     // turn it off.

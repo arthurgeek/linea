@@ -256,9 +256,11 @@ storage generator writes. The extra soundness seeds in `optimised-soundness`
 check the same property: a fixed window on a pull request, and a window that
 moves with the run number on the weekly and manual runs.
 
-`check` passes `-Dsafe-runner`, which builds the conformance runner ReleaseSafe
-while the compiler under test and the unit tests stay Debug. It limits
-pull-request conformance to two workers.
+On pull requests, `check` runs `test-support` with Debug unit tests and a
+ReleaseSafe conformance runner, then `test-corpus` with a ReleaseSafe compiler
+and runner. The two suites retain the checks selected by `test`, subject to
+the guide and slow-test policy below. Other events run `test` with a
+ReleaseSafe conformance runner and Debug compiler and unit tests.
 
 Name every test that calls `std.testing.fuzz` with the `fuzz:` prefix, or
 `fuzz-slow:` when one input compiles whole programs against the checked library

@@ -183,7 +183,7 @@ jobs:
       # The conformance runner is built ReleaseSafe (`-Dsafe-runner`): it
       # compiles and rewrites the generated programs in process, which takes
       # about 4.7 minutes in a Debug runner and 42 seconds in a ReleaseSafe
-      # one. The compiler under test and the unit tests stay Debug.
+      # one. Outside pull requests the corpus compiler stays Debug.
       # Bound pull-request corpus and transcript workers independently of
       # build parallelism. Concurrent large HTTP cases can exhaust the runner.
       #
@@ -191,10 +191,28 @@ jobs:
       # tests and the unit tests named `slow:`, which take ten seconds or more
       # each in a Debug binary. A push to main runs those here.
       - name: Unit tests and conformance suite
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=${{ github.event_name == 'pull_request' && 2 || 4 }} -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test -j4 -Dsequential -Dsafe-runner -Dwalkers=4 -Dguide=${{ github.event_name == 'push' }} -Dslow-tests=${{ github.event_name == 'push' }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+
+      # The split suites together select the same checks as `test`. Keep the
+      # Debug units, editor and example checks, and use a checked ReleaseSafe
+      # compiler for the full corpus, transcripts and generated properties.
+      - name: Pull request Debug checks
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+
+      - name: Pull request checked corpus
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          .github/scripts/resource-log.sh follow & follower=$!
+          trap 'kill "$follower" 2>/dev/null || true' EXIT
+          nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       # The library's own tests, asserted by their exit status rather than by a
       # transcript. The suite already runs this command as a case, and that case
