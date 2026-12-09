@@ -23,3 +23,12 @@ The returned range keeps the owner's loan live across the indirect call.
   $ linea check live_result.lin 2> live_result.err
   [1]
   $ grep -Fq 'error[O-Borrow]' live_result.err
+
+Sending a payload copies the bytes of ordinary slots. A columnar array
+requires explicit relayout before the copy.
+
+  $ source="$LINEA_ROOT/tests/tasks/a_session_receives_an_ordinary_record_array.lin"
+  $ sed 's/let samples: Samples/let samples: @soa [Sample; 2]/' "$source" > columnar_session.lin
+  $ linea check columnar_session.lin 2> columnar_session.err
+  [1]
+  $ grep -Fq 'a columnar array cannot cross this callable ABI' columnar_session.err

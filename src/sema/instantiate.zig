@@ -2447,7 +2447,9 @@ const ArrayResultFlow = struct {
                     }
                 },
                 .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
-                .struct_literal => self.seed(fact, .ordinary),
+                // A fresh payload-free alternative has the ordinary layout
+                // unless its qualified return seeded a mode above.
+                .struct_literal, .variant_ref => self.seed(fact, .ordinary),
                 .try_, .unwrap_else => {
                     const operand = if (self.ast.exprTag(item.expr) == .try_)
                         self.ast.unaryOperand(item.expr)
@@ -2512,10 +2514,14 @@ const ArrayResultFlow = struct {
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
                         if (call.target == .declared) {
                             const raw = self.typing.raw_accesses;
-                            const result_mode: ?types_mod.ArrayStorage = if (call.target.declared == raw.array_filled)
+                            const declaration = call.target.declared;
+                            // A checked raw slot carries only the ordinary
+                            // element representation of its contiguous storage.
+                            const result_mode: ?types_mod.ArrayStorage = if (declaration == raw.array_filled or
+                                declaration == raw.take or declaration == raw.place)
                                 .ordinary
                             else
-                                raw.relayout(call.target.declared);
+                                raw.relayout(declaration);
                             if (result_mode) |mode| {
                                 self.seed(fact, Mode.forStorage(mode));
                                 continue;
@@ -4191,6 +4197,7 @@ const Discovery = struct {
             try self.prepareArrayRelayout(normal);
             return;
         }
+        if (decl == self.raw_accesses.put) try self.recordFixedABIArguments(normal);
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
         if (self.ast.declIsExtern(decl) or self.ast.declIsExport(decl)) try self.recordFixedABIArguments(normal);
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
