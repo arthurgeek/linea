@@ -1,0 +1,114 @@
+==================
+Bitwise precedence preserves closure and mutable invocation syntax
+==================
+
+fn check() -> Bool {
+    let sampled = |value: UInt8| ~value
+    let bits = &advance() | sampled(2) ^ 1 & 4 << 1 + 2
+    bits == 8
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (type_identifier)
+    (block
+      (let_statement
+        (identifier)
+        (lambda_expression
+          (parameter
+            (identifier)
+            (type_identifier))
+          (unary_expression
+            (identifier))))
+      (let_statement
+        (identifier)
+        (binary_expression
+          (call_expression
+            (identifier)
+            (argument_list))
+          (binary_expression
+            (call_expression
+              (identifier)
+              (argument_list
+                (integer_literal)))
+            (binary_expression
+              (integer_literal)
+              (binary_expression
+                (integer_literal)
+                (binary_expression
+                  (integer_literal)
+                  (integer_literal)))))))
+      (expression_statement
+        (binary_expression
+          (identifier)
+          (integer_literal))))))
+
+==================
+Inline bars end lambda defaults and preserve the next lambda
+==================
+
+fn make() {
+    let f = |a: UInt8 = (UInt8(4) | 1)| a | 2
+    return |x: UInt8| x + f()
+}
+
+fn other() {
+    let value = get_value()
+    |x: UInt8| x | value
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (block
+      (let_statement
+        (identifier)
+        (lambda_expression
+          (parameter
+            (identifier)
+            (type_identifier)
+            (parenthesised_expression
+              (binary_expression
+                (call_expression
+                  (identifier)
+                  (argument_list
+                    (integer_literal)))
+                (integer_literal))))
+          (binary_expression
+            (identifier)
+            (integer_literal))))
+      (expression_statement
+        (return_expression
+          (lambda_expression
+            (parameter
+              (identifier)
+              (type_identifier))
+            (binary_expression
+              (identifier)
+              (call_expression
+                (identifier)
+                (argument_list))))))))
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (argument_list)))
+      (expression_statement
+        (lambda_expression
+          (parameter
+            (identifier)
+            (type_identifier))
+          (binary_expression
+            (identifier)
+            (identifier)))))))

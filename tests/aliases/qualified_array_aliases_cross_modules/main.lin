@@ -1,0 +1,12 @@
+import records
+
+fn main() -> UInt8 {
+    let items: records.Rows = [.{ code = 7, total = 9 }, .{ code = 8, total = 10 }]
+    let bytes: records.Values[UInt8] = [12]
+    let words: records.Values[UInt64] = [20, 21, 22]
+    if items.total[1] == 10 && bytes[0] == 12 && words[2] == 22 {
+        0
+    } else {
+        1
+    }
+}

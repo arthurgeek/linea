@@ -1,0 +1,17 @@
+alias Bytes = [UInt8; _]
+alias Data = Bytes
+
+fn last[let n: UInt64](bytes: [UInt8; n]) -> UInt8 {
+    bytes[n - 1]
+}
+
+fn main() -> UInt8 {
+    let short: Data = [7]
+    let long: Bytes = [3, 4, 9]
+    let _empty: Data = []
+    if last(short) == 7 && last(long) == 9 {
+        0
+    } else {
+        1
+    }
+}

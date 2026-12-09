@@ -23,8 +23,8 @@ pub fn collect(gpa: std.mem.Allocator, ast: *const Ast, root: ExprId, parts: *st
         const expression = parts.items[next].expression;
         switch (ast.exprTag(expression)) {
             .err, .int_literal, .bool_literal, .name_ref, .field => {},
-            .grouped, .negate, .not => try parts.append(gpa, .{ .expression = ast.unaryOperand(expression) }),
-            .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
+            .grouped, .bit_not, .negate, .not => try parts.append(gpa, .{ .expression = ast.unaryOperand(expression) }),
+            .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
                 const pair = ast.binary(expression);
                 try parts.appendSlice(gpa, &.{ .{ .expression = pair.lhs }, .{ .expression = pair.rhs } });
             },
@@ -75,7 +75,7 @@ pub fn operationOperand(ast: *const Ast, expression: ExprId) ExprId {
 pub fn checkedOperation(ast: *const Ast, expression: ExprId, ty: types.TypeId) ?constfold.ScalarOperation {
     return switch (ast.exprTag(expression)) {
         .not, .logical_and, .logical_or => if (ty == .bool_) .truth else null,
-        .eq, .ne, .lt, .le, .gt, .ge, .add, .sub, .mul, .div, .rem, .negate => if (ty.bounds()) |range|
+        .eq, .ne, .lt, .le, .gt, .ge, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .bit_not, .negate => if (ty.bounds()) |range|
             .{ .integer = .{ .min = range.min, .max = range.max } }
         else if (ty == .bool_) .truth else null,
         else => null,

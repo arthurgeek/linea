@@ -285,6 +285,14 @@ In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
 
+An admitted unsigned OR fold over one contiguous read-only array can group
+full packets when the selected width's target interleave allowance permits
+it. Each packet position has an independent accumulator. The emitter combines
+them, consumes any full packets left outside a group, then reduces once into
+the original scalar accumulator. The scalar loop starts at the first element
+left after all full packets. Folds with other contribution expressions use
+the ordinary packet loop.
+
 For a fixed, unconditional packet loop with one contiguous load and one
 contiguous store, the emitter passes the target's interleave limit to LLVM
 as an unroll count, bounded by the number of full packets. LLVM duplicates
@@ -482,6 +490,11 @@ of sibling elements.
 The array TypeId continues to record its element and length. A storage use
 also carries an ordinary or columnar layout. Typing records written
 qualifications, column selections, and declared record field layouts.
+Resolution records the terminal array of an alias in the same linear walk
+that settles alias heads. Each written use reads that descriptor by alias
+ID, and typing substitutes its named arguments separately. An inferred
+outer length in an alias template stays symbolic until a binding counts
+its own literal. Only the concrete array type is recorded for the binding.
 The ownership pass compares a column projection and an indexed row field
 through their common logical place, including named fields of zero size.
 
