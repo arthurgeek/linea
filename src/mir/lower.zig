@@ -3654,14 +3654,14 @@ const Lowerer = struct {
 
     fn columnarRowFieldAddress(self: *Lowerer, position: ColumnarRowPosition, field: u32, storage: types_mod.StorageType, span: Span) std.mem.Allocator.Error!InstId {
         const transfer = try self.checkedColumnarRow(position, field, .none, span);
-        const address = try self.emit(.columnar_field_addr, storage.ty, span, .{ .column_transfer = transfer });
+        const address = try self.b.addColumnTransfer(self.block, .columnar_field_addr, storage.ty, span, transfer);
         self.b.insts.items(.array_storage)[address.index()] = storage.array;
         return address;
     }
 
     fn transferGrowableColumnarRow(self: *Lowerer, tag: Inst.Tag, position: ColumnarRowPosition, field: ?u32, value: InstId, span: Span) std.mem.Allocator.Error!void {
         const transfer = try self.checkedColumnarRow(position, field, value, span);
-        _ = try self.emit(tag, .unit, span, .{ .column_transfer = transfer });
+        _ = try self.b.addColumnTransfer(self.block, tag, .unit, span, transfer);
     }
 
     fn writeGrowableColumnarRow(self: *Lowerer, target: ExprId, rhs: InstId, span: Span) std.mem.Allocator.Error!bool {

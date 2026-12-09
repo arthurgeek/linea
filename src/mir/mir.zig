@@ -454,7 +454,13 @@ pub const Inst = struct {
     pub const Subspan = struct { destination: InstId, source: InstId, start: InstId, count: InstId };
     pub const ColumnarSplit = struct { owner: InstId, index: InstId, left: InstId, right: InstId };
     pub const ColumnProjection = struct { destination: InstId, owner: InstId, ordinal: u32 };
-    pub const ColumnTransfer = struct { value: InstId, collection: InstId, row: InstId, bounds: InstId, ordinal: ?u32 };
+    pub const ColumnTransfer = struct {
+        value: InstId,
+        collection: InstId,
+        row: InstId,
+        bounds: InstId,
+        ordinal: ?u32,
+    };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
@@ -472,7 +478,7 @@ pub const Inst = struct {
         subspan: Subspan,
         columnar_split: ColumnarSplit,
         column_projection: ColumnProjection,
-        column_transfer: ColumnTransfer,
+        column_transfer: struct { operands: ExtraIndex, part: Part },
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1422,6 +1428,7 @@ pub const Mir = struct {
     entry: BlockId,
     /// Runs held out of line. A call stores its count then its arguments; a raw
     /// access stores the six fields of `Inst.RawAccess` in declaration order.
+    /// A column transfer stores its collection, index, bounds check and value.
     extra: []const InstId,
     /// How many of the leading slots are parameters. A parameter arrives in a
     /// slot like a binding does, so the body reads one the same way, and the
@@ -1550,8 +1557,22 @@ pub const Mir = struct {
     }
 
     pub fn columnTransferOf(self: *const Mir, i: InstId) Inst.ColumnTransfer {
+        const operands = self.columnTransferOperands(i).?;
+        const part = self.insts.items(.data)[i.index()].column_transfer.part;
+        return .{
+            .collection = operands[0],
+            .row = operands[1],
+            .bounds = operands[2],
+            .value = operands[3],
+            .ordinal = if (part == .none) null else @intFromEnum(part),
+        };
+    }
+
+    pub fn columnTransferOperands(self: *const Mir, i: InstId) ?*const [4]InstId {
         self.expectPayload(i, .column_transfer);
-        return self.insts.items(.data)[i.index()].column_transfer;
+        const at = self.insts.items(.data)[i.index()].column_transfer.operands.index();
+        if (at > self.extra.len or self.extra.len - at < 4) return null;
+        return self.extra[at..][0..4];
     }
 
     /// The owned slot which consumes a call result in its initializer.
@@ -2198,6 +2219,30 @@ pub const Mir = struct {
             });
         }
 
+        pub fn addColumnTransfer(
+            self: *Builder,
+            b: BlockId,
+            tag: Inst.Tag,
+            ty: TypeId,
+            span: Span,
+            transfer: Inst.ColumnTransfer,
+        ) !InstId {
+            std.debug.assert(tag.payload() == .column_transfer);
+            const start = self.extra.items.len;
+            try self.extra.appendSlice(self.gpa, &.{ transfer.collection, transfer.row, transfer.bounds, transfer.value });
+            errdefer self.extra.shrinkRetainingCapacity(start);
+            return self.addInst(b, .{
+                .tag = tag,
+                .result_role = if (tag == .columnar_field_addr) .managed_address else .none,
+                .ty = ty,
+                .span = span,
+                .data = .{ .column_transfer = .{
+                    .operands = .at(@intCast(start)),
+                    .part = if (transfer.ordinal) |ordinal| .at(ordinal) else .none,
+                } },
+            });
+        }
+
         pub fn addRawAccess(
             self: *Builder,
             b: BlockId,
@@ -2398,6 +2443,9 @@ test "operand references cover every MIR payload in order" {
         .{ .tag = .observe, .data = .{ .unary = b }, .refs = &.{b} },
         .{ .tag = .add, .data = .{ .binary = .{ .lhs = b, .rhs = a } }, .refs = &.{ b, a } },
         .{ .tag = .field_addr, .data = .{ .field = .{ .base = a, .offset = b } }, .refs = &.{ a, b } },
+        .{ .tag = .columnar_subspan, .data = .{ .subspan = .{ .destination = a, .source = b, .start = b, .count = a } }, .refs = &.{ a, b, b, a } },
+        .{ .tag = .columnar_split, .data = .{ .columnar_split = .{ .owner = b, .index = a, .left = a, .right = b } }, .refs = &.{ b, a, a, b } },
+        .{ .tag = .columnar_slice, .data = .{ .column_projection = .{ .destination = a, .owner = b, .ordinal = 1 } }, .refs = &.{ a, b } },
         .{ .tag = .float_math, .data = .{ .float_math = .{ .operation = .sqrt, .lhs = b } }, .refs = &.{ b, .none } },
         .{ .tag = .check, .data = .{ .check = .{ .value = a, .kind = .overflow } }, .refs = &.{a} },
         .{ .tag = .function_addr, .data = .{ .function = .at(1) } },
@@ -2413,6 +2461,10 @@ test "operand references cover every MIR payload in order" {
             try builder.addInst(entry, inst);
         try cases.append(testing.allocator, .{ .id = id, .fixed = case.refs });
     }
+    const field = try builder.addColumnTransfer(entry, .columnar_field_addr, .u8, .empty, .{ .collection = b, .row = a, .bounds = b, .value = .none, .ordinal = 1 });
+    try cases.append(testing.allocator, .{ .id = field, .fixed = &.{ b, a, b } });
+    const row = try builder.addColumnTransfer(entry, .columnar_read, .unit, .empty, .{ .collection = a, .row = b, .bounds = b, .value = a, .ordinal = null });
+    try cases.append(testing.allocator, .{ .id = row, .fixed = &.{ a, b, b, a } });
     const raw = try builder.addRawAccess(entry, .load_raw, .u8, .empty, .{
         .address = a,
         .length = b,

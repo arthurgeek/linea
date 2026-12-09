@@ -4497,7 +4497,8 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     verified_split = true;
                 },
                 .columnar_read, .columnar_field_addr => {
-                    const field = &function.insts.items(.data)[index].column_transfer;
+                    const access: @import("../mir/mir.zig").InstId = .at(@intCast(index));
+                    const field = function.columnTransferOf(access);
                     if (tag == .columnar_field_addr and function.storageOf(field.collection).array == .columnar_range and
                         function.insts.items(.ty)[index] == .u64 and
                         lowered.types.collectionOf(function.typeOf(field.collection)).?.kind == .slice)
@@ -4539,10 +4540,11 @@ test "columnar borrowed range preserves its layout through a generic known call"
                     }
                     if (first_bounds) |previous| {
                         if (checked_fields) continue;
-                        field.bounds = previous;
+                        const operands = @constCast(function.columnTransferOperands(access).?);
+                        operands[2] = previous;
                         var corrupted = Sink.init(gpa);
                         try testing.expect(!try verify(gpa, &lowered, &corrupted));
-                        field.bounds = bounds;
+                        operands[2] = bounds;
                         checked_fields = true;
                     } else first_bounds = bounds;
                 },

@@ -1482,6 +1482,10 @@ const Function = struct {
                 }
             },
             .column_transfer => {
+                if (mir.columnTransferOperands(id) == null) {
+                    try self.reportInstruction(id, "%{d} column transfer operands are out of range", .{id.index()});
+                    return false;
+                }
                 const field = mir.columnTransferOf(id);
                 for ([_]InstId{ field.collection, field.row, field.bounds }) |operand| {
                     if (!try self.operandInRange(id, operand)) return false;
@@ -1648,7 +1652,7 @@ const Function = struct {
                         return false;
                     },
                 };
-                if (!try self.indirectSignatureDataInRange(id, signature)) return false;
+                if (!try self.indirectSignatureDataInRange(id, signature, call.args.len)) return false;
                 for (call.args) |arg| {
                     if (!try self.operandInRange(id, arg)) return false;
                 }
@@ -1912,6 +1916,7 @@ const Function = struct {
         self: *Function,
         id: InstId,
         signature: types_mod.CallableSignature,
+        argument_count: usize,
     ) std.mem.Allocator.Error!bool {
         const params_len = self.module.types.callable_params.len;
         if (signature.first_param > params_len or signature.param_count > params_len - signature.first_param) {
@@ -1925,6 +1930,12 @@ const Function = struct {
         const types = &self.module.types;
         if (self.module.findStorageLayout(signature.physicalResult(types)) == null) {
             try self.reportInstruction(id, "%{d} indirect call signature result has no physical layout", .{id.index()});
+            return false;
+        }
+        if (argument_count != signature.param_count) {
+            try self.reportInstruction(id, "%{d} passes {d} argument(s) through a pointer taking {d}", .{
+                id.index(), argument_count, signature.param_count,
+            });
             return false;
         }
         for (self.module.types.callableParams(signature)) |param| {
@@ -3774,12 +3785,7 @@ const Function = struct {
         const call = self.mir.indirectCallOf(id);
         const signature = self.module.indirectSignatureOf(self.mir, id);
         const params = self.module.types.callableParams(signature);
-        if (call.args.len != params.len) {
-            try self.reportInstruction(id, "%{d} passes {d} argument(s) through a pointer taking {d}", .{
-                id.index(), call.args.len, params.len,
-            });
-            return;
-        }
+        std.debug.assert(call.args.len == params.len);
         for (call.args, params, 0..) |arg, param, i| {
             const wants_address = self.module.parameterByAddress(param);
             const got_address = self.mir.resultRoleOf(arg) == .managed_address;
@@ -7182,7 +7188,7 @@ test "columnar view field stores require an exclusive row-range ABI" {
     const row = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1 } });
     const fits = try b.addInst(entry, .{ .tag = .cmp_lt, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = row, .rhs = length } } });
     const bounds = try b.addInst(entry, .{ .tag = .check, .ty = .bool_, .span = Span.empty, .data = .{ .check = .{ .value = fits, .kind = .index_out_of_bounds } } });
-    const field = try b.addInst(entry, .{ .tag = .columnar_field_addr, .ty = .u8, .result_role = .managed_address, .span = Span.empty, .data = .{ .column_transfer = .{ .value = .none, .collection = owner, .row = row, .bounds = bounds, .ordinal = 0 } } });
+    const field = try b.addColumnTransfer(entry, .columnar_field_addr, .u8, Span.empty, .{ .value = .none, .collection = owner, .row = row, .bounds = bounds, .ordinal = 0 });
     const value = try b.addInst(entry, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 42 } });
     _ = try b.addInst(entry, .{ .tag = .store_indirect, .ty = .u8, .span = Span.empty, .data = .{ .binary = .{ .lhs = field, .rhs = value } } });
     const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
@@ -7201,6 +7207,14 @@ test "columnar view field stores require an exclusive row-range ABI" {
     const accepted = try h.run();
     if (!accepted.ok) for (accepted.said) |item| std.debug.print("{s}\n", .{item.message});
     try testing.expect(accepted.ok);
+
+    const encoded = &function.insts.items(.data)[field.index()].column_transfer;
+    const operands = encoded.operands;
+    encoded.operands = .at(@intCast(function.extra.len));
+    const missing_operands = try h.run();
+    try testing.expect(!missing_operands.ok);
+    try expectSaid(missing_operands.said, "column transfer operands are out of range");
+    encoded.operands = operands;
 
     const parameter = &@constCast(types.callable_params)[types.get(function.signature).callable.first_param];
     parameter.convention = .read;

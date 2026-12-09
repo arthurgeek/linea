@@ -2864,6 +2864,7 @@ fn collectReachedInstances(
     builder: *const TableBuilder,
     canonical: ?[]const InstanceId,
     origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId),
+    layout_flow: ?*const ArrayResultFlow,
 ) ![]InstanceId {
     const Walk = struct {
         gpa: std.mem.Allocator,
@@ -2890,8 +2891,18 @@ fn collectReachedInstances(
         const owner = walk.reached.items[cursor];
         const facts = builder.representation_facts.get(owner).?;
         if (facts.erased_callable) |callee| try walk.add(callee);
-        var calls = facts.calls.valueIterator();
-        while (calls.next()) |callee| try walk.add(callee.*);
+        var calls = facts.calls.iterator();
+        while (calls.next()) |call| {
+            // A refused call keeps its provisional target while layout
+            // settlement runs. That body is not reached through this site.
+            if (layout_flow) |flow| {
+                const site: ArrayResultFlow.Value = .{ .instance = owner, .expr = call.key_ptr.* };
+                if (flow.by_call.get(site)) |index| {
+                    if (flow.calls.items[index].refused) continue;
+                }
+            }
+            try walk.add(call.value_ptr.*);
+        }
         var placed_calls = facts.placed_calls.valueIterator();
         while (placed_calls.next()) |callee| try walk.add(callee.*);
         var protocols = facts.protocol_calls.valueIterator();
@@ -2991,7 +3002,7 @@ fn settleArrayResults(
             try flow.enqueue(fact);
         };
     }
-    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null);
+    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null, &flow);
     const live = try flow.scratch.alloc(bool, flow.results.items.len);
     @memset(live, false);
     for (reached) |id| live[id.index()] = true;
@@ -5181,7 +5192,7 @@ const RequestFlow = struct {
         const remap = try gpa.alloc(InstanceId, count);
         defer gpa.free(remap);
         @memset(remap, .none);
-        const reached = try collectReachedInstances(gpa, builder, canonical, origins);
+        const reached = try collectReachedInstances(gpa, builder, canonical, origins, null);
         defer gpa.free(reached);
         for (reached) |id| remap[id.index()] = id;
         // Stable original order keeps identity numbering deterministic. Allocate
