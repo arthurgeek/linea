@@ -24477,7 +24477,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24583,7 +24583,7 @@ const Checker = struct {
                 buffer_args.len == 1 and buffer_args[0] == self.param_types[d.index()][1] and
                 try self.declaredParamType(d, 1) == .u64 and ps[1].convention == .read;
         }
-        if (d == raw.stride or d == raw.slot_column_extent or d == raw.slot_release_is_empty) {
+        if (d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or d == raw.slot_release_is_empty) {
             const shape = try self.declaredParamType(d, 0);
             const declared = self.program.libraryDeclIn("mem", "SlotType") orelse return false;
             const applied = self.builder.appliedTo(shape);
@@ -24598,6 +24598,20 @@ const Checker = struct {
                     try self.declaredParamType(d, 1) == .u64 and
                     types.declOfType(result) == types.sum_declarations.option and
                     payload.len == 1 and payload[0] == .u64;
+            }
+            if (d == raw.slot_relocate_columns) {
+                if (ps.len != 6 or result != .bool_ or tps[0].kind != .type or
+                    self.builder.get(element).parameter.requirement != .copyable or
+                    tps[1].kind != .type or ps[1].convention != .inout) return false;
+                const destination = try self.declaredParamType(d, 1);
+                const args = self.builder.appliedTo(destination);
+                if (raw.buffer == .none or self.builder.view().declOfType(destination) != raw.buffer or
+                    args.len != 1 or args[0] != self.param_types[d.index()][1] or
+                    ps[2].convention != .read or try self.declaredParamType(d, 2) != destination) return false;
+                for (ps[3..], 3..) |param, i| {
+                    if (param.convention != .read or try self.declaredParamType(d, i) != .u64) return false;
+                }
+                return true;
             }
             if (ps.len != 2 or ps[1].convention != .read or result != .bool_) return false;
             const releaser = try self.declaredParamType(d, 1);

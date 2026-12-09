@@ -121,6 +121,10 @@ extern fn slot_stride[T](shape: SlotType[T]) -> UInt64
 // is None when the extent cannot be represented as a target pointer offset.
 extern fn slot_column_extent[T](shape: SlotType[T], capacity: UInt64) -> Option[UInt64]
 
+// Move the live prefix of each column between separately owned buffers.
+// An incompatible capacity or buffer extent is refused before any write.
+extern fn slot_relocate_columns[T: Copyable, A: Allocator](shape: SlotType[T], inout destination: Buffer[A], source: Buffer[A], destination_capacity: UInt64, source_capacity: UInt64, live: UInt64) -> Bool
+
 // All column extents are checked before acquiring their single buffer.
 // A zero-byte layout has no backing buffer, even at a nonzero capacity.
 fn acquire_column_buffer[T, A: Allocator](shape: SlotType[T], allocator: A, capacity: UInt64) -> Result[Option[Buffer[A]], Oom] where carries(.Ok: allocator) {
@@ -144,6 +148,12 @@ struct ColumnExtentTestRow {
 struct ColumnExtentTestTail {
     value: UInt64,
     payload: [UInt8; 15],
+}
+
+@copyable
+struct ColumnExtentTestNested {
+    values: @soa [ColumnExtentTestRow; 2],
+    trailing: UInt8,
 }
 
 @copyable
@@ -190,6 +200,53 @@ test "columnar backing allocation checks extent before acquiring" {
     testing.assert_eq(log.attempts(), UInt64(2), "columnar capacity did not use one allocation per request")?
     testing.assert_eq(outstanding, UInt64(1), "a refused replacement disturbed the live allocation")?
     testing.assert(log.all_disposed(), "the acquired buffer did not retain its allocator")?
+}
+
+test "columnar backing relocation moves only live fields into the new geometry" {
+    let row: SlotType[ColumnExtentTestRow] = .Type
+    defer var source = acquire_column_buffer(row, system(), 3).unwrap().unwrap()
+    defer var next = acquire_column_buffer(row, system(), 11).unwrap().unwrap()
+    &source.store_byte(0, 71)
+    &source.store_byte(1, 72)
+    &source.store_byte(2, 73)
+    &source.store(8, 900)
+    &source.store(16, 901)
+    &source.store(24, 902)
+    &next.store_byte(0, 99)
+
+    let too_many = slot_relocate_columns(row, &next, source, 11, 3, 4)
+    testing.assert(!too_many, "relocation accepted uninitialized rows")?
+    let too_small = slot_relocate_columns(row, &next, source, 12, 3, 2)
+    testing.assert(!too_small, "relocation accepted insufficient backing bytes")?
+    testing.assert_eq(next.load_byte(0), UInt8(99), "a refused relocation wrote the destination")?
+
+    let moved = slot_relocate_columns(row, &next, source, 11, 3, 2)
+    testing.assert(moved, "verified relocation was refused")?
+    testing.assert_eq(next.load_byte(0), UInt8(71), "the first byte field changed")?
+    testing.assert_eq(next.load_byte(1), UInt8(72), "the second byte field changed")?
+    testing.assert_eq(next.load_byte(2), UInt8(0), "a spare row's byte field was moved")?
+    testing.assert_eq(next.load(16), UInt64(900), "the first word did not move to the new column")?
+    testing.assert_eq(next.load(24), UInt64(901), "the second word did not move to the new column")?
+    testing.assert_eq(next.load(32), UInt64(0), "a spare row's word was moved")?
+}
+
+test "columnar backing relocation preserves a nested qualified field's width" {
+    let row: SlotType[ColumnExtentTestNested] = .Type
+    defer var source = acquire_column_buffer(row, system(), 1).unwrap().unwrap()
+    defer var next = acquire_column_buffer(row, system(), 2).unwrap().unwrap()
+    &source.store_byte(0, 71)
+    &source.store_byte(1, 72)
+    &source.store(8, 900)
+    &source.store(16, 901)
+    &source.store_byte(24, 73)
+    let moved = slot_relocate_columns(row, &next, source, 2, 1, 1)
+    testing.assert(moved, "verified nested relocation was refused")?
+    testing.assert_eq(next.load_byte(0), UInt8(71), "the first nested byte changed")?
+    testing.assert_eq(next.load_byte(1), UInt8(72), "the second nested byte changed")?
+    testing.assert_eq(next.load(8), UInt64(900), "the first nested word changed")?
+    testing.assert_eq(next.load(16), UInt64(901), "the second nested word changed")?
+    testing.assert_eq(next.load_byte(24), UInt8(0), "relocation wrote into a spare nested field")?
+    testing.assert_eq(next.load_byte(48), UInt8(73), "the trailing field did not move to the new column")?
 }
 
 // A directly selected empty releaser can share the highest slot's checks

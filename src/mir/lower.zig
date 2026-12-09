@@ -3194,11 +3194,32 @@ const Lowerer = struct {
         var dest: Dest = .{ .at = try self.baseFor(ty, span, null) };
         const fail = try self.b.addBlock();
         const done = try self.b.addBlock();
+        const end = try self.columnarBufferOffsets(columns, geometry.alignment, capacity, null, fail, span);
+        _ = try self.buildVariant(ty, typing.successVariantOf(ty).?, .{ .values = &.{end} }, span, &dest);
+        try self.jumpTo(done, span);
+        self.block = fail;
+        _ = try self.buildVariant(ty, refused, .{ .values = &.{} }, span, &dest);
+        try self.jumpTo(done, span);
+        self.block = done;
+        return dest.at;
+    }
+
+    fn columnarBufferOffsets(
+        self: *Lowerer,
+        columns: []const types_mod.ColumnarRecordColumn,
+        aggregate_alignment: u32,
+        capacity: InstId,
+        offsets: ?[]InstId,
+        fail: BlockId,
+        span: Span,
+    ) std.mem.Allocator.Error!InstId {
+        const typing = self.types();
         const limit = try self.emit(.constant, .u64, span, .{ .constant = std.math.maxInt(i64) });
         var end = try self.emit(.constant, .u64, span, .{ .constant = 0 });
-        for (columns) |column| {
+        for (columns, 0..) |column, i| {
             const alignment = typing.storageLayout(column.element).?.alignment;
             end = try self.alignColumnExtent(end, alignment, limit, fail, span);
+            if (offsets) |out| out[i] = end;
             if (column.stride == 0) continue;
             const remaining = try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = limit, .rhs = end } });
             const stride = try self.emit(.constant, .u64, span, .{ .constant = column.stride });
@@ -3208,14 +3229,7 @@ const Lowerer = struct {
             const bytes = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = capacity, .rhs = stride } });
             end = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = end, .rhs = bytes } });
         }
-        end = try self.alignColumnExtent(end, geometry.alignment, limit, fail, span);
-        _ = try self.buildVariant(ty, typing.successVariantOf(ty).?, .{ .values = &.{end} }, span, &dest);
-        try self.jumpTo(done, span);
-        self.block = fail;
-        _ = try self.buildVariant(ty, refused, .{ .values = &.{} }, span, &dest);
-        try self.jumpTo(done, span);
-        self.block = done;
-        return dest.at;
+        return self.alignColumnExtent(end, aggregate_alignment, limit, fail, span);
     }
 
     fn alignColumnExtent(self: *Lowerer, end: InstId, alignment: u32, limit: InstId, fail: BlockId, span: Span) std.mem.Allocator.Error!InstId {
@@ -3229,6 +3243,74 @@ const Lowerer = struct {
         const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = aligned, .rhs = limit } });
         try self.branchOn(fits, fail, span);
         return aligned;
+    }
+
+    fn relocateColumnarSlots(self: *Lowerer, row: TypeId, args: [5]InstId, span: Span) std.mem.Allocator.Error!InstId {
+        const typing = self.types();
+        const declined = try self.emit(.constant, .bool_, span, .{ .constant = 0 });
+        if (typing.get(row) != .struct_ or !typing.columnarRowFitsBuffer(row) or
+            typing.mayCarryDependencies(row)) return declined;
+        const columns = try self.gpa.alloc(types_mod.ColumnarRecordColumn, typing.fieldCount(row));
+        defer self.gpa.free(columns);
+        const geometry = typing.placeColumnarRecord(row, 1, std.math.maxInt(i64), columns) orelse return declined;
+        const offsets = try self.gpa.alloc(InstId, columns.len * 2);
+        defer self.gpa.free(offsets);
+
+        const destination, const source, const destination_capacity, const source_capacity, const live = args;
+        const fail = try self.b.addBlock();
+        const done = try self.b.addBlock();
+        const answer = try self.b.addLocal(.bool_, .value);
+        try self.checkColumnBuffer(destination, destination_capacity, live, columns, geometry.alignment, offsets[0..columns.len], fail, span);
+        try self.checkColumnBuffer(source, source_capacity, live, columns, geometry.alignment, offsets[columns.len..], fail, span);
+        const buffer_type = self.b.insts.items(.ty)[source.index()];
+
+        for (columns, offsets[0..columns.len], offsets[columns.len..]) |column, to, from| {
+            if (column.stride == 0) continue;
+            const stride = try self.emit(.constant, .u64, span, .{ .constant = column.stride });
+            const loop = try self.numericLoopUpTo(.{ .runtime = live }, span);
+            const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = loop.position, .rhs = stride } });
+            const source_offset = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = from, .rhs = offset } });
+            const destination_offset = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = to, .rhs = offset } });
+            const source_base = try self.fieldValue(source, buffer_type, "at", span);
+            const destination_base = try self.fieldValue(destination, buffer_type, "at", span);
+            const source_bytes = try self.fieldValue(source, buffer_type, "len", span);
+            const destination_bytes = try self.fieldValue(destination, buffer_type, "len", span);
+            const value_source = try self.checkedPhysicalStorageAddress(column.element, .{ source_base, source_bytes, source_offset }, span);
+            const value_destination = try self.checkedPhysicalStorageAddress(column.element, .{ destination_base, destination_bytes, destination_offset }, span);
+            if (self.isAggregate(column.element.ty)) {
+                _ = try self.emit(.move_value, column.element.ty, span, .{ .binary = .{ .lhs = value_destination, .rhs = value_source } });
+            } else {
+                try self.writeThrough(value_destination, column.element.ty, try self.readThrough(value_source, column.element.ty, span), span);
+            }
+            try self.endNumericLoop(loop, span);
+        }
+        try self.storeLocal(answer, .bool_, span, try self.emit(.constant, .bool_, span, .{ .constant = 1 }));
+        try self.jumpTo(done, span);
+        self.block = fail;
+        try self.storeLocal(answer, .bool_, span, declined);
+        try self.jumpTo(done, span);
+        self.block = done;
+        return self.loadLocal(answer, .bool_, span);
+    }
+
+    fn checkColumnBuffer(
+        self: *Lowerer,
+        buffer: InstId,
+        capacity: InstId,
+        live: InstId,
+        columns: []const types_mod.ColumnarRecordColumn,
+        alignment: u32,
+        offsets: []InstId,
+        fail: BlockId,
+        span: Span,
+    ) std.mem.Allocator.Error!void {
+        const buffer_type = self.b.insts.items(.ty)[buffer.index()];
+        const bytes = try self.fieldValue(buffer, buffer_type, "len", span);
+        const live_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = live, .rhs = capacity } });
+        try self.branchOn(live_fits, fail, span);
+        const extent = try self.columnarBufferOffsets(columns, alignment, capacity, offsets, fail, span);
+        const bytes_fit = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = extent, .rhs = bytes } });
+        try self.branchOn(bytes_fit, fail, span);
     }
 
     fn returnedVariantDestination(self: *Lowerer, value: ExprId, span: Span) std.mem.Allocator.Error!?Dest {
@@ -5224,8 +5306,13 @@ const Lowerer = struct {
     }
 
     const NumericLoop = struct { witness: mir_mod.IndexLoopId, counter: LocalId, position: InstId, more: InstId, header: BlockId, exit: BlockId };
+    const NumericLoopLimit = union(enum) { fixed: u64, runtime: InstId };
 
     fn numericLoop(self: *Lowerer, count: u64, span: Span) !NumericLoop {
+        return self.numericLoopUpTo(.{ .fixed = count }, span);
+    }
+
+    fn numericLoopUpTo(self: *Lowerer, count: NumericLoopLimit, span: Span) !NumericLoop {
         const counter = try self.b.addLocal(.u64, .value);
         try self.storeLocal(counter, .u64, span, try self.emit(.constant, .u64, span, .{ .constant = 0 }));
         const initialize = InstId.at(@intCast(self.b.insts.len - 1));
@@ -5235,7 +5322,10 @@ const Lowerer = struct {
         try self.jumpTo(header, span);
         self.block = header;
         const position = try self.loadLocal(counter, .u64, span);
-        const limit = try self.emit(.constant, .u64, span, .{ .constant = @intCast(count) });
+        const limit = switch (count) {
+            .fixed => |n| try self.emit(.constant, .u64, span, .{ .constant = n }),
+            .runtime => |id| id,
+        };
         const more = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = position, .rhs = limit } });
         _ = try self.b.setTerminator(self.block, .{
             .tag = .branch,
@@ -5243,7 +5333,9 @@ const Lowerer = struct {
             .span = span,
             .data = .{ .branch = .{ .cond = more, .then_block = body, .else_block = exit } },
         });
-        const witness = try self.b.beginIndexLoop(.{
+        // The fixed-index witness supplies a constant bound to the array
+        // optimizers. Runtime relocation uses its own checked live bound.
+        const witness = if (count == .fixed) try self.b.beginIndexLoop(.{
             .parent = self.b.current_index_loop,
             .initialize = initialize,
             .position = position,
@@ -5251,7 +5343,7 @@ const Lowerer = struct {
             .header = header,
             .body = body,
             .exit = exit,
-        });
+        }) else .none;
         self.block = body;
         return .{ .witness = witness, .counter = counter, .position = position, .more = more, .header = header, .exit = exit };
     }
@@ -5262,7 +5354,7 @@ const Lowerer = struct {
         try self.storeLocal(loop.counter, .u64, span, next);
         const step = InstId.at(@intCast(self.b.insts.len - 1));
         try self.jumpTo(loop.header, span);
-        self.b.endIndexLoop(loop.witness, step);
+        if (loop.witness != .none) self.b.endIndexLoop(loop.witness, step);
         self.block = loop.exit;
     }
 
@@ -6470,6 +6562,8 @@ const Lowerer = struct {
         }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
+        if (d == self.library.raw.slot_relocate_columns)
+            return self.relocateColumnarSlots(settled[0], args.items[1..6].*, span);
         if (d == self.library.raw.slot_release_is_empty) {
             const layout = self.types().layoutOf(settled[0]);
             const aligned_stride = @max(layout.size, 1) % layout.alignment == 0;
@@ -7641,9 +7735,15 @@ const Lowerer = struct {
     }
 
     fn checkedStorageAddress(self: *Lowerer, ty: TypeId, args: [3]InstId, span: Span) !InstId {
-        const layout = self.types().layoutOf(ty);
+        return self.checkedPhysicalStorageAddress(.{ .ty = ty, .array = .ordinary }, args, span);
+    }
+
+    fn checkedPhysicalStorageAddress(self: *Lowerer, storage: types_mod.StorageType, args: [3]InstId, span: Span) !InstId {
+        const layout = try self.mono.storageLayout(storage);
         const access = try self.checkedAddress(layout.size, layout.alignment, args, span);
-        return self.b.addRawAccess(self.block, .storage_addr, ty, span, access);
+        const address = try self.b.addRawAccess(self.block, .storage_addr, storage.ty, span, access);
+        self.b.insts.items(.array_storage)[address.index()] = storage.array;
+        return address;
     }
 
     /// The byte extent and alignment of an access share one checked address.

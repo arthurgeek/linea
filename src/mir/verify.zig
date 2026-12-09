@@ -548,7 +548,7 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
         out[i] = switch (mir.tagOf(id)) {
             .addr_of => .{ .origin = .{ .slot = .{ .local = mir.localOf(id), .off = 0 } }, .carrier = .{ .slot = mir.localOf(id) } },
             .observe => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = mir.unaryOf(id) } },
-            .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = id } },
+            .storage_addr => .{ .origin = .{ .heap = .{ .ty = mir.typeOf(id), .off = 0, .array = mir.storageOf(id).array } }, .carrier = .{ .inst = id } },
             .static_addr => .{ .origin = .{ .static = .{ .ty = mir.typeOf(id), .off = 0 } }, .carrier = .{ .inst = id } },
             .load => blk: {
                 const l = mir.localOf(id);
@@ -2103,12 +2103,15 @@ const Function = struct {
         const raw = mir.rawAccessOf(id);
         const is_load = mir.tagOf(id) != .store_raw;
         const typed = mir.tagOf(id) == .storage_addr;
-        const width: i128 = if (typed) self.layoutOf(mir.typeOf(id)).size else switch (mir.typeOf(id)) {
+        const storage = mir.storageOf(id);
+        if (storage.array.isGrowableColumnar() or (!typed and storage.array != .ordinary)) return self.badRawAccess(id);
+        const layout = self.module.layoutOfStorage(storage);
+        const width: i128 = if (typed) layout.size else switch (mir.typeOf(id)) {
             .u64 => 8,
             .u8 => 1,
             else => return self.badRawAccess(id),
         };
-        const alignment_bytes: i128 = if (typed) self.layoutOf(mir.typeOf(id)).alignment else width;
+        const alignment_bytes: i128 = if (typed) layout.alignment else width;
         if ((is_load and raw.value != .none) or
             (!is_load and !self.precedes(raw.value, id)) or
             !self.precedes(raw.address, id) or

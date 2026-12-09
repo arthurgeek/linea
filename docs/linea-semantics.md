@@ -5547,6 +5547,13 @@ if the row cannot be laid out in the backing buffer or the extent exceeds
 the target's signed pointer offset range. The query forms no address and
 acquires no storage.
 
+The private `std.mem` primitive `slot_relocate_columns` takes a row shape,
+an exclusive destination buffer, an observed source buffer, both backing
+capacities and a live row count. It checks both geometries and complete
+buffer extents before moving any live field. It answers false on refusal
+without writing either buffer. It runs no user release operation and never
+moves spare rows.
+
 The private `std.mem` primitive `slot_release_is_empty` takes the element
 shape and a consuming function value. The compiler answers whether the
 function directly names an empty body and the slot stride is aligned for
