@@ -4182,6 +4182,39 @@ test "columnar Vec survives canonical Option and Result construction and matchin
     }
 }
 
+test "columnar Vec cannot be returned in a canonical Result failure payload" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Particles = mem.Vec[Particle]
+        \\fn fail(sink value: Particles) -> Result[Particles, Particles] {
+        \\    return .Err(value)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let value: Particles = mem.Vec.new()
+        \\    let _answer = fail(value)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("a columnar collection cannot be stored in an ordinary variant payload", sink.items()[0].message);
+}
+
 test "columnar Vec survives Result propagation and keeps an ordinary error" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
