@@ -2095,6 +2095,23 @@ const ArrayResultFlow = struct {
         return Mode.forStorage(bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null);
     }
 
+    /// An inhabited failure contributes the storage of its payload. An
+    /// ordinary error stays ordinary even when its carrier has a columnar Ok.
+    fn recordPropagatedFailure(self: *ArrayResultFlow, types: Typing, carrier: TypeId, site: Value, operand: ExprId, result: Fact) !bool {
+        const failure = types.failureVariantOf(carrier) orelse return false;
+        if (types.variantFieldCount(carrier, failure) != 0 and types.variantFieldType(carrier, failure, 0) == .never)
+            return false;
+
+        const payload = types.columnarSumPayload(carrier);
+        if (self.typing.try_conversions.contains(site.expr)) {
+            // A conversion owns its result layout independently of the input.
+            self.seed(result, .unresolved);
+        } else if (payload != null and payload.?.variant == failure and columnarCollectionCandidate(types, carrier)) {
+            try self.connectValue(site.instance, operand, result);
+        } else self.seed(result, .ordinary);
+        return true;
+    }
+
     fn recordBody(
         self: *ArrayResultFlow,
         flow: *const @import("../ownership/cfg.zig").ValueFlow,
@@ -2158,11 +2175,18 @@ const ArrayResultFlow = struct {
                 switch (tag) {
                     .returned => if (result) |destination| {
                         if (sum_return) |sum| {
-                            const exit = self.ast.exprTag(operations.items(.expression)[index]);
+                            const exit = operations.items(.expression)[index];
                             // A newly formed ordinary alternative uses the
                             // result layout selected by its columnar payload.
-                            if (exit == .try_ and sum.ordinary_is_failure) continue;
-                            if (exit != .try_ and typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
+                            if (self.ast.exprTag(exit) == .try_) {
+                                if (!sum.ordinary_is_failure) {
+                                    const carrier = try scope.through(pool, self.typing.exprType(source));
+                                    if (try self.recordPropagatedFailure(pool.view(), carrier, .{ .instance = instance, .expr = exit }, source, destination))
+                                        returns_value = true;
+                                }
+                                continue;
+                            }
+                            if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
                         }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;

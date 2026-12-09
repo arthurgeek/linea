@@ -4249,7 +4249,8 @@ test "columnar Vec survives canonical Option and Result construction and matchin
         defer arena.deinit();
         const gpa = arena.allocator();
         var sink = Sink.init(gpa);
-        const wrapper = if (std.mem.eql(u8, example.constructor, "Err"))
+        const returns_error = std.mem.eql(u8, example.constructor, "Err");
+        const wrapper = if (returns_error)
             \\    if !failed {
             \\        let value: mem.Vec[Particle] = mem.Vec.new()
             \\        return .Err(value)
@@ -4261,6 +4262,13 @@ test "columnar Vec survives canonical Option and Result construction and matchin
                 \\    let value: mem.Vec[Particle] = mem.Vec.new()
                 \\    .{s}(value)
             , .{ example.empty_value, example.constructor });
+        const relay = if (returns_error)
+            \\fn relay(sink input: Result[(), mem.Vec[Particle]]) -> Result[(), mem.Vec[Particle]] {
+            \\    input?
+            \\    .Ok(())
+            \\}
+        else
+            "";
         const source = try std.fmt.allocPrint(gpa,
             \\import std.mem
             \\@copyable
@@ -4268,6 +4276,7 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             \\fn wrap(failed: Bool) -> {s} {{
             \\{s}
             \\}}
+            \\{s}
             \\fn take(sink wrapped: {s}) -> mem.Vec[Particle] {{
             \\    match wrapped {{
             \\        {s}(value) => value,
@@ -4275,10 +4284,10 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             \\    }}
             \\}}
             \\fn main() -> UInt8 {{
-            \\    let _present = take(wrap(false))
+            \\    let _present = take({s})
             \\    panic("finished")
             \\}}
-        , .{ example.carrier, wrapper, example.carrier, example.constructor, example.empty_pattern });
+        , .{ example.carrier, wrapper, relay, example.carrier, example.constructor, example.empty_pattern, if (returns_error) "relay(wrap(false))" else "wrap(false)" });
         var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
         defer semantics.deinit(gpa);
         if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
@@ -4304,7 +4313,7 @@ test "columnar Vec survives canonical Option and Result construction and matchin
             if (origin.body != .declaration or origin.body.declaration == .none) continue;
             const name = ast.tokenText(ast.declName(origin.body.declaration));
             const result = function.storageOf(site.call);
-            if (std.mem.eql(u8, name, "wrap")) {
+            if (std.mem.eql(u8, name, "wrap") or std.mem.eql(u8, name, "relay")) {
                 try testing.expect(result.array == .columnar_vec);
                 try testing.expect(lowered.types.columnarSumLayout(result) != null);
                 try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
