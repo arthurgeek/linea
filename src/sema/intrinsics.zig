@@ -330,6 +330,8 @@ pub const RawAccesses = struct {
     stride: DeclId = DeclId.none,
     slot_column_extent: DeclId = .none,
     slot_relocate_columns: DeclId = .none,
+    slot_take_columnar: DeclId = .none,
+    slot_put_columnar: DeclId = .none,
     vec_reserve: DeclId = .none,
     vec_reserve_columnar: DeclId = .none,
     storage_reserve_columns: DeclId = .none,
@@ -517,6 +519,8 @@ pub const RawAccesses = struct {
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
             .slot_column_extent = rawAccessDecl(program, ast, "slot_column_extent", 2),
             .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
+            .slot_take_columnar = rawAccessDecl(program, ast, "slot_take_columnar", 5),
+            .slot_put_columnar = rawAccessDecl(program, ast, "slot_put_columnar", 5),
             .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
             .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
             .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
@@ -1003,8 +1007,15 @@ pub const RawAccesses = struct {
         return null;
     }
 
+    pub fn columnarSlotTransfer(self: RawAccesses, d: DeclId) ?enum { take, put } {
+        if (d == .none) return null;
+        if (d == self.slot_take_columnar) return .take;
+        if (d == self.slot_put_columnar) return .put;
+        return null;
+    }
+
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

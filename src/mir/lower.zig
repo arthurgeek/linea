@@ -3279,11 +3279,7 @@ const Lowerer = struct {
             const destination_bytes = try self.fieldValue(destination, buffer_type, "len", span);
             const value_source = try self.checkedPhysicalStorageAddress(column.element, .{ source_base, source_bytes, source_offset }, span);
             const value_destination = try self.checkedPhysicalStorageAddress(column.element, .{ destination_base, destination_bytes, destination_offset }, span);
-            if (self.isAggregate(column.element.ty)) {
-                _ = try self.emit(.move_value, column.element.ty, span, .{ .binary = .{ .lhs = value_destination, .rhs = value_source } });
-            } else {
-                try self.writeThrough(value_destination, column.element.ty, try self.readThrough(value_source, column.element.ty, span), span);
-            }
+            try self.moveColumnarField(column.element.ty, value_destination, value_source, span);
             try self.endNumericLoop(loop, span);
         }
         try self.storeLocal(answer, .bool_, span, try self.emit(.constant, .bool_, span, .{ .constant = 1 }));
@@ -3293,6 +3289,69 @@ const Lowerer = struct {
         try self.jumpTo(done, span);
         self.block = done;
         return self.loadLocal(answer, .bool_, span);
+    }
+
+    /// Transfer one row between its ordinary value and checked column slots.
+    /// The take path supplies the live extent; initial insertion is bounded
+    /// by capacity. Both prove all columns before accessing the first field.
+    fn transferColumnarSlot(
+        self: *Lowerer,
+        row: TypeId,
+        buffer: InstId,
+        capacity: InstId,
+        live: InstId,
+        index: InstId,
+        value: ?InstId,
+        span: Span,
+    ) std.mem.Allocator.Error!InstId {
+        const typing = self.types();
+        const ordinary = value orelse try self.baseFor(row, span, null);
+        const fail = try self.b.addBlock();
+        const done = try self.b.addBlock();
+        if (typing.get(row) == .struct_ and typing.columnarRowFitsBuffer(row) and !typing.mayCarryDependencies(row)) {
+            const columns = try self.gpa.alloc(types_mod.ColumnarRecordColumn, typing.fieldCount(row));
+            defer self.gpa.free(columns);
+            if (typing.placeColumnarRecord(row, 1, std.math.maxInt(i64), columns)) |geometry| {
+                const offsets = try self.gpa.alloc(InstId, columns.len);
+                defer self.gpa.free(offsets);
+                const fits = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = index, .rhs = live } });
+                try self.branchOn(fits, fail, span);
+                try self.checkColumnBuffer(buffer, capacity, live, columns, geometry.alignment, offsets, fail, span);
+                const buffer_type = self.b.insts.items(.ty)[buffer.index()];
+                const base = try self.fieldValue(buffer, buffer_type, "at", span);
+                const bytes = try self.fieldValue(buffer, buffer_type, "len", span);
+                for (columns, offsets, 0..) |column, begin, i| {
+                    if (column.stride == 0) continue;
+                    const member: u32 = @intCast(i);
+                    const stride = try self.emit(.constant, .u64, span, .{ .constant = column.stride });
+                    const delta = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = index, .rhs = stride } });
+                    const offset = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = begin, .rhs = delta } });
+                    const slot = try self.checkedPhysicalStorageAddress(column.element, .{ base, bytes, offset }, span);
+                    const field = try self.fieldAddr(ordinary, column.element.ty, typing.fieldOffset(row, member), .at(member), span);
+                    const destination, const source = if (value != null) .{ slot, field } else .{ field, slot };
+                    try self.moveColumnarField(column.element.ty, destination, source, span);
+                }
+                try self.jumpTo(done, span);
+            }
+        }
+        try self.jumpTo(fail, span);
+        self.block = fail;
+        _ = try self.b.setTerminator(self.block, .{
+            .tag = .trap,
+            .ty = .unit,
+            .span = span,
+            .data = .{ .trap = .{ .kind = .index_out_of_bounds } },
+        });
+        self.block = done;
+        return if (value != null) self.nothing(.unit, span) else self.readThrough(ordinary, row, span);
+    }
+
+    fn moveColumnarField(self: *Lowerer, ty: TypeId, destination: InstId, source: InstId, span: Span) std.mem.Allocator.Error!void {
+        if (self.isAggregate(ty)) {
+            _ = try self.emit(.move_value, ty, span, .{ .binary = .{ .lhs = destination, .rhs = source } });
+        } else {
+            try self.writeThrough(destination, ty, try self.readThrough(source, ty, span), span);
+        }
     }
 
     fn checkColumnBuffer(
@@ -6566,6 +6625,13 @@ const Lowerer = struct {
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
         if (d == self.library.raw.slot_relocate_columns)
             return self.relocateColumnarSlots(settled[0], args.items[1..6].*, span);
+        if (self.library.raw.columnarSlotTransfer(d)) |transfer| {
+            const all = args.items;
+            return switch (transfer) {
+                .put => self.transferColumnarSlot(settled[0], all[1], all[2], all[2], all[3], all[4], span),
+                .take => self.transferColumnarSlot(settled[0], all[1], all[2], all[3], all[4], null, span),
+            };
+        }
         if (d == self.library.raw.slot_release_is_empty) {
             const layout = self.types().layoutOf(settled[0]);
             const aligned_stride = @max(layout.size, 1) % layout.alignment == 0;

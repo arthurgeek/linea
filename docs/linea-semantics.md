@@ -5554,6 +5554,12 @@ buffer extents before moving any live field. It answers false on refusal
 without writing either buffer. It runs no user release operation and never
 moves spare rows.
 
+The private `std.mem` primitives `slot_put_columnar` and
+`slot_take_columnar` transfer a complete owned row between its ordinary
+value and the columns in an exclusive backing buffer. Insertion checks
+capacity. Taking a row checks the live count and cannot reach spare
+capacity. Both check the buffer geometry before moving any field.
+
 The private `std.mem` primitive `slot_release_is_empty` takes the element
 shape and a consuming function value. The compiler answers whether the
 function directly names an empty body and the slot stride is aligned for
