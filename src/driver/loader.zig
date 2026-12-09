@@ -4094,6 +4094,7 @@ test "columnar Vec reserve selects verified columnar backing growth" {
         \\fn main() -> UInt8 {
         \\    var particles: mem.Vec[Particle] = mem.Vec.new()
         \\    &particles.reserve(7).unwrap()
+        \\    &particles.push(.{ tag = 3, age = 28 }).unwrap()
         \\    var plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
         \\    &plain.reserve(7).unwrap()
         \\    panic("finished")
@@ -4115,6 +4116,7 @@ test "columnar Vec reserve selects verified columnar backing growth" {
 
     const mir_mod = @import("../mir/mir.zig");
     var ordinary = false;
+    var columnar_push = false;
     var columnar: ?*mir_mod.Mir = null;
     var other_target: ?mir_mod.FunctionId = null;
     for (lowered.functions, lowered.origins, 0..) |*function, origin, index| {
@@ -4127,9 +4129,11 @@ test "columnar Vec reserve selects verified columnar backing growth" {
             try testing.expectEqual(.columnar_vec, function.slotStorageOf(.at(0)).array);
             columnar = function;
         }
+        if (std.mem.eql(u8, name, "_push_columnar"))
+            columnar_push = columnar_push or function.slotStorageOf(.at(0)).array == .columnar_vec;
         if (std.mem.eql(u8, name, "grow_columns")) other_target = .at(@intCast(index));
     }
-    try testing.expect(ordinary);
+    try testing.expect(ordinary and columnar_push);
     const function = columnar orelse return error.MissingColumnarReserve;
     const unapproved = other_target orelse return error.MissingColumnarGrowth;
     for (function.insts.items(.tag), 0..) |tag, index| {

@@ -449,6 +449,8 @@ pub fn lower(
     pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
+    pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;
+    pool.raw_accesses.storage_push_columns = typing.raw_accesses.storage_push_columns;
     owned_pool = pool;
 
     // Keep each transferred allocation owned until the final function handoff.

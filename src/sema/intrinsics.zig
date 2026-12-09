@@ -335,6 +335,9 @@ pub const RawAccesses = struct {
     vec_reserve: DeclId = .none,
     vec_reserve_columnar: DeclId = .none,
     storage_reserve_columns: DeclId = .none,
+    vec_push: DeclId = .none,
+    vec_push_columnar: DeclId = .none,
+    storage_push_columns: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -524,6 +527,9 @@ pub const RawAccesses = struct {
             .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
             .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
             .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
+            .vec_push = memberOf(program, ast, "mem", "Vec", "push"),
+            .vec_push_columnar = memberOf(program, ast, "mem", "Vec", "_push_columnar"),
+            .storage_push_columns = memberOf(program, ast, "mem", "Storage", "push_columns"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
@@ -1011,6 +1017,20 @@ pub const RawAccesses = struct {
         if (d == .none) return null;
         if (d == self.slot_take_columnar) return .take;
         if (d == self.slot_put_columnar) return .put;
+        return null;
+    }
+
+    pub fn columnarVectorMethod(self: RawAccesses, d: DeclId) ?DeclId {
+        if (d != .none and d == self.vec_reserve and self.vec_reserve_columnar != .none) return self.vec_reserve_columnar;
+        if (d != .none and d == self.vec_push and self.vec_push_columnar != .none) return self.vec_push_columnar;
+        return null;
+    }
+
+    /// Only these specialized bodies can lend the vector's backing header
+    /// to their corresponding storage operation.
+    pub fn columnarVectorBacking(self: RawAccesses, d: DeclId) ?DeclId {
+        if (d != .none and d == self.vec_reserve_columnar and self.storage_reserve_columns != .none) return self.storage_reserve_columns;
+        if (d != .none and d == self.vec_push_columnar and self.storage_push_columns != .none) return self.storage_push_columns;
         return null;
     }
 

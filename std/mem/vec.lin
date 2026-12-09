@@ -1111,6 +1111,12 @@ impl[T, A: Allocator] Vec[T, A] {
 }
 
 impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
+    fn _push_columnar(inout self: Self, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
+        &self.storage.push_columns(self.len, value)?
+        self.len += 1
+        .Ok(())
+    }
+
     // Append a copy of each element of `items` after the live ones, reserving
     // room for all of them first. A refused allocation leaves the vector
     // unchanged. The elements are Owned, so the vector keeps nothing of

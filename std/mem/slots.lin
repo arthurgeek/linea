@@ -414,6 +414,62 @@ impl[T: Copyable, A: Allocator] Storage[T, A] {
     }
 }
 
+impl[T: Copyable + Owned, A: Allocator] Storage[T, A] {
+    fn push_columns(inout self: Self, live: UInt64, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
+        match &self.reserve_columns(live, 1) {
+            Ok(_) => {},
+            Err(reason) => return .Err(.{ reason, value }),
+        }
+        let shape: SlotType[T] = .Type
+        match exchange(&self.buffer, .None) {
+            Some(backing) => {
+                var buffer = backing
+                slot_put_columnar(shape, &buffer, self.len, live, value)
+                exchange(&self.buffer, .Some(buffer)).release()
+            },
+            None => {
+                let bytes = slot_column_extent(shape, 1).unwrap()
+                if bytes != 0 {
+                    panic("a live columnar row requires backing storage")
+                }
+                let _ = value
+            },
+        }
+        .Ok(())
+    }
+
+    test "columnar storage push returns the original row when allocation is refused" {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(1)).unwrap()
+        var storage: Storage[ColumnExtentTestRow, TestHandle[SystemAllocator]] = .{
+            buffer = .None,
+            allocator = log.handle(),
+            at = address.nowhere(),
+            len = 0,
+        }
+        defer storage.dispose()
+        let refused = &storage.push_columns(0, .{ tag = 31, value = 4000 })
+        let original = match refused {
+            Err(PushFailure { reason: _, value: returned }) => returned,
+            Ok(_) => return testing.assert(false, "push did not report allocator refusal"),
+        }
+        testing.assert_eq(original.tag, UInt8(31), "refused push changed the original tag")?
+        testing.assert_eq(original.value, UInt64(4000), "refused push changed the original word")?
+        testing.assert_eq(storage.len, UInt64(0), "refused push changed capacity")?
+        testing.assert(storage.buffer.is_none(), "refused push published a backing buffer")?
+        let accepted = &storage.push_columns(0, original)
+        accepted.unwrap()
+        testing.assert_eq(storage.len, UInt64(4), "successful push did not grow backing capacity")?
+        match read storage.buffer {
+            Some(buffer) => {
+                testing.assert_eq(buffer.load_byte(0), UInt8(31), "push lost the tag")?
+                testing.assert_eq(buffer.load(8), UInt64(4000), "push lost the word")?
+            },
+            None => return testing.assert(false, "successful push did not install backing storage"),
+        }
+        .Ok(())
+    }
+}
+
 // A directly selected empty releaser can share the highest slot's checks
 // across the aligned range. Unknown and effectful releasers visit every slot.
 extern fn slot_release_is_empty[T](shape: SlotType[T], releaser: fn(sink self: T)) -> Bool

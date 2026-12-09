@@ -2042,24 +2042,26 @@ const Function = struct {
         // The validated header field supplies a value, never a borrow or
         // a writable place that could change the collection's live extent.
         if (mir.tagOf(id) == .load_indirect and mir.typeOf(id) == .u64) return true;
-        if (mir.tagOf(id) == .call and self.reservesColumnarStorage()) {
-            const call = mir.callOf(id);
-            if (call.func.index() < self.module.origins.len and call.args.len != 0 and call.args[0] == operand) {
-                const body = self.module.originOf(call.func).body;
-                const reserve = self.module.types.raw_accesses.storage_reserve_columns;
-                if (body == .declaration and reserve != .none and body.declaration == reserve) return true;
+        if (self.columnarBackingRoutine()) |allowed| {
+            if (mir.tagOf(id) == .store_indirect and mir.typeOf(operand) == .u64 and
+                allowed == self.module.types.raw_accesses.storage_push_columns) return true;
+            if (mir.tagOf(id) == .call) {
+                const call = mir.callOf(id);
+                if (call.func.index() < self.module.origins.len and call.args.len != 0 and call.args[0] == operand) {
+                    const body = self.module.originOf(call.func).body;
+                    if (body == .declaration and body.declaration == allowed) return true;
+                }
             }
         }
         try self.reportInstruction(id, "%{d} uses a columnar collection header address outside a length read", .{id.index()});
         return false;
     }
 
-    fn reservesColumnarStorage(self: *const Function) bool {
-        if (self.id.index() >= self.module.origins.len) return false;
-        const reserve = self.module.types.raw_accesses.vec_reserve_columnar;
+    fn columnarBackingRoutine(self: *const Function) ?@import("../syntax/node.zig").DeclId {
+        if (self.id.index() >= self.module.origins.len or self.mir.param_count == 0 or
+            self.mir.slotStorageOf(.at(0)).array != .columnar_vec) return null;
         const body = self.module.originOf(self.id).body;
-        return reserve != .none and body == .declaration and body.declaration == reserve and
-            self.mir.param_count != 0 and self.mir.slotStorageOf(.at(0)).array == .columnar_vec;
+        return if (body == .declaration) self.module.types.raw_accesses.columnarVectorBacking(body.declaration) else null;
     }
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
@@ -2443,7 +2445,7 @@ const Function = struct {
                     mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
                     mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == length.offset) return true;
             }
-            if (self.reservesColumnarStorage()) {
+            if (self.columnarBackingRoutine() != null) {
                 if (types.columnarVectorSlots(base)) |member| {
                     if (@intFromEnum(field.part) == member.ordinal and mir.typeOf(id) == member.ty and
                         mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
