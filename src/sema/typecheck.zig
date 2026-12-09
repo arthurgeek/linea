@@ -40699,7 +40699,26 @@ const Checker = struct {
                         .expected = .{ .ty = hint, .reason = .parameter, .at = self.locOf(a), .inference = settling },
                     };
                 };
-                const observed = if (walked[j]) self.builder.exprType(value) else try self.check(value, if (pass == .operand) operand.?.expected else null);
+                const context: ?Expected = if (pass == .operand) operand.?.expected else context: {
+                    // A marked column forms its temporary View at the call
+                    // site. Inference must see that descriptor when it uses
+                    // the writable destination to settle generic arguments.
+                    if (params[j].convention == .inout and self.ast.exprTag(a) == .marked and
+                        self.ast.exprTag(self.ast.withoutGroups(value)) == .field)
+                    {
+                        if (self.raw_accesses.collectionOf(&self.builder, declared)) |collection| {
+                            if (collection.kind == .view) break :context .{
+                                .ty = declared,
+                                .source = .{ .argument = .{ .call = id, .argument = a } },
+                                .at = self.locOf(a),
+                                .reason = .parameter,
+                                .inference = settling,
+                            };
+                        }
+                    }
+                    break :context null;
+                };
+                const observed = if (walked[j]) self.builder.exprType(value) else try self.check(value, context);
                 const got = if (over != .none and readsSelf(self.ast, params[j])) try self.inherentReceiver(d, observed) else observed;
                 walked[j] = true;
                 if (got == .poison) {

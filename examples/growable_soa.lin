@@ -1,0 +1,73 @@
+// A narrowed column is a contiguous slice for CPU SIMD and device uploads.
+import std.bench
+import std.gpu
+import std.mem
+import std.simd
+import std.testing
+
+@(copyable, derive(Release))
+struct Reading {
+    id: UInt64,
+    signal: Float32,
+}
+
+fn readings() -> @soa mem.Vec[Reading] {
+    var rows: @soa mem.Vec[Reading] = mem.Vec.new()
+    &rows.reserve(37).unwrap()
+    for i in UInt64(0)..25 {
+        &rows.push(.{ id = i, signal = Float32(i) }).unwrap()
+    }
+    rows
+}
+
+fn calibrate(signal: Float32) -> Float32 {
+    signal * 2.0
+}
+
+fn calibrate_prefix(values: mem.Slice[Float32], active: UInt64) -> [Float32; 21]
+where requires(active <= 21) {
+    var output: @simd [Float32; 21] = mem.filled(-1.0)
+    for i in UInt64(0)..active {
+        output[i] = values[i] * 2.0
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    defer var rows: @soa mem.Vec[Reading] = readings()
+    let selected: @soa mem.Slice[Reading] = rows.as_slice().subspan(start: 2, count: bench.black_box(UInt64(17))).unwrap()
+    let signals = selected.signal
+    let calculated = calibrate_prefix(signals, signals.length())
+    let loaded: [Float32; 20] = simd.load_partial(signals, signals.length(), Float32(-1.0))
+    if loaded[0] != 2.0 || loaded[16] != 18.0 || loaded[17] != -1.0 || calculated[0] != 4.0 || calculated[16] != 36.0 || calculated[17] != -1.0 {
+        return 1
+    }
+
+    let replacement: @simd [Float32; 20] = bench.black_box(mem.filled[Float32, 20](42.0))
+    simd.store_partial(&rows.signal, replacement, bench.black_box(UInt64(17)))
+    if rows[0].signal == 42.0 && rows[16].signal == 42.0 && rows[17].signal == 17.0 && rows[16].id == 16 {
+        0
+    } else {
+        2
+    }
+}
+
+test "a narrowed growable column uploads and runs on the device" {
+    defer let device = match gpu.Device.open() {
+        Ok(opened) => opened,
+        Err(error) => {
+            testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    defer let rows = readings()
+    let selected: @soa mem.Slice[Reading] = rows.as_slice().subspan(start: 2, count: 5).unwrap()
+    let signals = selected.signal
+    defer let input = device.upload(signals, [signals.length()]).unwrap()
+    defer let output = input.map(calibrate).unwrap()
+    defer let host = gpu.download(output).unwrap()
+    testing.assert_eq(host.length(), UInt64(5), "device result included rows outside the narrowed range")?
+    for i in UInt64(0)..host.length() {
+        testing.assert_eq(host[i].to_bits(), calibrate(Float32(i + 2)).to_bits(), "device result used the wrong column rows")?
+    }
+}
