@@ -4342,7 +4342,7 @@ test "columnar borrowed range preserves its layout through a generic known call"
         \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
         \\    if observe_vector(borrow particles) != 805 { return 28 }
         \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
-        \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(mem.system())
+        \\    var markers: mem.Vec[Marker] = mem.Vec.new_in(particles.allocator())
         \\    &markers.push(Marker {}).unwrap()
         \\    let marker_rows = markers.as_slice()
         \\    let _marker = copy(marker_rows[0])

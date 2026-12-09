@@ -202,6 +202,8 @@ pub const RawAccesses = struct {
     vec: DeclId = .none,
     vec_new: DeclId = .none,
     vec_new_in: DeclId = .none,
+    vec_allocator: DeclId = .none,
+    storage_allocator: DeclId = .none,
     /// `mem.Kept`, the addresses that own a task body kept in bytes.
     kept: DeclId = .none,
     /// `mem.vector_from_buffer` and `mem.vector_into_buffer`, which make a
@@ -561,6 +563,8 @@ pub const RawAccesses = struct {
             .storage_finish_columns = memberOf(program, ast, "mem", "Storage", "finish_columns"),
             .vec_finish = memberOf(program, ast, "mem", "Vec", "finish"),
             .vec_as_slice = memberOf(program, ast, "mem", "Vec", "as_slice"),
+            .vec_allocator = memberOf(program, ast, "mem", "Vec", "allocator"),
+            .storage_allocator = memberOf(program, ast, "mem", "Storage", "allocator"),
             .slice_subspan_method = memberOf(program, ast, "mem", "Slice", "subspan"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
@@ -1072,6 +1076,7 @@ pub const RawAccesses = struct {
         if (d != .none and d == self.vec_truncate_columnar and self.storage_release_columns != .none) return self.storage_release_columns;
         if (d != .none and d == self.vec_release_columnar and self.storage_finish_columns != .none) return self.storage_finish_columns;
         if (d != .none and d == self.vec_finish and self.storage_dispose != .none) return self.storage_dispose;
+        if (d != .none and d == self.vec_allocator and self.storage_allocator != .none) return self.storage_allocator;
         return null;
     }
 
