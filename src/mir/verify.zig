@@ -327,10 +327,15 @@ pub fn verify(
 ///
 /// **Bound:** one pass over each static's parts, and one member lookup per part.
 fn verifyColumnLayouts(gpa: std.mem.Allocator, module: *const Module, sink: *Sink) std.mem.Allocator.Error!bool {
+    var ground: types_mod.Groundness = .{};
+    defer ground.deinit(gpa);
     for (module.types.fields.items(.layout), module.types.fields.items(.ty)) |mode, ty| {
-        if (mode.isGrowableColumnar() and
-            module.types.columnarCollectionStorageLayout(.{ .ty = ty, .array = mode }) == null)
-            return columnLayoutDefect(sink);
+        if (!mode.isGrowableColumnar()) continue;
+        if (ty.index() >= module.types.pool.len) return columnLayoutDefect(sink);
+        if (module.types.columnarCollectionStorageLayout(.{ .ty = ty, .array = mode }) != null) continue;
+        // A generic declaration has no physical storage of its own. Every
+        // ground instantiation must satisfy the checked descriptor layout.
+        if (try ground.check(gpa, &module.types, ty)) return columnLayoutDefect(sink);
     }
     var expected = mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

@@ -13227,6 +13227,7 @@ pub const Typing = struct {
                             const first_field = self.pool.items[@intFromEnum(made)].struct_.first_field;
                             self.fields.items(.ty)[first_field + k] = to;
                         }
+                        self.setFieldStorageLayout(made, @intCast(k), self.fields.items(.layout)[x.first_field + k]);
                     }
                 },
                 .enum_ => |e| {
@@ -13543,6 +13544,16 @@ pub const Typing = struct {
                 pool.declOfType(t) == self.certified_storage and pool.instanceOf(t) != null;
             try self.partChanged(t, self.fields.items(.ty)[x.first_field + i], ty, raw_storage_part);
             self.fields.items(.ty)[x.first_field + i] = ty;
+        }
+
+        /// Sets a declared field's physical layout independently of its type.
+        /// A refill also copies it to instances created before the field was read.
+        pub fn setFieldStorageLayout(self: *Builder, t: TypeId, i: u32, layout: ArrayStorage) void {
+            const field = self.get(t).struct_.first_field + i;
+            const current = &self.fields.items(.layout)[field];
+            if (current.* == layout) return;
+            self.forgetLayouts();
+            current.* = layout;
         }
 
         /// Enters a declared newtype, returning its handle.

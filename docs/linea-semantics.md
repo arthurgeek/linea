@@ -2833,7 +2833,10 @@ Taking a function value with such a signature requires a callable ABI
 that preserves the physical descriptor. The canonical `Vec.new()` and
 `Vec.new_in()` constructors can form columnar storage in a qualified binding
 or return. Other functions supply the representation of their own result.
-A qualified binding or result checks that representation.
+A qualified binding or result checks that representation. A record may declare
+a qualified collection field. The record uses the field's physical layout
+after substituting type arguments. The initializer must supply that layout,
+and a borrowed field retains its backing dependency during record transfers.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot

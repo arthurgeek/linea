@@ -1794,6 +1794,13 @@ fn instantiateWithReceipts(
             break;
         }
     }
+    var has_qualified_collection_fields = false;
+    for (typing.fields.items(.layout)) |mode| {
+        if (!mode.isGrowableColumnar()) continue;
+        has_qualified_collection_fields = true;
+        out.builder.has_growable_construction = true;
+        break;
+    }
     if (purpose != .program) for (cases) |case| try out.case_roots.put(gpa, case.decl, {});
     var request_names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
     defer request_names.deinit(gpa);
@@ -1872,7 +1879,7 @@ fn instantiateWithReceipts(
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
     try reportOversizedTypes(sink, program, &out.pool, @intCast(typing.pool.len), &typing.written_arrays);
-    if (typing.columnar_fields.len != 0) try prepareQualifiedFieldColumns(sink, program, &out.pool);
+    if (typing.columnar_fields.len != 0 or has_qualified_collection_fields) try prepareQualifiedFields(sink, program, typing, &out.pool);
 
     out.builder.request_owner_names = null;
     try out.pool.seal();
@@ -1881,11 +1888,11 @@ fn instantiateWithReceipts(
 
 /// Fields keep their written layout through substitution. Validate the concrete
 /// row and intern the column types before any physical storage is lowered.
-fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, pool: *Typing.Builder) !void {
+fn prepareQualifiedFields(sink: *Sink, program: *const ExpandedProgram, typing: *const Typing, pool: *Typing.Builder) !void {
     var arena = std.heap.ArenaAllocator.init(pool.gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var prepared: std.AutoHashMapUnmanaged(TypeId, bool) = .empty;
+    var prepared: std.AutoHashMapUnmanaged(types_mod.StorageType, bool) = .empty;
     var qualified: std.AutoHashMapUnmanaged(DeclId, []const u32) = .empty;
     const ast = &program.ast;
     const count = pool.view().pool.len;
@@ -1900,7 +1907,7 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
             const declared = pool.typeOfDecl(decl) orelse unreachable;
             var ordinals: std.ArrayList(u32) = .empty;
             for (0..fields.len) |ordinal| {
-                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array == .columnar)
+                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array != .ordinary)
                     try ordinals.append(scratch, @intCast(ordinal));
             }
             entry.value_ptr.* = ordinals.items;
@@ -1913,11 +1920,11 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
         for (entry.value_ptr.*) |ordinal| {
             const field = pool.view().fieldStorage(owner, ordinal);
             if (field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
-            const result = try prepared.getOrPut(scratch, field.ty);
-            if (!result.found_existing) result.value_ptr.* = try pool.prepareColumnarArray(field.ty);
+            const result = try prepared.getOrPut(scratch, field);
+            if (!result.found_existing) result.value_ptr.* = try prepareQualifiedStorage(pool, typing, field.ty, field.array);
             if (!result.value_ptr.*) {
                 const at = fields[ordinal].name;
-                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
+                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", if (field.array == .columnar) "instantiate the field with a fixed array of owned, copyable records" else "instantiate the field with a collection of owned, copyable records");
             }
         }
     }
@@ -1957,7 +1964,7 @@ fn qualifiedResultStorage(ast: *const Ast, resolution: *const Resolution, typing
     return typecheck.writtenColumnarStorage(typing.raw_accesses, typing.*, typing.declReturn(key.body.declaration));
 }
 
-fn prepareQualifiedSignatureStorage(pool: *Typing.Builder, typing: *const Typing, ty: TypeId, required: types_mod.ArrayStorage) !bool {
+fn prepareQualifiedStorage(pool: *Typing.Builder, typing: *const Typing, ty: TypeId, required: types_mod.ArrayStorage) !bool {
     if (required == .columnar) return pool.prepareColumnarArray(ty);
     const types = pool.view();
     const collection = typing.raw_accesses.collectionOf(&types, types.observedReceiver(ty).receiver) orelse return false;
@@ -2890,7 +2897,7 @@ fn settleArrayResults(
             .row_observation => if (columnar or growable) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
             .row_walk => if (growable) "a columnar collection cannot lend whole rows during iteration" else if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
             .callable_abi => if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
-            .field => if (growable) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
+            .field => if (growable or tracked.use.required.isGrowableColumnar()) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
             .element => if (growable) "an array element must match its declared collection layout" else "an array element must match its declared array layout",
             .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
             .newtype_base => if (growable) "a columnar collection cannot be stored in an ordinary newtype base" else if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
@@ -3391,7 +3398,7 @@ fn discoverReporting(
     if (qualifiedResultStorage(ast, resolution, typing, key)) |required| {
         builder.reaches_physical_result = true;
         if (required.isGrowableColumnar()) builder.has_growable_construction = true;
-        if (answer != .poison and !try prepareQualifiedSignatureStorage(pool, typing, answer, required)) {
+        if (answer != .poison and !try prepareQualifiedStorage(pool, typing, answer, required)) {
             const written = ast.declReturnRef(source.decl);
             try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
         }
@@ -3412,7 +3419,7 @@ fn discoverReporting(
             concrete != .poison)
         {
             const required = typecheck.writtenColumnarStorage(typing.raw_accesses, pool.view(), concrete).?;
-            if (!try prepareQualifiedSignatureStorage(pool, typing, concrete, required)) {
+            if (!try prepareQualifiedStorage(pool, typing, concrete, required)) {
                 const written = ast.declParams(source.decl)[ordinal].written;
                 try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
             }
@@ -14039,7 +14046,7 @@ test "columnar field preparation leaves unrelated generic parts unwritten" {
     try testing.expect(pool.isShell(deferred));
 
     var prepared = Sink.init(gpa);
-    try prepareQualifiedFieldColumns(&prepared, &resolved.expanded, &pool);
+    try prepareQualifiedFields(&prepared, &resolved.expanded, &typing, &pool);
     try testing.expect(!prepared.hasErrors());
     try testing.expect(pool.isShell(deferred));
 }

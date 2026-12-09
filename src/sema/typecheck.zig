@@ -9084,16 +9084,22 @@ const Checker = struct {
         site: ArrayStorageSite,
     ) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(source);
-        // Only known signatures can establish a physical callable ABI here.
-        // A qualifier on an unsupported named type use must still diagnose.
+        // Record fields and known signatures declare their physical layout.
+        // A qualifier on another named type use must still diagnose here.
         if ((ref.kind == .named or ref.kind == .selection) and (ref.soa or ref.simd)) {
             var unqualified = ref;
             unqualified.soa = false;
             unqualified.simd = false;
             const logical = try self.typeOfRefAt(m, owner, unqualified, site);
-            if (site == .signature and ref.soa and !ref.simd) {
+            if ((site == .field or site == .signature) and ref.soa and !ref.simd) {
                 if (self.raw_accesses.collectionOf(&self.builder, logical)) |collection| {
-                    if (self.columnarCollectionRowRefusal(collection.row) == null) return logical;
+                    // A declared part can be read before every row field has
+                    // been resolved. Discovery checks its concrete layout.
+                    const admitted = if (site == .field)
+                        self.columnarRowCandidate(collection.row)
+                    else
+                        self.columnarCollectionRowRefusal(collection.row) == null;
+                    if (admitted) return logical;
                 }
             }
             return self.checkWrittenCollectionQualification(ref, logical);
@@ -17658,7 +17664,7 @@ const Checker = struct {
             const field_name = self.ast.tokenName(self.ast.exprMain(part.label));
             const selection: types_mod.PartSelection = .{ .field = .{ .index = @intCast(field), .name = field_name } };
             const storage = self.builder.view().fieldStorage(of, @intCast(field));
-            if (storage.array == .columnar and self.ast.partBinds(part.node)) {
+            if (storage.array != .ordinary and self.ast.partBinds(part.node)) {
                 const binding = self.res.targetOf(part.node);
                 if (binding != .none) try self.columnar_bindings.put(self.gpa, binding, storage.array);
             }
@@ -32861,11 +32867,12 @@ const Checker = struct {
             // Module constants are materialized directly into static storage
             // and do not enter the function's layout flow. Their fields still
             // receive only compatible arrays, including fresh literals.
-            if (self.generic != .none and self.ast.declTag(self.generic) == .constant and self.builder.get(v) == .array) {
-                const value = self.ast.withoutGroups(c.args[i + 1]);
-                const columnar = self.columnar_constructions.get(value) == .columnar or self.isKnownColumnarValue(value);
+            if (self.generic != .none and self.ast.declTag(self.generic) == .constant and v != .poison) {
                 const required = self.builder.view().fieldStorage(want, at).array;
-                if (required.isGrowableColumnar() or columnar != (required == .columnar)) {
+                const value = self.ast.withoutGroups(c.args[i + 1]);
+                const columnar = self.builder.get(v) == .array and
+                    (self.columnar_constructions.get(value) == .columnar or self.isKnownColumnarValue(value));
+                if (required.isGrowableColumnar() or (self.builder.get(v) == .array and columnar != (required == .columnar))) {
                     const help = switch (required) {
                         .ordinary => "supply a fresh array literal or an existing ordinary array",
                         .columnar => "supply a fresh array literal",
@@ -34160,7 +34167,15 @@ const Checker = struct {
     fn setPart(self: *Checker, part: DeclaredPart, ty: TypeId) std.mem.Allocator.Error!void {
         const t = self.type_of_decl.get(part.decl);
         switch (self.ast.declTag(part.decl)) {
-            .struct_ => try self.builder.setFieldType(t, part.index, ty),
+            .struct_ => {
+                try self.builder.setFieldType(t, part.index, ty);
+                const written = self.ast.withoutTypeGroups(self.ast.declFields(part.decl)[part.index].written);
+                if (ty != .poison and written.soa and (written.kind == .named or written.kind == .selection)) {
+                    if (writtenColumnarStorage(self.raw_accesses, self.builder.view(), ty)) |storage| {
+                        if (storage.isGrowableColumnar()) self.builder.setFieldStorageLayout(t, part.index, storage);
+                    }
+                }
+            },
             .newtype => try self.builder.setNewtypeBase(t, ty),
             .enum_ => {
                 const at = try self.payloadAt(part.decl, part.index);
@@ -35483,7 +35498,7 @@ const Checker = struct {
         const component_index: usize = @intCast(@intFromEnum(row.component));
         const module = self.program.moduleOf(descriptor.target);
         return switch (self.ast.declTag(descriptor.target)) {
-            .struct_ => try self.typeOfRefOf(module, descriptor.target, self.ast.declFields(descriptor.target)[component_index].written),
+            .struct_ => try self.typeOfRefAt(module, descriptor.target, self.ast.declFields(descriptor.target)[component_index].written, .field),
             .enum_ => try self.typeOfRefOf(module, descriptor.target, self.ast.variantFields(
                 self.ast.declVariants(descriptor.target)[@intFromEnum(row.case)],
             )[component_index].written),
