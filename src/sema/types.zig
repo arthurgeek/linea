@@ -10160,14 +10160,21 @@ pub const Typing = struct {
         return self.arrangement().storageLayout(storage);
     }
 
-    /// The logical row count lives in the canonical owned Vec header.
-    pub fn columnarVecLengthField(self: *const Typing, storage: StorageType) ?u32 {
-        if (storage.array != .columnar_vec or self.columnarCollectionStorageLayout(storage) == null or
-            self.get(storage.ty) != .struct_) return null;
+    /// The source-level length of a canonical collection maps to the live
+    /// row count. A borrowed range keeps that count after its backing base,
+    /// capacity and absolute start.
+    pub fn columnarCollectionLength(self: *const Typing, storage: StorageType) ?struct { ordinal: u32, offset: u32 } {
+        if (self.columnarCollectionStorageLayout(storage) == null or self.get(storage.ty) != .struct_) return null;
         for (0..self.fieldCount(storage.ty)) |i| {
             const ordinal: u32 = @intCast(i);
-            if (self.fieldType(storage.ty, ordinal) == .u64 and
-                std.mem.eql(u8, self.fieldName(storage.ty, ordinal), "len")) return ordinal;
+            if (self.fieldType(storage.ty, ordinal) != .u64 or !std.mem.eql(u8, self.fieldName(storage.ty, ordinal), "len")) continue;
+            return .{
+                .ordinal = ordinal,
+                .offset = if (storage.array == .columnar_range)
+                    self.columnarRangeLayout().offset(.count)
+                else
+                    self.fieldOffset(storage.ty, ordinal),
+            };
         }
         return null;
     }

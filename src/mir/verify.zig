@@ -666,8 +666,8 @@ const Members = struct {
             }
             const layout = types.columnarCollectionStorageLayout(storage) orelse return false;
             if (off == 0 and width == layout.size) return true;
-            const length = types.columnarVecLengthField(storage) orelse return false;
-            return width == self.module.layoutOf(.u64).size and off == types.fieldOffset(storage.ty, length);
+            const length = types.columnarCollectionLength(storage) orelse return false;
+            return width == self.module.layoutOf(.u64).size and off == length.offset;
         }
         const layout = self.module.column_layouts.entries.get(storage.ty) orelse return false;
         if (off == 0 and width == layout.storage.size) return true;
@@ -2035,11 +2035,11 @@ const Function = struct {
         }
         if (mir.tagOf(operand) != .field_addr) return true;
         const field = mir.fieldAddrOf(operand);
-        if (!self.instInRange(field.base) or field.variant != .none or mir.storageOf(field.base).array != .columnar_vec) return true;
+        if (!self.instInRange(field.base) or field.variant != .none or !mir.storageOf(field.base).array.isGrowableColumnar()) return true;
         // The validated header field supplies a value, never a borrow or
-        // a writable place that could change the vector's live extent.
+        // a writable place that could change the collection's live extent.
         if (mir.tagOf(id) == .load_indirect and mir.typeOf(id) == .u64) return true;
-        try self.reportInstruction(id, "%{d} uses a columnar vector header address outside a length read", .{id.index()});
+        try self.reportInstruction(id, "%{d} uses a columnar collection header address outside a length read", .{id.index()});
         return false;
     }
 
@@ -2416,10 +2416,10 @@ const Function = struct {
             // Named payloads have already been checked against the sum's layout.
             if (field.variant != .none) return true;
             const base = mir.storageOf(field.base);
-            if (types.columnarVecLengthField(base)) |length| {
-                if (@intFromEnum(field.part) == length and mir.typeOf(id) == .u64 and
+            if (types.columnarCollectionLength(base)) |length| {
+                if (@intFromEnum(field.part) == length.ordinal and mir.typeOf(id) == .u64 and
                     mir.storageOf(id).array == .ordinary and mir.tagOf(field.offset) == .constant and
-                    mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == types.fieldOffset(base.ty, length)) return true;
+                    mir.typeOf(field.offset) == .u64 and mir.constantOf(field.offset) == length.offset) return true;
             }
             try self.reportInstruction(id, "%{d} requires a verified growable columnar projection", .{id.index()});
             return false;
@@ -6596,6 +6596,50 @@ fn nameColumnarCollection(types: *types_mod.Typing, gpa: std.mem.Allocator, desc
 
 test "columnar descriptor transport verifies an exact direct call layout" {
     try checkColumnarDescriptorCall(.columnar_range);
+}
+
+test "columnar borrowed range length reads the physical count without lending it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const descriptor = Harness.big;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.param_count = 1;
+    b.return_type = .u64;
+    const slot = try b.addLocal(descriptor, .managed_address);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = descriptor, .span = Span.empty, .data = .{ .local = slot } });
+    const offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = Layout.word * 3 } });
+    const address = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(1) } } });
+    const length = try b.addInst(entry, .{ .tag = .load_indirect, .ty = .u64, .span = Span.empty, .data = .{ .unary = address } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = length } });
+
+    var h = try Harness.init(gpa, try behindTheEntry(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const types = &h.module.types;
+    try nameColumnarCollection(types, gpa, descriptor, .columnar_range);
+    const member = types.get(descriptor).struct_.first_field + 1;
+    @constCast(types.fields.items(.name))[member] = "len";
+    @constCast(types.fields.items(.ty))[member] = .u64;
+    const function = &h.module.functions[1];
+    @constCast(function.slot_arrays)[slot.index()] = .columnar_range;
+    function.insts.items(.array_storage)[base.index()] = .columnar_range;
+    const accepted = try h.run();
+    if (!accepted.ok) for (accepted.said) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(accepted.ok);
+
+    const data = function.insts.items(.data);
+    data[offset.index()].constant = types.fieldOffset(descriptor, 1);
+    const ordinary_offset = try h.run();
+    try testing.expect(!ordinary_offset.ok);
+    try expectSaid(ordinary_offset.said, "requires a verified growable columnar projection");
+
+    data[offset.index()].constant = Layout.word * 3;
+    function.insts.items(.tag)[length.index()] = .address_bits;
+    const exposed_address = try h.run();
+    try testing.expect(!exposed_address.ok);
+    try expectSaid(exposed_address.said, "outside a length read");
 }
 
 test "columnar vector descriptor transport verifies an exact direct call layout" {

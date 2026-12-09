@@ -3024,15 +3024,24 @@ const Lowerer = struct {
     /// what the managed address denotes. The backend may erase the no-op
     /// offset, but MIR may not erase the type transition with it.
     fn fieldAddr(self: *Lowerer, base: InstId, result_ty: TypeId, offset: u32, part: Inst.Part, span: Span) !InstId {
-        const off = try self.emit(.constant, .u64, span, .{ .constant = offset });
+        const base_type = self.b.insts.items(.ty)[base.index()];
+        const base_mode = self.b.insts.items(.array_storage)[base.index()];
+        const displacement = displacement: {
+            if (result_ty == .u64 and base_mode.isGrowableColumnar()) {
+                if (self.types().columnarCollectionLength(.{ .ty = base_type, .array = base_mode })) |length| {
+                    if (length.ordinal == @intFromEnum(part)) break :displacement length.offset;
+                }
+            }
+            break :displacement offset;
+        };
+        const off = try self.emit(.constant, .u64, span, .{ .constant = displacement });
         const data: Inst.Data = .{ .field = .{ .base = base, .offset = off, .part = part } };
         const shape = self.types().get(result_ty);
         if ((shape == .array or shape == .struct_ or shape == .borrow) and part != .none) {
-            const record_ty = self.b.insts.items(.ty)[base.index()];
-            const record = self.types().get(record_ty);
+            const record = self.types().get(base_type);
             const ordinal = @intFromEnum(part);
             if (record == .struct_ and ordinal < record.struct_.field_count) {
-                const storage = self.types().fieldStorage(record_ty, ordinal);
+                const storage = self.types().fieldStorage(base_type, ordinal);
                 if (storage.ty == result_ty and storage.array != .ordinary)
                     return self.b.addInst(self.block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = result_ty, .array_storage = storage.array, .span = span, .data = data });
             }
