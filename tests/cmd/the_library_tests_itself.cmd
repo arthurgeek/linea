@@ -1800,6 +1800,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    task.map_in takes its results and tasks from its allocator
   ok    task.releasing a client leaves its owner serving
   ok    task.releasing an owner joins its task
+  ok    tensor.CPU axis reduction refuses a plan for a different storage length
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.element count handles scalar empty and overflowing dimensions
