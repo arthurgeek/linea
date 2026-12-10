@@ -159,8 +159,8 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
                            unsigned long kernel, unsigned long width, unsigned long height);
 /* The two host arrays hold rank dimensions and element strides for one
  * checked broadcast. The submission retains its own uploaded metadata. */
-long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
-                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes);
+long linea_gpu_copy_strided(unsigned long input, unsigned long output, unsigned long shape_at,
+                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes, unsigned long first);
 /* Successful admission consumes both independently owned pending handles. */
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,

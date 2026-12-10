@@ -214,14 +214,15 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return -ENODEV;
 }
 
-long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
-                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes) {
+long linea_gpu_copy_strided(unsigned long input, unsigned long output, unsigned long shape_at,
+                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes, unsigned long first) {
     (void)input;
     (void)output;
     (void)shape_at;
     (void)strides_at;
     (void)rank;
     (void)element_bytes;
+    (void)first;
     return -ENODEV;
 }
 
