@@ -4111,7 +4111,7 @@ static void long_dependent_chains(int report) {
     }
 }
 
-enum dependent_join_kind { dependent_zip_join, dependent_matmul_join, dependent_outer_join };
+enum dependent_join_kind { dependent_zip_join, dependent_matmul_join, dependent_batched_matmul_join, dependent_outer_join };
 
 static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, unsigned long b,
                                unsigned long left, unsigned long right, unsigned long output,
@@ -4119,6 +4119,7 @@ static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, u
     switch (kind) {
         case dependent_zip_join: return linea_gpu_zip_join(a, b, left, right, output, kernel, 1);
         case dependent_matmul_join: return linea_gpu_matmul_join(a, b, left, right, output, kernel, 1, 1, 1);
+        case dependent_batched_matmul_join: return linea_gpu_batched_matmul_join(a, b, left, right, output, kernel, 2, 1, 1, 1);
         case dependent_outer_join: return linea_gpu_outer_join(a, b, left, right, output, kernel, 1, 1);
     }
     abort();
@@ -4126,7 +4127,9 @@ static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, u
 
 static void dependent_binary_join(enum dependent_join_kind kind) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
-    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), kind == dependent_matmul_join ? 2u : 1u};
+    const bool matrix = kind == dependent_matmul_join || kind == dependent_batched_matmul_join;
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), matrix ? 2u : 1u};
+    const unsigned long count = kind == dependent_batched_matmul_join ? 2 : 1;
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         reset();
         state.selective_completion = 1;
@@ -4135,8 +4138,8 @@ static void dependent_binary_join(enum dependent_join_kind kind) {
         const unsigned long left = (unsigned long)buffer((long)d);
         const unsigned long right = (unsigned long)buffer((long)d);
         const unsigned long output = (unsigned long)buffer((long)d);
-        const long a = linea_gpu_map(input, left, (uintptr_t)&unary, 1);
-        const long b = linea_gpu_map(input, right, (uintptr_t)&unary, 1);
+        const long a = linea_gpu_map(input, left, (uintptr_t)&unary, count);
+        const long b = linea_gpu_map(input, right, (uintptr_t)&unary, count);
         REQUIRE(a > 0 && b > 0);
         const unsigned left_fence = ID(((struct gpu_submission *)(uintptr_t)a)->recording.fence);
         const unsigned right_fence = ID(((struct gpu_submission *)(uintptr_t)b)->recording.fence);
@@ -4718,6 +4721,7 @@ int main(int argc, char **argv) {
     dependent_zip();
     dependent_binary_join(dependent_zip_join);
     dependent_binary_join(dependent_matmul_join);
+    dependent_binary_join(dependent_batched_matmul_join);
     dependent_binary_join(dependent_outer_join);
     dependent_matrix_reduction();
     submission_credits_prevent_overtaking();

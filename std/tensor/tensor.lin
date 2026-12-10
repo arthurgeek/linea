@@ -400,40 +400,52 @@ impl[T, S: Storage[T]] Tensor[T, 2, S] {
     }
 }
 
+internal struct BatchedProduct[let rank: UInt64] {
+    shape: [UInt64; rank],
+    batches: UInt64,
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+}
+
+internal fn batched_product[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank]) -> Option[BatchedProduct[rank]] {
+    if rank < 2 {
+        return .None
+    }
+    let rows_axis = rank - 2
+    let columns_axis = rank - 1
+    for axis in UInt64(0)..rows_axis {
+        if left[axis] != right[axis] {
+            return .None
+        }
+    }
+    let inner = left[columns_axis]
+    if inner != right[rows_axis] {
+        return .None
+    }
+    var shape = copy(left)
+    shape[columns_axis] = right[columns_axis]
+    let output_count = element_count(shape)?
+    var prefix = copy(left)
+    prefix[rows_axis] = 1
+    prefix[columns_axis] = 1
+    let batches = element_count(prefix) else {
+        // A wholly empty product needs no batch index, even if its prefix overflows.
+        if output_count == 0 && element_count(left) == .Some(0) && element_count(right) == .Some(0) {
+            return .Some(.{ shape, batches = 0, rows = 0, inner = 0, columns = 0 })
+        }
+        return .None
+    }
+    .Some(.{ shape, batches, rows = left[rows_axis], inner, columns = right[columns_axis] })
+}
+
 impl[T, let rank: UInt64, S: BatchedMatmulStorage[T]] Tensor[T, rank, S] {
     pub fn batched_matmul(self: Self, right: Self) -> Result[Self, S.Error] where carries(.Ok: self, right) {
-        if rank < 2 {
+        let product = batched_product(self.shape, right.shape) else {
             return .Err(S.shape_error())
         }
-        let rows_axis = rank - 2
-        let columns_axis = rank - 1
-        for axis in UInt64(0)..rows_axis {
-            if self.shape[axis] != right.shape[axis] {
-                return .Err(S.shape_error())
-            }
-        }
-        let inner = self.shape[columns_axis]
-        if inner != right.shape[rows_axis] {
-            return .Err(S.shape_error())
-        }
-        var shape = copy(self.shape)
-        shape[columns_axis] = right.shape[columns_axis]
-        let output_count = element_count(shape) else {
-            return .Err(S.shape_error())
-        }
-        var prefix = copy(self.shape)
-        prefix[rows_axis] = 1
-        prefix[columns_axis] = 1
-        let batches = element_count(prefix) else {
-            // An empty product with no input elements needs no batch indices.
-            if output_count == 0 && self.data.length() == 0 && right.data.length() == 0 {
-                let data = self.data.batched_matmul(right.data, 0, 0, 0, 0)?
-                return Tensor.from_storage(data, shape)
-            }
-            return .Err(S.shape_error())
-        }
-        let data = self.data.batched_matmul(right.data, batches, shape[rows_axis], inner, shape[columns_axis])?
-        Tensor.from_storage(data, shape)
+        let data = self.data.batched_matmul(right.data, product.batches, product.rows, product.inner, product.columns)?
+        Tensor.from_storage(data, product.shape)
     }
 }
 

@@ -7840,7 +7840,9 @@ Each operation retains its own queue-acceptance boundary.
 matching shape and queues a binary map on their results.
 `gpu.matmul_pending(left, right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
-product. Both operations require the inputs to use the same device.
+product. `gpu.batched_matmul_pending(left, right)` consumes two pending
+tensors according to the ordinary batched matrix shape and contraction
+rules. Each join requires the inputs to use the same device.
 The successor retains both dependencies through settlement and uses the
 left allocation domain. If its own dispatch succeeds, a failure in either
 input still prevents publication.
