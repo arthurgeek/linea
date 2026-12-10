@@ -11,3 +11,13 @@ pub fn to_aos[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where c
 extern fn array_to_columns[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)
 
 extern fn array_to_rows[T: Copyable, let n: UInt64](sink values: [T; n]) -> [T; n] where carries(values)
+
+// The same public operations take owned vectors through the compiler-selected
+// storage implementation. The Result keeps the input owner on refusal.
+fn _vector_to_soa[T: Copyable + Owned, A: Allocator](sink values: Vec[T, A]) -> Result[Vec[T, A], PushFailure[Vec[T, A]]] where carries(.Ok: values), carries(.Err.value: values) {
+    values._to_columns()
+}
+
+fn _vector_to_aos[T: Copyable + Owned, A: Allocator](sink values: Vec[T, A]) -> Result[Vec[T, A], ColumnarRelayoutFailure[T, A]] where carries(.Ok: values), carries(.Err: values) {
+    values._keep_rows()
+}

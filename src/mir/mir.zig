@@ -181,6 +181,23 @@ pub const Inst = struct {
         store_raw,
         /// A checked heap address pointing at a concrete typed element.
         storage_addr,
+        /// Initializes the range at `lhs` from the live rows of the owned
+        /// columnar vector at `rhs`, preserving its backing and capacity.
+        columnar_vec_range,
+        /// Narrows an existing columnar range into an Option destination.
+        columnar_subspan,
+        /// Forms two exclusive views partitioning the live rows at one index.
+        columnar_split,
+        /// Initializes an ordinary Slice backed by one column's live rows.
+        columnar_slice,
+        /// Initializes a scoped ordinary View of one column.
+        columnar_view,
+        /// Copies one indexed field or an explicitly copied whole row.
+        columnar_read,
+        /// Replaces one field or row of an owned columnar collection.
+        columnar_write,
+        /// Names the original field with its collection's access authority.
+        columnar_field_addr,
         /// The address of a field within a value held in memory: the value's
         /// address, an offset into it, which part of the value's type the
         /// address selects (`Part`), and, for a variant's payload, which
@@ -320,7 +337,11 @@ pub const Inst = struct {
                 .load, .addr_of => .local,
                 .load_indirect, .borrow, .observe, .address_bits, .benchmark_barrier => .unary,
                 .load_raw, .store_raw, .storage_addr => .raw_access,
-                .store_indirect, .copy_value, .move_value => .binary,
+                .store_indirect, .copy_value, .move_value, .columnar_vec_range => .binary,
+                .columnar_subspan => .subspan,
+                .columnar_split => .columnar_split,
+                .columnar_slice, .columnar_view => .column_projection,
+                .columnar_read, .columnar_write, .columnar_field_addr => .column_transfer,
                 .field_addr => .field,
                 .store => .store,
                 .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem => .binary,
@@ -340,7 +361,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, subspan, columnar_split, column_projection, column_transfer, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -421,12 +442,25 @@ pub const Inst = struct {
     pub const Call = struct {
         func: FunctionId,
         args: ExtraIndex,
+        /// A canonical constructor forms a columnar Vec from an empty
+        /// header or from prepared, owned column storage.
+        forms_columnar_vec: bool = false,
         // The immediately following move into a fresh, unnameable slot, if
         // lowering offered that slot to the initializer. MIR still describes
         // the call and move separately.
         initializes: InstId = .none,
     };
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
+    pub const Subspan = struct { destination: InstId, source: InstId, start: InstId, count: InstId };
+    pub const ColumnarSplit = struct { owner: InstId, index: InstId, left: InstId, right: InstId };
+    pub const ColumnProjection = struct { destination: InstId, owner: InstId, ordinal: u32 };
+    pub const ColumnTransfer = struct {
+        value: InstId,
+        collection: InstId,
+        row: InstId,
+        bounds: InstId,
+        ordinal: ?u32,
+    };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
@@ -441,6 +475,10 @@ pub const Inst = struct {
             rhs: InstId,
             transfer_reason: TransferReason = .unspecified,
         },
+        subspan: Subspan,
+        columnar_split: ColumnarSplit,
+        column_projection: ColumnProjection,
+        column_transfer: struct { operands: ExtraIndex, part: Part },
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -747,9 +785,42 @@ pub const ColumnLayouts = struct {
 
     pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
         for (functions) |*f| {
-            try self.require(gpa, typing, f.returnStorage());
-            for (f.locals, f.slot_arrays) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
-            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| try self.require(gpa, typing, .{ .ty = ty, .array = mode });
+            const result = f.returnStorage();
+            if (collectionForwardingRole(typing, result) == null)
+                try self.require(gpa, typing, result);
+            // A parameter can forward an existing observation or managed
+            // address. An aggregate descriptor can also have a slot of its
+            // own, including a parameter taken by sink.
+            for (f.locals, f.slot_arrays, 0..) |ty, mode, i| {
+                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
+                const slot_role = f.slotRoleOf(.at(@intCast(i)));
+                if (collectionForwardingRole(typing, storage)) |role| {
+                    if (slot_role == .value and role == .managed_address) continue;
+                    const forwarded_slot: SlotRole = if (role == .value) .value else .managed_address;
+                    if (i < f.param_count and slot_role == forwarded_slot) continue;
+                }
+                try self.require(gpa, typing, storage);
+            }
+            for (f.insts.items(.ty), f.insts.items(.array_storage), f.insts.items(.tag), f.insts.items(.result_role)) |ty, mode, tag, role| {
+                const storage: types_mod.StorageType = .{ .ty = ty, .array = mode };
+                // A borrow of a verified address carries that address and
+                // its checked referent layout through the value ABI.
+                const forwards_observation = tag == .borrow and role == .value;
+                if ((tag == .load or tag == .call or tag == .call_indirect or forwards_observation) and
+                    collectionForwardingRole(typing, storage) == role) continue;
+                // The verifier checks the base, named variant and displacement
+                // of a projected payload against the canonical sum layout.
+                if (tag == .field_addr and role == .managed_address and
+                    typing.columnarCollectionStorageLayout(storage) != null) continue;
+                if (tag == .addr_of and role == .managed_address and
+                    collectionForwardingRole(typing, storage) == .managed_address) continue;
+                // Observing a collection reads the address already carried by its
+                // typed pointer. The verifier checks referent type and layout
+                // against the operand before the address can be used.
+                if (tag == .observe and role == .managed_address and
+                    collectionForwardingRole(typing, storage) == .managed_address) continue;
+                try self.require(gpa, typing, storage);
+            }
         }
     }
 
@@ -775,8 +846,17 @@ pub const ColumnLayouts = struct {
         }
     }
 
+    fn collectionForwardingRole(typing: *const types_mod.Typing, storage: types_mod.StorageType) ?ResultRole {
+        if (!storage.array.isGrowableColumnar() or typing.growableColumnarMode(storage.ty) != storage.array) return null;
+        return if (typing.get(storage.ty) == .borrow) .value else .managed_address;
+    }
+
     fn require(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, storage: types_mod.StorageType) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
-        if (storage.array != .columnar) return;
+        switch (storage.array) {
+            .ordinary => return,
+            .columnar => {},
+            .columnar_range, .columnar_vec => return error.InvalidColumnarType,
+        }
         var referent = storage.ty;
         while (referent.index() < typing.pool.len) {
             const ty = typing.get(referent);
@@ -813,6 +893,11 @@ pub const ColumnLayouts = struct {
 };
 
 pub const Module = struct {
+    pub const GpuRowAdapter = struct {
+        function: FunctionId,
+        source: FunctionId,
+    };
+
     /// Extent of the producing compilation's retained FileId domain. This
     /// validates references, not source bytes/spans. Required for overrides;
     /// modules without overrides may leave the extent unavailable.
@@ -874,6 +959,8 @@ pub const Module = struct {
     names: [][]const u8,
     /// Where each function came from, indexed alongside `functions`.
     origins: []const Origin,
+    /// Source functions represented by generated typed GPU row adapters.
+    gpu_row_adapters: []const GpuRowAdapter = &.{},
     /// The type table this module's code refers to, as lowering left it.
     ///
     /// Lowering interns instantiations the checker never saw, so the pool a
@@ -960,11 +1047,16 @@ pub const Module = struct {
     }
 
     pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
+        return self.findStorageLayout(storage) orelse
+            std.debug.panic("compiler defect: type {d} has no {s} storage layout", .{ storage.ty.index(), @tagName(storage.array) });
+    }
+
+    pub fn findStorageLayout(self: *const Module, storage: types_mod.StorageType) ?Layout {
+        if (storage.array.isGrowableColumnar()) return self.types.storageLayout(storage);
         // A borrow stores a word. Its layout metadata describes the object
         // reached through that word.
         if (storage.array == .ordinary or self.types.get(storage.ty) == .borrow) return self.layoutOf(storage.ty);
-        const layout = self.column_layouts.entries.get(storage.ty) orelse
-            std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()});
+        const layout = self.column_layouts.entries.get(storage.ty) orelse return null;
         return layout.storage;
     }
 
@@ -1079,8 +1171,9 @@ pub const Module = struct {
     /// so the check was off for exactly the parameters the emitter copies.
     pub fn arrivesByAddress(self: *const Module, f: *const Mir, i: usize) bool {
         if (i >= f.param_count) return false;
-        if (f.slotRoleOf(LocalId.at(@intCast(i))) == .managed_address) return true;
-        return self.layoutOf(f.locals[i]).isAggregate();
+        const local = LocalId.at(@intCast(i));
+        if (f.slotRoleOf(local) == .managed_address) return true;
+        return self.layoutOfStorage(f.slotStorageOf(local)).isAggregate();
     }
 
     /// Whether a function hands its result back through storage the caller
@@ -1100,13 +1193,11 @@ pub const Module = struct {
     /// takes a handle rather than a type.
     pub fn returnsIndirectly(self: *const Module, f: FunctionId) bool {
         if (f == self.entry) return false;
-        return self.returnsByAddress(self.functionOf(f).return_type);
+        return valueRole(self.layoutOfStorage(self.functionOf(f).returnStorage())) == .managed_address;
     }
 
     /// Whether a callable whose result is `result` hands it back through
-    /// storage the caller owns. A signature has no handle, so an indirect call
-    /// asks it by type; a function asks `returnsIndirectly`, which is this
-    /// with the entry point's exception.
+    /// storage the caller owns under the ordinary ABI for that type.
     pub fn returnsByAddress(self: *const Module, result: TypeId) bool {
         return valueRole(self.layoutOf(result)) == .managed_address;
     }
@@ -1116,12 +1207,13 @@ pub const Module = struct {
     /// module holds. A call through a callable value reads it from the
     /// signature, because it has no function to ask.
     pub fn parameterByAddress(self: *const Module, param: types_mod.CallableParam) bool {
-        return parameterArrivesByAddress(param, self.layoutOf(param.ty).isAggregate());
+        return parameterArrivesByAddress(param, self.layoutOfStorage(param.physicalStorage(&self.types)).isAggregate());
     }
 
-    /// The role of the slot `param` arrives in, by its declared type.
-    pub fn parameterSlotRoleOf(self: *const Module, param: types_mod.CallableParam) SlotRole {
-        return parameterSlotRole(param, self.layoutOf(param.ty).isAggregate());
+    /// The role required by a direct body's parameter and physical slot.
+    pub fn parameterSlotRoleOf(self: *const Module, param: types_mod.CallableParam, storage: types_mod.StorageType) ?SlotRole {
+        const layout = self.findStorageLayout(storage) orelse return null;
+        return parameterSlotRole(param, layout.isAggregate());
     }
 
     /// The signature an indirect call goes through: the callable type of the
@@ -1132,7 +1224,8 @@ pub const Module = struct {
 
     /// Whether an indirect call's result comes back through caller storage.
     pub fn indirectReturnsByAddress(self: *const Module, f: *const Mir, id: InstId) bool {
-        return self.returnsByAddress(self.indirectSignatureOf(f, id).result);
+        const storage = self.indirectSignatureOf(f, id).physicalResult(&self.types);
+        return valueRole(self.layoutOfStorage(storage)) == .managed_address;
     }
 
     /// What the outside world links against for this function, or null where
@@ -1222,6 +1315,7 @@ pub const Module = struct {
         }
         gpa.free(self.origins);
         gpa.free(self.gpu_map_reduce_wrappers);
+        gpa.free(self.gpu_row_adapters);
         self.representations.deinit(gpa);
         self.types.deinit(gpa);
         self.column_layouts.deinit(gpa);
@@ -1334,6 +1428,7 @@ pub const Mir = struct {
     entry: BlockId,
     /// Runs held out of line. A call stores its count then its arguments; a raw
     /// access stores the six fields of `Inst.RawAccess` in declaration order.
+    /// A column transfer stores its collection, index, bounds check and value.
     extra: []const InstId,
     /// How many of the leading slots are parameters. A parameter arrives in a
     /// slot like a binding does, so the body reads one the same way, and the
@@ -1428,12 +1523,56 @@ pub const Mir = struct {
     }
 
     /// The function a call names, and its arguments.
-    pub fn callOf(self: *const Mir, i: InstId) struct { func: FunctionId, args: []const InstId, initializes: InstId } {
+    pub fn callOf(self: *const Mir, i: InstId) struct {
+        func: FunctionId,
+        args: []const InstId,
+        initializes: InstId,
+        forms_columnar_vec: bool,
+    } {
         self.expectPayload(i, .call);
         const c = self.insts.items(.data)[i.index()].call;
         const at = c.args.index();
         const n = self.extra[at].index();
-        return .{ .func = c.func, .args = self.extra[at + 1 ..][0..n], .initializes = c.initializes };
+        return .{
+            .func = c.func,
+            .args = self.extra[at + 1 ..][0..n],
+            .initializes = c.initializes,
+            .forms_columnar_vec = c.forms_columnar_vec,
+        };
+    }
+
+    pub fn subspanOf(self: *const Mir, i: InstId) Inst.Subspan {
+        self.expectPayload(i, .subspan);
+        return self.insts.items(.data)[i.index()].subspan;
+    }
+
+    pub fn columnarSplitOf(self: *const Mir, i: InstId) Inst.ColumnarSplit {
+        self.expectPayload(i, .columnar_split);
+        return self.insts.items(.data)[i.index()].columnar_split;
+    }
+
+    pub fn columnProjectionOf(self: *const Mir, i: InstId) Inst.ColumnProjection {
+        self.expectPayload(i, .column_projection);
+        return self.insts.items(.data)[i.index()].column_projection;
+    }
+
+    pub fn columnTransferOf(self: *const Mir, i: InstId) Inst.ColumnTransfer {
+        const operands = self.columnTransferOperands(i).?;
+        const part = self.insts.items(.data)[i.index()].column_transfer.part;
+        return .{
+            .collection = operands[0],
+            .row = operands[1],
+            .bounds = operands[2],
+            .value = operands[3],
+            .ordinal = if (part == .none) null else @intFromEnum(part),
+        };
+    }
+
+    pub fn columnTransferOperands(self: *const Mir, i: InstId) ?*const [4]InstId {
+        self.expectPayload(i, .column_transfer);
+        const at = self.insts.items(.data)[i.index()].column_transfer.operands.index();
+        if (at > self.extra.len or self.extra.len - at < 4) return null;
+        return self.extra[at..][0..4];
     }
 
     /// The owned slot which consumes a call result in its initializer.
@@ -1516,6 +1655,16 @@ pub const Mir = struct {
 
     pub fn returnStorage(self: *const Mir) types_mod.StorageType {
         return .{ .ty = self.return_type, .array = self.return_array };
+    }
+
+    /// Whether a signature alone describes this body's physical boundary.
+    /// Local storage beyond the formal parameters never enters the ABI.
+    pub fn hasOrdinaryCallableLayout(self: *const Mir) bool {
+        if (self.return_array != .ordinary) return false;
+        for (self.slot_arrays[0..self.param_count]) |mode| {
+            if (mode != .ordinary) return false;
+        }
+        return true;
     }
 
     pub fn resultRoleOf(self: *const Mir, i: InstId) ResultRole {
@@ -1650,6 +1799,26 @@ pub const Mir = struct {
                 scratch[0..2].* = .{ math.lhs, math.rhs };
                 break :pair 2;
             },
+            .subspan => refs: {
+                const subspan = self.subspanOf(id);
+                scratch[0..4].* = .{ subspan.destination, subspan.source, subspan.start, subspan.count };
+                break :refs 4;
+            },
+            .columnar_split => refs: {
+                const split = self.columnarSplitOf(id);
+                scratch[0..4].* = .{ split.owner, split.index, split.left, split.right };
+                break :refs 4;
+            },
+            .column_projection => refs: {
+                const column = self.columnProjectionOf(id);
+                scratch[0..2].* = .{ column.destination, column.owner };
+                break :refs 2;
+            },
+            .column_transfer => refs: {
+                const field = self.columnTransferOf(id);
+                scratch[0..4].* = .{ field.collection, field.row, field.bounds, field.value };
+                break :refs if (self.tagOf(id) == .columnar_field_addr) 3 else 4;
+            },
             .store => ref: {
                 scratch[0] = self.storeOf(id).value;
                 break :ref 1;
@@ -1759,6 +1928,14 @@ pub const Mir = struct {
             .load_raw,
             .store_raw,
             .storage_addr,
+            .columnar_vec_range,
+            .columnar_subspan,
+            .columnar_split,
+            .columnar_slice,
+            .columnar_view,
+            .columnar_read,
+            .columnar_write,
+            .columnar_field_addr,
             .field_addr,
             .copy_value,
             .move_value,
@@ -1911,7 +2088,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_slice, .columnar_view, .columnar_read, .columnar_write => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());
@@ -2039,6 +2216,30 @@ pub const Mir = struct {
                 .ty = .unit,
                 .span = span,
                 .data = .{ .indirect_call = .{ .callee = callee, .args = ExtraIndex.at(start) } },
+            });
+        }
+
+        pub fn addColumnTransfer(
+            self: *Builder,
+            b: BlockId,
+            tag: Inst.Tag,
+            ty: TypeId,
+            span: Span,
+            transfer: Inst.ColumnTransfer,
+        ) !InstId {
+            std.debug.assert(tag.payload() == .column_transfer);
+            const start = self.extra.items.len;
+            try self.extra.appendSlice(self.gpa, &.{ transfer.collection, transfer.row, transfer.bounds, transfer.value });
+            errdefer self.extra.shrinkRetainingCapacity(start);
+            return self.addInst(b, .{
+                .tag = tag,
+                .result_role = if (tag == .columnar_field_addr) .managed_address else .none,
+                .ty = ty,
+                .span = span,
+                .data = .{ .column_transfer = .{
+                    .operands = .at(@intCast(start)),
+                    .part = if (transfer.ordinal) |ordinal| .at(ordinal) else .none,
+                } },
             });
         }
 
@@ -2242,6 +2443,9 @@ test "operand references cover every MIR payload in order" {
         .{ .tag = .observe, .data = .{ .unary = b }, .refs = &.{b} },
         .{ .tag = .add, .data = .{ .binary = .{ .lhs = b, .rhs = a } }, .refs = &.{ b, a } },
         .{ .tag = .field_addr, .data = .{ .field = .{ .base = a, .offset = b } }, .refs = &.{ a, b } },
+        .{ .tag = .columnar_subspan, .data = .{ .subspan = .{ .destination = a, .source = b, .start = b, .count = a } }, .refs = &.{ a, b, b, a } },
+        .{ .tag = .columnar_split, .data = .{ .columnar_split = .{ .owner = b, .index = a, .left = a, .right = b } }, .refs = &.{ b, a, a, b } },
+        .{ .tag = .columnar_slice, .data = .{ .column_projection = .{ .destination = a, .owner = b, .ordinal = 1 } }, .refs = &.{ a, b } },
         .{ .tag = .float_math, .data = .{ .float_math = .{ .operation = .sqrt, .lhs = b } }, .refs = &.{ b, .none } },
         .{ .tag = .check, .data = .{ .check = .{ .value = a, .kind = .overflow } }, .refs = &.{a} },
         .{ .tag = .function_addr, .data = .{ .function = .at(1) } },
@@ -2257,6 +2461,10 @@ test "operand references cover every MIR payload in order" {
             try builder.addInst(entry, inst);
         try cases.append(testing.allocator, .{ .id = id, .fixed = case.refs });
     }
+    const field = try builder.addColumnTransfer(entry, .columnar_field_addr, .u8, .empty, .{ .collection = b, .row = a, .bounds = b, .value = .none, .ordinal = 1 });
+    try cases.append(testing.allocator, .{ .id = field, .fixed = &.{ b, a, b } });
+    const row = try builder.addColumnTransfer(entry, .columnar_read, .unit, .empty, .{ .collection = a, .row = b, .bounds = b, .value = a, .ordinal = null });
+    try cases.append(testing.allocator, .{ .id = row, .fixed = &.{ a, b, b, a } });
     const raw = try builder.addRawAccess(entry, .load_raw, .u8, .empty, .{
         .address = a,
         .length = b,

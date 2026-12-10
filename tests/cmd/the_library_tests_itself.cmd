@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2032 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2053 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -396,6 +396,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.matrix dimensions follow nested array lengths
   GPU   gpu.opening a device reports unavailable capability or owns a device
   GPU   gpu.pending maps publish the final result after dependent dispatch
+  GPU   gpu.projected uploads hold device inputs through pending zip settlement
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
@@ -1371,6 +1372,24 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.attempts count refused acquisitions too
   ok    mem.availability distinguishes an image token from an absent image
   ok    mem.closing a descriptor the process lacks reports an error
+  ok    mem.columnar backing allocation checks extent before acquiring
+  ok    mem.columnar backing relocation moves only live fields into the new geometry
+  ok    mem.columnar backing relocation preserves a nested qualified field's width
+  ok    mem.columnar relayout leaves the backing and rows live on reverse allocation refusal
+  ok    mem.columnar relayout preserves live rows, capacity and float bits across a round trip
+  ok    mem.columnar relayout preserves spare capacity only when the destination extent fits
+  ok    mem.columnar relayout preserves zero-sized row capacity without column allocation
+  ok    mem.columnar relayout settles only when the final owner releases live rows
+  ok    mem.columnar release order visits only live rows from last to first
+  ok    mem.columnar row transfer cannot take spare capacity
+  ok    mem.columnar row transfers preserve field bits and skip unused slots
+  ok    mem.columnar slot extent checks runtime capacity and alignment
+  ok    mem.columnar storage growth gives zero-sized rows capacity without allocation
+  ok    mem.columnar storage growth keeps the original backing on allocator refusal
+  ok    mem.columnar storage push and take transfer an empty row without allocation
+  ok    mem.columnar storage push returns the original row when allocation is refused
+  ok    mem.columnar storage remove preserves complete row order
+  ok    mem.columnar vectors preserve live rows at every refused growth
   ok    mem.derived oom equality compares its case
   ok    mem.derived oom release consumes its case
   ok    mem.derived oom rendering names its case
@@ -1483,6 +1502,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.vec split lends disjoint halves
   ok    mem.vec truncate releases the tail last first and keeps capacity
   ok    mem.vec unallocated byte storage has no buffer
+  ok    mem.vector relayout publishes verified columns only after acquiring backing
+  ok    mem.vector relayout returns the original columns on reverse refusal
   ok    mem.windows yield each run of consecutive elements
   ok    net.a backlog holds one to 4096 connections
   ok    net.a borrowed connection writer keeps the connection open
@@ -2037,4 +2058,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2022 passed, 0 failed
+  non-GPU: 2042 passed, 0 failed

@@ -159,6 +159,305 @@ fn vec_initializer_must_not_run(_: UInt64) -> UInt64 {
     panic("initializer ran without a nonempty allocation")
 }
 
+// An opaque allocation owner for a contiguous vector's initialized prefix.
+@opaque
+struct RowAllocation[T, A: Allocator] {
+    storage: Storage[T, A],
+    length: UInt64,
+}
+
+impl[T, A: Allocator] RowAllocation[T, A] {
+    pub fn length(self: Self) -> UInt64 {
+        self.length
+    }
+
+    pub fn capacity(self: Self) -> UInt64 {
+        let shape: SlotType[T] = .Type
+        self.storage.capacity() / slot_stride(shape)
+    }
+
+    pub fn backing_extent(self: Self) -> UInt64 {
+        self.storage.backing_extent()
+    }
+
+    pub fn allocator(self: Self) -> A where carries(self) {
+        self.storage.allocator()
+    }
+
+    pub fn into_vec(sink self: Self) -> Vec[T, A] where carries(self) {
+        Vec._from_rows(self)
+    }
+
+    pub fn finish(sink self: Self) -> Result[(), Self] where carries(.Err: self) {
+        if self.length != 0 {
+            return .Err(self)
+        }
+        let RowAllocation { storage, length: _ } = self
+        storage.dispose()
+        .Ok(())
+    }
+}
+
+impl[T: Release, A: Allocator] Release for RowAllocation[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
+}
+
+// The live prefix and its prepared column backing travel together until
+// the compiler's checked columnar constructor receives both.
+@opaque
+struct ColumnarAllocation[T, A: Allocator] {
+    storage: Storage[T, A],
+    length: UInt64,
+}
+
+impl[T: Copyable + Owned, A: Allocator] ColumnarAllocation[T, A] {
+    pub fn length(self: Self) -> UInt64 {
+        self.length
+    }
+
+    pub fn capacity(self: Self) -> UInt64 {
+        self.storage.capacity()
+    }
+
+    pub fn backing_extent(self: Self) -> UInt64 {
+        self.storage.backing_extent()
+    }
+
+    pub fn allocator(self: Self) -> A where carries(self) {
+        self.storage.allocator()
+    }
+
+    pub fn into_vec(sink self: Self) -> @soa Vec[T, A] where carries(self) {
+        Vec._from_columns(self)
+    }
+
+    pub fn finish(sink self: Self) -> Result[(), Self] where carries(.Err: self) {
+        if self.length != 0 {
+            return .Err(self)
+        }
+        let ColumnarAllocation { storage, length: _ } = self
+        storage.dispose()
+        .Ok(())
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Release for ColumnarAllocation[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
+}
+
+// A refused row relayout retains the live columns and their allocator.
+// Recovering the vector moves that same backing into the verified descriptor.
+@opaque
+struct ColumnarRelayoutFailure[T: Copyable + Owned, A: Allocator] {
+    reason: Oom,
+    columns: ColumnarAllocation[T, A],
+}
+
+impl[T: Copyable + Owned, A: Allocator] ColumnarRelayoutFailure[T, A] {
+    pub fn reason(self: Self) -> Oom {
+        self.reason
+    }
+
+    pub fn into_vec(sink self: Self) -> @soa Vec[T, A] where carries(self) {
+        let ColumnarRelayoutFailure { reason: _, columns } = self
+        columns.into_vec()
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Release for ColumnarRelayoutFailure[T, A] {
+    fn release(sink self: Self) {
+        self.into_vec().release()
+    }
+}
+
+impl[T: Copyable + Owned, A: Allocator] Display for ColumnarRelayoutFailure[T, A] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        &w.write_str("could not relayout the vector: ")?
+        self.reason.fmt(&w)
+    }
+}
+
+impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
+    // This owns the same live prefix and allocation as the vector.
+    pub fn into_columnar_allocation(sink self: @soa Vec[T, A]) -> ColumnarAllocation[T, A] where carries(self) {
+        let Vec { storage, len: length } = self
+        .{ storage, length }
+    }
+
+    fn _from_columns(sink columns: ColumnarAllocation[T, A]) -> Self where carries(columns) {
+        let shape: SlotType[T] = .Type
+        let capacity = columns.capacity()
+        let extent = slot_column_extent(shape, capacity) else {
+            panic("columnar allocation capacity exceeds its extent limit")
+        }
+        if columns.length() > capacity || columns.backing_extent() != extent {
+            panic("columnar allocation geometry does not match its vector")
+        }
+        let ColumnarAllocation { storage, length } = columns
+        .{ storage, len = length }
+    }
+
+    fn _to_columns(sink self: Self) -> Result[Self, PushFailure[Self]] where carries(.Ok: self), carries(.Err.value: self) {
+        let Vec { storage, len: length } = self
+        var owned = storage
+        match &owned.relayout_to_columns(length) {
+            Ok(_) => {},
+            Err(reason) => {
+                let value: Self = .{ storage = owned, len = length }
+                return .Err(.{ reason, value })
+            },
+        }
+        let prepared: ColumnarAllocation[T, A] = .{ storage = owned, length }
+        let result: @soa Vec[T, A] = Vec._from_columns(prepared)
+        .Ok(result)
+    }
+
+    fn _keep_columns(sink self: @soa Vec[T, A]) -> Result[Self, PushFailure[Self]] where carries(.Ok: self), carries(.Err.value: self) {
+        .Ok(self)
+    }
+
+    fn _keep_rows(sink self: Self) -> Result[Self, ColumnarRelayoutFailure[T, A]] where carries(.Ok: self), carries(.Err: self) {
+        .Ok(self)
+    }
+
+    fn _to_rows(sink self: @soa Vec[T, A]) -> Result[Self, ColumnarRelayoutFailure[T, A]] where carries(.Ok: self), carries(.Err: self) {
+        let Vec { storage, len: length } = self
+        var owned = storage
+        match &owned.relayout_to_rows(length) {
+            Ok(_) => .Ok(.{ storage = owned, len = length }),
+            Err(reason) => {
+                let columns: ColumnarAllocation[T, A] = .{ storage = owned, length }
+                .Err(.{ reason, columns })
+            },
+        }
+    }
+}
+
+fn growth_test_row(index: UInt64) -> ColumnRowTestValue {
+    .{ sample = float32_from_bits(UInt32(2143294004) + UInt32(index)), tag = UInt8(index + 11), stamp = index * 37 }
+}
+
+fn assert_growth_test_row(actual: ColumnRowTestValue, index: UInt64) -> Result[(), testing.Failure] {
+    let expected = growth_test_row(index)
+    testing.assert_eq(float32_to_bits(actual.sample), float32_to_bits(expected.sample), "growth changed float bits")?
+    testing.assert_eq(actual.tag, expected.tag, "growth changed the tag")?
+    testing.assert_eq(actual.stamp, expected.stamp, "growth changed the stamp")
+}
+
+test "columnar vectors preserve live rows at every refused growth" {
+    let count = UInt64(20)
+    let attempts = {
+        defer let log = TestAllocator.open(system()).unwrap()
+        defer var rows: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+        for i in UInt64(0)..count {
+            &rows.push(growth_test_row(i)).unwrap()
+        }
+        log.attempts()
+    }
+    testing.assert(attempts > 2, "growth test did not reach several acquisitions")?
+
+    for fail_at in UInt64(1)..(attempts + 1) {
+        defer let log = TestAllocator.open(system(), fail_at: .Some(fail_at)).unwrap()
+        var refused = false
+        {
+            defer var rows: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+            for i in UInt64(0)..count {
+                match &rows.push(growth_test_row(i)) {
+                    Ok(_) => {},
+                    Err(PushFailure { reason, value: returned }) => {
+                        testing.assert_eq(reason, Oom.Exhausted, "growth lost the allocation error")?
+                        testing.assert_eq(rows.length(), i, "refused growth changed the live length")?
+                        testing.assert_eq(
+                            log.outstanding(),
+                            if i == 0 {
+                                UInt64(0)
+                            } else {
+                                UInt64(1)
+                            },
+                            "refused growth changed backing ownership",
+                        )?
+                        assert_growth_test_row(returned, i)?
+                        for previous in UInt64(0)..i {
+                            let kept = copy(rows[previous])
+                            assert_growth_test_row(kept, previous)?
+                        }
+                        &rows.push(returned).unwrap()
+                        testing.assert_eq(rows.length(), i + 1, "retry did not append the refused row")?
+                        for live in UInt64(0)..rows.length() {
+                            let kept = copy(rows[live])
+                            assert_growth_test_row(kept, live)?
+                        }
+                        refused = true
+                        break
+                    },
+                }
+            }
+        }
+        testing.assert(refused, "a growth boundary was never tested")?
+        testing.assert(log.all_disposed(), "growth or retry leaked a buffer")?
+    }
+
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    defer var reserved: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    &reserved.reserve(count).unwrap()
+    for i in UInt64(0)..count {
+        &reserved.push(growth_test_row(i)).unwrap()
+    }
+    testing.assert_eq(log.attempts(), UInt64(1), "reserved pushes asked for another backing buffer")?
+}
+
+test "vector relayout publishes verified columns only after acquiring backing" {
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    var rows: Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    let sample: UInt32 = 2143294004
+    &rows.push(.{ sample = float32_from_bits(sample), tag = 21, stamp = 111 }).unwrap()
+    let refused = to_soa(rows)
+    let original = match refused {
+        Err(PushFailure { reason: _, value: returned }) => returned,
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "relayout did not report allocator refusal")
+        },
+    }
+    let converted: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = to_soa(original).unwrap()
+    let attempts = log.attempts()
+    defer let columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = to_soa(converted).unwrap()
+    testing.assert_eq(log.attempts(), attempts, "same-layout conversion called the allocator")?
+    testing.assert_eq(log.outstanding(), UInt64(1), "relayout lost or duplicated the original backing")?
+    testing.assert_eq(columns.length(), UInt64(1), "relayout changed the live row count")?
+    testing.assert_eq(columns[0].tag, UInt8(21), "relayout changed the tag column")?
+    testing.assert_eq(columns[0].stamp, UInt64(111), "relayout changed the word column")?
+    testing.assert_eq(float32_to_bits(columns[0].sample), sample, "relayout changed the NaN payload")?
+}
+
+test "vector relayout returns the original columns on reverse refusal" {
+    defer let log = TestAllocator.open(system(), fail_at: .Some(2)).unwrap()
+    var columns: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = Vec.new_in(log.handle())
+    let sample: UInt32 = 2147483648
+    &columns.push(.{ sample = float32_from_bits(sample), tag = 31, stamp = 211 }).unwrap()
+    let refused = to_aos(columns)
+    let original: @soa Vec[ColumnRowTestValue, TestHandle[SystemAllocator]] = match refused {
+        Err(failure) => failure.into_vec(),
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "reverse relayout did not report allocator refusal")
+        },
+    }
+    let converted = to_aos(original).unwrap()
+    let attempts = log.attempts()
+    defer let rows = to_aos(converted).unwrap()
+    testing.assert_eq(log.attempts(), attempts, "same-layout reverse conversion called the allocator")?
+    testing.assert_eq(log.outstanding(), UInt64(1), "reverse relayout lost or duplicated the original backing")?
+    testing.assert_eq(rows.length(), UInt64(1), "reverse relayout changed the live row count")?
+    testing.assert_eq(rows[0].tag, UInt8(31), "reverse relayout changed the tag")?
+    testing.assert_eq(rows[0].stamp, UInt64(211), "reverse relayout changed the word")?
+    testing.assert_eq(float32_to_bits(rows[0].sample), sample, "reverse relayout changed signed zero")?
+}
+
 // Allocation initializes every byte. Transfer its live prefix without copying
 // or reserving storage; bytes beyond that prefix remain in the owned buffer.
 internal fn vector_from_buffer[A: Allocator](sink buffer: Buffer[A], length: UInt64) -> Vec[UInt8, A] where carries(buffer) {
@@ -390,6 +689,23 @@ impl[T] Vec[T, SystemAllocator] {
 }
 
 impl[T, A: Allocator] Vec[T, A] {
+    // Contiguous storage hands off its typed allocation without settling rows.
+    pub fn into_row_allocation(sink self: Self) -> RowAllocation[T, A] where carries(self) {
+        let Vec { storage, len: length } = self
+        .{ storage, length }
+    }
+
+    fn _from_rows(sink rows: RowAllocation[T, A]) -> Self where carries(rows) {
+        let shape: SlotType[T] = .Type
+        let stride = slot_stride(shape)
+        let extent = rows.storage.capacity()
+        if rows.length() > extent / stride || extent % stride != 0 || rows.backing_extent() != extent {
+            panic("row allocation geometry does not match its vector")
+        }
+        let RowAllocation { storage, length } = rows
+        .{ storage, len = length }
+    }
+
     // Copy the backing allocator's handle, retaining its owner dependencies.
     // A derived allocation can outlive this vector but not that allocator's owner.
     pub fn allocator(self: Self) -> A where carries(self) {
@@ -631,6 +947,8 @@ impl[T, A: Allocator] Vec[T, A] {
     trav positions(self: Self) = 0..self.len
 
     // Borrow the live elements as a slice; spare capacity is not included.
+    // A columnar instance forms a checked row descriptor over the same live
+    // extent and retains the backing capacity for addressing its columns.
     pub fn as_slice(self: Self) -> Slice[T] where borrows(self) {
         slot_span(self.storage, self.len, 0, self.len)
     }
@@ -1117,6 +1435,31 @@ impl[T, A: Allocator] Vec[T, A] {
 }
 
 impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
+    fn _pop_columnar(inout self: Self) -> Option[T] where carries(.Some: self) {
+        if self.len == 0 {
+            return .None
+        }
+        let index = self.len - 1
+        let value = &self.storage.take_columns(self.len, index)
+        self.len = index
+        .Some(value)
+    }
+
+    fn _remove_columnar(inout self: Self, i: UInt64) -> Option[T] where carries(.Some: self) {
+        if i >= self.len {
+            return .None
+        }
+        let value = &self.storage.remove_columns(self.len, i)
+        self.len -= 1
+        .Some(value)
+    }
+
+    fn _push_columnar(inout self: Self, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
+        &self.storage.push_columns(self.len, value)?
+        self.len += 1
+        .Ok(())
+    }
+
     // Append a copy of each element of `items` after the live ones, reserving
     // room for all of them first. A refused allocation leaves the vector
     // unchanged. The elements are Owned, so the vector keeps nothing of
@@ -1192,6 +1535,12 @@ impl[T: Copyable + Owned, A: Allocator] Vec[T, A] {
 }
 
 impl[T: Copyable, A: Allocator] Vec[T, A] {
+    // The selected columnar instance keeps the same logical Vec signature.
+    // Only this body lends the backing header to the columnar reserve code.
+    fn _reserve_columnar(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
+        &self.storage.reserve_columns(self.len, additional)
+    }
+
     // Repeat a Copyable value into independent slots. Copies retain any observations
     // carried by the value, so copying a view does not copy its backing storage.
     pub fn filled_in(allocator: A, count: UInt64, value: T) -> Result[Self, Oom] where carries(.Ok: allocator, value) {
@@ -1316,6 +1665,21 @@ impl[T: Release, A: Allocator] Vec[T, A] {
         // Growing back into the kept storage allocates nothing new.
         push_element(&values, 9, log)
         testing.assert_eq(values.storage.capacity(), capacity, "refilling a cleared vector reallocated")?
+    }
+}
+
+impl[T: Copyable + Owned + Release, A: Allocator] Vec[T, A] {
+    fn _truncate_columnar(inout self: Self, length: UInt64) {
+        if length >= self.len {
+            return
+        }
+        &self.storage.release_columns(length, self.len)
+        self.len = length
+    }
+
+    fn _release_columnar(sink self: Self) {
+        let Vec { storage, len: length } = self
+        storage.finish_columns(length)
     }
 }
 

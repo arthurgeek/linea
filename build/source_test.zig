@@ -186,9 +186,9 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
         "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part=\"$part\" -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
-    try testing.expectEqualStrings("thread:corpus) part=cases_first ;;", try onlyLineWith(corpus, "thread:corpus)"));
-    try testing.expectEqualStrings("thread:corpus-second) part=cases_second ;;", try onlyLineWith(corpus, "thread:corpus-second)"));
-    try testing.expectEqualStrings("*) part=cases ;;", try onlyLineWith(corpus, "*) part="));
+    try testing.expectEqualStrings("corpus) part=cases_first ;;", try onlyLineWith(corpus, "corpus)"));
+    try testing.expectEqualStrings("corpus-second) part=cases_second ;;", try onlyLineWith(corpus, "corpus-second)"));
+    try testing.expectEqualStrings("*) exit 1 ;;", try onlyLineWith(corpus, "*) exit"));
     const saved = try stepText(sanitize, "Keep the resource log");
     try testing.expect(std.mem.indexOf(u8, saved, "if: always()") != null);
     try testing.expect(std.mem.indexOf(u8, saved, "resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ matrix.part }}-${{ github.run_attempt }}") != null);

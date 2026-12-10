@@ -1,0 +1,45 @@
+import std.bench
+import std.mem
+
+@(copyable, derive(Release))
+struct Reading {
+    id: UInt64,
+    signal: Float32,
+    gain: Float32,
+}
+
+fn update(inout rows: mem.View[Reading], scale: Float32) {
+    for i in UInt64(0)..rows.length() {
+        rows[i].signal = rows[i].signal * scale + rows[i].gain
+    }
+}
+
+fn bits(rows: mem.Slice[Reading]) -> UInt64 {
+    var answer: UInt64 = 0
+    for i in UInt64(0)..rows.length() {
+        answer = answer | rows[i].id
+    }
+    answer
+}
+
+fn main() -> UInt8 {
+    defer var rows: @simd mem.Vec[Reading] = mem.Vec.new()
+    &rows.reserve(37).unwrap()
+    for i in UInt64(0)..22 {
+        &rows.push(.{ id = i, signal = Float32(i), gain = 0.5 }).unwrap()
+    }
+    let scale = bench.black_box(Float32(2.0))
+    var write = inout [scale] |inout _: mem.View[Reading], inout right: mem.View[Reading]| {
+        update(&right, scale)
+    }
+    &rows.split(1, &write)
+    if rows[0].signal != 0.0 || rows[1].signal != 2.5 || rows[9].signal != 18.5 || rows[21].signal != 42.5 {
+        return 1
+    }
+    let part = rows.as_slice().subspan(start: 2, count: 5).unwrap()
+    if bits(part) == 7 {
+        0
+    } else {
+        2
+    }
+}

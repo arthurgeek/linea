@@ -1287,6 +1287,8 @@ const Analysis = struct {
                 break;
             }
             if (types.ColumnPlace.of(self.ast, &self.typing.place_projections, step)) |column| {
+                if (column.subscript != .none and self.typing.carried_places.contains(step))
+                    carried_source = self.ast.binary(column.subscript).lhs;
                 const rows = if (column.subscript == .none)
                     element
                 else
@@ -1296,7 +1298,24 @@ const Analysis = struct {
                 steps.at = column.base;
                 continue;
             }
-            if (self.typing.carried_places.contains(step) and self.ast.exprTag(step) == .index) carried_source = self.ast.binary(step).lhs;
+            if (self.ast.exprTag(step) == .index) {
+                const index = self.ast.binary(step);
+                const owner = self.typing.observedReceiver(self.typing.exprType(index.lhs));
+                if (self.typing.collectionOf(owner.receiver)) |collection| {
+                    if (self.typing.exprType(index.rhs) == .u64 and self.typing.exprType(step) == collection.row and
+                        self.typing.growableColumnarMode(owner.receiver) != null)
+                    {
+                        // A row of a canonical collection is a logical element
+                        // of its owner. Its private storage path only describes
+                        // how the ordinary implementation addresses that row.
+                        if (collection.kind != .vec) carried_source = index.lhs;
+                        path = try self.store.prepend(element, path);
+                        for (0..owner.observations) |_| path = try self.store.prepend(observed, path);
+                        continue;
+                    }
+                }
+                if (self.typing.carried_places.contains(step)) carried_source = index.lhs;
+            }
             if (self.typing.call_index.projectionOf(self.typing, step)) |expansion| {
                 path = try self.store.concat(try self.expansionPath(expansion, if (self.ast.exprTag(step) == .index) self.knownIndex(self.ast.binary(step).rhs, substitution) else null), path);
                 if (self.typing.placeProjection(step)) |projection| {
@@ -1327,6 +1346,7 @@ const Analysis = struct {
         const id = self.ast.withoutGroups(expr);
         if (!self.canCarry(self.typing.exprType(id))) return .empty;
         if (state.get(Cell.expression(id))) |found| return found;
+        if (self.typing.growableColumn(id)) |column| return self.columnObservation(state, id, column);
         if (self.ast.exprTag(id) == .marked) return self.value(state, self.ast.unaryOperand(id));
         const selected = try self.selectedPath(id);
         const base = if (self.ast.refersToBinding(selected.root))
@@ -1334,6 +1354,23 @@ const Analysis = struct {
         else
             state.get(Cell.expression(selected.root)) orelse .empty;
         return self.store.select(base, selected.path);
+    }
+
+    fn columnObservation(self: *Analysis, state: *const State, id: ExprId, column: types.PlaceProjection) Allocator.Error!SetId {
+        const collection = self.typing.collectionOf(column.receiver).?;
+        const path = try self.store.columnPath(@intFromEnum(self.ast.tokenName(self.ast.exprMain(id))), element, .root);
+        if (collection.kind == .vec and column.observations == 0)
+            return self.projectedOrigins(try self.actualPlace(state, column.base), path);
+        var origin = try self.value(state, column.base);
+        // Borrowing an owned vector selects its place. A borrowed descriptor
+        // instead supplies the backing owner it already observes.
+        const layers = column.observations - @as(u32, @intFromBool(collection.kind == .vec));
+        if (layers != 0) {
+            var prefix: PathId = .root;
+            for (0..layers) |_| prefix = try self.store.prepend(observed, prefix);
+            origin = try self.store.select(origin, prefix);
+        }
+        return self.projectedOrigins(origin, path);
     }
 
     fn put(self: *Analysis, state: *State, cell: Cell, set: SetId) !void {
@@ -1405,7 +1442,11 @@ const Analysis = struct {
     /// The storage a borrowed temporary is evaluated into, which its
     /// statement's end invalidates, or null where `expression` is not one.
     fn temporaryPlace(self: *Analysis, expression: ExprId) !?SetId {
-        const temporary = self.ast.withoutGroups(expression);
+        var temporary = self.ast.withoutGroups(expression);
+        if (self.ast.exprTag(temporary) == .marked) {
+            const operand = self.ast.withoutGroups(self.ast.unaryOperand(temporary));
+            if (self.typing.writableColumn(operand) != null) temporary = operand;
+        }
         const statement = self.cfg.temporary_statements.get(temporary) orelse return null;
         return try self.store.intern(&.{.{ .origin = .{ .place = .{ .root = .none }, .temporary = temporary, .statement = statement } }});
     }
@@ -1717,7 +1758,9 @@ const Analysis = struct {
             else
                 "a value borrowing a temporary is used after the temporary's statement",
             .labels = labels,
-            .notes = try self.sink.arena.dupe([]const u8, &.{if (leaves)
+            .notes = try self.sink.arena.dupe([]const u8, &.{if (self.typing.writableColumn(temporary) != null)
+                "use the column descriptor within the same statement or perform the operation inside the callee"
+            else if (leaves)
                 "return a value that does not borrow it, or borrow a parameter instead"
             else if (self.typing.lentTemporary(temporary))
                 "bind the value with `var` first, and lend the binding with `&`"
@@ -1890,12 +1933,17 @@ const Analysis = struct {
             .copy_ => result = try self.value(state, self.ast.unaryOperand(id)),
             .grouped, .marked => result = try self.value(state, self.ast.unaryOperand(id)),
             .name_ref, .param_argument, .field, .index, .dereference => {
-                const selected = try self.selectedPath(id);
-                const base = if (self.ast.refersToBinding(selected.root))
-                    state.get(Cell.binding(self.res.targetOf(selected.root))) orelse .empty
-                else
-                    state.get(Cell.expression(selected.root)) orelse .empty;
-                result = try self.store.select(base, selected.path);
+                if (self.typing.growableColumn(id)) |column| {
+                    result = try self.columnObservation(state, id, column);
+                    try self.noteBorrowedThrough(Cell.expression(id), result, column.base);
+                } else {
+                    const selected = try self.selectedPath(id);
+                    const base = if (self.ast.refersToBinding(selected.root))
+                        state.get(Cell.binding(self.res.targetOf(selected.root))) orelse .empty
+                    else
+                        state.get(Cell.expression(selected.root)) orelse .empty;
+                    result = try self.store.select(base, selected.path);
+                }
             },
             .struct_literal, .array_literal, .tuple_literal => {
                 const args = self.ast.call(id).args;
@@ -2186,9 +2234,21 @@ const Analysis = struct {
     fn changeThrough(self: *Analysis, state: *State, place: ExprId, at: ExprId) !void {
         var kept = try self.lendsThrough(state, place);
         defer kept.deinit(self.gpa);
-        for (self.store.facts(try self.actualPlace(state, place))) |fact| {
+        const marked = self.ast.withoutGroups(place);
+        const operand = if (self.ast.exprTag(marked) == .marked) self.ast.withoutGroups(self.ast.unaryOperand(marked)) else marked;
+        const column = self.typing.writableColumn(operand);
+        const view_cell = Cell.expression(operand);
+        const mark_cell = Cell.expression(marked);
+        const held_view = if (column != null) state.get(view_cell) else null;
+        const held_mark = if (column != null and operand != marked) state.get(mark_cell) else null;
+        const reached = if (column) |projection| try self.columnObservation(state, operand, projection) else try self.actualPlace(state, place);
+        for (self.store.facts(reached)) |fact| {
             if (!fact.origin.external) try self.invalidate(state, fact.origin.place, null, at);
         }
+        // A call may write through its own temporary column descriptor. A
+        // different argument that overlaps this column still becomes stale.
+        if (held_view) |held| try self.put(state, view_cell, held);
+        if (held_mark) |held| try self.put(state, mark_cell, held);
         try self.restoreLends(state, kept.items);
     }
 

@@ -199,6 +199,126 @@ pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: Pen
     }
 }
 
+/// Copy the live columns used by a statically known row function and queue a
+/// result on the device. Only admitted numerical row functions have a kernel.
+pub fn submit_rows[Row, T: Element](
+    device: Device,
+    rows: @soa mem.Slice[Row],
+    body: fn(row: Row) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] {
+    let _ = borrow device
+    let _ = borrow rows
+    let _ = borrow body
+    .Err(.UnsupportedFunction)
+}
+
+/// Copy the live columns read by an admitted numerical row function and
+/// queue a result for every live row of the vector.
+pub fn submit_vector_rows[Row, A: mem.Allocator, T: Element](
+    device: Device,
+    rows: @soa mem.Vec[Row, A],
+    body: fn(row: Row) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] {
+    let _ = borrow device
+    let _ = borrow rows
+    let _ = borrow body
+    .Err(.UnsupportedFunction)
+}
+
+/// Copy the live columns read by an admitted numerical row function from a
+/// writable range. The queued job owns its device inputs after the copy.
+pub fn submit_view_rows[Row, T: Element](
+    device: Device,
+    rows: @soa mem.View[Row],
+    body: fn(row: Row) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] {
+    let _ = borrow device
+    let _ = borrow rows
+    let _ = borrow body
+    .Err(.UnsupportedFunction)
+}
+
+// The projections describe live rows. Upload copies them before submission,
+// and the queued job owns native references to the temporary device inputs.
+internal fn _submit_uploaded_columns[L: Element, R: Element, T: Element](
+    device: Device,
+    left: mem.Slice[L],
+    right: mem.Slice[R],
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Result[Pending[mem.GpuBuffer, T, 1], GpuError] where carries() {
+    if left.length() != right.length() {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_binary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let shape = [left.length()]
+    defer let first = device.upload(left, shape)?
+    defer let second = device.upload(right, shape)?
+    submit_elementwise[mem.GpuBuffer, L, R, T, 1](*first.storage(), *second.storage(), shape, .Zip, kernel)
+}
+
+@(copyable, derive(Release))
+struct UploadReading {
+    ignored: UInt64,
+    baseline: Float32,
+    count: UInt32,
+}
+
+fn adjust_uploaded(reading: UploadReading) -> Float32 {
+    reading.baseline + Float32(reading.count)
+}
+
+fn forward_uploaded(reading: UploadReading) -> Float32 {
+    adjust_uploaded(reading) + reading.baseline + Float32(reading.count)
+}
+
+test "projected uploads hold device inputs through pending zip settlement" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    var readings: @soa mem.Vec[UploadReading] = mem.Vec.new()
+    &readings.reserve(23).unwrap()
+    &readings.push(.{ ignored = 99, baseline = 50.0, count = 100 }).unwrap()
+    &readings.push(.{ ignored = 98, baseline = -0.5, count = 4 }).unwrap()
+    &readings.push(.{ ignored = 97, baseline = 2.25, count = 7 }).unwrap()
+    let live: @soa mem.Slice[UploadReading] = readings.as_slice().subspan(start: 1, count: 2).unwrap()
+    let refused = match submit_rows[UploadReading, Float32](device, live, forward_uploaded) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(job) => {
+            job.release()
+            false
+        },
+    }
+    let pending = submit_rows[UploadReading, Float32](device, live, adjust_uploaded).unwrap()
+    let all_pending = submit_vector_rows[UploadReading, mem.SystemAllocator, Float32](device, readings, adjust_uploaded).unwrap()
+    let empty = readings.as_slice().subspan(start: 3, count: 0).unwrap()
+    let empty_pending = submit_rows[UploadReading, Float32](device, empty, adjust_uploaded).unwrap()
+    let abandoned = submit_rows[UploadReading, Float32](device, live, adjust_uploaded).unwrap()
+    readings.release()
+    abandoned.release()
+    defer let empty_result = empty_pending.wait().unwrap()
+    defer let result = pending.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    defer let all_result = all_pending.wait().unwrap()
+    defer let all_rows = download(all_result).unwrap()
+    testing.assert_eq(empty_result.dimensions(), [UInt64(0)], "empty row range produced live results")?
+    testing.assert_eq(all_rows.length(), UInt64(3), "device extent included spare capacity")?
+    testing.assert_eq(all_rows[0].to_bits(), Float32(150.0).to_bits(), "first vector row differs")?
+    testing.assert_eq(all_rows[1].to_bits(), Float32(3.5).to_bits(), "second vector row differs")?
+    testing.assert_eq(all_rows[2].to_bits(), Float32(9.25).to_bits(), "third vector row differs")?
+    testing.assert(refused, "a whole-row forwarding callable entered the device ABI")?
+    testing.assert_eq(actual.length(), UInt64(2), "device extent lost the selected range")?
+    testing.assert_eq(actual[0].to_bits(), Float32(3.5).to_bits(), "first projected row differs")?
+    testing.assert_eq(actual[1].to_bits(), Float32(9.25).to_bits(), "second projected row differs")?
+    .Ok(())
+}
+
 fn double(value: Float32) -> Float32 {
     value * 2.0
 }

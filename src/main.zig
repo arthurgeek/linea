@@ -4,6 +4,7 @@ const compiler_stack = @import("support/stack.zig");
 
 comptime {
     _ = @import("support/affine_accesses.zig");
+    _ = @import("support/column_layout.zig");
     _ = @import("support/span.zig");
     _ = @import("support/source.zig");
     _ = @import("support/text.zig");

@@ -1,0 +1,91 @@
+import std.mem
+
+@(copyable, derive(Release))
+struct Particle {
+    tag: UInt8,
+    speed: Float32,
+}
+
+alias Select = fn(rows: @soa mem.Slice[Particle]) -> @soa Option[mem.Slice[Particle]] where carries(.Some: rows)
+alias Settle = fn(sink rows: @soa mem.Vec[Particle], keep: Bool) -> @soa Result[(), mem.Vec[Particle]]
+alias Require = fn(sink options: @soa Option[mem.Slice[Particle]]) -> @soa Result[mem.Slice[Particle], UInt8] where carries(.Ok: options)
+
+fn tail(rows: @soa mem.Slice[Particle]) -> @soa Option[mem.Slice[Particle]] where carries(.Some: rows) {
+    if rows.length() < 2 {
+        return .None
+    }
+    rows.subspan(start: 1, count: 1)
+}
+
+fn require(sink options: @soa Option[mem.Slice[Particle]]) -> @soa Result[mem.Slice[Particle], UInt8] where carries(.Ok: options) {
+    match options {
+        Some(rows) => .Ok(rows),
+        None => {
+            .Err(7)
+        },
+    }
+}
+
+fn select_range(body: Select, rows: @soa mem.Slice[Particle]) -> @soa Option[mem.Slice[Particle]] where carries(.Some: rows) {
+    body(rows)
+}
+
+fn require_range(body: Require, sink options: @soa Option[mem.Slice[Particle]]) -> @soa Result[mem.Slice[Particle], UInt8] where carries(.Ok: options) {
+    body(options)
+}
+
+fn settle(sink rows: @soa mem.Vec[Particle], keep: Bool) -> @soa Result[(), mem.Vec[Particle]] {
+    if keep {
+        .Err(rows)
+    } else {
+        rows.release()
+        .Ok(())
+    }
+}
+
+fn retain_or_release(body: Settle, sink rows: @soa mem.Vec[Particle], keep: Bool) -> @soa Result[(), mem.Vec[Particle]] {
+    body(rows, keep)
+}
+
+fn main() -> UInt8 {
+    defer var rows: @soa mem.Vec[Particle] = mem.Vec.new()
+    let missing = require_range(require, select_range(tail, rows.as_slice()))
+    let expected_error = match missing {
+        Err(code) => code == 7,
+        Ok(_) => false,
+    }
+    if !expected_error {
+        return 1
+    }
+
+    &rows.push(.{ tag = 3, speed = 2.0 }).unwrap()
+    &rows.push(.{ tag = 5, speed = 7.25 }).unwrap()
+    let back = require_range(require, select_range(tail, rows.as_slice())).unwrap()
+    if back.length() != 1 || back[0].tag != 5 || back[0].speed != 7.25 {
+        return 2
+    }
+
+    let discard: @soa mem.Vec[Particle] = mem.Vec.new()
+    match retain_or_release(settle, discard, false) {
+        Ok(_) => {},
+        Err(recovered) => {
+            recovered.release()
+            return 3
+        },
+    }
+
+    var owned: @soa mem.Vec[Particle] = mem.Vec.new()
+    &owned.push(.{ tag = 9, speed = 3.5 }).unwrap()
+    match retain_or_release(settle, owned, true) {
+        Ok(_) => 4,
+        Err(recovered) => {
+            let bits = recovered[0].tag == 9 && recovered[0].speed == 3.5
+            recovered.release()
+            if bits {
+                0
+            } else {
+                5
+            }
+        },
+    }
+}

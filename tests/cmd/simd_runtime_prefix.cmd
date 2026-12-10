@@ -12,7 +12,7 @@ executes full packets across the prefix and preserves the untouched suffix.
   $ sed '/where requires/s/where requires(active <= 17) //' "$source" > unchecked.lin
   $ linea dump-mlir unchecked.lin > unchecked.mlir 2> unchecked.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' unchecked.stderr
-  $ grep -Fq 'where requires(count <= N)' unchecked.stderr
+  $ grep -Fq 'cannot prove this memory access stays within independent array elements' unchecked.stderr
 
 An ordinary branch can establish the same bound on the path to the loop.
 
@@ -26,6 +26,7 @@ An ordinary branch can establish the same bound on the path to the loop.
   $ sed 's/panic("invalid prefix")/let _ = bench.black_box(active)/' guarded.lin > rejoined.lin
   $ linea dump-mlir rejoined.lin > rejoined.mlir 2> rejoined.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' rejoined.stderr
+  $ grep -Fq 'cannot prove this memory access stays within independent array elements' rejoined.stderr
 
 Packet counters are 64-bit even when the verified extent exceeds Int32.max.
 Inspect this fixture without allocating its large input array.

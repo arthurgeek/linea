@@ -12,3 +12,24 @@ alias Particles = @soa [Particle; 4]
       (array_type
         (type_identifier)
         (integer_literal)))))
+
+==================
+SIMD and SoA qualify an applied collection type
+==================
+struct Holder { particles: @simd @soa mem.Vec[Particle] }
+
+---
+
+(source_file
+  (struct_declaration
+    (type_identifier)
+    (field_list
+      (field
+        (identifier)
+        (simd_type
+          (soa_type
+            (settled_ref_type
+              (type_identifier)
+              (type_identifier)
+              (type_arguments
+                (type_identifier)))))))))

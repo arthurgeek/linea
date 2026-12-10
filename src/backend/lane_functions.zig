@@ -73,7 +73,7 @@ pub const CountedLoop = struct {
     header: mir.BlockId,
     latch: mir.BlockId,
     first: u64,
-    limit: induction.Limit,
+    limit: union(enum) { known: u64, parameter: mir.LocalId },
     payloads: []const mir.InstId,
     omitted: []const bool,
 };
@@ -488,7 +488,7 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
         .check => if (packetCheck(f, id)) null else .trapping_operation,
         .float_to_int => if (ty.integerInfo() == null) .trapping_operation else null,
         .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
-        .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits => .unsupported_memory,
+        .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_slice, .columnar_view, .columnar_read, .columnar_write, .columnar_field_addr => .unsupported_memory,
         else => .unsupported_operation,
     };
 }
@@ -532,7 +532,7 @@ fn confinedObservationInstruction(module: *const mir.Module, f: *const mir.Mir, 
         // Named stores modify a frame slot. A write through an address
         // instead needs to prove the origin of the destination storage.
         .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
-        .store_raw, .benchmark_barrier, .trap, .call_noreturn, .call_indirect_noreturn => false,
+        .store_raw, .benchmark_barrier, .columnar_vec_range, .columnar_subspan, .columnar_split, .columnar_slice, .columnar_view, .columnar_read, .columnar_write, .columnar_field_addr, .trap, .call_noreturn, .call_indirect_noreturn => false,
         .call, .call_indirect => unreachable,
         .constant, .bytes_addr, .source_site, .static_addr, .address_bits, .load, .store, .addr_of, .borrow, .observe, .load_indirect, .load_raw, .storage_addr, .field_addr, .bit_and, .bit_xor, .bit_or, .shift_left, .shift_right, .add, .sub, .mul, .div, .rem, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast, .float_math, .check, .function_addr, .foreign_function_addr, .ret, .jump, .branch => true,
     };
@@ -613,6 +613,15 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
     defer report.deinit();
     if (report.outcome != .accepted) return null;
     const proof = report.outcome.accepted;
+    const limit: @FieldType(CountedLoop, "limit") = switch (proof.limit) {
+        .known => |bound| .{ .known = bound },
+        .runtime => |bound| switch (bound) {
+            .parameter => |parameter| .{ .parameter = parameter },
+            // A lifted helper needs a proof that its computed bound is
+            // uniform across lanes.
+            .preheader_value => return null,
+        },
+    };
     if (proof.preheader != f.entry or proof.header == proof.latch) return null;
     const branch = f.branchOf(f.terminatorOf(proof.header));
     if (branch.then_block != proof.latch and branch.else_block != proof.latch) return null;
@@ -648,7 +657,7 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
         .header = proof.header,
         .latch = proof.latch,
         .first = proof.first,
-        .limit = proof.limit,
+        .limit = limit,
         .payloads = try gpa.dupe(mir.InstId, proof.payloads),
         .omitted = omitted,
     };

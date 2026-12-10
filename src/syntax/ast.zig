@@ -1003,6 +1003,9 @@ pub const Ast = struct {
             if (!result.wasWritten()) return self.firstBracketsSpan(ref.at);
             return .{ .start = head.start, .end = self.writtenSpan(result).end };
         }
+        if ((ref.soa or ref.simd) and (ref.kind == .named or ref.kind == .selection) and ref.args.start != ref.args.end) {
+            return .{ .start = self.tokenSpan(ref.at).start, .end = self.firstBracketsSpan(ref.name).end };
+        }
         if (ref.kind == .selection) return .{
             .start = self.tokenSpan(ref.at).start,
             .end = self.tokenSpan(if (ref.name == .none) ref.dot else ref.name).end,

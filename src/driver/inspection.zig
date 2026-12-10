@@ -104,6 +104,11 @@ pub fn select(gpa: std.mem.Allocator, program: *const ExpandedProgram, module: *
         const implicit = selected == .none and (request.scope == .all or !generated);
         include.* = inScope(program, origin.decl, request.scope) and (implicit or selected == origin.decl or (!generated and selected == original));
     }
+    if (request.target == .gpu) {
+        for (module.gpu_row_adapters) |adapter| {
+            definitions[adapter.function.index()] = definitions[adapter.source.index()];
+        }
+    }
     if (selected != .none and std.mem.indexOfScalar(bool, definitions, true) == null) {
         gpa.free(definitions);
         return error.UnmaterializedFunction;

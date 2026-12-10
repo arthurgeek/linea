@@ -30,7 +30,7 @@ module {
     %v9 = arith.constant 2 : i64 loc("tests/decl/marked_path.lin":19:47)
     %iw10 = arith.trunci %v9 : i64 to i8 loc("tests/decl/marked_path.lin":19:20)
     llvm.store %iw10, %v8 : i8, !llvm.ptr loc("tests/decl/marked_path.lin":19:20)
-    %v12 = arith.constant 0 : i64 loc("tests/decl/marked_path.lin":24:11)
+    %v12 = arith.constant 0 : i64 loc("tests/decl/marked_path.lin":24:10)
     %v14 = arith.constant 0 : i64 loc("tests/decl/marked_path.lin":24:10)
     %v16 = func.call @"lin.;bump"(%s0) : (!llvm.ptr) -> i64 loc("tests/decl/marked_path.lin":24:5)
     %v18 = arith.constant 0 : i64 loc("tests/decl/marked_path.lin":25:11)
