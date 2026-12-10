@@ -994,6 +994,12 @@ impl[T, A: Allocator] Vec[T, A] {
         self.storage.capacity() / stride
     }
 
+    // Count the additional elements that can be written without allocating.
+    internal fn spare_capacity(self: Self) -> UInt64 {
+        let shape: SlotType[T] = .Type
+        self.capacity_for_stride(slot_stride(shape)) - self.len
+    }
+
     // Reserve room for additional elements without changing the live prefix.
     // Allocate before moving elements so refusal leaves the vector intact.
     pub fn reserve(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {

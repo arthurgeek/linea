@@ -1161,11 +1161,17 @@ fn checkCommandOptimisation(
     const root = try std.Io.Dir.cwd().realPathFileAlloc(io, directory, a);
     const bin = try std.fs.path.join(a, &.{ root, "bin" });
     try std.Io.Dir.cwd().createDirPath(io, bin);
+    const path = environ.getPosix("PATH");
+    const real_cc = (try toolchain.Tool.cc.resolve(a, io, path)) orelse return error.MissingCCompiler;
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try std.fs.path.join(a, &.{ bin, "cc" }),
         .flags = .{ .permissions = .executable_file },
         .data =
         \\#!/bin/sh
+        \\if [ "$#" = 8 ] && [ "$1" = -O0 ] && [ "$2" = -S ] && [ "$3" = -emit-llvm ] &&
+        \\    [ "$4" = -x ] && [ "$5" = c ] && [ "$6" = -o ] && [ "$7" = - ] && [ "$8" = - ]; then
+        \\    exec "$LINEA_REAL_CC" "$@"
+        \\fi
         \\for argument do
         \\    case "$argument" in -O*) printf '%s\n' "$argument" >&2 ;; esac
         \\done
@@ -1185,8 +1191,9 @@ fn checkCommandOptimisation(
     });
     var child_environ = try environ.createMap(a);
     defer child_environ.deinit();
+    try child_environ.put("LINEA_REAL_CC", real_cc);
     try child_environ.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{
-        bin, environ.getPosix("PATH") orelse "",
+        bin, path orelse "",
     }));
     if (runtime) |rt| try child_environ.put(toolchain.runtime_override, rt);
 
@@ -17006,6 +17013,8 @@ const default_scratch_dir = ".zig-cache/conformance-scratch";
 const SanitizedPart = enum {
     all,
     cases,
+    cases_first,
+    cases_second,
     transcripts,
 
     fn paths(self: SanitizedPart, gpa: std.mem.Allocator, all: []const []const u8) ![]const []const u8 {
@@ -17016,6 +17025,20 @@ const SanitizedPart = enum {
             if (isCommandPath(path) == (self == .transcripts)) try selected.append(gpa, path);
         }
         return selected.toOwnedSlice(gpa);
+    }
+
+    /// Divide the deterministic collected order, keeping every directory
+    /// case and its inputs together. Both halves validate the full golden
+    /// inventory before the selected cases are run.
+    fn programs(self: SanitizedPart, gpa: std.mem.Allocator, all: []const Case) ![]const Case {
+        const start: usize = switch (self) {
+            .cases_first => 0,
+            .cases_second => 1,
+            else => return all,
+        };
+        const selected = try gpa.alloc(Case, (all.len + 1 - start) / 2);
+        for (selected, 0..) |*case, i| case.* = all[start + 2 * i];
+        return selected;
     }
 };
 
@@ -17031,6 +17054,27 @@ test "sanitized corpus partitions every transcript from program cases" {
     try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases" }));
     const options = try parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "transcripts", "--sanitize", "address" });
     try testing.expectEqual(SanitizedPart.transcripts, options.sanitized_part);
+}
+
+test "sanitized corpus halves select disjoint complete cases" {
+    const gpa = testing.allocator;
+    const paths = &.{ "a.lin", "module/main.lin", "module/dependency.lin", "run.cmd", "module.exit" };
+    const first_paths = try SanitizedPart.cases_first.paths(gpa, paths);
+    defer gpa.free(first_paths);
+    const second_paths = try SanitizedPart.cases_second.paths(gpa, paths);
+    defer gpa.free(second_paths);
+    try testing.expectEqualDeep(first_paths, second_paths);
+    const a: Case = .{ .display_path = "a.lin", .stem = "a", .entry = "a.lin", .files = &.{} };
+    const b: Case = .{ .display_path = "module", .stem = "module", .entry = "module", .files = &.{ .{ .path = "main.lin", .text = "" }, .{ .path = "dependency.lin", .text = "" } } };
+    const c: Case = .{ .display_path = "c.lin", .stem = "c", .entry = "c.lin", .files = &.{} };
+    const cases = &.{ a, b, c };
+    const first = try SanitizedPart.cases_first.programs(gpa, cases);
+    defer gpa.free(first);
+    const second = try SanitizedPart.cases_second.programs(gpa, cases);
+    defer gpa.free(second);
+    try testing.expectEqualDeep(@as([]const Case, &.{ a, c }), first);
+    try testing.expectEqualDeep(@as([]const Case, &.{b}), second);
+    try testing.expectError(error.InvalidOptionValue, parseRunnerOptions(&.{ "conformance", "tests", "--sanitized-part", "cases_second" }));
 }
 
 const RunnerOptions = struct {
@@ -17851,12 +17895,19 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         break :mirrored if (selected) |entries| try selectPaths(gpa, all_goldens, entries) else all_goldens;
     };
 
-    const cases = try collectCases(gpa, io, tests_dir_path, paths);
+    const all_cases = try collectCases(gpa, io, tests_dir_path, paths);
+    const cases = try options.sanitized_part.programs(gpa, all_cases);
     var corpus: Corpus = .of(cases, paths);
+    switch (options.sanitized_part) {
+        .cases_first, .cases_second => std.debug.print("conformance: {s} checks {d} of {d} program cases\n", .{ @tagName(options.sanitized_part), cases.len, all_cases.len }),
+        else => {},
+    }
 
     // A walk that selects nothing checks nothing, which reads exactly like a
     // walk whose checks all passed.
-    if (corpus.cases + corpus.commands + corpus.sessions == 0) {
+    if (corpus.cases + corpus.commands + corpus.sessions == 0 or
+        (cases.len == 0 and (options.sanitized_part == .cases_first or options.sanitized_part == .cases_second)))
+    {
         try failures.append(gpa, .{
             .path = try displayPath(gpa, tests_dir_path, ""),
             .what = "selects nothing to check",
@@ -17902,7 +17953,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         // either is asked about the other.
         var stems: std.ArrayList([]const u8) = .empty;
         defer stems.deinit(gpa);
-        for (cases) |case| {
+        for (all_cases) |case| {
             var rel = case.stem;
             if (std.mem.startsWith(u8, rel, golden_root)) rel = rel[golden_root.len..];
             while (rel.len > 0 and rel[0] == std.fs.path.sep) rel = rel[1..];
@@ -17922,7 +17973,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
         // the case still passes, and what the driver claims about the library
         // is never asked. The same reason a case with no golden at all is
         // refused, extended to the one other file a case can carry.
-        for (cases, stems.items) |case, stem| {
+        for (all_cases, stems.items) |case, stem| {
             if (case.driver == null) continue;
             const exit_golden = try std.mem.concat(gpa, u8, &.{ case.stem, ".exit" });
             defer gpa.free(exit_golden);
@@ -18516,7 +18567,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // built, so the count is what multiplies the largest one -- and a
             // run told to use one walker was still starting eight of these,
             // which is why asking for fewer walkers moved nothing.
-            const cmd_workers = @min(commands.items.len, walkers);
+            // Sanitized builds can hold several gigabytes each during native
+            // compilation. Serialize their transcripts, while leaving the
+            // separately joined corpus walk at the requested concurrency.
+            const cmd_workers = @min(commands.items.len, if (sanitize != null) 1 else walkers);
             if (cmd_workers > 0) {
                 // A transcript names the checkout as `LINEA_ROOT`; the runner
                 // runs from the checkout root.
@@ -18560,6 +18614,7 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
                             defer zone.end();
                             zone.setText(items[at].display_path);
                             zone.setValue(at);
+                            if (sanitize_ != null) std.debug.print("conformance: running sanitized transcript {s}\n", .{items[at].display_path});
                             checkTranscript(per_command.allocator(), io_, &w.failures, compiler_, environ_, runtime_, sanitize_, root_, scratch_, items[at], update_) catch |err| {
                                 std.debug.print("conformance: {s}: {s}\n", .{ items[at].display_path, @errorName(err) });
                                 std.process.exit(1);
@@ -23495,6 +23550,11 @@ fn checkCase(
     // instances can settle, so a case can still be rejected below.
     var rejected = sink.hasErrors();
     var lowered: ?MirModule = null;
+    // The source check outlives emission, but the original lowering does not.
+    // A walk rewrite lowers the whole module again and can need comparable
+    // scratch, so release the original lowering's arena first.
+    var lowering = std.heap.ArenaAllocator.init(scratch_parent);
+    defer lowering.deinit();
 
     // The dumps print syntax IDs and the order types were minted in, which
     // a check resumed from the checked library numbers after the whole
@@ -23542,7 +23602,7 @@ fn checkCase(
         }
 
         const lower_zone = tracy.beginZone(@src(), "case.lower");
-        lowered = try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program);
+        lowered = try lower(lowering.allocator(), &settled.expanded, res, typing, disposals, &sink, .program);
         lower_zone.end();
         rejected = sink.hasErrors();
 
@@ -24268,6 +24328,7 @@ fn checkCase(
         }
     }
     backend_zone.end();
+    _ = lowering.reset(.free_all);
 
     // Property: every float literal in a materialized case body reaches the
     // backend as the double it means. Checked where the case emitted one;

@@ -6513,6 +6513,23 @@ fn representationBodySeed(program: *const ExpandedProgram, resolution: *const Re
     return owners.contains(source.decl);
 }
 
+/// A direct, non-generic call returning only a primitive and having no
+/// writeback or retained callable channel carries no representation request
+/// back to its caller. A requested caller can still reach it along the
+/// forward edge, and a request written in the callee still seeds that body.
+fn callCanCarryRequestToCaller(flow: *const RequestFlow, call: RequestFlow.Call) bool {
+    if (call.site != .source or call.writebacks.len != 0 or call.protocol != null or
+        call.closed_environment != null or call.creator_result != null or
+        call.kept_bound or call.kept_input or call.kept_output != null) return true;
+    if (flow.typing.call_index.functionValueOf(flow.typing, call.site.source) != null) return true;
+    const key = flow.out.builder.instances.items[call.logical.index()].key;
+    if (key.body != .declaration or key.args.len != 0 or key.impl_args.len != 0) return true;
+    const declaration = key.body.declaration;
+    if (flow.resolution.implEnclosing(declaration) != .none) return true;
+    const result = flow.typing.declReturn(declaration);
+    return !(result == .unit or result == .bool_ or result.isFloat() or result.integerInfo() != null);
+}
+
 /// Known requests originate in written source or a supplied request context.
 /// It can return to that source's callers and then enter their dependencies.
 /// Independent callers of a shared ordinary helper do not receive each
@@ -6542,7 +6559,8 @@ fn representationParticipants(flow: *RequestFlow, logical_count: usize) !?[]cons
     for (flow.calls.items) |call| {
         if (call.caller.index() >= logical_count or call.logical.index() >= logical_count) return null;
         try outgoing[call.caller.index()].append(gpa, call.logical);
-        try incoming[call.logical.index()].append(gpa, call.caller);
+        if (callCanCarryRequestToCaller(flow, call))
+            try incoming[call.logical.index()].append(gpa, call.caller);
     }
     for (builder.reference_ranges.items, 0..) |range, ordinal| {
         if (range.start > range.end or range.end > builder.reference_targets.items.len) return null;
