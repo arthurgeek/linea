@@ -2,6 +2,8 @@
 
 Status: Accepted — 2026-11-27. Extends [0309](0309-tensors-separate-storage-from-numerical-operations.md)
 and [0310](0310-device-admission-is-sealed-from-public-callables.md).
+Extended by [0329](0329-device-tensors-preserve-their-element-type.md) and
+[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
 ## Context
 

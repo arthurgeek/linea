@@ -4,6 +4,8 @@ BEGIN {
     gpu["gpu.an arena handle copies rows directly without changing their bits"] = 1
     gpu["gpu.an arena opens without committing bytes and rejects a zero budget reservation"] = 1
     gpu["gpu.reset permits another epoch after the last observation"] = 1
+    gpu["gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes"] = 1
+    gpu["gpu.resident tensor broadcast preserves wide bits across an interior axis"] = 1
     gpu["gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies"] = 1
     gpu["gpu.matrix dimensions follow nested array lengths"] = 1
     gpu["gpu.opening a device reports unavailable capability or owns a device"] = 1

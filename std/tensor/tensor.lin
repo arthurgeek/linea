@@ -19,6 +19,70 @@ pub trait Storage[T]: Release {
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] where carries(.Ok: self, right)
 }
 
+pub trait BroadcastStorage[T]: Storage[T] {
+    fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct BroadcastPlan[let rank: UInt64] {
+    shape: [UInt64; rank],
+    strides: [UInt64; rank],
+    count: UInt64,
+}
+
+impl[let rank: UInt64] BroadcastPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        copy(self.strides)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn source_index(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var source = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let extent = self.shape[axis]
+            source += (remaining % extent) * self.strides[axis]
+            remaining /= extent
+        }
+        source
+    }
+}
+
+fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
+    if input_rank > output_rank {
+        return .None
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var strides: [UInt64; output_rank] = mem.filled(0)
+    var stride = UInt64(1)
+    for offset in UInt64(0)..input_rank {
+        let input_extent = input[input_rank - 1 - offset]
+        let axis = output_rank - 1 - offset
+        if input_extent != output[axis] && input_extent != 1 {
+            return .None
+        }
+        // Empty output has no source addresses to compute. For live output,
+        // tensor adoption already checked the product of all input extents.
+        if count != 0 {
+            if input_extent != 1 {
+                strides[axis] = stride
+            }
+            stride *= input_extent
+        }
+    }
+    .Some(.{ shape = copy(output), strides, count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -207,6 +271,17 @@ impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
         borrow self.data
     }
 
+    pub fn reshape[let output_rank: UInt64](sink self: Self, shape: [UInt64; output_rank]) -> Result[Tensor[T, output_rank, S], Self] where carries(.Ok: self), carries(.Err: self) {
+        let count = element_count(shape) else {
+            return .Err(self)
+        }
+        if count != self.data.length() {
+            return .Err(self)
+        }
+        let Tensor { data, shape: _ } = self
+        .Ok(.{ data, shape = copy(shape) })
+    }
+
     pub fn map[B: MapBody](self: Self, body: B) -> Result[Self, S.Error] where B.Element == T, carries(.Ok: self, body) {
         let data = self.data.map(body)?
         Tensor.from_storage(data, self.shape)
@@ -223,6 +298,16 @@ impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
     pub fn reduce[B: BinaryBody](self: Self, initial: T, body: B) -> Result[Tensor[T, 0, S], S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
         let data = self.data.reduce(initial, body)?
         Tensor.from_storage(data, [])
+    }
+}
+
+impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
+    pub fn broadcast_to[let output_rank: UInt64](self: Self, shape: [UInt64; output_rank]) -> Result[Tensor[T, output_rank, S], S.Error] where carries(.Ok: self) {
+        let plan = broadcast_plan(self.shape, shape) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.broadcast(plan)?
+        Tensor.from_storage(data, shape)
     }
 }
 
@@ -253,6 +338,45 @@ test "tensor adoption checks storage length and accessors retain the shape" {
     defer let value: Tensor[Float32, 1, Cpu[mem.SystemAllocator]] = Tensor.from_storage(valid, [UInt64(1)]).unwrap()
     testing.assert_eq(value.dimensions(), [UInt64(1)], "tensor changed its dimensions")?
     testing.assert_eq((*value.storage()).values.length(), UInt64(1), "tensor lost its storage")?
+}
+
+test "tensor reshape moves the same values across ranks and returns the original on refusal" {
+    let original = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    let recovered = match original.reshape([UInt64.max, 2]) {
+        Err(value) => value,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "reshape accepted an overflowing extent")
+        },
+    }
+    let recovered_shape = recovered.dimensions()
+    let reshaped = recovered.reshape([UInt64(3), 2]).unwrap()
+    let reshaped_shape = reshaped.dimensions()
+    defer let flat = reshaped.reshape([UInt64(6)]).unwrap()
+    let expected = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    testing.assert_eq(recovered_shape, [UInt64(2), 3], "refusal changed the original shape")?
+    testing.assert_eq(reshaped_shape, [UInt64(3), 2], "reshape lost the requested dimensions")?
+    testing.assert_eq(flat.values(), expected.as_slice(), "reshape reordered the original values")?
+}
+
+test "tensor reshape handles scalar and empty shapes without allocating element storage" {
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    let original = matrix_in(arena.handle(), [[Float32(7.0)]]).unwrap()
+    let recovered = match original.reshape([UInt64(2)]) {
+        Err(value) => value,
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "reshape accepted a different element count")
+        },
+    }
+    defer let scalar = recovered.reshape([]).unwrap()
+    testing.assert_eq(scalar.values()[0], Float32(7.0), "scalar reshape lost the element")?
+
+    let no_values: [Float32; 0] = []
+    let empty = from_slice(no_values.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_matrix = empty.reshape([UInt64.max, 2, 0]).unwrap()
+    testing.assert_eq(empty_matrix.dimensions(), [UInt64.max, 2, 0], "empty reshape rejected later zero extent")?
+    testing.assert_eq(empty_matrix.values().length(), UInt64(0), "empty reshape acquired a value")?
 }
 
 impl[T, S: Storage[T]] Tensor[T, 2, S] {

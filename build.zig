@@ -390,6 +390,31 @@ fn runtimeObject(
     return b.addObject(.{ .name = name, .root_module = module });
 }
 
+fn gpuBroadcastShader(b: *std.Build) std.Build.LazyPath {
+    const check = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module" });
+    check.addFileArg(b.path("runtime/gpu_broadcast.mlir"));
+    check.addArg("-o");
+    const checked = check.addOutputFileArg("gpu-broadcast.mlir");
+    const translate = b.addSystemCommand(&.{ "mlir-translate", "--no-implicit-module", "--serialize-spirv" });
+    translate.addFileArg(checked);
+    translate.addArg("-o");
+    const shader = translate.addOutputFileArg("broadcast.spv");
+    const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
+    validate.addFileArg(shader);
+    const include = b.addSystemCommand(&.{
+        "sh",               "-ec",
+        \\od -An -v -tu1 "$1" > "$2.bytes"
+        \\awk '{ for (i = 1; i <= NF; ++i) printf "%s,", $i; print "" }' "$2.bytes" > "$2"
+        \\rm "$2.bytes"
+        ,
+        "embed-gpu-shader",
+    });
+    include.addFileArg(shader);
+    const header = include.addOutputFileArg("gpu_broadcast.inc");
+    include.step.dependOn(&validate.step);
+    return header.dirname();
+}
+
 /// The pinned rustls-ffi the development shell names in `LINEA_RUSTLS`: its
 /// header directory and its static archive. `flake.lock` pins the package,
 /// and through it the source and the vendored crates by hash.
@@ -2412,6 +2437,7 @@ pub fn build(b: *std.Build) void {
         @panic("LINEA_VULKAN_HEADERS is not set: build inside `nix develop`") else "";
     const vulkan_loader = if (gpu_enabled) b.graph.environ_map.get("LINEA_VULKAN_LOADER") orelse
         @panic("LINEA_VULKAN_LOADER is not set: build inside `nix develop`") else "";
+    const gpu_shader_directory = if (gpu_enabled) gpuBroadcastShader(b) else null;
     var gpu_flags: std.ArrayList([]const u8) = .empty;
     gpu_flags.appendSlice(b.allocator, runtime_flags.items) catch @panic("OOM");
     if (gpu_enabled) gpu_flags.appendSlice(b.allocator, &.{
@@ -2446,6 +2472,9 @@ pub fn build(b: *std.Build) void {
     };
     for (runtime_inputs) |input| {
         const object = runtimeObject(b, runtime_target, input.name, input.file, input.flags);
+        if (std.mem.eql(u8, input.name, "gpu")) {
+            if (gpu_shader_directory) |directory| object.root_module.addIncludePath(directory);
+        }
         runtime.addArtifactArg(object);
         const checked_object = if (input.checked_flags) |flags| runtimeObject(b, runtime_target, input.name, input.file, flags) else object;
         checked_runtime.addArtifactArg(checked_object);
@@ -2493,9 +2522,9 @@ pub fn build(b: *std.Build) void {
             }
             gpu_runtime_step.dependOn(&run.step);
         }
-        const gpu_runtime_faults = @import("build/gpu_fault.zig").add(b, runtime_archive, vulkan_headers, runtime_flags.items);
+        const gpu_runtime_faults = @import("build/gpu_fault.zig").add(b, runtime_archive, vulkan_headers, runtime_flags.items, gpu_shader_directory.?);
         const gpu_hardware = @import("build/gpu_hardware.zig").add(b, runtime_archive, runtime_target, sanitize.flag());
-        const gpu_arena = @import("build/gpu_arena.zig").add(b, runtime_archive, gpu_flags.items, gpu_image);
+        const gpu_arena = @import("build/gpu_arena.zig").add(b, runtime_archive, gpu_flags.items, gpu_image, gpu_shader_directory.?);
         gpu_arena.dependOn(&gpu_validate.step);
         gpu_hardware.hardware.dependOn(gpu_arena);
         break :blk .{ .runtime = gpu_runtime_step, .faults = gpu_runtime_faults, .hardware = gpu_hardware };
@@ -2534,7 +2563,11 @@ pub fn build(b: *std.Build) void {
     }) |query| {
         const import_target = b.resolveTargetQuery(query);
         for (runtime_inputs) |input| {
-            runtime_imports_run.addArtifactArg(runtimeObject(b, import_target, input.name, input.file, input.flags));
+            const object = runtimeObject(b, import_target, input.name, input.file, input.flags);
+            if (std.mem.eql(u8, input.name, "gpu")) {
+                if (gpu_shader_directory) |directory| object.root_module.addIncludePath(directory);
+            }
+            runtime_imports_run.addArtifactArg(object);
             if (input.checked_flags) |flags| runtime_imports_run.addArtifactArg(runtimeObject(b, import_target, input.name, input.file, flags));
         }
     }

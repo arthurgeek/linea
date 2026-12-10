@@ -7635,13 +7635,30 @@ and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
 Float32. The device storage types admit Float32, Float64, Int32, UInt32,
-Int64 and UInt64. A dispatch that reads or writes a 64-bit integer element
-requires shader Int64 support
+Int64 and UInt64. Numerical dispatch over 64-bit integer elements requires
+shader Int64 support
 ([ADR 0333](adr/0333-device-tensors-admit-64-bit-integers.md)).
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime
 `[UInt64; rank]`. Storage is contiguous and row-major.
+
+`tensor.reshape(shape)` consumes a tensor and returns it at the new rank when
+the checked element count agrees. It preserves storage, element order and
+allocator dependencies. A different or overflowing count returns the original
+tensor in `Err`. Rank zero holds one element, and an extent of zero makes the
+shape empty even if multiplying earlier extents would overflow.
+
+`tensor.broadcast_to(shape)` is available to storage implementing
+`BroadcastStorage[T]`. It compares aligned trailing dimensions, treating any
+absent leading input axis as extent one. Each input extent must equal its
+output extent or be one. The output may expand one to zero. The output rank
+must be at least the input rank. Shape and byte extents are checked before
+allocating output storage. The result is owned, preserves element bits, and
+uses the input's allocation domain. Device broadcasting copies one or two
+32-bit words per element on the device and needs no 64-bit arithmetic profile.
+An incompatible or overflowing shape reports the storage's shape error.
+See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.

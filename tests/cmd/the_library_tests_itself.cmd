@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2053 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2060 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -399,6 +399,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.projected uploads hold device inputs through pending zip settlement
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
+  GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
+  GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
   ok    hash.boolean hashes distinguish values
   ok    hash.boolean queries match only the same value
@@ -1799,7 +1801,12 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.element count handles scalar empty and overflowing dimensions
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
+  ok    tensor.tensor broadcast copies bit patterns across leading and interior singleton axes
+  ok    tensor.tensor broadcast expands a rank-zero value
+  ok    tensor.tensor broadcast validates rank and extents before reserving storage
   ok    tensor.tensor numerical operations share shapes and complete their values
+  ok    tensor.tensor reshape handles scalar and empty shapes without allocating element storage
+  ok    tensor.tensor reshape moves the same values across ranks and returns the original on refusal
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
   ok    testing.a failure displays the caller's message
   ok    testing.a new recorder holds nothing
@@ -2058,4 +2065,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2042 passed, 0 failed
+  non-GPU: 2047 passed, 0 failed
