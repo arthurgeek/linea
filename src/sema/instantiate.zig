@@ -2574,12 +2574,28 @@ const ArrayResultFlow = struct {
     }
 
     fn recordCalls(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, scope: types_mod.Instantiation) !void {
+        const Site = struct {
+            expression: ExprId,
+            role: ?ProtocolRole,
+            callee: InstanceId,
+
+            fn less(_: void, a: @This(), b: @This()) bool {
+                if (a.expression != b.expression) return a.expression.index() < b.expression.index();
+                return rank(a.role) < rank(b.role);
+            }
+
+            fn rank(role: ?ProtocolRole) usize {
+                return if (role) |kind| @as(usize, @intFromEnum(kind)) + 1 else 0;
+            }
+        };
         const targets = self.table.representation_facts.get(instance).?;
+        const gpa = self.table.gpa;
+        var sites: std.ArrayList(Site) = .empty;
+        defer sites.deinit(gpa);
+        try sites.ensureTotalCapacity(gpa, @as(usize, targets.calls.count()) + targets.protocol_calls.count());
         var calls = targets.calls.iterator();
         while (calls.next()) |entry| {
-            const expression = entry.key_ptr.*;
-            const normal = self.typing.call_index.callOf(self.typing, expression) orelse continue;
-            try self.recordCall(pool, scope, .{ .instance = instance, .expr = expression }, null, entry.value_ptr.*, normal.args);
+            sites.appendAssumeCapacity(.{ .expression = entry.key_ptr.*, .role = null, .callee = entry.value_ptr.* });
         }
         var protocols = targets.protocol_calls.iterator();
         while (protocols.next()) |entry| {
@@ -2589,10 +2605,22 @@ const ArrayResultFlow = struct {
                 .equals, .less => {},
             }
             if (protocol.placement != null) continue;
-            const pair = self.ast.binary(protocol.expression);
-            const tag = self.ast.exprTag(protocol.expression);
-            const args = protocol.role.comparisonArguments(tag, pair.lhs, pair.rhs);
-            try self.recordCall(pool, scope, .{ .instance = instance, .expr = protocol.expression }, protocol.role, entry.value_ptr.callee, &args);
+            sites.appendAssumeCapacity(.{ .expression = protocol.expression, .role = protocol.role, .callee = entry.value_ptr.callee });
+        }
+        // Call registration feeds the ready queue that creates new instances.
+        // Preserve source order within the body when checked-library prefixes
+        // shift expression IDs and change their hash-table iteration order.
+        std.mem.sort(Site, sites.items, {}, Site.less);
+        for (sites.items) |site| {
+            const source: Value = .{ .instance = instance, .expr = site.expression };
+            if (site.role) |role| {
+                const pair = self.ast.binary(site.expression);
+                const args = role.comparisonArguments(self.ast.exprTag(site.expression), pair.lhs, pair.rhs);
+                try self.recordCall(pool, scope, source, role, site.callee, &args);
+            } else {
+                const normal = self.typing.call_index.callOf(self.typing, site.expression) orelse continue;
+                try self.recordCall(pool, scope, source, null, site.callee, normal.args);
+            }
         }
     }
 
