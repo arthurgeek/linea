@@ -81,7 +81,11 @@ fn main() -> UInt8 {
         Err(recovered) => {
             let bits = recovered[0].tag == 9 && recovered[0].speed == 3.5
             recovered.release()
-            if bits { 0 } else { 5 }
+            if bits {
+                0
+            } else {
+                5
+            }
         },
     }
 }

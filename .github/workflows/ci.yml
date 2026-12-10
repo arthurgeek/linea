@@ -397,15 +397,15 @@ jobs:
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
         # corpus and transcript worker pools. Two concurrent heavy HTTP cases
-        # can exhaust runner resources under either sanitizer. ThreadSanitizer
-        # walks complementary halves on separate runners to retain this bound.
+        # can exhaust runner resources under either sanitizer. Each sanitizer
+        # walks complementary halves on separate runners with one walker each.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          case "${{ matrix.sanitizer }}:${{ matrix.part }}" in
-            thread:corpus) part=cases_first ;;
-            thread:corpus-second) part=cases_second ;;
-            *) part=cases ;;
+          case "${{ matrix.part }}" in
+            corpus) part=cases_first ;;
+            corpus-second) part=cases_second ;;
+            *) exit 1 ;;
           esac
           nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=1 -Dconformance-part="$part" -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
