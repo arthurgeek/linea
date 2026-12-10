@@ -1,5 +1,6 @@
-// Check the same exponential over host scalars and resident device tensors.
+// Compute the remaining fraction after one time constant of exponential decay.
 import std.gpu
+import std.io
 import std.io.core
 import std.mem
 import std.testing
@@ -51,14 +52,10 @@ fn reference_cases() -> [ExpCase; 18] {
     ]
 }
 
-fn main() -> UInt8 {
-    let cases = reference_cases()
-    for index in UInt64(0)..18 {
-        if !matches_reference(exponential(Float32.from_bits(cases[index].input)), cases[index].expected, cases[index].tolerance) {
-            return UInt8(index + 1)
-        }
-    }
-    0
+fn main() -> Result[UInt8, io.IoError] {
+    let remaining = exponential(Float32(-1.0))
+    io.println("Fraction remaining after one time constant: {remaining}")?
+    .Ok(0)
 }
 
 test "resident Float32 exponential matches CPU bits and the reference" {

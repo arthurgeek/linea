@@ -441,7 +441,8 @@ impl Float32 {
         }
 
         // At this offset adjacent floats are exactly one apart. The addition
-        // rounds x/log(2) to an integer, and the low bits hold that integer + 256.
+        // rounds the binary32 approximation to x/log(2) to an integer. The low
+        // bits hold that integer + 256.
         let offset = Float32(12583168.0)
         let rounded = self * 1.4426950408889634 + offset
         let exponent = rounded - offset
@@ -466,6 +467,21 @@ impl Float32 {
         // Add 127 modulo 256 to encode subtracting 129 from the low bits.
         value * exp_scale(word, 127)
     }
+}
+
+test "Float32 exponential preserves special values and endpoint rounding" {
+    let positive_infinity = UInt32(2139095040)
+    let negative_infinity = UInt32(4286578688)
+    let canonical_nan = UInt32(2143289344)
+    testing.assert_eq(Float32.exp(-0.0), Float32(1.0), "exp at negative zero differs from one")?
+    testing.assert_eq(Float32.from_bits(positive_infinity).exp().to_bits(), positive_infinity, "exp at infinity changed infinity")?
+    testing.assert_eq(Float32.from_bits(negative_infinity).exp().to_bits(), UInt32(0), "exp at negative infinity differs from positive zero")?
+    testing.assert_eq(Float32.from_bits(4288677121).exp().to_bits(), canonical_nan, "exp did not canonicalize a NaN")?
+    testing.assert_eq(Float32.from_bits(3268407732).exp().to_bits(), UInt32(1), "exp lost the least positive subnormal")?
+    testing.assert_eq(Float32.from_bits(3268407733).exp().to_bits(), UInt32(0), "exp did not round to zero")?
+    testing.assert(Float32.from_bits(1118925335).exp() < Float32.from_bits(positive_infinity), "exp overflowed before its rounding boundary")?
+    testing.assert_eq(Float32.from_bits(1118925336).exp().to_bits(), positive_infinity, "exp did not round to infinity")?
+    testing.assert((Float32.exp(1.0) - Float32(2.718281828459045)).abs() <= 0.000000476837158203125, "exp of one exceeds two ULPs of error")?
 }
 
 impl Float32 {
