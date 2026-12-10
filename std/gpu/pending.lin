@@ -177,6 +177,28 @@ pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
     }
 }
 
+/// Queue independent matrix products after both pending inputs.
+pub fn batched_matmul_pending[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    sink left: Pending[B, T, rank],
+    sink right: Pending[B, T, rank],
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    defer let first = left
+    defer let second = right
+    let product = tensor.batched_product(first.shape, second.shape) else {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matrix[T]()
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let Pending { job, shape: _, inputs } = first
+    let Pending { job: right_job, shape: _, inputs: _ } = second
+    match job.batched_matmul_join(right_job, kernel, product.batches, product.rows, product.inner, product.columns, mem.gpu_size[T]()) {
+        Ok(next) => .Ok(.{ job = next, shape = copy(product.shape), inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
 /// Submit an ordinary numerical map and keep its result on the device.
 pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: PendingMapBody](
     input: tensor.Tensor[T, rank, Resident[R, T]],
