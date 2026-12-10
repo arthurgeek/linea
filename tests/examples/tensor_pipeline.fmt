@@ -29,12 +29,32 @@ fn compute[S: tensor.Storage[Float32]](left: tensor.Matrix[Float32, S], right: t
     combined.reduce(0.0, add)
 }
 
+fn biased_product[S: tensor.BroadcastStorage[Float32]](left: tensor.Matrix[Float32, S], right: tensor.Matrix[Float32, S], sink bias: tensor.Vector[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: left, right, bias) {
+    let columns = bias.dimensions()[0]
+    defer let row = bias.reshape([UInt64(1), columns]) else |original| {
+        original.release()
+        return .Err(S.shape_error())
+    }
+    defer let product = left.matmul(right)?
+    defer let expanded = row.broadcast_to(product.dimensions())?
+    product.zip_with(expanded, add)
+}
+
 fn main() -> Result[UInt8, PipelineError] {
     defer let host_left = tensor.matrix([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])?
     defer let host_right = tensor.matrix([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])?
     defer let cpu = compute(host_left, host_right)?
     let reference = cpu.values()[0]
     println("CPU: {reference}")?
+    let bias_values = [Float32(10.0), -2.0]
+    let expected = [Float32(68.0), 62.0, 149.0, 152.0]
+    let host_bias = tensor.from_slice(bias_values.as_slice(), [UInt64(2)])?
+    defer let biased_cpu = biased_product(host_left, host_right, host_bias)?
+    let biased = biased_cpu.values()
+    if biased != expected.as_slice() {
+        return .Ok(3)
+    }
+    println("CPU with column bias: [{biased[0]}, {biased[1]}], [{biased[2]}, {biased[3]}]")?
 
     defer let device = match gpu.Device.open() {
         Ok(device) => device,
@@ -52,6 +72,12 @@ fn main() -> Result[UInt8, PipelineError] {
     if values[0].to_bits() != reference.to_bits() {
         return .Ok(1)
     }
+    let bias = device.upload(bias_values.as_slice(), [UInt64(2)])?
+    defer let biased_gpu = biased_product(left, right, bias)?
+    defer let biased_values = gpu.download(biased_gpu)?
+    if biased_values.as_slice() != expected.as_slice() {
+        return .Ok(4)
+    }
 
     defer var arena = gpu.Arena.open(device, byte_limit: 1048576)?
     for epoch in UInt64(0)..2 {
@@ -63,9 +89,25 @@ fn main() -> Result[UInt8, PipelineError] {
         if host[0].to_bits() != reference.to_bits() {
             return .Ok(2)
         }
+        let arena_bias = tensor.from_slice_in(arena.handle(), bias_values.as_slice(), [UInt64(2)])?
+        let biased_arena = biased_product(arena_left, arena_right, arena_bias)?
+        defer let biased_host = gpu.download(biased_arena)?
+        if biased_host.as_slice() != expected.as_slice() {
+            return .Ok(5)
+        }
         &arena.reset()?
     }
     .Ok(0)
+}
+
+test "CPU tensor pipeline broadcasts a column bias" {
+    defer let left = tensor.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let right = tensor.matrix([[Float32(7.0), 8.0], [9.0, 10.0], [11.0, 12.0]]).unwrap()
+    let values = [Float32(10.0), -2.0]
+    let bias = tensor.from_slice(values.as_slice(), [UInt64(2)]).unwrap()
+    defer let result = biased_product(left, right, bias).unwrap()
+    let expected = [Float32(68.0), 62.0, 149.0, 152.0]
+    testing.assert_eq(result.values(), expected.as_slice(), "CPU pipeline applied the bias to the wrong columns")?
 }
 
 test "GPU pipeline matches the complete host algorithm" {
@@ -86,6 +128,12 @@ test "GPU pipeline matches the complete host algorithm" {
     testing.assert_eq(values.length(), UInt64(1), "scalar reduction returned the wrong extent")?
     testing.assert_eq(values[0].to_bits(), Float32(622.5).to_bits(), "GPU pipeline changed the independently known result")?
     testing.assert_eq(values[0].to_bits(), reference.values()[0].to_bits(), "host and GPU pipelines disagree")?
+    let bias_values = [Float32(10.0), -2.0]
+    let bias = device.upload(bias_values.as_slice(), [UInt64(2)]).unwrap()
+    defer let biased = biased_product(left, right, bias).unwrap()
+    defer let host = gpu.download(biased).unwrap()
+    let expected = [Float32(68.0), 62.0, 149.0, 152.0]
+    testing.assert_eq(host.as_slice(), expected.as_slice(), "GPU pipeline applied the bias to the wrong columns")?
 }
 
 test "GPU arena pipeline preserves the result across reset epochs" {
@@ -110,6 +158,12 @@ test "GPU arena pipeline preserves the result across reset epochs" {
         let expected = Float32(622.5) + Float32(epoch) * 22.5
         testing.assert_eq(values[0].to_bits(), expected.to_bits(), "arena pipeline returned the wrong epoch's result")?
         testing.assert_eq(values[0].to_bits(), reference.values()[0].to_bits(), "host and arena pipelines disagree")?
+        let bias_values = [Float32(10.0), -2.0]
+        let bias = tensor.from_slice_in(arena.handle(), bias_values.as_slice(), [UInt64(2)]).unwrap()
+        let biased = biased_product(left, right, bias).unwrap()
+        defer let host = gpu.download(biased).unwrap()
+        let expected_biased = [Float32(68.0) + Float32(epoch) * 7.0, Float32(62.0) + Float32(epoch) * 8.0, 149.0, 152.0]
+        testing.assert_eq(host.as_slice(), expected_biased.as_slice(), "arena pipeline applied the bias to the wrong columns")?
         &arena.reset().unwrap()
     }
 }

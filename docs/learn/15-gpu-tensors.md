@@ -13,6 +13,44 @@ Rank does not prove the dimensions: two rank-two tensors can have different
 sizes. Matrix inner dimensions and elementwise shape compatibility are checked
 at runtime and reported as errors.
 
+## Reshape a tensor and broadcast a column bias
+
+`reshape` moves an owned tensor to a compatible shape without copying its
+elements. On failure its `Err` contains the original tensor. `broadcast_to`
+aligns the trailing axes and expands singleton axes into an owned tensor.
+The result uses the input's allocator or device. `zip_with` still expects equal
+shapes, so the example expands the bias explicitly before adding it.
+
+```linea
+import std.io
+import std.tensor
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn main() -> UInt8 {
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    let flat = tensor.from_slice(values.as_slice(), [UInt64(6)]).unwrap()
+    defer let matrix = flat.reshape([UInt64(2), 3]).unwrap()
+
+    let offsets = [Float32(10.0), 20.0, 30.0]
+    let bias = tensor.from_slice(offsets.as_slice(), [UInt64(3)]).unwrap()
+    defer let row = bias.reshape([UInt64(1), 3]).unwrap()
+    defer let expanded = row.broadcast_to(matrix.dimensions()).unwrap()
+    defer let answer = matrix.zip_with(expanded, add).unwrap()
+    let result = answer.values()
+    io.println("[{result[0]}, {result[1]}, {result[2]}]").unwrap()
+    io.println("[{result[3]}, {result[4]}, {result[5]}]").unwrap()
+    0
+}
+```
+
+```text
+[11.0, 22.0, 33.0]
+[14.0, 25.0, 36.0]
+```
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

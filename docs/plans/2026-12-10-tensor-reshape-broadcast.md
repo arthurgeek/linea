@@ -45,30 +45,39 @@ and strided views have separate delivery boundaries.
 
 ## 3. Broadcast resident storage
 
-- [ ] Add a device witness before implementation. Compare full resident
+- [x] Add a device witness before implementation. Compare full resident
   results against independently computed row-major values, including an
   interior expanded axis and a narrowed allocator budget.
-- [ ] Implement the capability for `Resident[B, T]` in `std/gpu/gpu.lin`.
+- [x] Implement the capability for `Resident[B, T]` in `std/gpu/gpu.lin`.
   Use the existing `GpuResidentBuffer` allocation and job lifetime
   contracts in `std/mem/gpu.lin`. Supply bounded dimension and stride
   metadata to a device-side indexing kernel and copy raw element words.
   Keep the value buffer resident through completion. Share the shader
   and validation path between Metal and Vulkan where the backend permits.
-- [ ] Qualify range and byte-extent checks, ordinary and arena-backed output,
+- [x] Qualify range and byte-extent checks, ordinary and arena-backed output,
   allocation refusal, and exact copy bits including wide element types.
   Use the existing GPU image and hardware checks and record any hardware gap.
 
 ## 4. Integrate the numerical example and qualify the PR
 
-- [ ] Extend `examples/tensor_pipeline.lin` with a flat per-column bias.
+- [x] Extend `examples/tensor_pipeline.lin` with a flat per-column bias.
   Reshape it to `[1, columns]`, broadcast it over the product, and add it
   using the existing `zip_with` through one storage-generic function.
   Preserve the existing algorithm and its independent scalar oracle.
   Check every biased element on CPU, GPU, and GPU arena storage against
   independently calculated values.
-- [ ] Add a runnable CPU walkthrough to `docs/learn/15-gpu-tensors.md` and
+- [x] Add a runnable CPU walkthrough to `docs/learn/15-gpu-tensors.md` and
   record the ownership and shape rules in the semantics and stdlib docs.
 - [ ] Run focused conformance, guide, formatter, and physical M1 Pro GPU
   checks in Nix. Exercise Vulkan through the existing GPU qualification
   commands. Push signed checkpoints to one PR and confirm `merge-ready`
   on the final head.
+
+### Hardware evidence
+
+The M1 Pro ran the resident broadcast tests and the complete biased pipeline
+with skips denied under `-O3`. The example's CPU, device and arena results
+all matched the independent expected values. The broadcast image passed
+the Vulkan 1.1 SPIR-V validator. The native Vulkan fault harness passed 508
+isolated cases, including invalid broadcast geometry and metadata allocation
+refusal. Physical execution on a non-Apple Vulkan device remains unverified.
