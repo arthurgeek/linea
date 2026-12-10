@@ -19,6 +19,70 @@ pub trait Storage[T]: Release {
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] where carries(.Ok: self, right)
 }
 
+pub trait BroadcastStorage[T]: Storage[T] {
+    fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct BroadcastPlan[let rank: UInt64] {
+    shape: [UInt64; rank],
+    strides: [UInt64; rank],
+    count: UInt64,
+}
+
+impl[let rank: UInt64] BroadcastPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        copy(self.strides)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn source_index(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var source = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let extent = self.shape[axis]
+            source += (remaining % extent) * self.strides[axis]
+            remaining /= extent
+        }
+        source
+    }
+}
+
+fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
+    if input_rank > output_rank {
+        return .None
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var strides: [UInt64; output_rank] = mem.filled(0)
+    var stride = UInt64(1)
+    for offset in UInt64(0)..input_rank {
+        let input_extent = input[input_rank - 1 - offset]
+        let axis = output_rank - 1 - offset
+        if input_extent != output[axis] && input_extent != 1 {
+            return .None
+        }
+        // Empty output has no source addresses to compute. For live output,
+        // tensor adoption already checked the product of all input extents.
+        if count != 0 {
+            if input_extent != 1 {
+                strides[axis] = stride
+            }
+            stride *= input_extent
+        }
+    }
+    .Some(.{ shape = copy(output), strides, count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -234,6 +298,16 @@ impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
     pub fn reduce[B: BinaryBody](self: Self, initial: T, body: B) -> Result[Tensor[T, 0, S], S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
         let data = self.data.reduce(initial, body)?
         Tensor.from_storage(data, [])
+    }
+}
+
+impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
+    pub fn broadcast_to[let output_rank: UInt64](self: Self, shape: [UInt64; output_rank]) -> Result[Tensor[T, output_rank, S], S.Error] where carries(.Ok: self) {
+        let plan = broadcast_plan(self.shape, shape) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.broadcast(plan)?
+        Tensor.from_storage(data, shape)
     }
 }
 

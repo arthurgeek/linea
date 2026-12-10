@@ -27,21 +27,21 @@ and strided views have separate delivery boundaries.
 
 ## 2. Verify a shared broadcast plan and use it on CPU
 
-- [ ] In `std/tensor/tensor.lin`, compute right-aligned row-major source
+- [x] In `std/tensor/tensor.lin`, compute right-aligned row-major source
   strides and the checked output count before any allocation. Absent and
   expanded axes contribute zero source stride. Refuse rank contraction and
   incompatible extents. A scalar has one element. Shapes such as
   `[UInt64.max, 2, 0]` are empty and require no index mapping.
-- [ ] Put the storage operation behind a separate `BroadcastStorage[T]`
+- [x] Put the storage operation behind a separate `BroadcastStorage[T]`
   capability. Let `Tensor.broadcast_to` expose it only for supporting
   storage and pass the validated plan to that storage. Existing custom
   `Storage` implementations keep their contracts.
-- [ ] Implement `BroadcastStorage[Float32]` for `Cpu[A]` in
+- [x] Implement `BroadcastStorage[Float32]` for `Cpu[A]` in
   `std/tensor/cpu.lin`. Allocate using the source allocator and copy each
   element at the plan's source index. Test interior singleton axes,
   leading axes, zero and one, invalid and overflowing output extents,
   allocator refusal, and signed zero and NaN payload bits.
-- [ ] Run the focused source tests under Nix and sign the checkpoint.
+- [x] Run the focused source tests under Nix and sign the checkpoint.
 
 ## 3. Broadcast resident storage
 
