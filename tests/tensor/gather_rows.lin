@@ -1,0 +1,89 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let words = [UInt32(2147483648), 2143289410, 1065353216, 1073741824, 1077936128, 1082130432]
+    var values: [Float32; 6] = mem.filled(0.0)
+    for index in UInt64(0)..6 {
+        values[index] = Float32.from_bits(words[index])
+    }
+    let shape = [UInt64(3), 2]
+    let ids = [UInt32(2), 0, 2]
+    let input = tensor.from_slice(values.as_slice(), shape).unwrap()
+    let answer = input.gather_rows(ids.as_slice())
+    input.release()
+    defer let cpu = answer.unwrap()
+    let expected = [words[4], words[5], words[0], words[1], words[4], words[5]]
+    if cpu.dimensions() != shape || cpu.values().length() != 6 {
+        return 1
+    }
+    for index in UInt64(0)..6 {
+        if cpu.values()[index].to_bits() != expected[index] {
+            return 2
+        }
+    }
+    let bad = [UInt32(0), 3]
+    match cpu.gather_rows(bad.as_slice()) {
+        Err(Shape) => {},
+        Err(_) => return 3,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 4
+        },
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty_rows = tensor.from_slice(no_values.as_slice(), [UInt64.max, 0]).unwrap()
+    defer let empty_gather = empty_rows.gather_rows([UInt32.max, 0].as_slice()).unwrap()
+    if empty_gather.dimensions() != [UInt64(2), 0] || empty_gather.values().length() != 0 {
+        return 5
+    }
+    let no_ids: [UInt32; 0] = []
+    defer let no_rows = cpu.gather_rows(no_ids.as_slice()).unwrap()
+    if no_rows.dimensions() != [UInt64(0), 2] {
+        return 6
+    }
+
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 7,
+    }
+    let resident = device.upload(values.as_slice(), shape).unwrap()
+    let queued = {
+        let transient_ids = ids
+        gpu.submit_gather_rows(resident, transient_ids.as_slice()).unwrap()
+    }
+    resident.release()
+    defer let output = queued.wait().unwrap()
+    defer let actual = gpu.download(output).unwrap()
+    if output.dimensions() != shape || actual.length() != 6 {
+        return 9
+    }
+    for index in UInt64(0)..6 {
+        if actual[index].to_bits() != expected[index] {
+            return 10
+        }
+    }
+    let wide_data = [UInt64.max, 0, 9223372036854775808, 42]
+    defer let wide = device.upload(wide_data.as_slice(), [UInt64(2), 2]).unwrap()
+    var wide_ids: [UInt32; 70] = mem.filled(0)
+    for row in UInt64(0)..70 {
+        wide_ids[row] = UInt32(1 - row % 2)
+    }
+    defer let wide_gather = wide.gather_rows(wide_ids.as_slice()).unwrap()
+    defer let wide_values = gpu.download(wide_gather).unwrap()
+    if wide_gather.dimensions() != [UInt64(70), 2] || wide_values.length() != 140 {
+        return 11
+    }
+    for row in UInt64(0)..70 {
+        for column in UInt64(0)..2 {
+            if wide_values[row * 2 + column] != wide_data[UInt64(wide_ids[row]) * 2 + column] {
+                return 13
+            }
+        }
+    }
+    0
+}
