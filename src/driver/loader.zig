@@ -3953,6 +3953,1171 @@ fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink
     return checkProgram(gpa, gpa, program, names, sink, .program);
 }
 
+/// Exercise the contextual construction fact before admitting qualified Vec
+/// operations at the source boundary.
+fn markColumnarVecConstructor(gpa: std.mem.Allocator, semantics: *Semantics) !node.ExprId {
+    return markColumnarVecConstructorOf(gpa, semantics, semantics.typing.raw_accesses.vec_new);
+}
+
+fn markColumnarVecConstructorOf(gpa: std.mem.Allocator, semantics: *Semantics, declaration: node.DeclId) !node.ExprId {
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var constructor: node.ExprId = .none;
+    for (0..ast.exprCount()) |i| {
+        const expression = node.ExprId.at(@intCast(i));
+        if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
+        if (call.target != .declared or call.target.declared != declaration) continue;
+        try testing.expectEqual(node.ExprId.none, constructor);
+        constructor = expression;
+    }
+    try testing.expect(constructor != .none);
+    try semantics.typing.columnar_constructions.put(gpa, constructor, .columnar_vec);
+    return constructor;
+}
+
+test "columnar Vec construction reaches MIR and survives generic forwarding" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn forward[T](sink value: T) -> T { value }
+        \\fn main() -> UInt8 {
+        \\    let seed: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _length = seed.length()
+        \\    let _particles = forward(seed)
+        \\    let plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    let _plain_length = plain.length()
+        \\    let _ordinary = forward(plain)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+
+    const constructor = try markColumnarVecConstructor(gpa, &semantics);
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var forwarding: std.ArrayList(node.ExprId) = .empty;
+    for (0..ast.exprCount()) |i| {
+        const expression = node.ExprId.at(@intCast(i));
+        if (ast.exprTag(expression) != .call or ast.fileOfExpr(expression) != entry_file) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expression) orelse continue;
+        if (call.target != .declared) continue;
+        if (std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "forward")) {
+            try forwarding.append(gpa, expression);
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), forwarding.items.len);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+    var formed = false;
+    var ordinary_forwarded: usize = 0;
+    var columnar_forwarded: usize = 0;
+    for (lowered.functions) |*function| for (function.call_sites) |site| {
+        const storage = function.storageOf(site.call).array;
+        if (site.expr == constructor) {
+            try testing.expect(storage == .columnar_vec);
+            try testing.expect(function.callOf(site.call).forms_columnar_vec);
+            formed = true;
+        } else if (std.mem.indexOfScalar(node.ExprId, forwarding.items, site.expr) != null) {
+            const call = function.callOf(site.call);
+            try testing.expect(!call.forms_columnar_vec);
+            const callee = lowered.functionOf(call.func);
+            try testing.expectEqual(storage, callee.slotStorageOf(.at(0)).array);
+            try testing.expectEqual(storage, callee.returnStorage().array);
+            switch (storage) {
+                .ordinary => ordinary_forwarded += 1,
+                .columnar_vec => columnar_forwarded += 1,
+                else => return error.UnexpectedForwardedLayout,
+            }
+        }
+    };
+    try testing.expect(formed);
+    try testing.expectEqual(@as(usize, 1), ordinary_forwarded);
+    try testing.expectEqual(@as(usize, 1), columnar_forwarded);
+
+    const InstId = @import("../mir/mir.zig").InstId;
+    for (lowered.functions) |*function| for (function.insts.items(.tag), 0..) |*tag, i| {
+        if (tag.* != .load_indirect) continue;
+        const address = function.unaryOf(InstId.at(@intCast(i)));
+        if (function.tagOf(address) != .field_addr) continue;
+        const field = function.fieldAddrOf(address);
+        if (function.storageOf(field.base).array != .columnar_vec) continue;
+
+        tag.* = .address_bits;
+        var escape = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &escape));
+        try testing.expect(for (escape.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        tag.* = .load_indirect;
+
+        const offset = &function.insts.items(.data)[field.offset.index()].constant;
+        const header = lowered.types.columnarVectorHeader(function.storageOf(field.base)) orelse return error.MissingColumnarVectorHeader;
+        try testing.expectEqual(@as(i128, header.length), offset.*);
+        try testing.expect(header.capacity != header.length);
+        offset.* = header.capacity;
+        var shifted = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &shifted));
+        try testing.expect(for (shifted.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "requires a verified growable columnar projection") != null) break true;
+        } else false);
+        return;
+    };
+    return error.MissingColumnarLengthRead;
+}
+
+test "columnar Vec reserve selects verified columnar backing growth" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { tag: UInt8, age: UInt64 }
+        \\impl Release for Particle {
+        \\    fn release(sink self: Self) { let _ = self }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    defer var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    &particles.reserve(7).unwrap()
+        \\    &particles.push(.{ tag = 3, age = 28 }).unwrap()
+        \\    let _removed = &particles.remove(0)
+        \\    let _last = &particles.pop()
+        \\    &particles.clear()
+        \\    &particles.push(.{ tag = 7, age = 314 }).unwrap()
+        \\    var plain: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    &plain.reserve(7).unwrap()
+        \\    plain.release()
+        \\    0
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+
+    const mir_mod = @import("../mir/mir.zig");
+    var ordinary = false;
+    var columnar_push = false;
+    var columnar_pop = false;
+    var columnar_remove = false;
+    var columnar_truncate = false;
+    var columnar_release: ?*mir_mod.Mir = null;
+    var columnar: ?*mir_mod.Mir = null;
+    var other_target: ?mir_mod.FunctionId = null;
+    for (lowered.functions, lowered.origins, 0..) |*function, origin, index| {
+        if (function.param_count == 0 or origin.body != .declaration) continue;
+        const ast = &semantics.expanded.ast;
+        const name = ast.tokenText(ast.declName(origin.body.declaration));
+        if (std.mem.eql(u8, name, "reserve"))
+            ordinary = ordinary or function.slotStorageOf(.at(0)).array == .ordinary;
+        if (std.mem.eql(u8, name, "_reserve_columnar")) {
+            try testing.expectEqual(.columnar_vec, function.slotStorageOf(.at(0)).array);
+            columnar = function;
+        }
+        if (std.mem.eql(u8, name, "_push_columnar"))
+            columnar_push = columnar_push or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_pop_columnar"))
+            columnar_pop = columnar_pop or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_remove_columnar"))
+            columnar_remove = columnar_remove or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_truncate_columnar"))
+            columnar_truncate = columnar_truncate or function.slotStorageOf(.at(0)).array == .columnar_vec;
+        if (std.mem.eql(u8, name, "_release_columnar")) {
+            try testing.expectEqual(.columnar_vec, function.slotStorageOf(.at(0)).array);
+            columnar_release = function;
+        }
+        if (std.mem.eql(u8, name, "grow_columns")) other_target = .at(@intCast(index));
+    }
+    try testing.expect(ordinary and columnar_push and columnar_pop and columnar_remove and columnar_truncate);
+    const releaser = columnar_release orelse return error.MissingColumnarRelease;
+    for (releaser.insts.items(.tag), 0..) |*tag, index| {
+        if (tag.* != .move_value) continue;
+        const moved = releaser.binaryOf(.at(@intCast(index))).rhs;
+        if (releaser.tagOf(moved) != .field_addr) continue;
+        if (releaser.storageOf(releaser.fieldAddrOf(moved).base).array != .columnar_vec) continue;
+        tag.* = .copy_value;
+        var copied = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &copied));
+        try testing.expect(for (copied.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        tag.* = .move_value;
+        break;
+    } else return error.MissingColumnarBackingMove;
+    const function = columnar orelse return error.MissingColumnarReserve;
+    const unapproved = other_target orelse return error.MissingColumnarGrowth;
+    for (function.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        const call = function.callOf(.at(@intCast(index)));
+        const target = lowered.originOf(call.func).body;
+        if (target != .declaration or target.declaration != lowered.types.raw_accesses.storage_reserve_columns) continue;
+        const slot = call.args[0];
+        const field = function.fieldAddrOf(slot);
+        const offset = &function.insts.items(.data)[field.offset.index()].constant;
+        offset.* += 1;
+        var displaced = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &displaced));
+        try testing.expect(for (displaced.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "requires a verified growable columnar projection") != null) break true;
+        } else false);
+        offset.* -= 1;
+
+        function.insts.items(.data)[index].call.func = unapproved;
+        var escaped = Sink.init(gpa);
+        try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &lowered, &escaped));
+        try testing.expect(for (escaped.items()) |item| {
+            if (std.mem.indexOf(u8, item.message, "outside a length read") != null) break true;
+        } else false);
+        return;
+    }
+    return error.MissingVerifiedStorageLoan;
+}
+
+test "columnar Vec new_in retains its allocator parameter through MLIR emission" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\import std.mem
+        \\use mem.Lender
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn length(values: mem.Vec[Particle, mem.Handle]) -> UInt64 { values.length() }
+        \\fn main() -> UInt8 {
+        \\    defer let backing = mem.Arena.open(mem.system(), size: 4096)
+        \\    let values: mem.Vec[Particle, mem.Handle] = mem.Vec.new_in(backing.handle())
+        \\    let _count = length(values)
+        \\    panic("finished")
+        \\}
+    ;
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    const constructor = try markColumnarVecConstructorOf(gpa, &semantics, semantics.typing.raw_accesses.vec_new_in);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    var formed = false;
+    for (lowered.functions) |*function| for (function.call_sites) |site| {
+        if (site.expr != constructor) continue;
+        const storage = function.storageOf(site.call);
+        const collection = lowered.types.collectionOf(storage.ty) orelse return error.MissingColumnarCollection;
+        const call = function.callOf(site.call);
+        try testing.expectEqual(.columnar_vec, storage.array);
+        try testing.expect(call.forms_columnar_vec);
+        try testing.expectEqual(collection.allocator.?, function.typeOf(call.args[0]));
+        formed = true;
+    };
+    try testing.expect(formed);
+
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    const mlir = @import("../backend/mlir.zig");
+    if (!try mlir.emit(gpa, &output.writer, &lowered, &table, &sink, .{})) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.EmissionRejected;
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "columnar-vec.mlir", .data = output.written() });
+    const artifact = try tmp.dir.realPathFileAlloc(testing.io, "columnar-vec.mlir", gpa);
+    if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, artifact)) |failure| {
+        std.debug.print("{s}\n", .{failure.output});
+        return error.InvalidColumnarVecIR;
+    }
+}
+
+test "columnar borrowed range preserves its layout through a generic known call" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\import std.env
+        \\import std.mem
+        \\use mem.Lender
+        \\@copyable
+        \\struct Position { heading: UInt64 }
+        \\@copyable
+        \\struct Particle { tag: UInt8, age: UInt64, x: Float32, position: Position }
+        \\impl Release for Particle {
+        \\    fn release(sink self: Self) { let _ = self }
+        \\}
+        \\@(copyable, derive(Release))
+        \\struct Marker {}
+        \\fn forward[T](source: mem.Slice[T]) -> mem.Slice[T] where carries(source) { copy(source) }
+        \\fn wrap[T](source: mem.Slice[T]) -> Option[mem.Slice[T]] where carries(.Some: source) { .Some(copy(source)) }
+        \\fn observed_age(field: borrow UInt64) -> UInt64 { *field }
+        \\fn retain_age(rows: mem.Slice[Particle]) -> borrow UInt64 where carries(rows) {
+        \\    let one = rows.subspan(start: 1, count: 1).unwrap()
+        \\    borrow one[0].age
+        \\}
+        \\fn set_age(inout particles: mem.Vec[Particle, mem.Handle], index: UInt64, age: UInt64) {
+        \\    particles[index].age = age
+        \\}
+        \\fn set_fields(inout tag: UInt8, inout age: UInt64) {
+        \\    tag = 44
+        \\    age = 805
+        \\}
+        \\fn observe_vector(owner: borrow mem.Vec[Particle, mem.Handle]) -> UInt64 {
+        \\    let row = copy((*owner)[1])
+        \\    (*owner)[0].position.heading + row.age
+        \\}
+        \\fn main() -> UInt8 {
+        \\    defer let arena = mem.Arena.open(mem.system(), 4096)
+        \\    defer var particles: mem.Vec[Particle, mem.Handle] = mem.Vec.new_in(arena.handle())
+        \\    if particles.as_slice().length() != 0 { return 1 }
+        \\    var empty_halves = inout [] |inout left: mem.View[Particle], inout right: mem.View[Particle]| {
+        \\        if left.length() != 0 || right.length() != 0 { panic("empty vector split has live rows") }
+        \\    }
+        \\    &particles.split(0, &empty_halves)
+        \\    &particles.reserve(7).unwrap()
+        \\    if particles.as_slice().length() != 0 { return 2 }
+        \\    &particles.push(.{ tag = 11, age = 101, x = 5.0, position = .{ heading = 121 } }).unwrap()
+        \\    &particles.push(.{ tag = 22, age = 202, x = 6.0, position = .{ heading = 242 } }).unwrap()
+        \\    &particles.push(.{ tag = 33, age = 303, x = 7.0, position = .{ heading = 363 } }).unwrap()
+        \\    let rows = particles.as_slice()
+        \\    let forwarded = wrap(forward(rows)) else { panic("missing rows") }
+        \\    if forwarded.length() != 3 { return 3 }
+        \\    let tail = forwarded.subspan(start: 1, count: 2) else { return 5 }
+        \\    let last = tail.subspan(start: 1, count: 1) else { return 6 }
+        \\    if last.length() != 1 { return 7 }
+        \\    let age_field = borrow last[0].age
+        \\    if observed_age(age_field) != 303 { return 23 }
+        \\    if observed_age(retain_age(tail)) != 303 { return 24 }
+        \\    let gathered = copy(last[0])
+        \\    if gathered.tag != 33 || gathered.age != 303 || gathered.x != 7.0 { return 14 }
+        \\    let probe = (env.args().count() - 1) % 2
+        \\    if last[probe].tag != 33 || last[0].age != 303 || last[0].x != 7.0 { return 12 }
+        \\    if tail[0].x != 6.0 || forwarded[0].x != 5.0 { return 13 }
+        \\    let endpoint = tail.subspan(start: 2, count: 0) else { return 8 }
+        \\    if endpoint.length() != 0 { return 9 }
+        \\    if tail.subspan(start: 2, count: 1).is_some() { return 10 }
+        \\    if tail.subspan(start: UInt64.max, count: 0).is_some() { return 11 }
+        \\    let owned = copy(particles[1])
+        \\    let removed = &particles.remove(1) else { return 15 }
+        \\    if owned.tag != 22 || owned.age != 202 || owned.x != 6.0 { return 16 }
+        \\    if removed.tag != 22 || particles[1].tag != 33 || particles[1].x != 7.0 { return 17 }
+        \\    particles[0] = copy(particles[1])
+        \\    set_age(&particles, 0, 804)
+        \\    particles[0] = copy(particles[0])
+        \\    if particles[0].tag != 33 || particles[0].age != 804 || particles[0].x != 7.0 { return 18 }
+        \\    if particles[1].age != 303 { return 19 }
+        \\    set_fields(&particles[0].tag, &particles[0].age)
+        \\    if particles[0].tag != 44 || particles[0].age != 805 || particles[1].tag != 33 { return 25 }
+        \\    particles[0].position.heading = 607
+        \\    let nested = particles.as_slice().subspan(start: 1, count: 1).unwrap()
+        \\    if particles[0].position.heading != 607 || observed_age(borrow nested[0].position.heading) != 363 { return 26 }
+        \\    set_fields(&particles[0].tag, &particles[0].position.heading)
+        \\    if particles[0].position.heading != 805 || particles[1].position.heading != 363 { return 27 }
+        \\    if observe_vector(borrow particles) != 1108 { return 28 }
+        \\    var split_calls: UInt64 = 0
+        \\    var update_halves = inout [inout split_calls] |inout left: mem.View[Particle], inout right: mem.View[Particle]| {
+        \\        split_calls += 1
+        \\        left[0].age = 901
+        \\        var update_suffix = inout [] |inout prefix: mem.View[Particle], inout suffix: mem.View[Particle]| {
+        \\            if prefix.length() != 0 || suffix.length() != 1 { panic("wrong nested split lengths") }
+        \\            suffix[0].position.heading = 904
+        \\        }
+        \\        let at = right.length() - 1
+        \\        &right.split(at, &update_suffix)
+        \\    }
+        \\    if env.args().count() > 4 { &particles.split(UInt64.max, &update_halves) }
+        \\    &particles.split(1 + probe, &update_halves)
+        \\    if split_calls != 1 || particles[0].age != 901 || particles[1].age != 303 ||
+        \\        particles[0].position.heading != 805 || particles[1].position.heading != 904 { return 30 }
+        \\    particles[1].age = 505
+        \\    if particles[1].age != 505 { return 31 }
+        \\    if env.args().count() > 2 { set_age(&particles, 2, 99) }
+        \\    let built: Result[mem.Vec[UInt64, mem.Handle], mem.Oom] = mem.Vec.filled_in(particles.allocator(), 3, UInt64(59))
+        \\    defer let ordinary = built.unwrap()
+        \\    if ordinary[2] != 59 { return 29 }
+        \\    var markers: mem.Vec[Marker] = mem.Vec.new()
+        \\    &markers.push(Marker {}).unwrap()
+        \\    let marker_rows = markers.as_slice()
+        \\    let _marker = copy(marker_rows[0])
+        \\    if marker_rows.length() != 1 {
+        \\        markers.release()
+        \\        return 4
+        \\    }
+        \\    var returned = match markers.finish() {
+        \\        Ok(_) => return 20,
+        \\        Err(items) => items,
+        \\    }
+        \\    let had_row = &returned.pop().is_some()
+        \\    match returned.finish() {
+        \\        Ok(_) => if had_row { 0 } else { 21 },
+        \\        Err(unexpected) => {
+        \\            unexpected.release()
+        \\            22
+        \\        },
+        \\    }
+        \\}
+    ;
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var formation: node.ExprId = .none;
+    var forwarding: node.ExprId = .none;
+    var wrapping: node.ExprId = .none;
+    var unwrapping: node.ExprId = .none;
+    for (0..ast.exprCount()) |i| {
+        const expr = node.ExprId.at(@intCast(i));
+        if (ast.fileOfExpr(expr) != entry_file) continue;
+        if (ast.exprTag(expr) == .unwrap_else) {
+            if (semantics.typing.collectionOf(semantics.typing.exprType(expr))) |collection| {
+                if (collection.kind == .slice) unwrapping = expr;
+            }
+        }
+        if (ast.exprTag(expr) != .call) continue;
+        const call = semantics.typing.call_index.callOf(&semantics.typing, expr) orelse continue;
+        switch (call.target) {
+            .declared => |decl| {
+                const name = ast.tokenText(ast.declName(decl));
+                if (std.mem.eql(u8, name, "as_slice")) formation = expr;
+                if (std.mem.eql(u8, name, "forward")) forwarding = expr;
+                if (std.mem.eql(u8, name, "wrap")) wrapping = expr;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(formation != .none and forwarding != .none and wrapping != .none and unwrapping != .none);
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    _ = try markColumnarVecConstructorOf(gpa, &semantics, semantics.typing.raw_accesses.vec_new_in);
+    var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    const table = instances.table();
+    if (table.arrayValueLayout(.at(0), formation) != .columnar_range)
+        return error.MissingColumnarBorrowedRange;
+    for ([_]node.ExprId{ forwarding, wrapping }) |call| {
+        const callee = table.callAt(.at(0), call, null) orelse return error.MissingRangeForwarder;
+        try testing.expectEqual(.columnar_range, table.instances[callee.index()].key.parameterStorage(0));
+        try testing.expectEqual(.columnar_range, table.instances[callee.index()].array_result);
+    }
+    try testing.expectEqual(.columnar_range, table.arrayValueLayout(.at(0), unwrapping) orelse return error.MissingUnwrappedRange);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    const verify = @import("../mir/verify.zig").verify;
+    if (!try verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+    var formed = false;
+    var narrowed = false;
+    var verified_split = false;
+    var checked_fields = false;
+    var checked_range_bounds = false;
+    var refused_readonly_write = false;
+    var refused_observed_vector_write = false;
+    var refused_write_through_loan = false;
+    for (lowered.functions) |*function| {
+        var first_bounds: ?@import("../mir/mir.zig").InstId = null;
+        var loan: ?@import("../mir/mir.zig").InstId = null;
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            switch (tag) {
+                .columnar_vec_range => {
+                    formed = true;
+                    const pair = &function.insts.items(.data)[index].binary;
+                    const owner = pair.rhs;
+                    pair.rhs = pair.lhs;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    pair.rhs = owner;
+                },
+                .columnar_subspan => {
+                    narrowed = true;
+                    const part = &function.insts.items(.data)[index].subspan;
+                    const original = part.*;
+                    part.start = original.count;
+                    var wrong_start = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &wrong_start));
+                    part.* = original;
+                    part.count = original.start;
+                    var wrong_count = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &wrong_count));
+                    part.* = original;
+                },
+                .columnar_split => {
+                    const split = &function.insts.items(.data)[index].columnar_split;
+                    const right = split.right;
+                    split.right = split.left;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    split.right = right;
+                    verified_split = true;
+                },
+                .columnar_read, .columnar_field_addr => {
+                    const access: @import("../mir/mir.zig").InstId = .at(@intCast(index));
+                    const field = function.columnTransferOf(access);
+                    if (tag == .columnar_field_addr and function.storageOf(field.collection).array == .columnar_range and
+                        function.insts.items(.ty)[index] == .u64 and
+                        lowered.types.collectionOf(function.typeOf(field.collection)).?.kind == .slice)
+                        loan = .at(@intCast(index));
+                    if (tag == .columnar_read and !refused_observed_vector_write and function.storageOf(field.collection).array == .columnar_vec and
+                        function.tagOf(field.collection) == .observe)
+                    {
+                        function.insts.items(.tag)[index] = .columnar_write;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        try testing.expect(for (corrupted.items()) |item| {
+                            if (std.mem.indexOf(u8, item.message, "columnar collection without exclusive access") != null) break true;
+                        } else false);
+                        function.insts.items(.tag)[index] = .columnar_read;
+                        refused_observed_vector_write = true;
+                    }
+                    if (tag == .columnar_read and !refused_readonly_write and function.storageOf(field.collection).array == .columnar_range) {
+                        function.insts.items(.tag)[index] = .columnar_write;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        function.insts.items(.tag)[index] = .columnar_read;
+                        refused_readonly_write = true;
+                    }
+                    const bounds = field.bounds;
+                    if (!checked_range_bounds and function.storageOf(field.collection).array == .columnar_range) {
+                        const comparison = function.binaryOf(function.checkOf(bounds).value);
+                        const address = function.fieldAddrOf(function.unaryOf(comparison.rhs));
+                        const offset = &function.insts.items(.data)[address.offset.index()].constant;
+                        const layout = lowered.types.columnarRangeLayout();
+                        const live_count = offset.*;
+                        try testing.expectEqual(@as(i128, layout.offset(.count)), live_count);
+                        for ([_]u32{ layout.offset(.start), layout.offset(.capacity) }) |wrong_offset| {
+                            offset.* = wrong_offset;
+                            var corrupted = Sink.init(gpa);
+                            try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        }
+                        offset.* = live_count;
+                        checked_range_bounds = true;
+                    }
+                    if (first_bounds) |previous| {
+                        if (checked_fields) continue;
+                        const operands = @constCast(function.columnTransferOperands(access).?);
+                        operands[2] = previous;
+                        var corrupted = Sink.init(gpa);
+                        try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                        operands[2] = bounds;
+                        checked_fields = true;
+                    } else first_bounds = bounds;
+                },
+                .store_indirect => if (loan) |field| {
+                    const store: @import("../mir/mir.zig").InstId = .at(@intCast(index));
+                    if (refused_write_through_loan or function.typeOf(store) != function.typeOf(field)) continue;
+                    const lhs = &function.insts.items(.data)[index].binary.lhs;
+                    const old = lhs.*;
+                    if (function.tagOf(old) != .columnar_field_addr) continue;
+                    lhs.* = field;
+                    var corrupted = Sink.init(gpa);
+                    try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                    try testing.expect(for (corrupted.items()) |item| {
+                        if (std.mem.indexOf(u8, item.message, "writes read-only borrowed storage") != null) break true;
+                    } else false);
+                    lhs.* = old;
+                    refused_write_through_loan = true;
+                },
+                else => {},
+            }
+        }
+    }
+    try testing.expect(formed and narrowed and verified_split);
+    try testing.expect(checked_fields and checked_range_bounds);
+    try testing.expect(refused_readonly_write);
+    try testing.expect(refused_observed_vector_write);
+    try testing.expect(refused_write_through_loan);
+
+    const dump = @import("../mir/dump.zig");
+    const explanation = "gather the explicitly copied row into ordinary storage";
+    for ([_]bool{ false, true }) |explain| {
+        var report: std.Io.Writer.Allocating = .init(gpa);
+        try dump.dumpModuleSelected(&report.writer, &lowered, null, null, explain);
+        try testing.expectEqual(explain, std.mem.indexOf(u8, report.written(), explanation) != null);
+    }
+
+    const mlir = @import("../backend/mlir.zig");
+    const tools = @import("toolchain.zig");
+    const runtime = @import("runtime_test_options");
+    var emitted: std.Io.Writer.Allocating = .init(gpa);
+    try testing.expect(try mlir.emit(gpa, &emitted.writer, &lowered, &files, &sink, .{ .sanitize = mlir.Sanitizer.named(runtime.sanitize) }));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    for ([_][]const u8{ "0", "3" }) |level| {
+        const executable = try std.fmt.allocPrint(gpa, "{s}/range-O{s}", .{ directory, level });
+        const mid = try tools.Intermediates.of(gpa, executable);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = mid.ir, .data = emitted.written() });
+        if (try tools.build(gpa, testing.io, .{ .mid = mid, .out_path = executable, .runtime_path = runtime.checked_runtime, .opt = level, .sanitize = runtime.sanitize })) |failure| {
+            std.debug.print("{s}\n", .{failure.output});
+            return error.ColumnarRangeNativeBuildFailed;
+        }
+        const ran = try std.process.run(gpa, testing.io, .{ .argv = &.{executable} });
+        if (ran.term != .exited or ran.term.exited != 0) {
+            std.debug.print("columnar range O{s}: {any}\n{s}", .{ level, ran.term, ran.stderr });
+            return error.ColumnarRangeNativeExecutionFailed;
+        }
+        for ([_][]const []const u8{ &.{ executable, "past the live rows" }, &.{ executable, "past the live rows", "write" } }) |argv| {
+            const out_of_range = try std.process.run(gpa, testing.io, .{ .argv = argv });
+            try testing.expect(out_of_range.term != .exited or out_of_range.term.exited != 0);
+            try testing.expect(std.mem.indexOf(u8, out_of_range.stderr, "index out of bounds") != null);
+        }
+        const bad_split = try std.process.run(gpa, testing.io, .{ .argv = &.{ executable, "split", "past", "the", "end" } });
+        try testing.expect(bad_split.term != .exited or bad_split.term.exited != 0);
+        try testing.expect(std.mem.indexOf(u8, bad_split.stderr, "split index out of bounds") != null);
+    }
+}
+
+test "columnar projections verify descriptor kind, element and field ordinal" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\import std.mem
+        \\@(copyable, derive(Release))
+        \\struct Row { id: UInt8, mass: Float64, acceleration: Float64 }
+        \\fn update(inout values: mem.View[Float64], inout second: mem.View[Float64]) {
+        \\    if values.length() != 0 {
+        \\        values[0] = 7.0
+        \\        second[0] = 2.0
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    defer var rows: @soa mem.Vec[Row] = mem.Vec.new()
+        \\    update(&rows.mass, &rows.acceleration)
+        \\    if rows.mass.length() == 0 { 0 } else { 1 }
+        \\}
+    ;
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    const verify = @import("../mir/verify.zig").verify;
+    try testing.expect(try verify(gpa, &lowered, &sink));
+
+    var saw_slice = false;
+    var saw_view = false;
+    for (lowered.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .columnar_slice and tag != .columnar_view) continue;
+            const column = &function.insts.items(.data)[index].column_projection;
+            const ordinal = column.ordinal;
+            try testing.expect(ordinal == 1 or ordinal == 2);
+            for ([_]u32{ 0, 3 }) |invalid| {
+                column.ordinal = invalid;
+                var corrupted = Sink.init(gpa);
+                try testing.expect(!try verify(gpa, &lowered, &corrupted));
+            }
+            column.ordinal = ordinal;
+            if (tag == .columnar_view) {
+                column.ordinal = if (ordinal == 1) 2 else 1;
+                var overlapping = Sink.init(gpa);
+                try testing.expect(!try verify(gpa, &lowered, &overlapping));
+                column.ordinal = ordinal;
+            }
+            const tags = @constCast(function.insts.items(.tag));
+            tags[index] = if (tag == .columnar_slice) .columnar_view else .columnar_slice;
+            var corrupted = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &corrupted));
+            tags[index] = tag;
+            saw_slice = saw_slice or tag == .columnar_slice;
+            saw_view = saw_view or tag == .columnar_view;
+        }
+    }
+    try testing.expect(saw_slice and saw_view);
+}
+
+test "columnar borrowed ranges refuse whole-row observations across a known call" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@(copyable, derive(Release))
+        \\struct Particle { age: UInt64 }
+        \\impl Particle {
+        \\    fn age_of(self: Self) -> UInt64 { self.age }
+        \\    fn update(inout self: Self) { self.age = 29 }
+        \\}
+        \\fn first_row[T](rows: mem.Slice[T]) -> Option[borrow T] where carries(rows) {
+        \\    rows.first()
+        \\}
+        \\fn update(inout left: mem.View[Particle], inout right: mem.View[Particle]) {
+        \\    left[0].age = right[0].age
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    &particles.push(.{ age = 17 }).unwrap()
+        \\    &particles.append_slice([Particle { age = 49 }].as_slice()).unwrap()
+        \\    &particles[0].update()
+        \\    var callback: fn(inout left: mem.View[Particle], inout right: mem.View[Particle]) = update
+        \\    &particles.split(1, &callback)
+        \\    let rows = particles.as_slice()
+        \\    defer var ordinary: mem.Vec[Particle] = mem.Vec.new_in(mem.system())
+        \\    &ordinary.append_slice(rows).unwrap()
+        \\    let _first = particles.first()
+        \\    let _last = particles.last()
+        \\    let _get = rows.get(0)
+        \\    let _generic = first_row(rows)
+        \\    for read row in rows { let _age = row.age }
+        \\    for row in copy(rows) { let _age = (*row).age }
+        \\    let observed = borrow rows[0]
+        \\    let answer = if observed.age == rows[0].age_of() { UInt8(0) } else { UInt8(1) }
+        \\    var pending = particles.drain()
+        \\    for row in &pending { let _age = row.age }
+        \\    pending.finish().unwrap()
+        \\    answer
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    const ast = &semantics.expanded.ast;
+    const entry_file = ast.fileOf(ast.declName(semantics.res.entry));
+    var refused: usize = 0;
+    var refused_walks: usize = 0;
+    var refused_contiguous_transfers: usize = 0;
+    var refused_indirect_split = false;
+    for (sink.items()) |item| {
+        if (std.mem.indexOf(u8, item.message, "a columnar row has no contiguous address") != null) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused += 1;
+        }
+        if (std.mem.eql(u8, item.message, "a columnar split needs a callback with a verified columnar View ABI")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_indirect_split = true;
+        }
+        if (std.mem.eql(u8, item.message, "a columnar collection cannot lend whole rows during iteration")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_walks += 1;
+        }
+        if (std.mem.eql(u8, item.message, "this operation requires contiguous row storage")) {
+            try testing.expectEqual(entry_file, item.primaryLabel().?.file);
+            refused_contiguous_transfers += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 7), refused);
+    try testing.expectEqual(@as(usize, 2), refused_walks);
+    try testing.expectEqual(@as(usize, 3), refused_contiguous_transfers);
+    try testing.expect(refused_indirect_split);
+}
+
+test "columnar Vec cannot reach an ordinary indirect callable through a known helper" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\fn count(rows: mem.Vec[Particle]) -> UInt64 { rows.length() }
+        \\fn invoke(body: fn(rows: mem.Vec[Particle]) -> UInt64, rows: mem.Vec[Particle]) -> UInt64 {
+        \\    body(rows)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let particles: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _length = invoke(count, particles)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("a columnar collection cannot cross this callable ABI", sink.items()[0].message);
+}
+
+test "columnar Vec survives canonical Option and Result construction and matching" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    for ([_]struct { carrier: []const u8, constructor: []const u8, empty_value: []const u8, empty_pattern: []const u8 }{
+        .{ .carrier = "Option[mem.Vec[Particle]]", .constructor = "Some", .empty_value = ".None", .empty_pattern = "None" },
+        .{ .carrier = "Result[mem.Vec[Particle], UInt8]", .constructor = "Ok", .empty_value = ".Err(7)", .empty_pattern = "Err(_)" },
+        .{ .carrier = "Result[(), mem.Vec[Particle]]", .constructor = "Err", .empty_value = ".Ok(())", .empty_pattern = "Ok(_)" },
+    }) |example| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        const returns_error = std.mem.eql(u8, example.constructor, "Err");
+        const wrapper = if (returns_error)
+            \\    if !failed {
+            \\        let value: mem.Vec[Particle] = mem.Vec.new()
+            \\        return .Err(value)
+            \\    }
+            \\    .Ok(())
+        else
+            try std.fmt.allocPrint(gpa,
+                \\    if failed {{ return {s} }}
+                \\    let value: mem.Vec[Particle] = mem.Vec.new()
+                \\    .{s}(value)
+            , .{ example.empty_value, example.constructor });
+        const relay = if (returns_error)
+            \\fn relay(sink input: Result[(), mem.Vec[Particle]]) -> Result[(), mem.Vec[Particle]] {
+            \\    input?
+            \\    .Ok(())
+            \\}
+        else
+            "";
+        const source = try std.fmt.allocPrint(gpa,
+            \\import std.mem
+            \\@copyable
+            \\struct Particle {{ x: Float32 }}
+            \\fn wrap(failed: Bool) -> {s} {{
+            \\{s}
+            \\}}
+            \\{s}
+            \\fn take(sink wrapped: {s}) -> mem.Vec[Particle] {{
+            \\    match wrapped {{
+            \\        {s}(value) => value,
+            \\        {s} => panic("no vector"),
+            \\    }}
+            \\}}
+            \\fn main() -> UInt8 {{
+            \\    let _present = take({s})
+            \\    panic("finished")
+            \\}}
+        , .{ example.carrier, wrapper, relay, example.carrier, example.constructor, example.empty_pattern, if (returns_error) "relay(wrap(false))" else "wrap(false)" });
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+        defer semantics.deinit(gpa);
+        if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        try testing.expect(!sink.hasErrors());
+        _ = try markColumnarVecConstructor(gpa, &semantics);
+
+        var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.SourceRejected;
+        };
+        defer lowered.deinit(gpa);
+        if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.VerificationFailed;
+        }
+
+        const ast = &semantics.expanded.ast;
+        var wrapped = false;
+        var taken = false;
+        for (lowered.functions) |*function| for (function.call_sites) |site| {
+            const call = function.callOf(site.call);
+            const origin = lowered.origins[call.func.index()];
+            if (origin.body != .declaration or origin.body.declaration == .none) continue;
+            const name = ast.tokenText(ast.declName(origin.body.declaration));
+            const result = function.storageOf(site.call);
+            if (std.mem.eql(u8, name, "wrap") or std.mem.eql(u8, name, "relay")) {
+                try testing.expect(result.array == .columnar_vec);
+                try testing.expect(lowered.types.columnarSumLayout(result) != null);
+                try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
+                wrapped = true;
+            } else if (std.mem.eql(u8, name, "take")) {
+                try testing.expect(result.array == .columnar_vec);
+                try testing.expect(lowered.types.collectionOf(result.ty) != null);
+                try testing.expect(result.compatible(lowered.functionOf(call.func).returnStorage()));
+                taken = true;
+            }
+        };
+        try testing.expect(wrapped and taken);
+    }
+}
+
+test "columnar Vec cannot cross an ordinary record field through generic code" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\struct Holder[T] { items: T }
+        \\fn store[T](sink value: T) -> Holder[T] { .{ items = value } }
+        \\fn main() -> UInt8 {
+        \\    let value: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _held = store(value)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("this field initializer does not match its declared collection layout", sink.items()[0].message);
+}
+
+test "columnar Vec cannot cross ordinary element, newtype and capture boundaries" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Particles = mem.Vec[Particle]
+        \\type Wrapped = Particles
+        \\fn make() -> Particles { mem.Vec.new() }
+        \\fn main() -> UInt8 {
+        \\    let _wrapped = Wrapped(make())
+        \\    let _array: [Particles; 1] = [make()]
+        \\    let value = make()
+        \\    let _closure = [sink kept = value] || kept.length()
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    const diagnostics = [_][]const u8{
+        "a columnar collection cannot be stored in an ordinary newtype base",
+        "an array element must match its declared collection layout",
+        "a columnar collection cannot be stored in an ordinary closure capture",
+    };
+    try testing.expectEqual(diagnostics.len, sink.items().len);
+    for (diagnostics) |expected| {
+        try testing.expect(for (sink.items()) |item| {
+            if (item.code == .t_soa_layout and std.mem.eql(u8, item.message, expected)) break true;
+        } else false);
+    }
+}
+
+test "columnar Vec cannot be returned in a canonical Result failure payload" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Particles = mem.Vec[Particle]
+        \\fn fail(sink value: Particles) -> Result[Particles, Particles] {
+        \\    let failed: Result[Particles, Particles] = .Err(value)
+        \\    failed
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let value: Particles = mem.Vec.new()
+        \\    let _answer = fail(value)
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+    try checkInstantiations(gpa, &semantics, &sink);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@as(?Code, .t_soa_layout), sink.items()[0].code);
+    try testing.expectEqualStrings("a columnar collection cannot be stored in an ordinary variant payload", sink.items()[0].message);
+}
+
+test "columnar Vec survives Result propagation and keeps an ordinary error" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\@copyable
+        \\struct Particle { x: Float32 }
+        \\alias Answer = Result[mem.Vec[Particle], UInt8]
+        \\fn wrap(sink value: mem.Vec[Particle]) -> Answer { .Ok(value) }
+        \\fn forward(sink answer: Answer) -> Answer {
+        \\    let value = answer?
+        \\    .Ok(value)
+        \\}
+        \\fn count(sink answer: Answer) -> Result[UInt64, UInt8] {
+        \\    let value = answer?
+        \\    let _length = value.length()
+        \\    panic("finished reading")
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let value: mem.Vec[Particle] = mem.Vec.new()
+        \\    let _answer = count(forward(wrap(value)))
+        \\    panic("finished")
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    _ = try markColumnarVecConstructor(gpa, &semantics);
+
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.SourceRejected;
+    };
+    defer lowered.deinit(gpa);
+    if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        return error.VerificationFailed;
+    }
+
+    const ast = &semantics.expanded.ast;
+    for (lowered.origins, lowered.functions) |origin, *function| {
+        if (origin.body != .declaration or origin.body.declaration == .none or
+            !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "count") or
+            function.slotStorageOf(.at(0)).array != .columnar_vec) continue;
+        try testing.expect(function.returnStorage().array == .ordinary);
+        for (function.call_sites) |site| {
+            const call = function.callOf(site.call);
+            const callee = lowered.origins[call.func.index()].body;
+            if (callee != .declaration or callee.declaration == .none or
+                !std.mem.eql(u8, ast.tokenText(ast.declName(callee.declaration)), "length")) continue;
+            try testing.expect(function.storageOf(call.args[0]).array == .columnar_vec);
+            try testing.expect(lowered.functionOf(call.func).slotStorageOf(.at(0)).array == .columnar_vec);
+            return;
+        }
+    }
+    return error.MissingColumnarLengthCall;
+}
+
+test "columnar Vec unwrap else preserves its layout and refuses an ordinary fallback" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    for ([_][]const u8{ "panic(\"missing\")", "mem.Vec.new_in(mem.system())" }, 0..) |fallback, i| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        const source = try std.fmt.allocPrint(gpa,
+            \\import std.mem
+            \\@copyable
+            \\struct Particle {{ x: Float32 }}
+            \\alias Answer = Option[mem.Vec[Particle]]
+            \\fn wrap(sink value: mem.Vec[Particle]) -> Answer {{ .Some(value) }}
+            \\fn take(sink answer: Answer) -> mem.Vec[Particle] {{
+            \\    let chosen = answer else {{ {s} }}
+            \\    chosen
+            \\}}
+            \\fn main() -> UInt8 {{
+            \\    let value: mem.Vec[Particle] = mem.Vec.new()
+            \\    let _taken = take(wrap(value))
+            \\    panic("finished")
+            \\}}
+        , .{fallback});
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+        defer semantics.deinit(gpa);
+        if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        try testing.expect(!sink.hasErrors());
+        _ = try markColumnarVecConstructor(gpa, &semantics);
+
+        if (i == 1) {
+            try checkInstantiations(gpa, &semantics, &sink);
+            var rejected_join = false;
+            for (sink.items()) |item| {
+                try testing.expectEqual(@as(?Code, .t_soa_layout), item.code);
+                if (std.mem.eql(u8, item.message, "this control-flow join has incompatible collection layouts")) rejected_join = true;
+            }
+            try testing.expect(rejected_join);
+            continue;
+        }
+
+        var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.SourceRejected;
+        };
+        defer lowered.deinit(gpa);
+        if (!try @import("../mir/verify.zig").verify(gpa, &lowered, &sink)) {
+            for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+            return error.VerificationFailed;
+        }
+        const ast = &semantics.expanded.ast;
+        var found = false;
+        for (lowered.origins, lowered.functions) |origin, *function| {
+            if (origin.body != .declaration or origin.body.declaration == .none or
+                !std.mem.eql(u8, ast.tokenText(ast.declName(origin.body.declaration)), "take")) continue;
+            try testing.expect(function.returnStorage().array == .columnar_vec);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+}
+
 // Mutate the carried library itself: a program cannot redeclare these confined
 // primitives, and malformed library declarations must fail before MIR exists.
 
@@ -22545,7 +23710,7 @@ fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8
                 if (report.outcome == .refused) std.debug.print("runtime induction refused: {s}\n", .{@tagName(report.outcome.refused.reason)});
                 try testing.expect(report.outcome == .accepted);
                 try testing.expectEqual(@as(u64, 0), report.outcome.accepted.first);
-                try testing.expectEqual(induction.Limit{ .parameter = .at(1) }, report.outcome.accepted.limit);
+                try testing.expectEqual(induction.Limit{ .runtime = .{ .parameter = .at(1) } }, report.outcome.accepted.limit);
             },
             .accepted => |bounds| {
                 if (report.outcome == .refused) std.debug.print("induction {s}/{s}: {s} at f{d}/i{d}\n", .{ fixture, name, @tagName(report.outcome.refused.reason), report.outcome.refused.site.function.index(), report.outcome.refused.site.instruction.index() });

@@ -410,7 +410,7 @@ between two runners, with one walker on each. Examples run first in the
 transcript job so both steps reuse the compiler, checked runtime and scratch
 directory. Sanitized transcripts run serially because their native
 compilations can each hold several gigabytes. Qualification requires each
-selected job, including both ThreadSanitizer corpus halves, to pass.
+selected job, including both corpus halves for each sanitizer, to pass.
 
 `-Dopt-levels=true` builds every corpus case that runs at every optimisation
 level and holds it to the same exit and output. Pass it locally when changing

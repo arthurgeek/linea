@@ -36,8 +36,13 @@ in_update && /^    %l[0-9]+_cleanup = arith.addi %l[0-9]+_processed, %l[0-9]+_fi
     printf "    %%width = arith.constant %d : i64\n", width
     print "    func.return %width : i64"
     print "  }"
-    print "  func.func @test_checked_update(%out: !llvm.ptr, %in: !llvm.ptr, %end: i64) {"
-    printf "    %%unit = func.call @\"%s\"(%%out, %%in, %%end) : (!llvm.ptr, !llvm.ptr, i64) -> i64\n", symbol
+    if (record) {
+        print "  func.func @test_checked_update(%out: !llvm.ptr, %end: i64) {"
+        printf "    %%unit = func.call @\"%s\"(%%out, %%end) : (!llvm.ptr, i64) -> i64\n", symbol
+    } else {
+        print "  func.func @test_checked_update(%out: !llvm.ptr, %in: !llvm.ptr, %end: i64) {"
+        printf "    %%unit = func.call @\"%s\"(%%out, %%in, %%end) : (!llvm.ptr, !llvm.ptr, i64) -> i64\n", symbol
+    }
     print "    func.return"
     print "  }"
 }

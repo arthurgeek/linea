@@ -511,6 +511,8 @@ record-array value, lowering reports a compiler defect.
 
 MIR records storage layouts on locals, values, and returns. Its shared
 column descriptor derives offsets and strides from the target type layout.
+Column placement takes a row count and an extent limit. It checks each
+column's alignment, stride and full extent before recording its offset.
 The verifier checks those addresses and holds transfers to the declared
 layouts even where their byte widths are equal. MLIR emission consumes
 the verified placement and extent. Storage qualification and SIMD

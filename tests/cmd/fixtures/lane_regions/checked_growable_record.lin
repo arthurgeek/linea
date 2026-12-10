@@ -1,0 +1,39 @@
+import std.bench
+import std.mem
+
+@(copyable, derive(Release))
+struct Row {
+    signal: Int32,
+    guard: Int32,
+    next: Int32,
+}
+
+fn update(inout rows: mem.View[Row], end: UInt64)
+where requires(end <= 33) {
+    if end < 3 {
+        return
+    }
+    for i in UInt64(3)..end {
+        rows[i].signal = rows[i].guard + 1
+        rows[i].signal = 120 / rows[i].signal
+        rows[i].next = rows[i].signal + 7
+    }
+}
+
+fn main() -> UInt8 {
+    let end = bench.black_box(UInt64(32))
+    defer var rows: @simd mem.Vec[Row] = mem.Vec.new()
+    &rows.reserve(41).unwrap()
+    for _ in UInt64(0)..36 {
+        &rows.push(.{ signal = -1, guard = 3, next = -2 }).unwrap()
+    }
+    var work = inout [end] |inout _: mem.View[Row], inout right: mem.View[Row]| {
+        update(&right, end)
+    }
+    &rows.split(2, &work)
+    if rows[4].signal == -1 && rows[5].signal == 30 && rows[5].next == 37 && rows[34].next == -2 {
+        0
+    } else {
+        1
+    }
+}

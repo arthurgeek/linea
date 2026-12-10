@@ -200,6 +200,20 @@ pub const RawAccesses = struct {
     /// `mem.Vec`, whose `storage` and `len` are the bytes it owns and how many
     /// of its slots are live, which `slot_place` and its release trust.
     vec: DeclId = .none,
+    vec_new: DeclId = .none,
+    vec_new_in: DeclId = .none,
+    vec_from_columns: DeclId = .none,
+    vec_to_rows: DeclId = .none,
+    vec_into_row_allocation: DeclId = .none,
+    vec_into_columnar_allocation: DeclId = .none,
+    vec_to_columns: DeclId = .none,
+    vec_keep_columns: DeclId = .none,
+    vec_keep_rows: DeclId = .none,
+    columnar_allocation: DeclId = .none,
+    row_allocation_finish: DeclId = .none,
+    columnar_allocation_finish: DeclId = .none,
+    vec_allocator: DeclId = .none,
+    storage_allocator: DeclId = .none,
     /// `mem.Kept`, the addresses that own a task body kept in bytes.
     kept: DeclId = .none,
     /// `mem.vector_from_buffer` and `mem.vector_into_buffer`, which make a
@@ -326,6 +340,39 @@ pub const RawAccesses = struct {
     environment_count: DeclId = .none,
     environment_entry: DeclId = .none,
     stride: DeclId = DeclId.none,
+    slot_column_extent: DeclId = .none,
+    slot_relocate_columns: DeclId = .none,
+    slot_take_columnar: DeclId = .none,
+    slot_put_columnar: DeclId = .none,
+    slot_empty_columnar: DeclId = .none,
+    vec_reserve: DeclId = .none,
+    vec_reserve_columnar: DeclId = .none,
+    storage_reserve_columns: DeclId = .none,
+    vec_push: DeclId = .none,
+    vec_push_columnar: DeclId = .none,
+    storage_push_columns: DeclId = .none,
+    vec_pop: DeclId = .none,
+    vec_pop_columnar: DeclId = .none,
+    storage_take_columns: DeclId = .none,
+    vec_remove: DeclId = .none,
+    vec_remove_columnar: DeclId = .none,
+    storage_remove_columns: DeclId = .none,
+    vec_truncate: DeclId = .none,
+    vec_truncate_columnar: DeclId = .none,
+    storage_release_columns: DeclId = .none,
+    vec_release: DeclId = .none,
+    vec_release_columnar: DeclId = .none,
+    storage_finish_columns: DeclId = .none,
+    vec_finish: DeclId = .none,
+    vec_as_slice: DeclId = .none,
+    vec_drain: DeclId = .none,
+    vec_append_slice: DeclId = .none,
+    slice_subspan_method: DeclId = .none,
+    vec_first: DeclId = .none,
+    vec_last: DeclId = .none,
+    slice_first: DeclId = .none,
+    slice_last: DeclId = .none,
+    slice_get: DeclId = .none,
     slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
@@ -334,6 +381,8 @@ pub const RawAccesses = struct {
     array_to_rows: DeclId = .none,
     to_soa: DeclId = .none,
     to_aos: DeclId = .none,
+    vector_to_soa: DeclId = .none,
+    vector_to_aos: DeclId = .none,
     benchmark_barrier: DeclId = DeclId.none,
     take: DeclId = DeclId.none,
     put: DeclId = DeclId.none,
@@ -444,6 +493,18 @@ pub const RawAccesses = struct {
             .registered_minted_test = testIn(program, ast, "task", "\"a minted key names what it was minted for\""),
             .registered_names_test = testIn(program, ast, "task", "\"a copied key names the same registration\""),
             .vec = structIn(program, ast, "mem", "Vec"),
+            .vec_new = memberOf(program, ast, "mem", "Vec", "new"),
+            .vec_new_in = memberOf(program, ast, "mem", "Vec", "new_in"),
+            .vec_from_columns = memberOf(program, ast, "mem", "Vec", "_from_columns"),
+            .vec_to_rows = memberOf(program, ast, "mem", "Vec", "_to_rows"),
+            .vec_into_row_allocation = memberOf(program, ast, "mem", "Vec", "into_row_allocation"),
+            .vec_into_columnar_allocation = memberOf(program, ast, "mem", "Vec", "into_columnar_allocation"),
+            .vec_to_columns = memberOf(program, ast, "mem", "Vec", "_to_columns"),
+            .vec_keep_columns = memberOf(program, ast, "mem", "Vec", "_keep_columns"),
+            .vec_keep_rows = memberOf(program, ast, "mem", "Vec", "_keep_rows"),
+            .columnar_allocation = structIn(program, ast, "mem", "ColumnarAllocation"),
+            .row_allocation_finish = memberOf(program, ast, "mem", "RowAllocation", "finish"),
+            .columnar_allocation_finish = memberOf(program, ast, "mem", "ColumnarAllocation", "finish"),
             .kept = structIn(program, ast, "mem", "Kept"),
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
@@ -506,6 +567,41 @@ pub const RawAccesses = struct {
             .argument_span = rawAccessDecl(program, ast, "argument_span", 1),
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
+            .slot_column_extent = rawAccessDecl(program, ast, "slot_column_extent", 2),
+            .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
+            .slot_take_columnar = rawAccessDecl(program, ast, "slot_take_columnar", 5),
+            .slot_put_columnar = rawAccessDecl(program, ast, "slot_put_columnar", 5),
+            .slot_empty_columnar = rawAccessDecl(program, ast, "slot_empty_columnar", 1),
+            .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
+            .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
+            .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
+            .vec_push = memberOf(program, ast, "mem", "Vec", "push"),
+            .vec_push_columnar = memberOf(program, ast, "mem", "Vec", "_push_columnar"),
+            .storage_push_columns = memberOf(program, ast, "mem", "Storage", "push_columns"),
+            .vec_pop = memberOf(program, ast, "mem", "Vec", "pop"),
+            .vec_pop_columnar = memberOf(program, ast, "mem", "Vec", "_pop_columnar"),
+            .storage_take_columns = memberOf(program, ast, "mem", "Storage", "take_columns"),
+            .vec_remove = memberOf(program, ast, "mem", "Vec", "remove"),
+            .vec_remove_columnar = memberOf(program, ast, "mem", "Vec", "_remove_columnar"),
+            .storage_remove_columns = memberOf(program, ast, "mem", "Storage", "remove_columns"),
+            .vec_truncate = memberOf(program, ast, "mem", "Vec", "truncate"),
+            .vec_truncate_columnar = memberOf(program, ast, "mem", "Vec", "_truncate_columnar"),
+            .storage_release_columns = memberOf(program, ast, "mem", "Storage", "release_columns"),
+            .vec_release = memberOf(program, ast, "mem", "Vec", "release"),
+            .vec_release_columnar = memberOf(program, ast, "mem", "Vec", "_release_columnar"),
+            .storage_finish_columns = memberOf(program, ast, "mem", "Storage", "finish_columns"),
+            .vec_finish = memberOf(program, ast, "mem", "Vec", "finish"),
+            .vec_as_slice = memberOf(program, ast, "mem", "Vec", "as_slice"),
+            .vec_drain = memberOf(program, ast, "mem", "Vec", "drain"),
+            .vec_append_slice = memberOf(program, ast, "mem", "Vec", "append_slice"),
+            .vec_allocator = memberOf(program, ast, "mem", "Vec", "allocator"),
+            .storage_allocator = memberOf(program, ast, "mem", "Storage", "allocator"),
+            .slice_subspan_method = memberOf(program, ast, "mem", "Slice", "subspan"),
+            .vec_first = memberOf(program, ast, "mem", "Vec", "first"),
+            .vec_last = memberOf(program, ast, "mem", "Vec", "last"),
+            .slice_first = memberOf(program, ast, "mem", "Slice", "first"),
+            .slice_last = memberOf(program, ast, "mem", "Slice", "last"),
+            .slice_get = memberOf(program, ast, "mem", "Slice", "get"),
             .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
@@ -513,6 +609,8 @@ pub const RawAccesses = struct {
             .array_to_rows = rawAccessDecl(program, ast, "array_to_rows", 1),
             .to_soa = program.libraryDeclIn("mem", "to_soa") orelse .none,
             .to_aos = program.libraryDeclIn("mem", "to_aos") orelse .none,
+            .vector_to_soa = moduleFunction(program, ast, "mem", "_vector_to_soa"),
+            .vector_to_aos = moduleFunction(program, ast, "mem", "_vector_to_aos"),
             .take = rawAccessDecl(program, ast, "slot_take", 2),
             .put = rawAccessDecl(program, ast, "slot_put", 3),
             .place = rawAccessDecl(program, ast, "slot_place", 3),
@@ -603,6 +701,35 @@ pub const RawAccesses = struct {
         if (pool.declOfType(t) != self.address) return null;
         const arguments = pool.appliedTo(t);
         return if (arguments.len == 1) arguments[0] else null;
+    }
+
+    /// Resolved library identity shared by written qualification and layout.
+    pub fn collectionOf(self: RawAccesses, pool: anytype, t: TypeId) ?Typing.Collection {
+        const origin = pool.instanceOf(t) orelse return null;
+        if (origin.decl == .none) return null;
+        const kind: Typing.Collection.Kind = if (origin.decl == self.vec)
+            .vec
+        else if (origin.decl == self.slice)
+            .slice
+        else if (origin.decl == self.view)
+            .view
+        else
+            return null;
+        const arguments = pool.argsOf(origin);
+        const arity: usize = if (kind == .vec) 2 else 1;
+        if (arguments.len != arity) return null;
+        return .{
+            .kind = kind,
+            .row = arguments[0],
+            .allocator = if (kind == .vec) arguments[1] else null,
+        };
+    }
+
+    pub fn contextualVectorConstructor(self: RawAccesses, target: types_mod.CallTarget) bool {
+        return switch (target) {
+            .declared => |decl| decl != .none and (decl == self.vec_new or decl == self.vec_new_in or decl == self.vec_from_columns),
+            else => false,
+        };
     }
 
     /// Admit the task body's role from checked symbolic signatures, once per
@@ -835,6 +962,8 @@ pub const RawAccesses = struct {
     /// buffer, whose bytes need no settling, and an arena's table of chunks.
     const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve" };
 
+    const slot_disposal_users = slot_users ++ [_][]const u8{ "row_allocation_finish", "columnar_allocation_finish" };
+
     const slots_message = "a slot is taken, put, placed or given up only by `Storage` and `Vec` and the declarations the table names, each of which settles or hands on every value it puts";
     const task_help = "start the task with `task.prepare(body)` and `start()`";
     const closure_help = "build the closure with `Closure.open` or `Closure.open_in`";
@@ -857,7 +986,8 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
         .{ .decls = &.{"slot_release_is_empty"}, .allowed = &.{"release_from"}, .message = "only the vector's release walk uses a proof about its selected element release", .help = "use the vector's release or truncate operation" },
-        .{ .decls = &.{ "take", "put", "place", "span", "storage_dispose", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
+        .{ .decls = &.{ "take", "put", "place", "span", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
+        .{ .decls = &.{"storage_dispose"}, .allowed = &slot_disposal_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the allocation owner's own operations" },
         .{ .decls = &.{"address_advance"}, .allowed = &.{"view_split"}, .message = "`address.advance` advances a checked extent only where `View.split` lends its suffix", .help = "use the view's split operation" },
         .{ .decls = &.{"number_address"}, .allowed = &.{ "foreign_at", "record_release" }, .message = "`number_address` makes an address of any number, so only the declarations the table names, each reading memory C or a test log handed over, call it", .help = "reach bytes through an address made from what owns them" },
         .{ .decls = &.{"foreign_at"}, .allowed = &.{"foreign_at_test"}, .types = &.{ "c_text", "c_text_list" }, .message = "`foreign_at` makes an address of the number a C view holds, so only that view's own members call it, under a contract tying the address to the view", .help = "read the view through its own operations" },
@@ -960,8 +1090,76 @@ pub const RawAccesses = struct {
         return null;
     }
 
+    pub fn growableRelayout(self: RawAccesses, declaration: DeclId) ?DeclId {
+        if (declaration == .none) return null;
+        if (declaration == self.to_soa and self.vector_to_soa != .none) return self.vector_to_soa;
+        if (declaration == self.to_aos and self.vector_to_aos != .none) return self.vector_to_aos;
+        return null;
+    }
+
+    pub fn columnarSlotTransfer(self: RawAccesses, d: DeclId) ?enum { take, put } {
+        if (d == .none) return null;
+        if (d == self.slot_take_columnar) return .take;
+        if (d == self.slot_put_columnar) return .put;
+        return null;
+    }
+
+    pub fn columnarVectorMethod(self: RawAccesses, d: DeclId) ?DeclId {
+        if (d != .none and d == self.vec_reserve and self.vec_reserve_columnar != .none) return self.vec_reserve_columnar;
+        if (d != .none and d == self.vec_push and self.vec_push_columnar != .none) return self.vec_push_columnar;
+        if (d != .none and d == self.vec_pop and self.vec_pop_columnar != .none) return self.vec_pop_columnar;
+        if (d != .none and d == self.vec_remove and self.vec_remove_columnar != .none) return self.vec_remove_columnar;
+        if (d != .none and d == self.vec_truncate and self.vec_truncate_columnar != .none) return self.vec_truncate_columnar;
+        if (d != .none and d == self.vec_release and self.vec_release_columnar != .none) return self.vec_release_columnar;
+        if (d != .none and d == self.vec_to_columns and self.vec_keep_columns != .none) return self.vec_keep_columns;
+        if (d != .none and d == self.vec_keep_rows and self.vec_to_rows != .none) return self.vec_to_rows;
+        return null;
+    }
+
+    /// Only these specialized bodies can lend the vector's backing header
+    /// to their corresponding storage operation.
+    pub fn columnarVectorBacking(self: RawAccesses, d: DeclId) ?DeclId {
+        if (d != .none and d == self.vec_reserve_columnar and self.storage_reserve_columns != .none) return self.storage_reserve_columns;
+        if (d != .none and d == self.vec_push_columnar and self.storage_push_columns != .none) return self.storage_push_columns;
+        if (d != .none and d == self.vec_pop_columnar and self.storage_take_columns != .none) return self.storage_take_columns;
+        if (d != .none and d == self.vec_remove_columnar and self.storage_remove_columns != .none) return self.storage_remove_columns;
+        if (d != .none and d == self.vec_truncate_columnar and self.storage_release_columns != .none) return self.storage_release_columns;
+        if (d != .none and d == self.vec_release_columnar and self.storage_finish_columns != .none) return self.storage_finish_columns;
+        if (d != .none and d == self.vec_finish and self.storage_dispose != .none) return self.storage_dispose;
+        if (d != .none and d == self.vec_allocator and self.storage_allocator != .none) return self.storage_allocator;
+        return null;
+    }
+
+    pub fn columnarVectorSlice(self: RawAccesses, d: DeclId) bool {
+        return d != .none and d == self.vec_as_slice;
+    }
+
+    pub fn columnarSliceSubspan(self: RawAccesses, d: DeclId) bool {
+        return d != .none and d == self.slice_subspan_method;
+    }
+
+    pub fn columnarSplitSource(self: RawAccesses, d: DeclId) ?types_mod.ArrayStorage {
+        if (d == .none) return null;
+        if (d == self.vec_split) return .columnar_vec;
+        if (d == self.view_split) return .columnar_range;
+        return null;
+    }
+
+    /// These collection methods promise an observation of a whole row.
+    pub fn observesCollectionRow(self: RawAccesses, d: DeclId) bool {
+        return d != .none and (d == self.vec_first or d == self.vec_last or
+            d == self.slice_first or d == self.slice_last or d == self.slice_get);
+    }
+
+    /// The drain owns contiguous rows, and bulk append's implementation
+    /// reads a contiguous source and writes contiguous destination slots.
+    pub fn requiresContiguousCollection(self: RawAccesses, d: DeclId, ordinal: u32) bool {
+        return d != .none and (((d == self.vec_drain or d == self.vec_into_row_allocation) and ordinal == 0) or
+            (d == self.vec_append_slice and ordinal <= 1));
+    }
+
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or d == self.stride or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

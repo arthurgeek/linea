@@ -73,7 +73,7 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
         "pool",             "closures",               "closure_release",             "raw_accesses", "float_math", "calls",        "recovered_call_args", "recovered_calls",
         "function_values",  "implementations",        "suppressed_generated_bodies", "projected",    "traversals", "expansions",   "range_places",        "postfix",
         "bound_admissions", "bound_admission_inputs", "named",                       "templates",    "instances",  "owned_bounds", "standins",            "tuple_decls",
-        "matrix_decl",      "kept_body_contract",
+        "matrix_decl",      "kept_body_contract",     "sum_declarations",
     })) {
         @field(result, name) = try mapValue(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{ "expr_types", "construction_types" })) {
@@ -514,6 +514,24 @@ test "logical type application argument runs preserve indices during source relo
     try std.testing.expectEqual(@as(usize, 0), attached.typeApplicationArgumentsAt(.at(0)).?.len);
     try std.testing.expect(attached.typeApplicationArgumentsAt(.at(7)) == null);
     try std.testing.expectEqualDeep(fresh, saved.typeApplicationAt(.at(2)).?);
+}
+
+test "columnar binding and construction modes survive source relocation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    try saved.columnar_bindings.put(gpa, .at(0), .columnar);
+    try saved.columnar_bindings.put(gpa, .at(2), .columnar_range);
+    try saved.columnar_constructions.put(gpa, .at(3), .columnar_vec);
+    const attached = try attach(gpa, &saved, .{
+        .source = .{ .exprs = 3 },
+        .destination = .{ .exprs = 5 },
+    });
+    try std.testing.expectEqual(@as(?types.ArrayStorage, .columnar), attached.columnar_bindings.get(.at(0)));
+    try std.testing.expectEqual(@as(?types.ArrayStorage, .columnar_range), attached.columnar_bindings.get(.at(2)));
+    try std.testing.expectEqual(@as(?types.ArrayStorage, .columnar_vec), attached.columnar_constructions.get(.at(5)));
+    try std.testing.expect(attached.columnar_constructions.get(.at(3)) == null);
 }
 
 test "method bound provenance call relocation preserves admission IDs" {

@@ -143,6 +143,9 @@ pub const Report = struct {
     guards: []const Guard = &.{},
     calls: []const Call = &.{},
     points: []const Point = &.{},
+    /// Scalar call results emitted by the prefix's own function. Their
+    /// symbolic return facts can simplify independently of this identity.
+    prefix_scalar_calls: std.AutoHashMapUnmanaged(NodeId, Site) = .empty,
     stats: Stats = .{},
     arena: std.heap.ArenaAllocator,
 
@@ -201,6 +204,9 @@ pub const Query = struct {
     gpa: std.mem.Allocator,
     report: *const Report,
     assumptions: []const Assumption = &.{},
+    // A prefix origin query follows transfers but stops at the caller's SSA
+    // result. Ordinary value queries continue into the callee's summary.
+    preserve_prefix_scalar_calls: bool = false,
     contexts: std.ArrayList(Context) = .empty,
     context_index: std.AutoHashMapUnmanaged(Context, ContextId) = .empty,
     values: std.AutoHashMapUnmanaged(View, View) = .empty,
@@ -265,6 +271,8 @@ pub const Query = struct {
         return if (lo < bindings.len and bindings[lo].input == input) bindings[lo].value else null;
     }
     pub fn resolveView(self: *Query, view: View) std.mem.Allocator.Error!View {
+        if (self.preserve_prefix_scalar_calls and view.context == .root and self.report.prefix_scalar_calls.contains(view.node))
+            return view;
         if (self.values.get(view)) |known| return known;
         self.stats.value_queries += 1;
         const node = self.report.nodes[@intFromEnum(view.node)];
@@ -463,6 +471,7 @@ const Engine = struct {
     nodes: std.ArrayList(Node) = .empty,
     guards: std.ArrayList(Guard) = .empty,
     calls: std.ArrayList(Call) = .empty,
+    prefix_scalar_calls: std.AutoHashMapUnmanaged(NodeId, Site) = .empty,
     location_index: std.AutoHashMapUnmanaged(LocationKey, LocationId) = .empty,
     functions: std.AutoHashMapUnmanaged(mir.FunctionId, *Prepared) = .empty,
     failure: ?Refusal = null,
@@ -474,6 +483,7 @@ const Engine = struct {
         report.nodes = try self.nodes.toOwnedSlice(self.gpa);
         report.guards = try self.guards.toOwnedSlice(self.gpa);
         report.calls = try self.calls.toOwnedSlice(self.gpa);
+        report.prefix_scalar_calls = self.prefix_scalar_calls;
         report.stats = self.stats;
     }
     fn prefixPoints(self: *Engine, function: mir.FunctionId, requests: []const PrefixRequest) Error![]const Point {
@@ -807,7 +817,9 @@ const Body = struct {
                     try alternatives.append(self.engine.gpa, .{ .guard = try self.engine.guard(.{ .call = .{ .call = id, .guard = returned.guard } }), .value = instantiated });
                 };
                 if (alternatives.items.len == 0) return self.engine.reject(self.site(instruction), .missing_definition);
-                break :call try self.engine.node(self.f.typeOf(instruction), .{ .alternatives = try alternatives.toOwnedSlice(self.engine.gpa) });
+                const result = try self.engine.node(self.f.typeOf(instruction), .{ .alternatives = try alternatives.toOwnedSlice(self.engine.gpa) });
+                if (self.prefix) try self.engine.prefix_scalar_calls.put(self.engine.gpa, result, self.site(instruction));
+                break :call result;
             },
             else => return self.engine.reject(self.site(instruction), .unsupported_operation),
         };
@@ -878,6 +890,8 @@ const Body = struct {
             },
             .pending_call => |called| if (target.root == .call_result and target.root.call_result == called.instruction)
                 try self.callResult(called.instruction, location_id)
+            else if (self.f.tagOf(called.instruction) == .call)
+                try self.afterCall(try self.prefixCall(called.instruction), called.prior, location_id)
             else
                 try self.engine.node(target.ty, .{ .boundary = .{ .site = self.site(called.instruction), .location = location_id } }),
             .store => |written| if (self.engine.sameField(written.location, location_id)) written.value else if (self.engine.overlaps(written.location, location_id))
@@ -1113,7 +1127,8 @@ const Body = struct {
                     if (!self.prefix_exposed[local.index()]) {
                         if (self.prefix_definitions.?.get(request.block, local)) |known| {
                             self.prefix_loads.?[instruction.index()] = .{ .instruction = known };
-                        } else if (local.index() < self.prefix_parameter_written.len and self.f.slotRoleOf(local) == .value and
+                        } else if (local.index() < self.prefix_parameter_written.len and
+                            (self.f.slotRoleOf(local) == .value or self.f.slotRoleOf(local) == .managed_address) and
                             (request.block == self.f.entry or !self.prefix_parameter_written[local.index()]))
                         {
                             self.prefix_loads.?[instruction.index()] = .{ .parameter = local };

@@ -2825,6 +2825,71 @@ record admission proves affine accesses through a fixed array lent
 accesses or effects cannot be proved is subject to [T-SimdExecution]
 ([ADR 0334](adr/0334-fixed-array-columnar-storage-is-a-qualification.md)).
 
+A known Linea function may qualify a `std.mem` `Vec`, `Slice` or `View`
+parameter or result with `@soa`. The qualification requires the matching
+columnar descriptor at each call or returning path. A borrowed result
+preserves its backing dependency under the ordinary callable contract.
+A written callable type may qualify the same parameters and result. The
+callable type fixes their physical ABI, including the layout of any
+caller-owned return buffer. A function value must match these qualifications
+when stored, passed, or returned under that callable type. An indirect call
+requires each argument to supply its declared representation and preserves
+the result's declared representation and backing dependency.
+On a parameter or result, `@soa Option[P]` and `@soa Result[P, E]` use
+the canonical columnar layout when the success payload is an eligible
+collection. `@soa Result[(), E]` selects the error payload when it is an
+eligible collection. The other variant uses the same wrapper layout and
+keeps its own payload's ordinary representation. A fresh alternative in
+a conditional or match returning such a result uses that result's written
+layout. An already formed ordinary wrapper retains its layout.
+The canonical `Vec.new()` and
+`Vec.new_in()` constructors can form columnar storage in a qualified binding
+or return. Other functions supply the representation of their own result.
+A qualified binding or result checks that representation. A record may declare
+a qualified collection field. The record uses the field's physical layout
+after substituting type arguments. The initializer must supply that layout,
+and a borrowed field retains its backing dependency during record transfers. Reading
+a named column of a qualified growable collection yields an ordinary
+`mem.Slice` of the field type over its live rows. Narrowed row ranges project
+their own origin and count. The slice inherits the backing loan and its
+field identity. A field whose element storage is itself qualified cannot
+supply an ordinary column slice. An `inout` argument marked `&` can lend a
+column of a mutable vector or writable row range as an ordinary `mem.View`.
+That descriptor is temporary at the call site. It permits element writes
+through the loan while the vector controls storage, length, and capacity.
+Disjoint columns can be lent together.
+
+The same `mem.to_soa` and `mem.to_aos` operations consume an owned
+vector and return a `Result`. A change of layout preserves the allocator,
+length, live field bits, and capacity when the destination can represent it.
+If only the spare capacity exceeds the destination's extent limit, the
+conversion can use the live length as capacity. Extent overflow of the live
+rows or allocation refusal returns the original owner with `mem.Oom`.
+For a refused `to_soa`, the error's `value` is the original vector.
+For a refused `to_aos`, `into_vec()` recovers the original columnar vector
+from the error owner, and `reason()` reports the allocation error.
+Requesting the current layout forwards ownership without allocation.
+
+`Vec.into_row_allocation()` consumes a contiguous vector, and
+`Vec.into_columnar_allocation()` consumes a columnar one. Both hand off
+the live storage in an opaque typed owner. Its allocator, length, capacity,
+and backing byte extent travel with it. `into_vec()` checks that geometry
+and restores the corresponding vector without allocating. Releasing an
+allocation settles its rows in the same order as releasing the vector, when
+the row implements `Release`. Otherwise `finish()` can dispose an empty
+allocation and returns the original owner if rows remain live. An individual
+column cannot be handed off from the shared allocation.
+
+`gpu.submit_rows` takes a qualified slice, `gpu.submit_vector_rows` takes a
+qualified vector, and `gpu.submit_view_rows` takes a qualified view. A
+statically selected row callable can enter the typed binary GPU path when
+its only uses of the row are reads of two distinct scalar fields and the computation
+passes device admission. The source layout and live range determine which
+elements are copied. The copy finishes before submission returns, so the
+pending job does not borrow the host collection. A refused callable
+returns `.UnsupportedFunction`. An admitted job follows the existing GPU
+ownership and settlement contracts.
+
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
 be lowered while preserving their scalar semantics, compilation diagnoses the
@@ -5540,6 +5605,27 @@ receives no exemption. A slot primitive reads the slots' address and extent
 from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
+
+The private `std.mem` primitive `slot_column_extent` takes a row shape and
+a capacity. It answers the padded byte extent of the columns, or `.None`
+if the row cannot be laid out in the backing buffer or the extent exceeds
+the target's signed pointer offset range. The query forms no address and
+acquires no storage.
+
+The private `std.mem` primitive `slot_relocate_columns` takes a row shape,
+an exclusive destination buffer, an observed source buffer, both backing
+capacities and a live row count. It checks both geometries and complete
+buffer extents before moving any live field. It answers false on refusal
+without writing either buffer. It runs no user release operation and never
+moves spare rows.
+
+The private `std.mem` primitives `slot_put_columnar` and
+`slot_take_columnar` transfer a complete owned row between its ordinary
+value and the columns in an exclusive backing buffer. Insertion checks
+capacity. Taking a row checks the live count and cannot reach spare
+capacity. Both check the buffer geometry before moving any field.
+The private `slot_empty_columnar` primitive forms the owned value of a
+zero-sized row without a backing address.
 
 The private `std.mem` primitive `slot_release_is_empty` takes the element
 shape and a consuming function value. The compiler answers whether the

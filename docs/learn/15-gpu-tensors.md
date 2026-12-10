@@ -105,6 +105,22 @@ inputs. Its `prepare_zip` and `prepare_outer` methods create independent
 plans. Each plan observes the inputs supplied to that call, through its own
 completion or discard.
 
+## Upload and compute over columnar rows
+
+Project a column from a growable `@soa` collection to pass a contiguous
+slice to `Device.upload`. To compute from two columns at once,
+`gpu.submit_rows` accepts a qualified slice, `gpu.submit_vector_rows` a
+qualified vector, and `gpu.submit_view_rows` a qualified writable range.
+Pass a named numerical function that reads two scalar fields of one row. The
+compiler identifies the columns, and the submission copies only their
+selected live rows. Call `wait()` to obtain the device tensor and
+`gpu.download` when the CPU needs its values.
+
+The GPU test in `examples/growable_soa.lin` submits a narrowed range and
+checks the downloaded values against the same numerical function on the CPU.
+A row function that needs the entire record or fails device admission returns
+`.UnsupportedFunction` at submission.
+
 ## The same operations on the CPU
 
 CPU-backed tensors use the same rank, shape and operation rules. This program

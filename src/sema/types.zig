@@ -1,4 +1,5 @@
 const std = @import("std");
+const column_layout = @import("../support/column_layout.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
 
@@ -496,14 +497,24 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
     };
 }
 
-/// Physical storage for a fixed array, independent of its logical type.
-pub const ArrayStorage = enum { ordinary, columnar };
+/// Physical storage of an array or a collection of rows, independent of
+/// its logical type.
+pub const ArrayStorage = enum {
+    ordinary,
+    columnar,
+    columnar_range,
+    columnar_vec,
+
+    pub fn isGrowableColumnar(self: ArrayStorage) bool {
+        return self == .columnar_range or self == .columnar_vec;
+    }
+};
 
 /// A settled storage representation. A context that has no settled answer
 /// holds no descriptor. An ordinary array must be selected explicitly.
 pub const StorageType = struct {
     ty: TypeId,
-    /// For an observation this describes the reachable array. The observation
+    /// For an observation this describes the reachable object. The observation
     /// itself retains its ordinary pointer representation.
     array: ArrayStorage,
 
@@ -692,6 +703,37 @@ pub const ColumnarArrayLayout = struct {
     };
 };
 
+/// One field within a capacity-sized backing buffer. Its offset can exceed
+/// the width of an inline layout even though the field itself fits one.
+pub const ColumnarRecordColumn = struct {
+    offset: u64,
+    stride: u64,
+    element: StorageType,
+};
+
+/// Physical payload shared by columnar slices and writable row views.
+/// The backing dependency and mutability are checked separately.
+pub const ColumnarRangeLayout = struct {
+    storage: Layout,
+    stride: u32,
+
+    pub const Field = enum { base, capacity, start, count };
+
+    pub fn offset(self: ColumnarRangeLayout, field: ColumnarRangeLayout.Field) u32 {
+        return self.stride * @intFromEnum(field);
+    }
+};
+
+pub const ColumnarVectorHeader = struct {
+    length: u32,
+    capacity: u32,
+    buffer_tag: u32,
+    buffer_base: u32,
+    some: u32,
+    none: u32,
+    empty_row: bool,
+};
+
 const StampedLayout = struct {
     value: Layout = .scalar,
     generation: u32 = 0,
@@ -810,14 +852,29 @@ const Arrangement = struct {
 
     fn storageLayout(self: Arrangement, storage: StorageType) ?Layout {
         return switch (storage.array) {
-            .ordinary => self.layoutOf(storage.ty),
+            // The owned vector uses the library header's allocator, buffer,
+            // base address and length fields. Its storage mode changes the
+            // interpretation of the backing bytes and capacity word.
+            .ordinary, .columnar_vec => self.layoutOf(storage.ty),
             .columnar => self.columnarArrayLayout(storage.ty, null),
+            .columnar_range => if (self.pool[storage.ty.index()] == .borrow) self.layoutOf(storage.ty) else self.columnarRangeLayout().storage,
+        };
+    }
+
+    fn columnarRangeLayout(self: Arrangement) ColumnarRangeLayout {
+        const word = self.layoutOf(.u64);
+        const stride = Layout.alignUp(word.size, word.alignment);
+        const fields = @typeInfo(ColumnarRangeLayout.Field).@"enum".fields.len;
+        return .{
+            .storage = Layout.recorded(stride * fields, word.alignment, true),
+            .stride = @intCast(stride),
         };
     }
 
     fn fieldLayout(self: Arrangement, index: usize) Layout {
         const storage = self.fieldStorage(index);
         if (storage.array == .ordinary or storage.ty == .poison) return self.layoutOf(storage.ty);
+        if (storage.array.isGrowableColumnar()) return self.storageLayout(storage).?;
         const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
         if (entry) |cached| {
             if (cached.generation == self.generation) return cached.value;
@@ -827,7 +884,7 @@ const Arrangement = struct {
         // probe uses Unit, which is not a row. Only a concrete column shape
         // whose placement exceeds the target limit is oversized.
         const layout = if (self.columnarShape(storage.ty)) |shape|
-            self.placeColumns(shape, null) orelse Layout.recorded(Layout.stop, 1, true)
+            self.placeFixedColumns(shape, null) orelse Layout.recorded(Layout.stop, 1, true)
         else
             Layout.recorded(0, 1, true);
         if (entry) |cached| cached.* = .{ .value = layout, .generation = self.generation };
@@ -864,31 +921,31 @@ const Arrangement = struct {
             const storage = Layout.recorded(stride *| count, element.alignment, true);
             return if (storage.too_wide) null else storage;
         }
-        return self.placeColumns(self.columnarShape(ty) orelse return null, columns);
+        return self.placeFixedColumns(self.columnarShape(ty) orelse return null, columns);
+    }
+
+    fn placeFixedColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        const extent = self.placeColumns(shape.record, .{ .count = shape.count, .limit = Layout.max_size }, ColumnarArrayLayout.Column, columns) orelse return null;
+        return Layout.recorded(extent.size, extent.alignment, true);
     }
 
     /// Arrange the record's top-level fields by column. A field's elements
     /// keep their declared storage, including any nested qualified fields.
-    fn placeColumns(self: Arrangement, shape: ColumnarShape, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
-        var offset: u64 = 0;
-        var alignment: u32 = 1;
-        for (0..shape.record.field_count) |i| {
-            const field = self.fieldLayout(shape.record.first_field + i);
+    fn placeColumns(self: Arrangement, record: @FieldType(Type, "struct_"), geometry: column_layout.Placement, comptime Column: type, columns: ?[]Column) ?column_layout.Extent {
+        if (columns) |out| if (out.len != record.field_count) return null;
+        var placement = geometry;
+        for (0..record.field_count) |i| {
+            const index = record.first_field + i;
+            const field = self.fieldLayout(index);
             if (field.too_wide) return null;
-            const stride = Layout.alignUp(field.size, field.alignment);
-            const start = Layout.alignUp(offset, field.alignment);
-            const end = start +| (stride *| shape.count);
-            if (stride > Layout.max_size or end > Layout.max_size) return null;
+            const column = placement.append(field.size, field.alignment) orelse return null;
             if (columns) |out| out[i] = .{
-                .offset = @intCast(start),
-                .stride = @intCast(stride),
-                .element = self.fieldStorage(shape.record.first_field + i),
+                .offset = @intCast(column.offset),
+                .stride = @intCast(column.stride),
+                .element = self.fieldStorage(index),
             };
-            offset = end;
-            alignment = @max(alignment, field.alignment);
         }
-        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
-        return if (storage.too_wide) null else storage;
+        return placement.extent();
     }
 
     /// Places a run of parts from `start`, returning the size and alignment of
@@ -1001,42 +1058,53 @@ const Arrangement = struct {
             // A length is not a type, so nothing is laid out at one.
             .length => .{ .size = 0, .alignment = 1 },
 
-            .enum_ => |e| blk: {
-                // The tag occupies a full word, which ADR 0028 chose deliberately:
-                // a payload then begins already aligned, and the tag is read by
-                // the same load a machine word uses.
-                var size: u64 = Layout.tag_width;
-                var alignment: u32 = Layout.tag_width;
-                var carries = false;
-                const variant_first_fields = self.variants.items(.first_field);
-                const variant_field_counts = self.variants.items(.field_count);
-
-                // Every variant shares one arrangement, so the whole is as wide as
-                // the widest needs and the others leave the rest unused.
-                for (e.first_variant..e.first_variant + e.variant_count) |variant_at| {
-                    const field_count = variant_field_counts[variant_at];
-                    if (field_count == 0) continue;
-                    carries = true;
-
-                    const run = self.placeRun(
-                        variant_first_fields[variant_at],
-                        field_count,
-                        Layout.tag_width,
-                    );
-                    size = @max(size, run.size);
-                    alignment = @max(alignment, run.alignment);
-                }
-
-                // A fieldless enum is a tag, and a tag is a value in a register.
-                // That is what keeps every program using one lowering exactly as
-                // it did before payloads existed.
-                break :blk Layout.recorded(Layout.alignUp(size, alignment), alignment, carries);
-            },
+            .enum_ => self.taggedLayout(t, null),
 
             // A newtype represents nothing of its own: its values are its
             // base's, byte for byte, so its layout is the base's layout.
             .newtype => |n| self.layoutOf(n.base),
         };
+    }
+
+    const SinglePayload = struct {
+        variant: u32,
+        layout: Layout,
+    };
+
+    fn taggedLayout(self: Arrangement, t: TypeId, replacement: ?SinglePayload) Layout {
+        const sum = self.pool[t.index()].enum_;
+        var size: u64 = Layout.tag_width;
+        var alignment: u32 = Layout.tag_width;
+        var carries = false;
+        const first_fields = self.variants.items(.first_field);
+        const field_counts = self.variants.items(.field_count);
+
+        // Every variant starts after the same tag and the largest extent
+        // determines the size. A fieldless enum remains a register value.
+        for (0..sum.variant_count) |ordinal| {
+            const variant = sum.first_variant + ordinal;
+            const count = field_counts[variant];
+            if (count == 0) continue;
+            carries = true;
+            if (replacement) |payload| {
+                if (payload.variant == ordinal) {
+                    std.debug.assert(count == 1);
+                    const layout = payload.layout;
+                    const end = if (layout.too_wide) Layout.stop else singlePayloadOffset(layout) + layout.size;
+                    size = @max(size, end);
+                    alignment = @max(alignment, layout.alignment);
+                    continue;
+                }
+            }
+            const run = self.placeRun(first_fields[variant], count, Layout.tag_width);
+            size = @max(size, run.size);
+            alignment = @max(alignment, run.alignment);
+        }
+        return Layout.recorded(Layout.alignUp(size, alignment), alignment, carries);
+    }
+
+    fn singlePayloadOffset(layout: Layout) u64 {
+        return Layout.alignUp(Layout.tag_width, layout.alignment);
     }
 };
 
@@ -2911,12 +2979,18 @@ pub const CallableParam = struct {
     ty: TypeId,
     default: CallableDefault,
     stable_address: bool = false,
+    /// The representation required at this position in a fixed callable ABI.
+    storage: ArrayStorage = .ordinary,
+
+    pub fn physicalStorage(self: CallableParam, types: *const Typing) StorageType {
+        return .{ .ty = types.erased(self.ty), .array = self.storage };
+    }
 
     /// Positional metadata shared by contextual conversion and bound matching.
     /// Types are compared by the caller after any required substitution.
     pub fn samePosition(a: CallableParam, b: CallableParam) bool {
         return a.convention == b.convention and a.stable_address == b.stable_address and
-            a.default.eql(b.default);
+            a.storage == b.storage and a.default.eql(b.default);
     }
 };
 
@@ -2948,6 +3022,7 @@ fn renderCallable(
     invocation: Convention,
     independent: bool,
     names: ?[]const []const u8,
+    result_storage: ArrayStorage,
 ) !void {
     if (invocation != .read) {
         try rendered.appendSlice(gpa, @tagName(invocation));
@@ -2962,6 +3037,7 @@ fn renderCallable(
             try rendered.appendSlice(gpa, spelled[i]);
             try rendered.appendSlice(gpa, ": ");
         };
+        if (param.storage != .ordinary) try rendered.appendSlice(gpa, "@soa ");
         try rendered.appendSlice(gpa, pool.nameOf(param.ty));
         switch (param.default) {
             .absent => {},
@@ -2979,6 +3055,7 @@ fn renderCallable(
     // without one.
     if (result != .unit) {
         try rendered.appendSlice(gpa, " -> ");
+        if (result_storage != .ordinary) try rendered.appendSlice(gpa, "@soa ");
         try rendered.appendSlice(gpa, pool.nameOf(result));
     }
     try appendContractText(gpa, rendered, contracts, names, false);
@@ -2995,12 +3072,17 @@ pub const CallableSignature = struct {
     first_param: u32,
     param_count: u32,
     result: TypeId,
+    result_storage: ArrayStorage = .ordinary,
     name: []const u8,
     /// For a signature of more parameters than a shape packs, the callable
     /// type that stands for its shape: the same invocation and conventions
     /// over `Unit`, answering `Unit`. Every signature of one shape names the
     /// same one, which is what numbers the shape. Poison otherwise.
     shape_of: TypeId = .poison,
+
+    pub fn physicalResult(self: CallableSignature, types: *const Typing) StorageType {
+        return .{ .ty = types.erased(self.result), .array = self.result_storage };
+    }
 };
 
 /// A lambda source identity applied to its enclosing type arguments.
@@ -3287,8 +3369,12 @@ pub const PlaceProjection = struct {
     observations: u32,
     receiver: TypeId,
     field: ?FieldOrdinal = null,
-    /// The selected field is a column of the receiver's fixed array.
+    /// The selected field is a column of the receiver's record collection.
     column: bool = false,
+
+    pub fn isGrowableColumn(self: PlaceProjection, types: *const Typing) bool {
+        return self.column and types.get(self.receiver) == .struct_;
+    }
 };
 
 /// A column selection consumes the field and its optional subscript together.
@@ -5728,6 +5814,7 @@ pub const ImplIndex = struct {
             else => return false,
         };
         if (if (demand) !invocationCompatible(got.invocation, want.invocation) else got.invocation != want.invocation) return false;
+        if (got.result_storage != want.result_storage) return false;
         const got_params = pool.callableParams(got);
         const want_params = pool.callableParams(want);
         if (got_params.len != want_params.len or !try self.callableContractsMatch(impls, pool, decided, got, want, owner, bindings, demand)) return false;
@@ -5884,7 +5971,7 @@ pub const ImplIndex = struct {
             },
             .callable => |want| switch (pool.get(actual)) {
                 .callable => |got| blk: {
-                    if (got.invocation != want.invocation) break :blk false;
+                    if (got.invocation != want.invocation or got.result_storage != want.result_storage) break :blk false;
                     const wanted = pool.callableParams(want);
                     const given = pool.callableParams(got);
                     if (wanted.len != given.len) break :blk false;
@@ -7642,9 +7729,9 @@ pub const Typing = struct {
     /// mismatches. Rejected selection steps have no entry.
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
-    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
+    columnar_bindings: std.AutoHashMapUnmanaged(ids.BindingId, ArrayStorage) = .empty,
     /// Fresh storage supplied by a written columnar binding or result.
-    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    columnar_constructions: std.AutoHashMapUnmanaged(ExprId, ArrayStorage) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here
@@ -7733,6 +7820,7 @@ pub const Typing = struct {
     open_types: ?*OpenTypes = null,
     /// Private storage declarations resolved once for this compilation.
     raw_accesses: @import("intrinsics.zig").RawAccesses = .{},
+    sum_declarations: SumDeclarations = .{},
     kept_body_contract: ?KeptBodyContract = null,
     /// The prelude's `Tuple2` through `Tuple8`, by arity, or `.none` where it
     /// publishes none. An instantiation of one is spelled `(A, B)`, and a
@@ -8750,6 +8838,7 @@ pub const Typing = struct {
                     if (i > 0) try out.append(gpa, ',');
                     try out.appendSlice(gpa, @tagName(param.convention));
                     if (param.stable_address) try out.appendSlice(gpa, "@address");
+                    if (param.storage != .ordinary) try out.print(gpa, "@{s}", .{@tagName(param.storage)});
                     try out.append(gpa, ':');
                     try self.appendMangledWith(gpa, out, param.ty, shared);
                     switch (param.default) {
@@ -8765,6 +8854,7 @@ pub const Typing = struct {
                 }
                 try out.appendSlice(gpa, ")->");
 
+                if (signature.result_storage != .ordinary) try out.print(gpa, "@{s}:", .{@tagName(signature.result_storage)});
                 try self.appendMangledWith(gpa, out, signature.result, shared);
                 try appendContractText(gpa, out, signature.contracts, null, true);
                 return;
@@ -9088,6 +9178,24 @@ pub const Typing = struct {
         return lookupInstance(self.instance_of, self.instances, t);
     }
 
+    pub const Collection = struct {
+        kind: Kind,
+        row: TypeId,
+        /// Owned vectors retain their allocator; a borrowed descriptor does not.
+        allocator: ?TypeId,
+
+        pub const Kind = enum { vec, slice, view };
+    };
+
+    pub const SumDeclarations = struct {
+        option: DeclId = .none,
+        result: DeclId = .none,
+    };
+
+    pub fn collectionOf(self: *const Typing, t: TypeId) ?Collection {
+        return self.raw_accesses.collectionOf(self, t);
+    }
+
     pub const NumericArrayInfo = struct {
         element: TypeId,
         lanes: u32,
@@ -9391,6 +9499,17 @@ pub const Typing = struct {
         return self.place_projections.get(expression);
     }
 
+    pub fn growableColumn(self: *const Typing, expression: ExprId) ?PlaceProjection {
+        const projection = self.placeProjection(expression) orelse return null;
+        return if (projection.isGrowableColumn(self)) projection else null;
+    }
+
+    pub fn writableColumn(self: *const Typing, expression: ExprId) ?PlaceProjection {
+        const projection = self.growableColumn(expression) orelse return null;
+        const descriptor = self.collectionOf(self.exprType(expression)) orelse return null;
+        return if (descriptor.kind == .view) projection else null;
+    }
+
     pub fn swizzleOf(self: *const Typing, expression: ExprId) ?Swizzle {
         return self.swizzles.get(expression);
     }
@@ -9440,7 +9559,7 @@ pub const Typing = struct {
             else => return false,
         };
         return (if (demand) invocationCompatible(got.invocation, want.invocation) else got.invocation == want.invocation) and
-            got.result == want.result and
+            got.result == want.result and got.result_storage == want.result_storage and
             callableContractsSatisfy(got.contracts, want.contracts) and
             callableParamsMatch(self.callableParams(got), self.callableParams(want));
     }
@@ -10090,8 +10209,208 @@ pub const Typing = struct {
     }
 
     pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
+        if (storage.array.isGrowableColumnar()) {
+            if (storage.ty.index() < self.pool.len and self.get(storage.ty) == .borrow) {
+                if (self.growableColumnarMode(storage.ty) != storage.array) return null;
+                return self.layoutOf(storage.ty);
+            }
+            if (self.columnarCollectionStorageLayout(storage)) |layout| return layout;
+            return if (self.columnarSumLayout(storage)) |sum| sum.layout else null;
+        }
         self.readsParts(storage.ty);
         return self.arrangement().storageLayout(storage);
+    }
+
+    pub fn columnarCollectionStorageLayout(self: *const Typing, storage: StorageType) ?Layout {
+        if (!storage.array.isGrowableColumnar() or self.columnarCollectionMode(storage.ty) != storage.array) return null;
+        self.readsParts(storage.ty);
+        return self.arrangement().storageLayout(storage);
+    }
+
+    /// The source-level length of a canonical collection maps to the live
+    /// row count. A borrowed range keeps that count after its backing base,
+    /// capacity and absolute start.
+    pub fn columnarCollectionLength(self: *const Typing, storage: StorageType) ?struct { ordinal: u32, offset: u32 } {
+        if (self.columnarCollectionStorageLayout(storage) == null or self.get(storage.ty) != .struct_) return null;
+        for (0..self.fieldCount(storage.ty)) |i| {
+            const ordinal: u32 = @intCast(i);
+            if (self.fieldType(storage.ty, ordinal) != .u64 or !std.mem.eql(u8, self.fieldName(storage.ty, ordinal), "len")) continue;
+            return .{
+                .ordinal = ordinal,
+                .offset = if (storage.array == .columnar_range)
+                    self.columnarRangeLayout().offset(.count)
+                else
+                    self.fieldOffset(storage.ty, ordinal),
+            };
+        }
+        return null;
+    }
+
+    /// The owned descriptor keeps its allocator and buffer in the standard
+    /// Storage header. Its length word holds rows for a columnar vector.
+    pub fn columnarVectorSlots(self: *const Typing, storage: StorageType) ?struct { ordinal: u32, offset: u32, ty: TypeId } {
+        if (storage.array != .columnar_vec or self.columnarCollectionStorageLayout(storage) == null) return null;
+        const vec = self.collectionOf(storage.ty) orelse return null;
+        const allocator = vec.allocator orelse return null;
+        const slots = self.lookupField(storage.ty, "storage") orelse return null;
+        if (self.raw_accesses.storage == .none or self.declOfType(slots.ty) != self.raw_accesses.storage or
+            !std.mem.eql(TypeId, self.appliedTo(slots.ty), &.{ vec.row, allocator }) or
+            self.fieldStorage(storage.ty, slots.index).array != .ordinary) return null;
+        return .{ .ordinal = slots.index, .offset = slots.offset, .ty = slots.ty };
+    }
+
+    /// The columns use the vector's original backing and their offset is
+    /// determined by its backing capacity, even when the live range is empty.
+    pub fn columnarVectorHeader(self: *const Typing, storage: StorageType) ?ColumnarVectorHeader {
+        const slots = self.columnarVectorSlots(storage) orelse return null;
+        const length = self.columnarCollectionLength(storage) orelse return null;
+        const capacity = self.lookupField(slots.ty, "len") orelse return null;
+        const optional = self.lookupField(slots.ty, "buffer") orelse return null;
+        if (capacity.ty != .u64 or self.sum_declarations.option == .none or
+            self.declOfType(optional.ty) != self.sum_declarations.option) return null;
+        const some = self.successVariantOf(optional.ty) orelse return null;
+        const none = self.failureVariantOf(optional.ty) orelse return null;
+        if (self.variantFieldCount(optional.ty, some) != 1) return null;
+        const buffer = self.variantFieldType(optional.ty, some, 0);
+        const collection = self.collectionOf(storage.ty) orelse return null;
+        if (self.declOfType(buffer) != self.raw_accesses.buffer or
+            !std.mem.eql(TypeId, self.appliedTo(buffer), &.{collection.allocator orelse return null})) return null;
+        const base = self.lookupField(buffer, "at") orelse return null;
+        if (base.ty != .u64) return null;
+        return .{
+            .length = length.offset,
+            .capacity = slots.offset + capacity.offset,
+            .buffer_tag = slots.offset + optional.offset,
+            .buffer_base = slots.offset + optional.offset + self.variantFieldOffset(optional.ty, some, 0) + base.offset,
+            .some = some,
+            .none = none,
+            .empty_row = self.layoutOf(collection.row).size == 0,
+        };
+    }
+
+    fn columnarCollectionMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
+        const logical = self.columnarReferent(ty) orelse return null;
+        const collection = self.collectionOf(logical) orelse return null;
+
+        // An ABI exists once the instantiated row has settled storage
+        // capabilities. A view of an open pool may lack those facts.
+        const row = collection.row;
+        if (row.index() >= self.pool.len or row.index() >= self.capabilities.len or
+            row.index() >= self.dependency_containment.len or self.get(row) != .struct_ or
+            self.capabilityOf(row) != .copyable or self.mayCarryDependencies(row) or
+            !self.columnarRowFitsBuffer(row)) return null;
+        const allocator = collection.allocator orelse return .columnar_range;
+        if (allocator.index() >= self.pool.len) return null;
+        return switch (self.get(allocator)) {
+            .parameter, .open_type, .open_integer, .open_float, .poison, .length => null,
+            else => .columnar_vec,
+        };
+    }
+
+    /// Which columnar descriptor this settled type can carry. A positive
+    /// result describes eligibility. A producer still establishes the actual
+    /// representation of each value.
+    pub fn growableColumnarMode(self: *const Typing, ty: TypeId) ?ArrayStorage {
+        if (self.columnarCollectionMode(ty)) |mode| return mode;
+        const logical = self.columnarReferent(ty) orelse return null;
+        const payload = self.columnarSumPayload(logical) orelse return null;
+        return self.columnarCollectionMode(payload.ty);
+    }
+
+    fn columnarReferent(self: *const Typing, ty: TypeId) ?TypeId {
+        if (ty.index() >= self.pool.len) return null;
+        const referent = switch (self.get(ty)) {
+            .borrow => |borrow| borrow.referent,
+            else => ty,
+        };
+        return if (referent.index() < self.pool.len) referent else null;
+    }
+
+    pub const ColumnarSumLayout = struct {
+        layout: Layout,
+        variant: u32,
+        payload: StorageType,
+        offset: u32,
+    };
+
+    pub const VariantPlacement = struct {
+        storage: StorageType,
+        offset: u32,
+    };
+
+    pub fn variantPlacement(self: *const Typing, base: StorageType, variant: u32, field: u32) ?VariantPlacement {
+        if (base.ty.index() >= self.pool.len) return null;
+        const ty = self.erased(base.ty);
+        if (self.get(ty) != .enum_ or variant >= self.variantCount(ty) or field >= self.variantFieldCount(ty, variant)) return null;
+        if (base.array.isGrowableColumnar()) {
+            const sum = self.columnarSumLayout(.{ .ty = ty, .array = base.array }) orelse return null;
+            if (variant == sum.variant) return .{ .storage = sum.payload, .offset = sum.offset };
+        }
+        return .{
+            .storage = .{ .ty = self.variantFieldType(ty, variant, field), .array = .ordinary },
+            .offset = self.variantFieldOffset(ty, variant, field),
+        };
+    }
+
+    /// Resolve one qualified payload without changing the logical enum or
+    /// the ordinary layout used by another value of that same type.
+    pub fn columnarSumLayout(self: *const Typing, storage: StorageType) ?ColumnarSumLayout {
+        if (!storage.array.isGrowableColumnar()) return null;
+        const selected = self.columnarSumPayload(storage.ty) orelse return null;
+        const payload: StorageType = .{ .ty = selected.ty, .array = storage.array };
+        const layout = self.columnarCollectionStorageLayout(payload) orelse return null;
+        return .{
+            .layout = self.arrangement().taggedLayout(storage.ty, .{ .variant = selected.variant, .layout = layout }),
+            .variant = selected.variant,
+            .payload = payload,
+            .offset = @intCast(Arrangement.singlePayloadOffset(layout)),
+        };
+    }
+
+    const CanonicalSumPayload = struct { variant: u32, ty: TypeId };
+
+    pub fn columnarSumPayload(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
+        const success = self.columnarSumSuccess(ty) orelse return null;
+        // `Vec.finish` returns a still-owned collection in Result[(), Self].
+        // Its success has no storage to qualify, so only the error can carry it.
+        if (success.ty != .unit or self.declOfType(ty) != self.sum_declarations.result) return success;
+        const failure = self.failureVariantOf(ty).?;
+        return .{ .variant = failure, .ty = self.variantFieldType(ty, failure, 0) };
+    }
+
+    pub fn columnarSumSuccess(self: *const Typing, ty: TypeId) ?CanonicalSumPayload {
+        if (ty.index() >= self.pool.len or self.get(ty) != .enum_) return null;
+        const declaration = self.declOfType(ty) orelse return null;
+        const failure_fields: u32 = if (declaration == self.sum_declarations.option) 0 else if (declaration == self.sum_declarations.result) 1 else return null;
+        if (self.variantCount(ty) != 2) return null;
+        const success = self.successVariantOf(ty) orelse return null;
+        const failure = self.failureVariantOf(ty) orelse return null;
+        if (success == failure or self.variantFieldCount(ty, success) != 1 or
+            self.variantFieldCount(ty, failure) != failure_fields) return null;
+        return .{ .variant = success, .ty = self.variantFieldType(ty, success, 0) };
+    }
+
+    pub fn columnarRangeLayout(self: *const Typing) ColumnarRangeLayout {
+        return self.arrangement().columnarRangeLayout();
+    }
+
+    /// A row can be gathered into its ordinary layout. Its maximum field
+    /// alignment must also fit Buffer's word-aligned allocation guarantee.
+    pub fn columnarRowFitsBuffer(self: *const Typing, row: TypeId) bool {
+        const layout = self.layoutOf(row);
+        return !layout.too_wide and layout.alignment <= Layout.word;
+    }
+
+    /// Places one buffer for a concrete record at the supplied capacity.
+    /// On success, `columns` has the geometry of each field in declaration
+    /// order. A refused placement leaves its scratch output unspecified.
+    pub fn placeColumnarRecord(self: *const Typing, row: TypeId, capacity: u64, limit: u64, columns: ?[]ColumnarRecordColumn) ?column_layout.Extent {
+        const record = switch (self.get(row)) {
+            .struct_ => |record| record,
+            else => return null,
+        };
+        self.readsParts(row);
+        return self.arrangement().placeColumns(record, .{ .count = capacity, .limit = limit }, ColumnarRecordColumn, columns);
     }
 
     /// Arrange a concrete fixed array of records by column using the same
@@ -10263,6 +10582,24 @@ pub const Typing = struct {
         return self.spanFields(bytes.ty, bytes.offset);
     }
 
+    pub fn sliceFields(self: *const Typing, ty: TypeId) ?TextFields {
+        const collection = self.collectionOf(ty) orelse return null;
+        if (collection.kind != .slice) return null;
+        const fields = self.spanFields(ty, 0) orelse return null;
+        return if (fields.at.ty == .u64 and fields.len.ty == .u64) fields else null;
+    }
+
+    pub fn viewFields(self: *const Typing, ty: TypeId) ?TextFields {
+        const collection = self.collectionOf(ty) orelse return null;
+        if (collection.kind != .view) return null;
+        const fields = self.spanFields(ty, 0) orelse return null;
+        const carried = self.lookupField(ty, "carried") orelse return null;
+        if (self.raw_accesses.addressElement(self, fields.at.ty) != collection.row or
+            self.layoutOf(fields.at.ty).size != self.layoutOf(.u64).size or fields.len.ty != .u64 or
+            self.declOfType(carried.ty) != self.raw_accesses.carried or self.layoutOf(carried.ty).size != 0) return null;
+        return fields;
+    }
+
     fn spanFields(self: *const Typing, slice: TypeId, base: u32) ?TextFields {
         const at = self.lookupField(slice, "at") orelse return null;
         const len = self.lookupField(slice, "len") orelse return null;
@@ -10391,7 +10728,7 @@ pub const Typing = struct {
         const signature = self.get(ty).callable;
         var rendered: TypeDisplay = .{};
         errdefer rendered.text.deinit(gpa);
-        try renderCallable(gpa, &rendered, self.*, self.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.independent, names);
+        try renderCallable(gpa, &rendered, self.*, self.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.independent, names, signature.result_storage);
         return rendered.finish(gpa);
     }
 
@@ -10623,6 +10960,9 @@ pub const Typing = struct {
         certified_storage: DeclId = .none,
         certified_buffer: DeclId = .none,
         certified_slice: DeclId = .none,
+        certified_vec: DeclId = .none,
+        certified_view: DeclId = .none,
+        sum_declarations: SumDeclarations = .{},
         /// `mem.address.Address`: an instance holds what its argument may
         /// hold, since the values kept at the address are of that type.
         certified_address: DeclId = .none,
@@ -10919,7 +11259,7 @@ pub const Typing = struct {
                     .default = .absent,
                     .stable_address = true,
                 };
-                body = try self.internCallable(params, signature.result, signature.contracts, signature.invocation);
+                body = try self.internCallableWithStorage(params, signature.result, signature.contracts, signature.invocation, signature.result_storage);
             }
             self.pool.items[ty.index()].closure.body_signature = body;
         }
@@ -11387,7 +11727,7 @@ pub const Typing = struct {
                     }
                     const result = try substitution.apply(self, signature.result);
                     if (!moved and result == signature.result) return ty;
-                    return self.internCallable(replaced, result, signature.contracts, signature.invocation);
+                    return self.internCallableWithStorage(replaced, result, signature.contracts, signature.invocation, signature.result_storage);
                 },
                 .closure => |closure| {
                     const held = try self.gpa.dupe(TypeId, self.closureArgs(closure));
@@ -11582,7 +11922,7 @@ pub const Typing = struct {
             @memcpy(params[0..held.len], held);
             params[held.len] = .{ .spelling = "at", .convention = .read, .ty = .u64, .default = .absent };
             params[held.len + 1] = .{ .spelling = "len", .convention = .read, .ty = .u64, .default = .absent };
-            return try self.internCallable(params, signature.result, signature.contracts, .read);
+            return try self.internCallableWithStorage(params, signature.result, signature.contracts, .read, signature.result_storage);
         }
 
         test "an entry signature appends the stored callable's address and length" {
@@ -12977,6 +13317,7 @@ pub const Typing = struct {
                             const first_field = self.pool.items[@intFromEnum(made)].struct_.first_field;
                             self.fields.items(.ty)[first_field + k] = to;
                         }
+                        self.setFieldStorageLayout(made, @intCast(k), self.fields.items(.layout)[x.first_field + k]);
                     }
                 },
                 .enum_ => |e| {
@@ -13295,6 +13636,16 @@ pub const Typing = struct {
             self.fields.items(.ty)[x.first_field + i] = ty;
         }
 
+        /// Sets a declared field's physical layout independently of its type.
+        /// A refill also copies it to instances created before the field was read.
+        pub fn setFieldStorageLayout(self: *Builder, t: TypeId, i: u32, layout: ArrayStorage) void {
+            const field = self.get(t).struct_.first_field + i;
+            const current = &self.fields.items(.layout)[field];
+            if (current.* == layout) return;
+            self.forgetLayouts();
+            current.* = layout;
+        }
+
         /// Enters a declared newtype, returning its handle.
         ///
         /// Entered with `base` possibly still `.poison`: a newtype's base may
@@ -13599,7 +13950,7 @@ pub const Typing = struct {
             try contracts.append(self.gpa, .{ .kind = .carries, .source = .{ .root = .callee, .spelling = "callee" } });
             const params = try self.gpa.dupe(CallableParam, self.callableParams(signature));
             defer self.gpa.free(params);
-            return self.internCallable(params, signature.result, contracts.items, signature.invocation);
+            return self.internCallableWithStorage(params, signature.result, contracts.items, signature.invocation, signature.result_storage);
         }
 
         test "a callable requirement's result carries its callee" {
@@ -14070,6 +14421,10 @@ pub const Typing = struct {
         /// for spelling the type in a message. A call reads the labels it
         /// names arguments by from where its callee was declared.
         pub fn internCallable(self: *Builder, params: []const CallableParam, result: TypeId, declared_contracts: []const CallableContract, invocation: Convention) std.mem.Allocator.Error!TypeId {
+            return self.internCallableWithStorage(params, result, declared_contracts, invocation, .ordinary);
+        }
+
+        pub fn internCallableWithStorage(self: *Builder, params: []const CallableParam, result: TypeId, declared_contracts: []const CallableContract, invocation: Convention, result_storage: ArrayStorage) std.mem.Allocator.Error!TypeId {
             var effective: std.ArrayList(CallableContract) = .empty;
             defer effective.deinit(self.gpa);
             const contracts = filtered: {
@@ -14083,11 +14438,11 @@ pub const Typing = struct {
                 }
                 break :filtered declared_contracts;
             };
-            const key = callableKey(params, result, contracts, invocation);
+            const key = callableKey(params, result, contracts, invocation, result_storage);
             var candidates = self.interned_callables.walk(key);
             while (candidates.next()) |i| {
                 const signature = self.pool.items[i].callable;
-                if (signature.invocation != invocation or signature.result != result or signature.param_count != params.len or !sameContracts(signature.contracts, contracts)) continue;
+                if (signature.invocation != invocation or signature.result != result or signature.result_storage != result_storage or signature.param_count != params.len or !sameContracts(signature.contracts, contracts)) continue;
                 const held = self.callable_params.items[signature.first_param..][0..signature.param_count];
                 if (!callableParamsMatch(held, params)) continue;
                 // An interning stopped by a refused allocation may have
@@ -14103,7 +14458,7 @@ pub const Typing = struct {
             const independent = try self.spellsIndependence(params, result, contracts);
             var rendered: TypeDisplay = .{};
             errdefer rendered.text.deinit(self.gpa);
-            try renderCallable(self.gpa, &rendered, self.view(), params, result, contracts, invocation, independent, null);
+            try renderCallable(self.gpa, &rendered, self.view(), params, result, contracts, invocation, independent, null, result_storage);
             const name = try rendered.finish(self.gpa);
             self.owned_names.append(self.gpa, name) catch |err| {
                 self.gpa.free(name);
@@ -14140,8 +14495,8 @@ pub const Typing = struct {
             // The type that stands for a long shape is the shape of itself,
             // and says so from the moment it exists: interning it again to
             // find its shape would otherwise never end.
-            const own_shape = long and result == .unit and contracts.len == 0 and for (stable_params) |param| {
-                if (param.ty != .unit or param.stable_address or param.default != .absent) break false;
+            const own_shape = long and result == .unit and result_storage == .ordinary and contracts.len == 0 and for (stable_params) |param| {
+                if (param.ty != .unit or param.storage != .ordinary or param.stable_address or param.default != .absent) break false;
             } else true;
             try self.laid_out.append(self.gpa, .{});
             try self.pool.append(self.gpa, .{ .callable = .{
@@ -14151,6 +14506,7 @@ pub const Typing = struct {
                 .first_param = first,
                 .param_count = @intCast(params.len),
                 .result = result,
+                .result_storage = result_storage,
                 .name = name,
                 .shape_of = if (own_shape) id else .poison,
             } });
@@ -14176,16 +14532,18 @@ pub const Typing = struct {
             return self.internCallable(standing, .unit, &.{}, invocation);
         }
 
-        fn callableKey(params: []const CallableParam, result: TypeId, contracts: []const CallableContract, invocation: Convention) u64 {
+        fn callableKey(params: []const CallableParam, result: TypeId, contracts: []const CallableContract, invocation: Convention, result_storage: ArrayStorage) u64 {
             var h: std.hash.Wyhash = .init(@intFromEnum(result));
             const invocation_tag: u8 = @intFromEnum(invocation);
             h.update(std.mem.asBytes(&invocation_tag));
+            h.update(&.{@intFromEnum(result_storage)});
             for (params) |param| {
                 const convention: u8 = @intFromEnum(param.convention);
                 const ty: u32 = @intFromEnum(param.ty);
                 const default_tag: u8 = @intFromEnum(std.meta.activeTag(param.default));
                 h.update(std.mem.asBytes(&convention));
                 h.update(std.mem.asBytes(&param.stable_address));
+                h.update(&.{@intFromEnum(param.storage)});
                 h.update(std.mem.asBytes(&ty));
                 h.update(std.mem.asBytes(&default_tag));
                 switch (param.default) {
@@ -14249,7 +14607,8 @@ pub const Typing = struct {
         pub fn view(self: *const Builder) Typing {
             return .{
                 .constant_pool = self.constant_pool.*,
-                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .sum_declarations = self.sum_declarations,
                 .tuple_decls = self.tuple_decls,
                 .matrix_decl = self.matrix_decl,
                 .implementation_selections = self.implementation_selections,
@@ -16097,9 +16456,10 @@ pub const Typing = struct {
 
             return .{
                 .constant_pool = constant_pool,
+                .sum_declarations = self.sum_declarations,
                 // The certified declarations, as `view` answers them, so a pass
                 // reading the finished pool asks what the builder answered.
-                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
+                .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .vec = self.certified_vec, .view = self.certified_view, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
                 .implementation_selections = implementation_selections,
                 .closure_release = self.closure_release,
                 .tuple_decls = self.tuple_decls,
@@ -16206,6 +16566,9 @@ pub const Typing = struct {
             b.certified_storage = t.raw_accesses.storage;
             b.certified_buffer = t.raw_accesses.buffer;
             b.certified_slice = t.raw_accesses.slice;
+            b.certified_vec = t.raw_accesses.vec;
+            b.sum_declarations = t.sum_declarations;
+            b.certified_view = t.raw_accesses.view;
             b.certified_address = t.raw_accesses.address;
             b.certified_carried = t.raw_accesses.carried;
             b.certified_protocol_dual = t.raw_accesses.protocol_dual;
@@ -16268,7 +16631,7 @@ pub const Typing = struct {
             for (t.pool, 0..) |entry, i| switch (entry) {
                 .callable => |signature| try b.interned_callables.note(
                     gpa,
-                    callableKey(t.callableParams(signature), signature.result, signature.contracts, signature.invocation),
+                    callableKey(t.callableParams(signature), signature.result, signature.contracts, signature.invocation, signature.result_storage),
                     @intCast(i),
                 ),
                 .closure => |closure| {
@@ -16632,16 +16995,15 @@ pub fn unifyWitness(
         if (tx == .callable and ty_ == .callable) {
             const x_params = pool.callableParams(tx.callable);
             const y_params = pool.callableParams(ty_.callable);
-            if (tx.callable.invocation != ty_.callable.invocation or x_params.len != y_params.len) return null;
+            if (tx.callable.invocation != ty_.callable.invocation or
+                tx.callable.result_storage != ty_.callable.result_storage or x_params.len != y_params.len) return null;
             // A contract a signature writes over a parameter of the
             // implementation stands only where that parameter settles to a
             // type that can carry a dependency, so two contract lists that
             // differ as written are compared once the substitution is known.
             if (!sameContracts(tx.callable.contracts, ty_.callable.contracts)) try contracts_to_compare.append(gpa, .{ .x = x, .y = y });
             for (x_params, y_params) |x_param, y_param| {
-                if (x_param.convention != y_param.convention or
-                    x_param.stable_address != y_param.stable_address or
-                    !x_param.default.eql(y_param.default)) return null;
+                if (!x_param.samePosition(y_param)) return null;
                 try worklist.append(gpa, .{ .x = x_param.ty, .y = y_param.ty });
             }
             try worklist.append(gpa, .{ .x = tx.callable.result, .y = ty_.callable.result });
@@ -16903,7 +17265,7 @@ fn resolveDeepOnce(
             }
             const result = try resolveDeep(gpa, pool, subst, resolved, signature.result);
             if (!moved and result == signature.result) return r;
-            return pool.internCallable(mapped, result, signature.contracts, signature.invocation);
+            return pool.internCallableWithStorage(mapped, result, signature.contracts, signature.invocation, signature.result_storage);
         },
         else => {},
     }
@@ -17780,6 +18142,44 @@ test "columnar layout places unequal field strides without changing the ordinary
     try testing.expectEqual(@as(u32, 1), layout.columns[0].stride);
     try testing.expectEqual(@as(u32, 8), layout.columns[1].stride);
     try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
+    try testing.expectEqual(
+        column_layout.Extent{ .size = layout.storage.size, .alignment = layout.storage.alignment },
+        typing.placeColumnarRecord(particle, 2, Layout.max_size, null).?,
+    );
+    const capacity: u64 = 1 << 32;
+    try testing.expectEqual(
+        column_layout.Extent{ .size = capacity * 10, .alignment = 8 },
+        typing.placeColumnarRecord(particle, capacity, std.math.maxInt(u64), null).?,
+    );
+    try testing.expect(typing.placeColumnarRecord(particle, capacity, Layout.max_size, null) == null);
+    try testing.expect(typing.placeColumnarRecord(particle, capacity, capacity * 10 - 1, null) == null);
+    try testing.expect(typing.placeColumnarRecord(.u8, 1, Layout.max_size, null) == null);
+}
+
+test "growable column geometry preserves wide offsets and nested storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "kind", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const row = try builder.addStruct("Row", .copyable, &.{
+        .{ .name = "tag", .ty = .u8 },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+    });
+    const pool = builder.view();
+    var columns: [2]ColumnarRecordColumn = undefined;
+    const capacity: u64 = (1 << 32) + 1;
+    const pair_start: u64 = (1 << 32) + 8;
+    const extent: u64 = pair_start + capacity * 24;
+    try testing.expectEqual(column_layout.Extent{ .size = extent, .alignment = 8 }, pool.placeColumnarRecord(row, capacity, extent, &columns).?);
+    try testing.expectEqual(ColumnarRecordColumn{ .offset = 0, .stride = 1, .element = .{ .ty = .u8, .array = .ordinary } }, columns[0]);
+    try testing.expectEqual(ColumnarRecordColumn{ .offset = pair_start, .stride = 24, .element = .{ .ty = pair, .array = .columnar } }, columns[1]);
+    try testing.expect(pool.placeColumnarRecord(row, capacity, extent - 1, &columns) == null);
+    try testing.expect(pool.placeColumnarRecord(row, capacity, extent, columns[0..1]) == null);
 }
 
 test "equal-sized arrays have incompatible ordinary and columnar storage" {
@@ -17803,6 +18203,196 @@ test "equal-sized arrays have incompatible ordinary and columnar storage" {
     try testing.expect(ordinary.compatible(ordinary));
     try testing.expect(columnar.compatible(columnar));
     try testing.expect(typing.storageLayout(.{ .ty = .u32, .array = .columnar }) == null);
+}
+
+test "a borrowed columnar row descriptor has its own physical representation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const value = try builder.addStruct("FourWords", .copyable, &.{
+        .{ .name = "a", .ty = .u64 },
+        .{ .name = "b", .ty = .u64 },
+        .{ .name = "c", .ty = .u64 },
+        .{ .name = "d", .ty = .u64 },
+    });
+    const ordinary: StorageType = .{ .ty = value, .array = .ordinary };
+    const columnar: StorageType = .{ .ty = value, .array = .columnar_range };
+    const view = builder.view();
+    const descriptor = view.columnarRangeLayout();
+    try testing.expectEqual(@as(u32, 0), descriptor.offset(.base));
+    try testing.expectEqual(@as(u32, 8), descriptor.offset(.capacity));
+    try testing.expectEqual(@as(u32, 16), descriptor.offset(.start));
+    try testing.expectEqual(@as(u32, 24), descriptor.offset(.count));
+    try testing.expectEqual(view.layoutOf(value), descriptor.storage);
+    try testing.expect(view.storageLayout(columnar) == null);
+    try testing.expect(!ordinary.compatible(columnar));
+}
+
+test "growable columnar storage identity survives a reopened type pool" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const library_decl: DeclId = .at(0);
+    const unrelated_decl: DeclId = .at(1);
+    builder.certified_view = library_decl;
+    const row = try builder.addStruct("Row", .copyable, &.{});
+    const parameter = try builder.addParameter("T", library_decl.index(), 0, .unrestricted, &.{});
+    const unrelated_parameter = try builder.addParameter("T", unrelated_decl.index(), 0, .unrestricted, &.{});
+    const template = try builder.addStruct("View", .copyable, &.{.{ .name = "field", .ty = parameter }});
+    const unrelated_template = try builder.addStruct("View", .copyable, &.{.{ .name = "field", .ty = unrelated_parameter }});
+    const view = try builder.instantiate(template, library_decl, &.{row});
+    const unrelated = try builder.instantiate(unrelated_template, unrelated_decl, &.{row});
+    const scalar_rows = try builder.instantiate(template, library_decl, &.{.u8});
+    const linear_row = try builder.addStruct("LinearRow", .linear, &.{});
+    const linear_rows = try builder.instantiate(template, library_decl, &.{linear_row});
+    const borrowed_field = try builder.borrowOf(.u8);
+    const dependent_row = try builder.addStruct("DependentRow", .copyable, &.{.{ .name = "held", .ty = borrowed_field }});
+    const dependent_rows = try builder.instantiate(template, library_decl, &.{dependent_row});
+    const borrowed_view = try builder.borrowOf(view);
+    try builder.ensureFilled(view);
+    try builder.ensureFilled(unrelated);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    try reopened.seal();
+    for ([_]Typing{ typing, reopened.view() }) |pool| {
+        const collection = pool.collectionOf(view).?;
+        try testing.expectEqual(Typing.Collection.Kind.view, collection.kind);
+        try testing.expectEqual(row, collection.row);
+        try testing.expectEqual(@as(?TypeId, null), collection.allocator);
+        try testing.expect(pool.collectionOf(unrelated) == null);
+        try testing.expectEqual(pool.columnarRangeLayout().storage, pool.storageLayout(.{ .ty = view, .array = .columnar_range }).?);
+        try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
+        try testing.expectEqual(pool.layoutOf(borrowed_view), pool.storageLayout(.{ .ty = borrowed_view, .array = .columnar_range }).?);
+        try testing.expect(pool.storageLayout(.{ .ty = scalar_rows, .array = .columnar_range }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = linear_rows, .array = .columnar_range }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = dependent_rows, .array = .columnar_range }) == null);
+    }
+}
+
+test "columnar Vec keeps the allocator layout and a distinct storage identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const declaration: DeclId = .at(0);
+    builder.certified_vec = declaration;
+    const row = try builder.addStruct("Row", .copyable, &.{});
+    const element = try builder.addParameter("T", declaration.index(), 0, .unrestricted, &.{});
+    const allocator = try builder.addParameter("A", declaration.index(), 1, .unrestricted, &.{});
+    const template = try builder.addStruct("Vec", .affine, &.{
+        .{ .name = "row", .ty = element },
+        .{ .name = "allocator", .ty = allocator },
+        .{ .name = "len", .ty = .u64 },
+    });
+    const small = try builder.instantiate(template, declaration, &.{ row, .u8 });
+    const wide_allocator = try builder.arrayOf(.u64, 4);
+    const wide = try builder.instantiate(template, declaration, &.{ row, wide_allocator });
+    const open_allocator = try builder.instantiate(template, declaration, &.{ row, allocator });
+    const large_field = try builder.arrayOf(.u64, Layout.max_size / Layout.word + 1);
+    const large_row = try builder.addStruct("LargeRow", .copyable, &.{.{ .name = "field", .ty = large_field }});
+    const large = try builder.instantiate(template, declaration, &.{ large_row, .u8 });
+    try builder.ensureFilled(small);
+    try builder.ensureFilled(wide);
+    _ = try builder.capabilityOf(row);
+    _ = try builder.mayCarryDependencies(row);
+    _ = try builder.capabilityOf(large_row);
+    _ = try builder.mayCarryDependencies(large_row);
+    const pool = builder.view();
+    try testing.expectEqual(@as(?TypeId, .u8), pool.collectionOf(small).?.allocator);
+    try testing.expectEqual(@as(?TypeId, wide_allocator), pool.collectionOf(wide).?.allocator);
+    try testing.expectEqual(@as(?TypeId, allocator), pool.collectionOf(open_allocator).?.allocator);
+    try testing.expect(pool.growableColumnarMode(open_allocator) == null);
+    try testing.expect(pool.growableColumnarMode(large) == null);
+    try testing.expect(pool.layoutOf(small).size < pool.layoutOf(wide).size);
+    for ([_]TypeId{ small, wide }) |logical| {
+        try testing.expectEqual(@as(?ArrayStorage, .columnar_vec), pool.growableColumnarMode(logical));
+        const ordinary: StorageType = .{ .ty = logical, .array = .ordinary };
+        const columnar: StorageType = .{ .ty = logical, .array = .columnar_vec };
+        try testing.expect(!ordinary.compatible(columnar));
+        try testing.expectEqual(pool.storageLayout(ordinary).?, pool.storageLayout(columnar).?);
+        try testing.expect(pool.storageLayout(.{ .ty = logical, .array = .columnar_range }) == null);
+    }
+    try testing.expect(pool.storageLayout(.{ .ty = row, .array = .columnar_vec }) == null);
+}
+
+test "canonical Option and Result lay out columnar collection payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const view_declaration: DeclId = .at(0);
+    const option_declaration: DeclId = .at(1);
+    const result_declaration: DeclId = .at(2);
+    builder.certified_view = view_declaration;
+    builder.sum_declarations = .{ .option = option_declaration, .result = result_declaration };
+    const row = try builder.addStruct("Row", .copyable, &.{.{ .name = "value", .ty = .u64 }});
+    const view_template = try builder.addStruct("View", .affine, &.{ .{ .name = "at", .ty = .u64 }, .{ .name = "len", .ty = .u64 } });
+    const view = try builder.instantiate(view_template, view_declaration, &.{row});
+    const option_payload = try builder.addParameter("T", option_declaration.index(), 0, .unrestricted, &.{});
+    const option_template = try builder.addEnum("Option", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
+    builder.setVariantFields(option_template, 1, try builder.addFields(&.{.{ .name = "", .ty = option_payload }}), 1);
+    const option = try builder.instantiate(option_template, option_declaration, &.{view});
+    const observed_option = try builder.borrowOf(option);
+    const result_payload = try builder.addParameter("T", result_declaration.index(), 0, .unrestricted, &.{});
+    const error_payload = try builder.addParameter("E", result_declaration.index(), 1, .unrestricted, &.{});
+    const result_template = try builder.addEnum("Result", .copyable, &.{ .{ .name = "Ok" }, .{ .name = "Err" } });
+    builder.setVariantFields(result_template, 0, try builder.addFields(&.{.{ .name = "", .ty = result_payload }}), 1);
+    builder.setVariantFields(result_template, 1, try builder.addFields(&.{.{ .name = "", .ty = error_payload }}), 1);
+    const wide_error = try builder.arrayOf(.u64, 7);
+    const result = try builder.instantiate(result_template, result_declaration, &.{ view, wide_error });
+    const small_result = try builder.instantiate(result_template, result_declaration, &.{ view, .u8 });
+    const returned_owner = try builder.instantiate(result_template, result_declaration, &.{ .unit, view });
+    const unrelated_template = try builder.addEnum("OtherOption", .copyable, &.{ .{ .name = "None" }, .{ .name = "Some" } });
+    builder.setVariantFields(unrelated_template, 1, try builder.addFields(&.{.{ .name = "", .ty = view }}), 1);
+    const unrelated = try builder.instantiate(unrelated_template, .at(3), &.{view});
+    _ = try builder.capabilityOf(row);
+    _ = try builder.mayCarryDependencies(row);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    defer typing.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &typing);
+    defer reopened.deinit();
+    try reopened.seal();
+    for ([_]Typing{ typing, reopened.view() }) |pool| {
+        for ([_]TypeId{ view, option, result, small_result, returned_owner }) |logical| {
+            try testing.expectEqual(@as(?ArrayStorage, .columnar_range), pool.growableColumnarMode(logical));
+        }
+        try testing.expect(pool.growableColumnarMode(unrelated) == null);
+        try testing.expect(pool.growableColumnarMode(row) == null);
+        const observed_storage: StorageType = .{ .ty = observed_option, .array = .columnar_range };
+        try testing.expectEqual(@as(?ArrayStorage, .columnar_range), pool.growableColumnarMode(observed_option));
+        try testing.expectEqual(pool.layoutOf(observed_option), pool.storageLayout(observed_storage).?);
+        try testing.expect(pool.storageLayout(.{ .ty = observed_option, .array = .columnar_vec }) == null);
+        try testing.expectEqual(@as(u32, 24), pool.layoutOf(option).size);
+        const option_storage: StorageType = .{ .ty = option, .array = .columnar_range };
+        const option_layout = pool.columnarSumLayout(option_storage).?;
+        try testing.expectEqual(@as(u32, 40), option_layout.layout.size);
+        try testing.expectEqual(option_layout.layout, pool.storageLayout(option_storage).?);
+        try testing.expectEqual(@as(u32, 1), option_layout.variant);
+        try testing.expectEqual(@as(u32, 8), option_layout.offset);
+        try testing.expectEqual(StorageType{ .ty = view, .array = .columnar_range }, option_layout.payload);
+        const result_layout = pool.storageLayout(.{ .ty = result, .array = .columnar_range });
+        try testing.expectEqual(@as(?u32, 64), if (result_layout) |layout| layout.size else null);
+        const small_layout = pool.columnarSumLayout(.{ .ty = small_result, .array = .columnar_range }).?;
+        try testing.expectEqual(@as(u32, 40), small_layout.layout.size);
+        try testing.expectEqual(@as(u32, 0), small_layout.variant);
+        try testing.expectEqual(@as(u32, 8), small_layout.offset);
+        const returned_storage: StorageType = .{ .ty = returned_owner, .array = .columnar_range };
+        const returned_layout = pool.columnarSumLayout(returned_storage).?;
+        try testing.expectEqual(@as(u32, 40), returned_layout.layout.size);
+        try testing.expectEqual(@as(u32, 1), returned_layout.variant);
+        try testing.expectEqual(@as(u32, 8), returned_layout.offset);
+        try testing.expectEqual(StorageType{ .ty = view, .array = .columnar_range }, pool.variantPlacement(returned_storage, 1, 0).?.storage);
+        try testing.expectEqual(StorageType{ .ty = .unit, .array = .ordinary }, pool.variantPlacement(returned_storage, 0, 0).?.storage);
+        try testing.expect(pool.storageLayout(.{ .ty = option, .array = .columnar_vec }) == null);
+        try testing.expect(pool.storageLayout(.{ .ty = unrelated, .array = .columnar_range }) == null);
+    }
 }
 
 test "columnar layout inside a record determines the following field offset" {

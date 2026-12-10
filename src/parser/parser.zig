@@ -4455,16 +4455,8 @@ const Parser = struct {
             }
             qualifiers.insert(qualifier);
         }
-        if (first_qualifier) |qualifier| {
-            if (!self.cursor.at(.l_bracket)) {
-                switch (qualifier) {
-                    .simd => try self.reportAt(.s_type, qualified_at, "SIMD qualification requires an array type", "write `@simd [T; N]`"),
-                    .soa => try self.reportAt(.s_type, qualified_at, "SoA qualification requires an array type", "write `@soa [T; N]`"),
-                }
-                qualifiers = .initEmpty();
-            }
-        }
-        var base = if (self.cursor.at(.l_bracket))
+        const fixed_array = self.cursor.at(.l_bracket);
+        var base = if (fixed_array)
             try self.parseArrayType()
         else if (self.cursor.at(.l_paren))
             try self.parseUnitType()
@@ -4472,7 +4464,7 @@ const Parser = struct {
             try self.parseCallableType()
         else
             try self.parseNamedType();
-        if (qualifiers.count() != 0) {
+        if (fixed_array and first_qualifier != null) {
             base.simd = qualifiers.contains(.simd);
             base.soa = qualifiers.contains(.soa);
             base.at = qualified_at;
@@ -4513,6 +4505,18 @@ const Parser = struct {
         // either reading checked on would refuse what follows a second time,
         // for a mistake already reported here.
         if (reported_split) return .{ .at = base.at, .name = .none };
+        if (!fixed_array) if (first_qualifier) |qualifier| {
+            if ((base.kind == .named or base.kind == .selection) and base.args.start != base.args.end) {
+                base.simd = qualifiers.contains(.simd);
+                base.soa = qualifiers.contains(.soa);
+                base.at = qualified_at;
+            } else {
+                switch (qualifier) {
+                    .simd => try self.reportAt(.s_type, qualified_at, "SIMD qualification requires an array or an applied collection type", "write `@simd [T; N]` or qualify the applied collection type"),
+                    .soa => try self.reportAt(.s_type, qualified_at, "SoA qualification requires an array or an applied collection type", "write `@soa [T; N]` or qualify the applied collection type"),
+                }
+            }
+        };
         return base;
     }
 
@@ -12966,11 +12970,45 @@ test "soa qualified array parses at each fixed-array type use" {
     }
 }
 
+test "collection type qualifiers attach to the resolved member syntax" {
+    const cases = [_]struct { written: []const u8, kind: node.TypeRef.Kind, name: []const u8, soa: bool, simd: bool }{
+        .{ .written = "@soa Vec[Particle]", .kind = .named, .name = "Vec", .soa = true, .simd = false },
+        .{ .written = "@soa mem.Slice[Particle]", .kind = .selection, .name = "Slice", .soa = true, .simd = false },
+        .{ .written = "@simd mem.Vec[Particle]", .kind = .selection, .name = "Vec", .soa = false, .simd = true },
+        .{ .written = "@simd @soa mem.View[Particle]", .kind = .selection, .name = "View", .soa = true, .simd = true },
+        .{ .written = "@soa @simd mem.View[Particle]", .kind = .selection, .name = "View", .soa = true, .simd = true },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const source: Source = .{ .path = "t.lin", .text = try std.fmt.allocPrint(gpa, "fn take(values: {s}) {{}}", .{case.written}) };
+        var sink = Sink.init(gpa);
+        var interner: Interner = .empty;
+        const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+        var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+        try testing.expect(!sink.hasErrors());
+        const written = ast.params[0].written;
+        try testing.expectEqual(case.kind, written.kind);
+        try testing.expectEqualStrings(case.name, ast.tokenText(written.name));
+        try testing.expectEqual(case.soa, written.soa);
+        try testing.expectEqual(case.simd, written.simd);
+        const span = ast.writtenSpan(written);
+        try testing.expectEqualStrings(case.written, source.text[span.start..span.end]);
+        if (case.kind == .selection) {
+            const namespace = ast.selectionBase(written);
+            try testing.expect(!namespace.soa and !namespace.simd);
+            try testing.expectEqualStrings("mem", ast.tokenText(namespace.name));
+        }
+    }
+}
+
 test "soa qualified array diagnoses nonarrays and repeated qualifiers" {
     const cases = [_][]const u8{
         "fn advance(inout values: @soa Particle) {}",
         "fn advance(inout values: @simd @soa @simd [Particle; 2]) {}",
         "fn advance(inout values: @soa @soa [Particle; 2]) {}",
+        "fn advance(inout values: @soa @soa mem.Vec[Particle]) {}",
     };
     for (cases) |source| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

@@ -1,0 +1,28 @@
+import std.session
+import std.task
+
+use session.Chan
+use session.End
+use session.Send
+
+@copyable
+struct Sample {
+    tag: UInt8,
+    count: UInt64,
+}
+
+alias Samples = [Sample; 2]
+
+fn main() -> UInt8 {
+    let body = sink [] |sink me: Chan[Send[Samples, End]]| {
+        let samples: Samples = [.{ tag = 3, count = 17 }, .{ tag = 7, count = 23 }]
+        me.send(samples).close()
+    }
+    let (received, done) = task.prepare(body).unwrap().start().recv()
+    done.close()
+    if received[0].tag == 3 && received[0].count == 17 && received[1].tag == 7 && received[1].count == 23 {
+        0
+    } else {
+        1
+    }
+}

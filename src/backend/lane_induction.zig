@@ -13,7 +13,8 @@ const Allocator = std.mem.Allocator;
 pub const Reason = enum { unsupported_control, unsupported_state, unknown_initial, unknown_transition, unproved_check };
 pub const Refusal = struct { reason: Reason, site: transfer.Site, call_chain: []const transfer.Site = &.{} };
 pub const State = struct { local: mir.LocalId, root_type: types.TypeId, offset: u32, ty: types.TypeId, path: []const transfer.Projection };
-pub const Limit = union(enum) { known: u64, parameter: mir.LocalId };
+pub const RuntimeBound = union(enum) { parameter: mir.LocalId, preheader_value: mir.InstId };
+pub const Limit = union(enum) { known: u64, runtime: RuntimeBound };
 pub const Certificate = struct {
     preheader: mir.BlockId,
     header: mir.BlockId,
@@ -48,7 +49,7 @@ const Form = struct { coefficient: i128, offset: i128 };
 const Initial = struct {
     location: transfer.LocationId,
     projection: transfer.ResultProjection,
-    value: union(enum) { constant: i128, parameter: mir.LocalId },
+    value: union(enum) { constant: i128, runtime: RuntimeBound },
 };
 
 const Builder = struct {
@@ -400,14 +401,17 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
     const first = std.math.cast(u64, initials[cursor].value.constant) orelse return b.fail(.unknown_initial, header.call);
     const limit: Limit = switch (initials[bound].value) {
         .constant => |constant| .{ .known = std.math.cast(u64, constant) orelse return b.fail(.unknown_initial, header.call) },
-        .parameter => |parameter| .{ .parameter = parameter },
+        .runtime => |runtime| .{ .runtime = runtime },
     };
     const bounds: RuntimeBounds = switch (limit) {
         .known => |end| .{ .minimum = end, .maximum = end },
-        .parameter => |parameter| bounds: {
-            const entry = try b.bounds.getOrPut(b.allocator, parameter);
-            if (!entry.found_existing) entry.value_ptr.* = runtimeBounds(b.f, b.cfg, header.entry, parameter);
-            break :bounds entry.value_ptr.*;
+        .runtime => |runtime| switch (runtime) {
+            .parameter => |parameter| bounds: {
+                const entry = try b.bounds.getOrPut(b.allocator, parameter);
+                if (!entry.found_existing) entry.value_ptr.* = runtimeBounds(b.f, b.cfg, header.entry, parameter);
+                break :bounds entry.value_ptr.*;
+            },
+            .preheader_value => .{},
         },
     };
     const maximum = bounds.maximum orelse std.math.maxInt(u64);
@@ -426,13 +430,13 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
                 break :interval .{ .min = bounds.minimum, .max = maximum };
             } else switch (initial.value) {
                 .constant => |value| .{ .min = value, .max = value },
-                .parameter => if (index == bound) .{ .min = if (active) @max(bounds.minimum, first + 1) else bounds.minimum, .max = maximum } else return b.fail(.unknown_initial, header.call),
+                .runtime => if (index == bound) .{ .min = if (active) @max(bounds.minimum, first + 1) else bounds.minimum, .max = maximum } else return b.fail(.unknown_initial, header.call),
             };
             binding.* = .{ .location = initial.location, .value = interval };
         }
         var evaluation = try evaluate(b, schema, bindings, header.call);
         defer evaluation.deinit();
-        if (limit == .parameter) evaluation.initial_order = .{ .left = initials[cursor].location, .right = initials[bound].location, .order = if (active) .lt else .eq };
+        if (limit == .runtime) evaluation.initial_order = .{ .left = initials[cursor].location, .right = initials[bound].location, .order = if (active) .lt else .eq };
         var relations: Relations = .{ .allocator = b.allocator, .evaluation = &evaluation, .cursor = initials[cursor].location, .stats = &b.report.stats };
         var returns: usize = 0;
         for (summary.returns) |returned| {
@@ -468,7 +472,7 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
                     if (index == cursor and active) {
                         const form = try relations.form(.{ .node = field.value }) orelse return b.fail(.unknown_transition, header.call);
                         if (form.coefficient != 1 or form.offset != 1) return b.fail(.unknown_transition, header.call);
-                    } else if (limit == .parameter and (index == cursor or index == bound)) {
+                    } else if (limit == .runtime and (index == cursor or index == bound)) {
                         if (!try retainsInitial(&evaluation, field.value, initial.location)) return b.fail(.unknown_transition, header.call);
                     } else if (!try scalarSingleton(&evaluation, field.value, if (index == cursor) limit.known else initial.value.constant)) return b.fail(.unknown_transition, header.call);
                 }
@@ -478,7 +482,10 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
         if (returns == 0) return b.fail(.unknown_transition, header.call);
         try checks(b, &evaluation, schema.outcome.accepted, &checked, &sites);
     }
-    return .{ .first = first, .limit = limit, .runtime_max = if (limit == .parameter) bounds.maximum else null, .checked = try b.retained.dupe(transfer.Site, checked.items) };
+    // The transition above was proved over the full UInt64 domain when no
+    // narrower upper bound was supplied. Retain that bound so a borrowed
+    // range can rely on the packet-entry extent guard.
+    return .{ .first = first, .limit = limit, .runtime_max = if (limit == .runtime) maximum else null, .checked = try b.retained.dupe(transfer.Site, checked.items) };
 }
 
 /// Work is bounded by the queried function's instruction/block/local domain,
@@ -599,20 +606,38 @@ fn produce(b: *Builder) Error!void {
     if (prefix.outcome != .points) return b.fail(.unknown_initial, state_address);
     var initial_evaluation = try evaluate(b, &prefix, &.{}, state_address);
     defer initial_evaluation.deinit();
+    var origins: transfer.Query = .{ .gpa = b.allocator, .report = &prefix, .preserve_prefix_scalar_calls = true };
+    defer origins.deinit();
     const initials = try b.allocator.alloc(Initial, fields.items.len);
     for (fields.items, prefix.points[0].fields, projections, initials) |id, field, projection, *initial| {
         const input: transfer.View = .{ .node = field.value };
         const value = try initial_evaluation.value(input);
-        initial.* = .{ .location = id, .projection = projection, .value = if (value) |interval| constant: {
-            if (interval.min != interval.max) return b.fail(.unknown_initial, state_address);
-            break :constant .{ .constant = interval.min };
-        } else parameter: {
-            const view = try initial_evaluation.query.resolveView(input);
-            const node = prefix.nodes[@intFromEnum(view.node)];
-            if (view.context != .root or node.ty != .u64 or node.value != .parameter or node.value.parameter.function != b.owner)
-                return b.fail(.unknown_initial, state_address);
-            break :parameter .{ .parameter = node.value.parameter.local };
-        } };
+        initial.* = .{
+            .location = id,
+            .projection = projection,
+            .value = if (value) |interval| constant: {
+                if (interval.min != interval.max) return b.fail(.unknown_initial, state_address);
+                break :constant .{ .constant = interval.min };
+            } else runtime: {
+                const view = try initial_evaluation.query.resolveView(input);
+                const node = prefix.nodes[@intFromEnum(view.node)];
+                if (view.context == .root and node.ty == .u64 and node.value == .parameter and node.value.parameter.function == b.owner)
+                    break :runtime .{ .runtime = .{ .parameter = node.value.parameter.local } };
+
+                // Use the original scalar result, not a new evaluation of the
+                // expression or the contents of a slot it may have read.
+                const origin = try origins.resolveView(input);
+                if (origin.context != .root) return b.fail(.unknown_initial, state_address);
+                const original = prefix.nodes[@intFromEnum(origin.node)];
+                const site = prefix.prefix_scalar_calls.get(origin.node) orelse
+                    (if (original.value == .scalar) original.value.scalar.site else return b.fail(.unknown_initial, state_address));
+                const instruction = site.instruction;
+                if (site.function != b.owner or b.block_of[instruction.index()] != header.entry or
+                    b.f.typeOf(instruction) != .u64 or b.f.resultRoleOf(instruction) != .value)
+                    return b.fail(.unknown_initial, state_address);
+                break :runtime .{ .runtime = .{ .preheader_value = instruction } };
+            },
+        };
     }
     var numerical_refusal: ?Refusal = null;
     for (initials, 0..) |cursor, cursor_index| {

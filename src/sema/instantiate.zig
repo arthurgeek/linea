@@ -941,9 +941,9 @@ pub const InstanceKey = struct {
     /// Canonical parameter/component order for this concrete logical body.
     /// These bits belong to positions, never to the shared logical TypeIds.
     representations: []const bool = &.{},
-    /// Sorted formal positions with columnar storage. Logical substitutions
-    /// still identify their array types; the position supplies the ABI mode.
-    columnar_parameters: []const u32 = &.{},
+    /// Non-ordinary storage at formal positions, sorted by ordinal. The
+    /// logical substitutions do not identify these physical conventions.
+    parameter_layouts: []const ParameterLayout = &.{},
     component_requests: []const ComponentRequest = &.{},
     type_requests: []const TypeRequest = &.{},
     input_profiles: []const RequestProfileId = &.{},
@@ -954,13 +954,26 @@ pub const InstanceKey = struct {
     self_ty: TypeId,
     impl_args: []const TypeId = &.{},
 
-    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
-        const Order = struct {
-            fn compare(wanted: u32, present: u32) std.math.Order {
-                return std.math.order(wanted, present);
+    const ParameterLayout = struct {
+        ordinal: u32,
+        storage: types_mod.ArrayStorage,
+
+        fn compare(wanted: u32, present: ParameterLayout) std.math.Order {
+            return std.math.order(wanted, present.ordinal);
+        }
+
+        fn same(left: []const ParameterLayout, right: []const ParameterLayout) bool {
+            if (left.len != right.len) return false;
+            for (left, right) |a, b| {
+                if (a.ordinal != b.ordinal or a.storage != b.storage) return false;
             }
-        };
-        return if (std.sort.binarySearch(u32, self.columnar_parameters, ordinal, Order.compare) != null) .columnar else .ordinary;
+            return true;
+        }
+    };
+
+    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
+        const index = std.sort.binarySearch(ParameterLayout, self.parameter_layouts, ordinal, ParameterLayout.compare) orelse return .ordinary;
+        return self.parameter_layouts[index].storage;
     }
 
     /// SIMD requests supplement the body, substitutions and physical ABI
@@ -968,7 +981,7 @@ pub const InstanceKey = struct {
     /// request settlement until explicitly classified here.
     pub fn hasSuppliedRepresentationInputs(self: InstanceKey) bool {
         inline for (@typeInfo(InstanceKey).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "columnar_parameters")) continue;
+            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "parameter_layouts")) continue;
             switch (@typeInfo(field.type)) {
                 .pointer => |pointer| {
                     if (comptime pointer.size == .slice) {
@@ -1011,8 +1024,8 @@ pub const InstanceKey = struct {
             const byte: u8 = @intFromBool(mode);
             h.update(&.{byte});
         }
-        h.update(std.mem.asBytes(&self.columnar_parameters.len));
-        h.update(std.mem.sliceAsBytes(self.columnar_parameters));
+        h.update(std.mem.asBytes(&self.parameter_layouts.len));
+        for (self.parameter_layouts) |layout| std.hash.autoHash(&h, layout);
         h.update(std.mem.asBytes(&self.component_requests.len));
         for (self.component_requests) |request| {
             h.update(std.mem.asBytes(&request.parameter));
@@ -1042,12 +1055,39 @@ pub const InstanceKey = struct {
             std.mem.eql(TypeId, self.args, other.args) and
             std.mem.eql(TypeId, self.impl_args, other.impl_args) and
             std.mem.eql(bool, self.representations, other.representations) and
-            std.mem.eql(u32, self.columnar_parameters, other.columnar_parameters) and
+            ParameterLayout.same(self.parameter_layouts, other.parameter_layouts) and
             componentRequestsEqual(self.component_requests, other.component_requests) and
             typeRequestsEqual(self.type_requests, other.type_requests) and
             std.mem.eql(RequestProfileId, self.input_profiles, other.input_profiles) and creatorResultsEqual(self.creator_results, other.creator_results) and schemaRequestsEqual(self.schema_requests, other.schema_requests);
     }
 };
+
+test "callable instance keys distinguish all columnar parameter layouts" {
+    const base: InstanceKey = .{ .body = .{ .declaration = .at(0) }, .args = &.{}, .self_ty = .poison };
+    var fixed = base;
+    fixed.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar }};
+    var borrowed = base;
+    borrowed.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar_range }};
+    var owned = base;
+    owned.parameter_layouts = &.{.{ .ordinal = 1, .storage = .columnar_vec }};
+    var mixed = base;
+    mixed.parameter_layouts = &.{
+        .{ .ordinal = 0, .storage = .columnar_range },
+        .{ .ordinal = 2, .storage = .columnar_vec },
+        .{ .ordinal = 9, .storage = .columnar },
+    };
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_range, mixed.parameterStorage(0));
+    try std.testing.expectEqual(types_mod.ArrayStorage.ordinary, mixed.parameterStorage(1));
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_vec, mixed.parameterStorage(2));
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar, mixed.parameterStorage(9));
+    try std.testing.expect(!mixed.hasSuppliedRepresentationInputs());
+    for ([_]InstanceKey{ fixed, borrowed, owned }, 0..) |left, index| {
+        for ([_]InstanceKey{ fixed, borrowed, owned }, 0..) |right, other| {
+            try std.testing.expectEqual(index == other, left.eql(right));
+            try std.testing.expectEqual(index == other, left.hash() == right.hash());
+        }
+    }
+}
 
 /// Each `extern` declaration repeating an earlier one's symbol, and that
 /// earlier declaration, as the checker settled them.
@@ -1191,7 +1231,37 @@ const RequestSchemaInputs = struct {
     }
 };
 
+pub const GpuRowSubmission = struct {
+    submit_columns: DeclId,
+    inputs: [2]types_mod.FieldOrdinal,
+    slice_types: [2]TypeId,
+    arguments: [3]TypeId,
+    scalar_signature: TypeId,
+
+    const Fields = struct {
+        first: ?types_mod.FieldOrdinal = null,
+        second: ?types_mod.FieldOrdinal = null,
+        too_many: bool = false,
+
+        fn note(self: *Fields, field: types_mod.FieldOrdinal) void {
+            if (self.first == field or self.second == field) return;
+            if (self.first == null) self.first = field else if (self.second == null) self.second = field else self.too_many = true;
+        }
+
+        fn ordered(self: Fields) ?[2]types_mod.FieldOrdinal {
+            if (self.too_many) return null;
+            const first = self.first orelse return null;
+            const second = self.second orelse return null;
+            return if (first.index() < second.index()) .{ first, second } else .{ second, first };
+        }
+    };
+};
+
+const GpuRowSubmissions = std.AutoHashMapUnmanaged(ExprId, GpuRowSubmission);
+const empty_gpu_row_submissions: GpuRowSubmissions = .empty;
+
 pub const InstanceTable = struct {
+    gpu_row_submissions: *const GpuRowSubmissions = &empty_gpu_row_submissions,
     representation_facts: *const RepresentationMap = &no_representation_facts,
     representation_graph: ?*const RepresentationFacts.Graph = null,
 
@@ -1395,20 +1465,25 @@ const InstanceReferences = struct { start: u32, end: u32 };
 
 const InstanceExpression = struct { instance: InstanceId, expr: ExprId };
 
-/// The backing array of a built-in row subscript. A projected field and an
-/// operation reached through the Index protocol do not borrow a whole row
-/// by this route.
-fn fixedArrayRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId) !?ExprId {
+/// Find the collection behind a whole-row observation. Recognize only the
+/// built-in array subscript and the standard library's row collections.
+fn columnarRowBase(ast: *const Ast, typing: *const Typing, pool: *Typing.Builder, scope: types_mod.Instantiation, operand: ExprId, growable: bool) !?ExprId {
     if (operand == .none) return null;
     const row = ast.withoutGroups(operand);
-    if (ast.exprTag(row) != .index or
-        typing.call_index.projectionOf(typing, row) != null or
-        typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    if (ast.exprTag(row) != .index or typing.call_index.rangePlaceOf(typing, row) != null) return null;
+    const projected = typing.call_index.projectionOf(typing, row) != null;
+    if (projected and !growable) return null;
     const base = ast.binary(row).lhs;
     const held = try scope.through(pool, typing.exprType(base));
-    const receiver = pool.view().observedReceiver(held).receiver;
-    if (pool.get(receiver) != .array) return null;
-    const element = pool.get(receiver).array.element;
+    const types = pool.view();
+    const receiver = types.observedReceiver(held).receiver;
+    const element = if (projected) element: {
+        const collection = types.collectionOf(receiver) orelse return null;
+        break :element collection.row;
+    } else if (pool.get(receiver) == .array)
+        pool.get(receiver).array.element
+    else
+        return null;
     const row_type = pool.get(element);
     if (row_type != .struct_ or row_type.struct_.ownership_policy != .copyable) return null;
     return if (element == try scope.through(pool, typing.exprType(row))) base else null;
@@ -1456,6 +1531,12 @@ pub const TableBuilder = struct {
     instances: std.ArrayList(Instance) = .empty,
     /// Actual checked logical-body walks, retained for focused cost evidence.
     discovery_visits: usize = 0,
+    gpu_submit_rows: DeclId = .none,
+    gpu_submit_vector_rows: DeclId = .none,
+    gpu_submit_view_rows: DeclId = .none,
+    gpu_submit_columns: DeclId = .none,
+    gpu_row_fields: ?std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = null,
+    gpu_row_submissions: GpuRowSubmissions = .empty,
     /// Concrete request variants actually constructed, before publication.
     request_contexts_created: usize = 0,
     request_work: RequestWork = if (@import("builtin").is_test) .{} else {},
@@ -1465,6 +1546,7 @@ pub const TableBuilder = struct {
     representation_facts: RepresentationMap = .empty,
     representation_graph: ?RepresentationFacts.Graph = null,
     reaches_physical_result: bool = false,
+    has_growable_construction: bool = false,
     array_storage_uses: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(ArrayStorageUse)) = .empty,
     fixed_generic_calls: std.AutoHashMapUnmanaged(InstanceExpression, void) = .empty,
     request_profiles: RequestProfiles = .{},
@@ -1492,13 +1574,15 @@ pub const TableBuilder = struct {
 
     pub fn deinit(self: *TableBuilder) void {
         self.roots.deinit(self.gpa);
+        if (self.gpu_row_fields) |*fields| fields.deinit(self.gpa);
+        self.gpu_row_submissions.deinit(self.gpa);
         self.reference_targets.deinit(self.gpa);
         self.reference_ranges.deinit(self.gpa);
         for (self.instances.items) |i| {
             self.gpa.free(i.key.args);
             self.gpa.free(i.key.impl_args);
             self.gpa.free(i.key.representations);
-            self.gpa.free(i.key.columnar_parameters);
+            self.gpa.free(i.key.parameter_layouts);
             self.gpa.free(i.key.input_profiles);
             freeRequestPaths(self.gpa, i.key.creator_results);
             freeRequestPaths(self.gpa, i.key.schema_requests);
@@ -1544,7 +1628,7 @@ pub const TableBuilder = struct {
         // specialize; their unknown derived modes do not enter identity.
         if (key.body == .declaration and program.ast.declIsExtern(key.body.declaration)) {
             key.representations = &.{};
-            std.debug.assert(key.columnar_parameters.len == 0);
+            std.debug.assert(key.parameter_layouts.len == 0);
             key.component_requests = &.{};
             key.type_requests = &.{};
             key.input_profiles = &.{};
@@ -1567,8 +1651,8 @@ pub const TableBuilder = struct {
         errdefer self.gpa.free(owned_impl);
         const owned_modes = try self.gpa.dupe(bool, key.representations);
         errdefer self.gpa.free(owned_modes);
-        const owned_columns = try self.gpa.dupe(u32, key.columnar_parameters);
-        errdefer self.gpa.free(owned_columns);
+        const owned_layouts = try self.gpa.dupe(InstanceKey.ParameterLayout, key.parameter_layouts);
+        errdefer self.gpa.free(owned_layouts);
         const owned_schema_requests = try copyRequestPaths(SchemaRequest, self.gpa, key.schema_requests);
         errdefer freeRequestPaths(self.gpa, owned_schema_requests);
         const owned_creator_results = try copyRequestPaths(CreatorResultRequest, self.gpa, key.creator_results);
@@ -1593,15 +1677,21 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
-        if (owned_columns.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+        if (owned_layouts.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
             var profile_name: std.ArrayList(u8) = .empty;
             defer profile_name.deinit(self.gpa);
             try profile_name.appendSlice(self.gpa, name);
-            if (owned_columns.len != 0) {
+            if (owned_layouts.len != 0) {
                 try profile_name.appendSlice(self.gpa, "!soa[");
-                for (owned_columns, 0..) |parameter, ordinal| {
-                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
-                    try profile_name.print(self.gpa, "{d}", .{parameter});
+                for (owned_layouts, 0..) |layout, i| {
+                    if (i != 0) try profile_name.append(self.gpa, ',');
+                    const suffix = switch (layout.storage) {
+                        .ordinary => unreachable,
+                        .columnar => "",
+                        .columnar_range => ".range",
+                        .columnar_vec => ".vec",
+                    };
+                    try profile_name.print(self.gpa, "{d}{s}", .{ layout.ordinal, suffix });
                 }
                 try profile_name.append(self.gpa, ']');
             }
@@ -1624,7 +1714,7 @@ pub const TableBuilder = struct {
         }
         const claimed: u32 = @intCast(self.instances.items.len);
         try self.instances.append(self.gpa, .{
-            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .columnar_parameters = owned_columns, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
+            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .parameter_layouts = owned_layouts, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
             .name = name,
         });
         errdefer _ = self.instances.pop();
@@ -1635,7 +1725,7 @@ pub const TableBuilder = struct {
     /// The finished view. The builder still owns the memory; nothing about the
     /// view can grow it.
     pub fn table(self: *const TableBuilder) InstanceTable {
-        return .{ .representation_facts = &self.representation_facts, .representation_graph = if (self.representation_graph) |*graph| graph else null, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
+        return .{ .gpu_row_submissions = &self.gpu_row_submissions, .representation_facts = &self.representation_facts, .representation_graph = if (self.representation_graph) |*graph| graph else null, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
     }
 };
 
@@ -1728,6 +1818,31 @@ fn instantiateWithReceipts(
         .pool = try Typing.Builder.reopen(gpa, typing),
     };
     errdefer out.deinit();
+    out.builder.gpu_submit_rows = program.libraryDeclIn("gpu", "submit_rows") orelse .none;
+    out.builder.gpu_submit_vector_rows = program.libraryDeclIn("gpu", "submit_vector_rows") orelse .none;
+    out.builder.gpu_submit_view_rows = program.libraryDeclIn("gpu", "submit_view_rows") orelse .none;
+    out.builder.gpu_submit_columns = program.libraryDeclIn("gpu", "_submit_uploaded_columns") orelse .none;
+    var constructions = typing.columnar_constructions.valueIterator();
+    while (constructions.next()) |mode| {
+        if (!mode.isGrowableColumnar()) continue;
+        out.builder.has_growable_construction = true;
+        break;
+    }
+    if (!out.builder.has_growable_construction) {
+        var bindings = typing.columnar_bindings.valueIterator();
+        while (bindings.next()) |mode| {
+            if (!mode.isGrowableColumnar()) continue;
+            out.builder.has_growable_construction = true;
+            break;
+        }
+    }
+    var has_qualified_collection_fields = false;
+    for (typing.fields.items(.layout)) |mode| {
+        if (!mode.isGrowableColumnar()) continue;
+        has_qualified_collection_fields = true;
+        out.builder.has_growable_construction = true;
+        break;
+    }
     if (purpose != .program) for (cases) |case| try out.case_roots.put(gpa, case.decl, {});
     var request_names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
     defer request_names.deinit(gpa);
@@ -1797,7 +1912,8 @@ fn instantiateWithReceipts(
         }
     }
 
-    if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result)
+    if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or
+        out.builder.reaches_physical_result or out.builder.has_growable_construction)
         try settleArrayResults(gpa, program, resolution, typing, disposals, sink, &out);
     if (!sink.hasErrors())
         try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
@@ -1805,7 +1921,7 @@ fn instantiateWithReceipts(
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
     try reportOversizedTypes(sink, program, &out.pool, @intCast(typing.pool.len), &typing.written_arrays);
-    if (typing.columnar_fields.len != 0) try prepareQualifiedFieldColumns(sink, program, &out.pool);
+    if (typing.columnar_fields.len != 0 or has_qualified_collection_fields) try prepareQualifiedFields(sink, program, typing, &out.pool);
 
     out.builder.request_owner_names = null;
     try out.pool.seal();
@@ -1814,11 +1930,11 @@ fn instantiateWithReceipts(
 
 /// Fields keep their written layout through substitution. Validate the concrete
 /// row and intern the column types before any physical storage is lowered.
-fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, pool: *Typing.Builder) !void {
+fn prepareQualifiedFields(sink: *Sink, program: *const ExpandedProgram, typing: *const Typing, pool: *Typing.Builder) !void {
     var arena = std.heap.ArenaAllocator.init(pool.gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var prepared: std.AutoHashMapUnmanaged(TypeId, bool) = .empty;
+    var prepared: std.AutoHashMapUnmanaged(types_mod.StorageType, bool) = .empty;
     var qualified: std.AutoHashMapUnmanaged(DeclId, []const u32) = .empty;
     const ast = &program.ast;
     const count = pool.view().pool.len;
@@ -1833,7 +1949,7 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
             const declared = pool.typeOfDecl(decl) orelse unreachable;
             var ordinals: std.ArrayList(u32) = .empty;
             for (0..fields.len) |ordinal| {
-                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array == .columnar)
+                if (pool.view().fieldStorage(declared, @intCast(ordinal)).array != .ordinary)
                     try ordinals.append(scratch, @intCast(ordinal));
             }
             entry.value_ptr.* = ordinals.items;
@@ -1846,11 +1962,11 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
         for (entry.value_ptr.*) |ordinal| {
             const field = pool.view().fieldStorage(owner, ordinal);
             if (field.ty == .poison or !try pool.allGround(&.{field.ty})) continue;
-            const result = try prepared.getOrPut(scratch, field.ty);
-            if (!result.found_existing) result.value_ptr.* = try pool.prepareColumnarArray(field.ty);
+            const result = try prepared.getOrPut(scratch, field);
+            if (!result.found_existing) result.value_ptr.* = try prepareQualifiedStorage(pool, typing, field.ty, field.array);
             if (!result.value_ptr.*) {
                 const at = fields[ordinal].name;
-                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", "instantiate the field with a fixed array of owned, copyable records");
+                try sink.addError(.t_soa_layout, ast.fileOf(at), ast.tokenSpan(at), "this qualified field requires owned, copyable records with a representable column layout", if (field.array == .columnar) "instantiate the field with a fixed array of owned, copyable records" else "instantiate the field with a collection of owned, copyable records");
             }
         }
     }
@@ -1858,7 +1974,7 @@ fn prepareQualifiedFieldColumns(sink: *Sink, program: *const ExpandedProgram, po
 
 fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key: InstanceKey, binding: BindingId) ?types_mod.ArrayStorage {
     if (binding == .none) return null;
-    if (typing.columnar_bindings.contains(binding)) return .columnar;
+    if (typing.columnar_bindings.get(binding)) |storage| return storage;
     switch (resolution.kindOf(binding)) {
         .constant, .capture => return .ordinary,
         .parameter => {
@@ -1874,8 +1990,8 @@ fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key
 }
 
 /// Physical result layout is a union of reachable layout origins.
-/// Edges connect checked values and already selected calls. Three bits
-/// can enter any node, so propagation does not rewalk source or call bodies.
+/// Edges connect checked values and already selected calls. A fixed number
+/// of modes can enter each node, so propagation does not rewalk source or call bodies.
 /// A record array or a reference to it can transport a columnar layout.
 /// Nested arrays can carry complete columnar elements.
 pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
@@ -1883,6 +1999,50 @@ pub fn columnarRowType(types: Typing, ty: TypeId) ?TypeId {
     if (types.get(referent) != .array) return null;
     while (types.get(referent) == .array) referent = types.get(referent).array.element;
     return if (types.get(referent) == .struct_) referent else null;
+}
+
+fn qualifiedResultStorage(ast: *const Ast, resolution: *const Resolution, typing: *const Typing, key: InstanceKey) ?types_mod.ArrayStorage {
+    if (key.body != .declaration or !typecheck.qualifiedResult(ast, resolution, key.body.declaration)) return null;
+    return typecheck.writtenColumnarStorage(typing.raw_accesses, typing.*, typing.declReturn(key.body.declaration));
+}
+
+fn prepareQualifiedStorage(pool: *Typing.Builder, typing: *const Typing, ty: TypeId, required: types_mod.ArrayStorage) !bool {
+    if (required == .columnar) return pool.prepareColumnarArray(ty);
+    const types = pool.view();
+    const receiver = types.observedReceiver(ty).receiver;
+    const represented = if (types.columnarSumPayload(receiver)) |payload| payload.ty else receiver;
+    const collection = typing.raw_accesses.collectionOf(&types, represented) orelse return false;
+    const row = collection.row;
+    return pool.get(row) == .struct_ and pool.get(row).struct_.ownership_policy == .copyable and
+        try pool.mayCopy(row) and !try pool.mayCarryDependencies(row) and pool.view().columnarRowFitsBuffer(row) and
+        pool.view().storageLayout(.{ .ty = ty, .array = required }) != null;
+}
+
+fn qualifiedSignatureHelp(required: types_mod.ArrayStorage) []const u8 {
+    return if (required == .columnar) "use a fixed array of owned, copyable records" else "use a collection of owned, copyable records";
+}
+
+fn columnarCollectionCandidate(types: Typing, ty: TypeId) bool {
+    const receiver = types.observedReceiver(ty).receiver;
+    const held = if (types.columnarSumPayload(receiver)) |payload| payload.ty else receiver;
+    const collection = types.collectionOf(held) orelse return false;
+    return types.get(collection.row) == .struct_;
+}
+
+test "columnar representation facts preserve distinct growable modes" {
+    const owned = @intFromEnum(ArrayResultFlow.Mode.forStorage(.columnar_vec));
+    const borrowed = @intFromEnum(ArrayResultFlow.Mode.forStorage(.columnar_range));
+    const unknown = @intFromEnum(ArrayResultFlow.Mode.unresolved);
+    const owned_fact: ArrayResultFlow.Node = .{ .modes = owned, .ready = true };
+    const borrowed_fact: ArrayResultFlow.Node = .{ .modes = borrowed, .ready = true };
+    const mixed: ArrayResultFlow.Node = .{ .modes = owned | borrowed, .ready = true };
+    const unsettled: ArrayResultFlow.Node = .{ .modes = owned };
+    const partial: ArrayResultFlow.Node = .{ .modes = owned | unknown, .ready = true };
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_vec, owned_fact.storage().?);
+    try std.testing.expectEqual(types_mod.ArrayStorage.columnar_range, borrowed_fact.storage().?);
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), mixed.storage());
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), unsettled.storage());
+    try std.testing.expectEqual(@as(?types_mod.ArrayStorage, null), partial.storage());
 }
 
 const ArrayResultFlow = struct {
@@ -1893,22 +2053,53 @@ const ArrayResultFlow = struct {
             return @intFromEnum(self);
         }
     };
-    const Mode = enum(u3) { ordinary = 1, columnar = 2, unresolved = 4 };
+    const Mode = enum(u5) {
+        ordinary = 1,
+        columnar = 2,
+        columnar_range = 4,
+        columnar_vec = 8,
+        unresolved = 16,
+
+        fn forStorage(layout: types_mod.ArrayStorage) Mode {
+            return switch (layout) {
+                .ordinary => .ordinary,
+                .columnar => .columnar,
+                .columnar_range => .columnar_range,
+                .columnar_vec => .columnar_vec,
+            };
+        }
+    };
     const Value = InstanceExpression;
     const Binding = struct { instance: InstanceId, binding: BindingId };
     const Node = struct {
-        modes: u3 = 0,
+        modes: u5 = 0,
         remaining: usize = 0,
         built: bool = false,
         ready: bool = false,
         waiting_for_call: bool = false,
         users: std.ArrayList(Fact) = .empty,
         calls: std.ArrayList(usize) = .empty,
+
+        fn storage(self: Node) ?types_mod.ArrayStorage {
+            if (!self.ready) return null;
+            return switch (self.modes) {
+                @intFromEnum(Mode.ordinary) => .ordinary,
+                @intFromEnum(Mode.columnar) => .columnar,
+                @intFromEnum(Mode.columnar_range) => .columnar_range,
+                @intFromEnum(Mode.columnar_vec) => .columnar_vec,
+                else => null,
+            };
+        }
     };
-    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
+    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, required: ?types_mod.ArrayStorage };
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
-    const QualifiedBinding = struct { source: Value, array: Fact };
+    const QualifiedBinding = struct { source: Value, array: Fact, required: Mode };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
+    const SumReturn = struct {
+        ordinary_variant: u32,
+        ordinary_is_failure: bool,
+        written_layout: ?types_mod.ArrayStorage,
+    };
     const Call = struct {
         site: Value,
         protocol: ?ProtocolRole,
@@ -1916,7 +2107,9 @@ const ArrayResultFlow = struct {
         remaining: usize = 0,
         selected: bool = false,
         refused: bool = false,
-        layout_mismatch: ExprId = .none,
+        layout_mismatch: ?Argument = null,
+        collection_refusal: enum { none, row_observation, split_abi, contiguous_rows } = .none,
+        split_has_indirect_callback: bool = false,
     };
 
     scratch: std.mem.Allocator,
@@ -1928,6 +2121,7 @@ const ArrayResultFlow = struct {
     values: std.AutoHashMapUnmanaged(Value, Fact) = .empty,
     initializers: std.AutoHashMapUnmanaged(Binding, Fact) = .empty,
     pending: std.ArrayList(Value) = .empty,
+    returned_alternatives: std.AutoHashMapUnmanaged(Value, Mode) = .empty,
     processed_values: usize = 0,
     results: std.ArrayList(?Fact) = .empty,
     ready: std.ArrayList(Fact) = .empty,
@@ -1988,10 +2182,56 @@ const ArrayResultFlow = struct {
 
     fn modeOfBinding(self: *const ArrayResultFlow, instance: InstanceId, binding: BindingId) ?Mode {
         const key = self.table.instances.items[instance.index()].key;
-        return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
-            .ordinary => .ordinary,
-            .columnar => .columnar,
-        };
+        return Mode.forStorage(bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null);
+    }
+
+    /// An inhabited failure contributes the storage of its payload. An
+    /// ordinary error stays ordinary even when its carrier has a columnar Ok.
+    fn recordPropagatedFailure(self: *ArrayResultFlow, types: Typing, carrier: TypeId, site: Value, operand: ExprId, result: Fact) !bool {
+        const failure = types.failureVariantOf(carrier) orelse return false;
+        if (types.variantFieldCount(carrier, failure) != 0 and types.variantFieldType(carrier, failure, 0) == .never)
+            return false;
+
+        const payload = types.columnarSumPayload(carrier);
+        if (self.typing.try_conversions.contains(site.expr)) {
+            // A conversion owns its result layout independently of the input.
+            self.seed(result, .unresolved);
+        } else if (payload != null and payload.?.variant == failure and columnarCollectionCandidate(types, carrier)) {
+            try self.connectValue(site.instance, operand, result);
+        } else self.seed(result, .ordinary);
+        return true;
+    }
+
+    /// The non-columnar alternative contains no column descriptor of its own.
+    /// A fresh alternative in a returning expression uses the written result
+    /// ABI. Values read from existing storage keep their established layout.
+    fn recordReturnedAlternatives(self: *ArrayResultFlow, instance: InstanceId, root: ExprId, sum: SumReturn) !void {
+        const layout = sum.written_layout orelse return;
+        var pending: std.ArrayList(ExprId) = .empty;
+        defer pending.deinit(self.table.gpa);
+        try pending.append(self.table.gpa, root);
+        while (pending.pop()) |source| {
+            if (source == .none) continue;
+            const expression = self.ast.withoutGroups(source);
+            switch (self.ast.exprTag(expression)) {
+                .block => try pending.append(self.table.gpa, self.ast.blockOf(expression).tail),
+                .marked => try pending.append(self.table.gpa, self.ast.unaryOperand(expression)),
+                .conditional => {
+                    const conditional = self.ast.conditional(expression);
+                    try pending.append(self.table.gpa, conditional.then);
+                    try pending.append(self.table.gpa, conditional.otherwise);
+                },
+                .match_, .match_read => {
+                    const arms = self.ast.call(expression).args;
+                    var arm: usize = 1;
+                    while (arm < arms.len) : (arm += 2) try pending.append(self.table.gpa, arms[arm]);
+                },
+                else => {
+                    if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, expression) == sum.ordinary_variant)
+                        try self.returned_alternatives.put(self.scratch, .{ .instance = instance, .expr = expression }, Mode.forStorage(layout));
+                },
+            }
+        }
     }
 
     fn recordBody(
@@ -2000,6 +2240,7 @@ const ArrayResultFlow = struct {
         body: @import("../ownership/cfg.zig").ValueFlow.Body,
         instance: InstanceId,
         result: ?Fact,
+        sum_return: ?SumReturn,
         pool: *Typing.Builder,
         scope: types_mod.Instantiation,
     ) !void {
@@ -2030,9 +2271,10 @@ const ArrayResultFlow = struct {
                 }
                 switch (self.typing.get(ty)) {
                     .array, .borrow, .parameter => {},
+                    .struct_, .enum_ => if (!self.table.has_growable_construction) continue,
                     else => continue,
                 }
-                if (!canCarryColumnar(pool, try scope.through(pool, ty))) continue;
+                if (!self.canCarryColumnar(pool, try scope.through(pool, ty))) continue;
                 try self.connectValue(instance, event.source, try self.value(instance, event.expression));
             }
             for (block.operations.start..block.operations.end) |index| {
@@ -2043,7 +2285,7 @@ const ArrayResultFlow = struct {
                 // A lending pattern records the place it observes as source.
                 if (tag == .held or tag == .lent) {
                     const row = if (tag == .held) operations.items(.expression)[index] else source;
-                    if (try fixedArrayRowBase(self.ast, self.typing, pool, scope, row)) |base| {
+                    if (try columnarRowBase(self.ast, self.typing, pool, scope, row, self.table.has_growable_construction)) |base| {
                         try self.storage_uses.append(self.scratch, .{
                             .instance = instance,
                             .use = .{ .at = row, .array = base, .kind = .row_observation },
@@ -2054,6 +2296,22 @@ const ArrayResultFlow = struct {
                 if (source == .none) continue;
                 switch (tag) {
                     .returned => if (result) |destination| {
+                        if (sum_return) |sum| {
+                            const exit = operations.items(.expression)[index];
+                            // A newly formed ordinary alternative uses the
+                            // result layout selected by its columnar payload.
+                            if (self.ast.exprTag(exit) == .try_) {
+                                if (!sum.ordinary_is_failure) {
+                                    const carrier = try scope.through(pool, self.typing.exprType(source));
+                                    if (try self.recordPropagatedFailure(pool.view(), carrier, .{ .instance = instance, .expr = exit }, source, destination))
+                                        returns_value = true;
+                                }
+                                continue;
+                            }
+                            if (operations.items(.projection)[index] == .whole)
+                                try self.recordReturnedAlternatives(instance, source, sum);
+                            if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, source) == sum.ordinary_variant) continue;
+                        }
                         if (try scope.through(pool, self.typing.exprType(source)) == .never) continue;
                         returns_value = true;
                         if (operations.items(.projection)[index] == .whole) {
@@ -2066,7 +2324,7 @@ const ArrayResultFlow = struct {
                         if (tag == .init and operations.items(.replaces)[index]) {
                             const target = operations.items(.expression)[index];
                             const target_type = self.typing.exprType(target);
-                            if (!canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
+                            if (!self.canCarryColumnar(pool, try scope.through(pool, target_type))) continue;
                             try self.assignments.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
                                 .from = try self.value(instance, source),
@@ -2084,13 +2342,24 @@ const ArrayResultFlow = struct {
                         const ty = self.typing.bindingType(binding);
                         switch (self.typing.get(ty)) {
                             .array, .borrow, .parameter => {},
+                            .struct_, .enum_ => if (!self.table.has_growable_construction) continue,
                             else => continue,
                         }
                         const concrete = try scope.through(pool, ty);
-                        if (!canCarryColumnar(pool, concrete)) continue;
+                        if (!self.canCarryColumnar(pool, concrete)) continue;
                         const declared = self.modeOfBinding(instance, binding);
                         const fixed = switch (step) {
-                            .field, .element_component, .payload => true,
+                            .field, .element_component => true,
+                            .payload => |payload| fixed: {
+                                if (!self.table.has_growable_construction or payload.index != 0) break :fixed true;
+                                const carrier = try scope.through(pool, self.typing.exprType(source));
+                                const types = pool.view();
+                                const sum = types.observedReceiver(carrier).receiver;
+                                const selected = types.columnarSumPayload(sum) orelse break :fixed true;
+                                const bound = types.observedReceiver(concrete).receiver;
+                                break :fixed payload.variant != selected.variant or selected.ty != bound or
+                                    !columnarCollectionCandidate(types, sum);
+                            },
                             .whole => if (projection == .part)
                                 (self.typing.partSelection(projection.part) orelse continue) == .base
                             else newtype: {
@@ -2100,14 +2369,15 @@ const ArrayResultFlow = struct {
                             },
                             else => false,
                         };
-                        // Fields, variant payloads and newtype bases have
-                        // the storage fixed by their declarations.
+                        // Declared parts have fixed storage except a canonical
+                        // success payload, whose mode is carried by the sum.
                         const input = if (fixed) value: {
                             const fact = try self.add();
                             self.seed(fact, declared orelse .ordinary);
                             break :value fact;
                         } else switch (step) {
                             .whole => if (projection == .whole) try self.value(instance, source) else continue,
+                            .payload => try self.value(instance, source),
                             .element => element: {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
                                 if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
@@ -2116,9 +2386,10 @@ const ArrayResultFlow = struct {
                             else => continue,
                         };
                         if (declared) |mode| {
-                            if (mode == .columnar) try self.qualified_bindings.append(self.scratch, .{
+                            if (mode != .ordinary) try self.qualified_bindings.append(self.scratch, .{
                                 .source = .{ .instance = instance, .expr = self.ast.withoutGroups(source) },
                                 .array = input,
+                                .required = mode,
                             });
                         } else {
                             try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
@@ -2131,16 +2402,35 @@ const ArrayResultFlow = struct {
         if (result) |destination| if (!returns_value) {
             // A body with no value-producing exit still has a callable ABI.
             // Use its declared layout, with the ordinary ABI as the default.
-            const declaration = self.table.instances.items[instance.index()].key.body;
-            const qualified = declaration == .declaration and typecheck.qualifiedResult(self.ast, self.resolution, declaration.declaration);
-            self.seed(destination, if (qualified) .columnar else .ordinary);
+            const key = self.table.instances.items[instance.index()].key;
+            const required = qualifiedResultStorage(self.ast, self.resolution, self.typing, key) orelse .ordinary;
+            self.seed(destination, Mode.forStorage(required));
         };
     }
 
-    fn finishSources(self: *ArrayResultFlow) !void {
+    fn isGrowableSuccessCarrier(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, operand: ExprId) !bool {
+        if (!self.table.has_growable_construction) return false;
+        const written = self.typing.exprType(operand);
+        if (self.typing.columnarSumSuccess(written) == null) return false;
+        const key = self.table.instances.items[instance.index()].key;
+        const source = sourceBody(self.ast, self.resolution, self.typing, key) orelse return false;
+        const parameters = typecheck.bodyParametersOf(self.ast, self.resolution, self.typing, source.decl);
+        const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+        defer self.table.gpa.free(scope.args);
+        const carrier = try scope.through(pool, written);
+        const types = pool.view();
+        const payload = types.columnarSumPayload(carrier) orelse return false;
+        return types.successVariantOf(carrier) == payload.variant and columnarCollectionCandidate(types, carrier);
+    }
+
+    fn finishSources(self: *ArrayResultFlow, pool: *Typing.Builder) !void {
         while (self.processed_values < self.pending.items.len) : (self.processed_values += 1) {
             const item = self.pending.items[self.processed_values];
             const fact = self.values.get(item).?;
+            if (self.returned_alternatives.get(item)) |mode| {
+                self.seed(fact, mode);
+                continue;
+            }
             if (self.typing.constantValue(self.resolution.targetOf(item.expr)) != null) {
                 self.seed(fact, .ordinary);
                 continue;
@@ -2156,22 +2446,40 @@ const ArrayResultFlow = struct {
                         self.seed(fact, .unresolved);
                     }
                 },
-                .array_literal => self.seed(fact, if (self.typing.columnar_constructions.contains(item.expr)) .columnar else .ordinary),
-                // Success extracts the fixed ordinary payload. For an
-                // `else` the ownership graph supplies the other incoming edge.
-                .try_, .unwrap_else => self.seed(fact, .ordinary),
+                .array_literal => self.seed(fact, Mode.forStorage(self.typing.columnar_constructions.get(item.expr) orelse .ordinary)),
+                // A fresh payload-free alternative has the ordinary layout
+                // unless its qualified return seeded a mode above.
+                .struct_literal, .variant_ref => self.seed(fact, .ordinary),
+                .try_, .unwrap_else => {
+                    const operand = if (self.ast.exprTag(item.expr) == .try_)
+                        self.ast.unaryOperand(item.expr)
+                    else
+                        self.ast.unwrapElse(item.expr).operand;
+                    // For `else`, the ownership graph supplies the fallback edge.
+                    if (try self.isGrowableSuccessCarrier(pool, item.instance, operand))
+                        try self.connectValue(item.instance, operand, fact)
+                    else
+                        self.seed(fact, .ordinary);
+                },
                 .field => {
                     const projection = self.typing.placeProjection(item.expr) orelse {
-                        self.seed(fact, .unresolved);
+                        // A type-qualified variant is a fresh value, rather
+                        // than storage projected through a field.
+                        const variant = typecheck.constructedVariant(self.ast, self.resolution, self.typing, item.expr);
+                        self.seed(fact, if (variant != null) .ordinary else .unresolved);
                         continue;
                     };
+                    if (projection.isGrowableColumn(self.typing)) {
+                        self.seed(fact, .ordinary);
+                        continue;
+                    }
                     const member = projection.field orelse {
                         self.seed(fact, .unresolved);
                         continue;
                     };
                     const receiver = if (projection.column) self.typing.get(projection.receiver).array.element else projection.receiver;
                     const storage = self.typing.fieldStorage(receiver, member.index()).array;
-                    self.seed(fact, if (storage == .columnar) .columnar else .ordinary);
+                    self.seed(fact, Mode.forStorage(storage));
                 },
                 .index => {
                     const base = self.ast.binary(item.expr).lhs;
@@ -2188,15 +2496,37 @@ const ArrayResultFlow = struct {
                 .borrow, .dereference, .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
                 .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
                 .call => {
+                    if (self.typing.columnar_constructions.get(item.expr)) |storage| {
+                        if (storage.isGrowableColumnar()) {
+                            self.seed(fact, Mode.forStorage(storage));
+                            continue;
+                        }
+                    }
+                    if (self.table.has_growable_construction) {
+                        if (self.typing.columnarSumPayload(self.typing.exprType(item.expr))) |selected| {
+                            const call = self.ast.call(item.expr);
+                            if (typecheck.constructedVariant(self.ast, self.resolution, self.typing, item.expr)) |variant| {
+                                if (variant == selected.variant and call.args.len == 1)
+                                    try self.connectValue(item.instance, call.args[0], fact)
+                                else
+                                    self.seed(fact, .ordinary);
+                                continue;
+                            }
+                        }
+                    }
                     if (self.typing.call_index.callOf(self.typing, item.expr)) |call| {
                         if (call.target == .declared) {
                             const raw = self.typing.raw_accesses;
-                            const result_mode: ?types_mod.ArrayStorage = if (call.target.declared == raw.array_filled)
+                            const declaration = call.target.declared;
+                            // A checked raw slot carries only the ordinary
+                            // element representation of its contiguous storage.
+                            const result_mode: ?types_mod.ArrayStorage = if (declaration == raw.array_filled or
+                                declaration == raw.take or declaration == raw.place)
                                 .ordinary
                             else
-                                raw.relayout(call.target.declared);
+                                raw.relayout(declaration);
                             if (result_mode) |mode| {
-                                self.seed(fact, if (mode == .columnar) .columnar else .ordinary);
+                                self.seed(fact, Mode.forStorage(mode));
                                 continue;
                             }
                         }
@@ -2222,12 +2552,16 @@ const ArrayResultFlow = struct {
         const targets = self.table.representation_facts.get(site.instance).?;
         const callee = targets.calls.get(site.expr) orelse {
             const normal = self.typing.call_index.callOf(self.typing, site.expr);
-            const ordinary = if (normal) |call| switch (call.target) {
-                .indirect, .erased => true,
-                .generic_callable => self.table.fixed_generic_calls.contains(site),
-                else => false,
-            } else false;
-            self.seed(destination, if (ordinary) .ordinary else .unresolved);
+            const mode: Mode = if (normal) |call| switch (call.target) {
+                .indirect, .erased => Mode.forStorage(self.typing.get(call.signature).callable.result_storage),
+                .array_view => .ordinary,
+                .generic_callable => if (self.table.fixed_generic_calls.contains(site))
+                    Mode.forStorage(self.typing.get(call.signature).callable.result_storage)
+                else
+                    .unresolved,
+                else => .unresolved,
+            } else .unresolved;
+            self.seed(destination, mode);
             return;
         };
         if (self.results.items[callee.index()]) |result| {
@@ -2240,12 +2574,28 @@ const ArrayResultFlow = struct {
     }
 
     fn recordCalls(self: *ArrayResultFlow, pool: *Typing.Builder, instance: InstanceId, scope: types_mod.Instantiation) !void {
+        const Site = struct {
+            expression: ExprId,
+            role: ?ProtocolRole,
+            callee: InstanceId,
+
+            fn less(_: void, a: @This(), b: @This()) bool {
+                if (a.expression != b.expression) return a.expression.index() < b.expression.index();
+                return rank(a.role) < rank(b.role);
+            }
+
+            fn rank(role: ?ProtocolRole) usize {
+                return if (role) |kind| @as(usize, @intFromEnum(kind)) + 1 else 0;
+            }
+        };
         const targets = self.table.representation_facts.get(instance).?;
+        const gpa = self.table.gpa;
+        var sites: std.ArrayList(Site) = .empty;
+        defer sites.deinit(gpa);
+        try sites.ensureTotalCapacity(gpa, @as(usize, targets.calls.count()) + targets.protocol_calls.count());
         var calls = targets.calls.iterator();
         while (calls.next()) |entry| {
-            const expression = entry.key_ptr.*;
-            const normal = self.typing.call_index.callOf(self.typing, expression) orelse continue;
-            try self.recordCall(pool, scope, .{ .instance = instance, .expr = expression }, null, entry.value_ptr.*, normal.args);
+            sites.appendAssumeCapacity(.{ .expression = entry.key_ptr.*, .role = null, .callee = entry.value_ptr.* });
         }
         var protocols = targets.protocol_calls.iterator();
         while (protocols.next()) |entry| {
@@ -2255,32 +2605,64 @@ const ArrayResultFlow = struct {
                 .equals, .less => {},
             }
             if (protocol.placement != null) continue;
-            const pair = self.ast.binary(protocol.expression);
-            const tag = self.ast.exprTag(protocol.expression);
-            const args = protocol.role.comparisonArguments(tag, pair.lhs, pair.rhs);
-            try self.recordCall(pool, scope, .{ .instance = instance, .expr = protocol.expression }, protocol.role, entry.value_ptr.callee, &args);
+            sites.appendAssumeCapacity(.{ .expression = protocol.expression, .role = protocol.role, .callee = entry.value_ptr.callee });
+        }
+        // Call registration feeds the ready queue that creates new instances.
+        // Preserve source order within the body when checked-library prefixes
+        // shift expression IDs and change their hash-table iteration order.
+        std.mem.sort(Site, sites.items, {}, Site.less);
+        for (sites.items) |site| {
+            const source: Value = .{ .instance = instance, .expr = site.expression };
+            if (site.role) |role| {
+                const pair = self.ast.binary(site.expression);
+                const args = role.comparisonArguments(self.ast.exprTag(site.expression), pair.lhs, pair.rhs);
+                try self.recordCall(pool, scope, source, role, site.callee, &args);
+            } else {
+                const normal = self.typing.call_index.callOf(self.typing, site.expression) orelse continue;
+                try self.recordCall(pool, scope, source, null, site.callee, normal.args);
+            }
         }
     }
 
     fn recordCall(self: *ArrayResultFlow, pool: *Typing.Builder, scope: types_mod.Instantiation, site: Value, protocol: ?ProtocolRole, callee: InstanceId, args: []const ExprId) !void {
         const target = self.table.instances.items[callee.index()].key.body;
         if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) return;
+        const caller = self.table.instances.items[site.instance.index()].key;
+        const columnar_split = target == .closure and caller.body == .declaration and
+            self.typing.raw_accesses.columnarSplitSource(caller.body.declaration) == caller.parameterStorage(0);
         var arguments: std.ArrayList(Argument) = .empty;
         for (args, 0..) |arg, ordinal| {
             if (arg == .none) continue;
             const ty = try scope.through(pool, self.typing.exprType(arg));
-            if (!canCarryColumnar(pool, ty)) continue;
+            if (!self.canCarryColumnar(pool, ty)) continue;
+            const fact = if (columnar_split) split: {
+                // The canonical split callback receives the two checked
+                // ranges of the same columnar owner.
+                const types = pool.view();
+                const range = types.collectionOf(types.observedReceiver(ty).receiver) orelse continue;
+                if (range.kind != .view) continue;
+                const range_fact = try self.add();
+                self.seed(range_fact, .columnar_range);
+                break :split range_fact;
+            } else try self.value(site.instance, arg);
             try arguments.append(self.scratch, .{
                 .ordinal = @intCast(ordinal),
                 .expression = arg,
-                .fact = try self.value(site.instance, arg),
-                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal),
+                .fact = fact,
+                .required = if (target == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, target.declaration, ordinal))
+                    typecheck.writtenColumnarStorage(self.typing.raw_accesses, pool.view(), ty)
+                else
+                    null,
             });
         }
         if (arguments.items.len == 0) return;
         const index = self.calls.items.len;
         if (protocol == null) try self.by_call.put(self.scratch, site, index);
         var call: Call = .{ .site = site, .protocol = protocol, .arguments = arguments.items };
+        if (target == .declaration and self.typing.raw_accesses.columnarSplitSource(target.declaration) != null) {
+            const callback = try scope.through(pool, self.typing.exprType(args[2]));
+            call.split_has_indirect_callback = pool.get(callback) != .closure;
+        }
         for (arguments.items) |argument| {
             const fact = &self.nodes.items[argument.fact.index()];
             if (fact.ready) continue;
@@ -2291,8 +2673,13 @@ const ArrayResultFlow = struct {
         if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
     }
 
-    fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
-        return columnarRowType(pool.view(), ty) != null;
+    fn canCarryColumnar(self: *const ArrayResultFlow, pool: *const Typing.Builder, ty: TypeId) bool {
+        const types = pool.view();
+        if (columnarRowType(types, ty) != null) return true;
+        // Discovery's pool is still open. Track the nominal collection here;
+        // only a checked producer can seed the columnar mode, and MIR verifies
+        // that its settled row and allocator can use that physical layout.
+        return self.table.has_growable_construction and columnarCollectionCandidate(types, ty);
     }
 
     fn buildNew(self: *ArrayResultFlow, execution: *const @import("../ownership/cfg.zig").ValueFlow, pool: *Typing.Builder) !void {
@@ -2310,15 +2697,43 @@ const ArrayResultFlow = struct {
             const scope = try parameters.instantiation(self.table.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
             defer self.table.gpa.free(scope.args);
             const ty = try scope.through(pool, source.returns);
-            const result = if (canCarryColumnar(pool, ty)) try self.add() else null;
+            const result = if (self.canCarryColumnar(pool, ty)) try self.add() else null;
+            const types = pool.view();
+            const selected = if (self.table.has_growable_construction and result != null) types.columnarSumPayload(ty) else null;
+            const sum_return: ?SumReturn = if (selected) |payload| sum: {
+                const failure = types.failureVariantOf(ty).?;
+                break :sum .{
+                    .ordinary_variant = if (payload.variant == failure) types.successVariantOf(ty).? else failure,
+                    .ordinary_is_failure = payload.variant != failure,
+                    .written_layout = qualifiedResultStorage(self.ast, self.resolution, self.typing, key),
+                };
+            } else null;
             self.results.items[ordinal] = result;
             const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (key.body) {
                 .declaration => |decl| .{ .declaration = decl },
                 .closure => |closure| .{ .closure = self.typing.closureOf(closure).expr },
                 else => unreachable,
             };
+            if (key.body == .declaration) if (result) |fact| {
+                const raw = self.typing.raw_accesses;
+                const receiver = key.parameterStorage(0);
+                const declaration = key.body.declaration;
+                const columnar_source: ?types_mod.ArrayStorage = if (raw.columnarVectorSlice(declaration))
+                    .columnar_vec
+                else if (raw.columnarSliceSubspan(declaration))
+                    .columnar_range
+                else
+                    null;
+                if (columnar_source) |expected| {
+                    // These two adapters derive their descriptor layout from
+                    // the receiver, including the Some payload of subspan.
+                    const mode: Mode = if (receiver == expected) .columnar_range else if (receiver == .ordinary) .ordinary else .unresolved;
+                    self.seed(fact, mode);
+                    continue;
+                }
+            };
             if (execution.bodyFor(body_key)) |body|
-                try self.recordBody(execution, body, instance_id, result, pool, scope);
+                try self.recordBody(execution, body, instance_id, result, sum_return, pool, scope);
             try self.recordCalls(pool, instance_id, scope);
             if (self.table.array_storage_uses.get(instance_id)) |sites| {
                 for (sites.items) |site| {
@@ -2330,7 +2745,7 @@ const ArrayResultFlow = struct {
                 }
             }
         }
-        try self.finishSources();
+        try self.finishSources(pool);
         for (first_fact..self.nodes.items.len) |ordinal| {
             self.nodes.items[ordinal].built = true;
             try self.enqueue(@enumFromInt(ordinal));
@@ -2387,12 +2802,7 @@ const ArrayResultFlow = struct {
         for (self.pending.items) |site| {
             if (!live[site.instance.index()]) continue;
             const fact = self.nodes.items[self.values.get(site).?.index()];
-            const layout: ?types_mod.ArrayStorage = if (fact.ready) switch (fact.modes) {
-                @intFromEnum(Mode.ordinary) => .ordinary,
-                @intFromEnum(Mode.columnar) => .columnar,
-                else => null,
-            } else null;
-            if (layout) |storage| {
+            if (fact.storage()) |storage| {
                 const row = try values_by_instance.getOrPut(self.scratch, site.instance);
                 if (!row.found_existing) {
                     row.value_ptr.* = try kept.create(ArrayExpressionLayouts);
@@ -2403,11 +2813,11 @@ const ArrayResultFlow = struct {
             } else switch (self.ast.exprTag(site.expr)) {
                 .conditional, .match_, .match_read, .loop_, .unwrap_else => {
                     if ((try refused.getOrPut(self.scratch, site.expr)).found_existing) continue;
-                    const mixed = @intFromEnum(Mode.ordinary) | @intFromEnum(Mode.columnar);
-                    const message = if (fact.modes & mixed == mixed)
-                        "this control-flow join has incompatible array layouts"
-                    else
-                        "cannot establish a physical array layout for this control-flow join";
+                    const concrete_modes = fact.modes & ~@intFromEnum(Mode.unresolved);
+                    const growable = concrete_modes & (@intFromEnum(Mode.columnar_vec) | @intFromEnum(Mode.columnar_range)) != 0;
+                    const message = if (@popCount(concrete_modes) > 1)
+                        if (growable) "this control-flow join has incompatible collection layouts" else "this control-flow join has incompatible array layouts"
+                    else if (growable) "cannot establish a physical collection layout for this control-flow join" else "cannot establish a physical array layout for this control-flow join";
                     try sink.addError(.t_soa_layout, self.ast.fileOfExpr(site.expr), self.ast.exprSpan(site.expr), message, "produce the same layout on every incoming path with explicit relayout where needed");
                 },
                 else => {},
@@ -2415,12 +2825,10 @@ const ArrayResultFlow = struct {
         }
         for (self.assignments.items) |assignment| {
             if (!live[assignment.source.instance.index()]) continue;
-            const from = self.nodes.items[assignment.from.index()];
-            const to = self.nodes.items[assignment.to.index()];
-            const settled = from.ready and to.ready and
-                (from.modes == @intFromEnum(Mode.ordinary) or from.modes == @intFromEnum(Mode.columnar)) and
-                (to.modes == @intFromEnum(Mode.ordinary) or to.modes == @intFromEnum(Mode.columnar));
-            if (settled and from.modes == to.modes) continue;
+            const from = self.nodes.items[assignment.from.index()].storage();
+            const to = self.nodes.items[assignment.to.index()].storage();
+            const settled = from != null and to != null;
+            if (settled and from == to) continue;
             const expression = assignment.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
             const message = if (settled)
@@ -2432,10 +2840,16 @@ const ArrayResultFlow = struct {
         for (self.qualified_bindings.items) |binding| {
             if (!live[binding.source.instance.index()]) continue;
             const fact = self.nodes.items[binding.array.index()];
-            if (fact.ready and fact.modes == @intFromEnum(Mode.columnar)) continue;
+            if (fact.ready and fact.modes == @intFromEnum(binding.required)) continue;
             const expression = binding.source.expr;
             if ((try refused.getOrPut(self.scratch, expression)).found_existing) continue;
-            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`");
+            const message, const help = switch (binding.required) {
+                .columnar_range => .{ "this binding requires a columnar row range", "supply a range borrowed from columnar storage" },
+                .columnar_vec => .{ "this binding requires a columnar vector", "supply a vector with columnar storage" },
+                .columnar => .{ "this binding requires a columnar array", "construct the array in the binding or explicitly use `mem.to_soa`" },
+                .ordinary, .unresolved => unreachable,
+            };
+            try sink.addError(.t_soa_layout, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), message, help);
         }
     }
 
@@ -2478,6 +2892,7 @@ fn collectReachedInstances(
     builder: *const TableBuilder,
     canonical: ?[]const InstanceId,
     origins: ?*const std.AutoHashMapUnmanaged(InstanceId, InstanceId),
+    layout_flow: ?*const ArrayResultFlow,
 ) ![]InstanceId {
     const Walk = struct {
         gpa: std.mem.Allocator,
@@ -2504,8 +2919,18 @@ fn collectReachedInstances(
         const owner = walk.reached.items[cursor];
         const facts = builder.representation_facts.get(owner).?;
         if (facts.erased_callable) |callee| try walk.add(callee);
-        var calls = facts.calls.valueIterator();
-        while (calls.next()) |callee| try walk.add(callee.*);
+        var calls = facts.calls.iterator();
+        while (calls.next()) |call| {
+            // A refused call keeps its provisional target while layout
+            // settlement runs. That body is not reached through this site.
+            if (layout_flow) |flow| {
+                const site: ArrayResultFlow.Value = .{ .instance = owner, .expr = call.key_ptr.* };
+                if (flow.by_call.get(site)) |index| {
+                    if (flow.calls.items[index].refused) continue;
+                }
+            }
+            try walk.add(call.value_ptr.*);
+        }
         var placed_calls = facts.placed_calls.valueIterator();
         while (placed_calls.next()) |callee| try walk.add(callee.*);
         var protocols = facts.protocol_calls.valueIterator();
@@ -2551,22 +2976,46 @@ fn settleArrayResults(
         else
             targets.calls.getPtr(call.site.expr).?;
         var key = out.builder.instances.items[callee.index()].key;
-        var columns: std.ArrayList(u32) = .empty;
+        var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
         for (call.arguments) |argument| {
-            switch (flow.nodes.items[argument.fact.index()].modes) {
-                @intFromEnum(ArrayResultFlow.Mode.ordinary) => if (argument.columnar_required) {
-                    const selected = &flow.calls.items[index];
+            const selected = &flow.calls.items[index];
+            const storage = flow.nodes.items[argument.fact.index()].storage() orelse {
+                selected.refused = true;
+                continue;
+            };
+            if (storage.isGrowableColumnar() and key.body == .declaration) {
+                const declaration = key.body.declaration;
+                if (typing.raw_accesses.requiresContiguousCollection(declaration, argument.ordinal)) {
                     selected.refused = true;
-                    if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
-                },
-                @intFromEnum(ArrayResultFlow.Mode.columnar) => try columns.append(flow.scratch, argument.ordinal),
-                else => flow.calls.items[index].refused = true,
+                    selected.collection_refusal = .contiguous_rows;
+                    continue;
+                }
+                if (argument.ordinal == 0 and typing.raw_accesses.observesCollectionRow(declaration)) {
+                    selected.refused = true;
+                    selected.collection_refusal = .row_observation;
+                    continue;
+                }
+                if (argument.ordinal == 0 and call.split_has_indirect_callback) {
+                    selected.refused = true;
+                    selected.collection_refusal = .split_abi;
+                    continue;
+                }
+            }
+            if (argument.required != null and storage != argument.required.?) {
+                selected.refused = true;
+                if (selected.layout_mismatch == null) selected.layout_mismatch = argument;
+            } else if (storage != .ordinary) {
+                try layouts.append(flow.scratch, .{ .ordinal = argument.ordinal, .storage = storage });
             }
         }
         flow.calls.items[index].selected = true;
         const refused = flow.calls.items[index].refused;
         if (!refused) {
-            key.columnar_parameters = columns.items;
+            key.parameter_layouts = layouts.items;
+            if (key.body == .declaration and key.parameterStorage(0) == .columnar_vec) {
+                if (typing.raw_accesses.columnarVectorMethod(key.body.declaration)) |columnar|
+                    key.body = .{ .declaration = columnar };
+            }
             const selected = try out.builder.intern(key, program, &out.pool);
             callee.* = selected.id;
             var next = flow.results.items.len;
@@ -2581,7 +3030,7 @@ fn settleArrayResults(
             try flow.enqueue(fact);
         };
     }
-    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null);
+    const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null, &flow);
     const live = try flow.scratch.alloc(bool, flow.results.items.len);
     @memset(live, false);
     for (reached) |id| live[id.index()] = true;
@@ -2590,43 +3039,64 @@ fn settleArrayResults(
     for (flow.storage_uses.items) |tracked| {
         if (!live[tracked.instance.index()]) continue;
         const fact = flow.nodes.items[tracked.array.index()];
-        const required = switch (tracked.use.required) {
-            .ordinary => ArrayResultFlow.Mode.ordinary,
-            .columnar => ArrayResultFlow.Mode.columnar,
-        };
-        if (fact.ready and fact.modes == @intFromEnum(required)) continue;
+        if (fact.storage() == tracked.use.required) continue;
         const expression = tracked.use.at;
         if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
         const columnar = fact.modes & @intFromEnum(ArrayResultFlow.Mode.columnar) != 0;
+        const growable = fact.modes & (@intFromEnum(ArrayResultFlow.Mode.columnar_vec) | @intFromEnum(ArrayResultFlow.Mode.columnar_range)) != 0;
         const message = switch (tracked.use.kind) {
             .row_slice => if (columnar) typecheck.columnar_row_slice_message else "cannot establish contiguous row storage for this slice",
-            .row_observation => if (columnar) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
-            .row_walk => if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
-            .callable_abi => if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
-            .field => typecheck.array_field_layout_message,
-            .element => "an array element must match its declared array layout",
-            .variant_payload => if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
-            .newtype_base => if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
-            .capture => if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
+            .row_observation => if (columnar or growable) typecheck.columnar_row_observation_message else "cannot establish a contiguous address for this row",
+            .row_walk => if (growable) "a columnar collection cannot lend whole rows during iteration" else if (columnar) typecheck.columnar_row_walk_message else "cannot establish contiguous rows for this lending walk",
+            .callable_abi => if (tracked.use.required != .ordinary) "this argument does not match the callable's columnar storage layout" else if (growable) "a columnar collection cannot cross this callable ABI" else if (columnar) "a columnar array cannot cross this callable ABI" else "cannot establish contiguous array storage for this callable ABI",
+            .field => if (growable or tracked.use.required.isGrowableColumnar()) "this field initializer does not match its declared collection layout" else typecheck.array_field_layout_message,
+            .element => if (growable) "an array element must match its declared collection layout" else "an array element must match its declared array layout",
+            .variant_payload => if (growable) "a columnar collection cannot be stored in an ordinary variant payload" else if (columnar) "a columnar array cannot be stored in an ordinary variant payload" else "cannot establish ordinary array layout for this variant payload",
+            .newtype_base => if (growable) "a columnar collection cannot be stored in an ordinary newtype base" else if (columnar) "a columnar array cannot be stored in an ordinary newtype base" else "cannot establish ordinary array layout for this newtype base",
+            .capture => if (growable) "a columnar collection cannot be stored in an ordinary closure capture" else if (columnar) "a columnar array cannot be stored in an ordinary closure capture" else "cannot establish ordinary array layout for this closure capture",
         };
         const help = switch (tracked.use.kind) {
             .row_slice => typecheck.columnar_row_slice_help,
             .row_observation => typecheck.columnar_row_observation_help,
-            .row_walk => typecheck.columnar_row_walk_help,
-            .callable_abi => "pass an ordinary array or explicitly convert with `mem.to_aos`",
-            .field, .element, .variant_payload, .newtype_base, .capture => switch (required) {
-                .ordinary => "supply an ordinary array or convert with `mem.to_aos`",
+            .row_walk => if (growable) "iterate over indices and read fields or explicitly copy each row" else typecheck.columnar_row_walk_help,
+            .callable_abi => switch (tracked.use.required) {
+                .ordinary => if (growable) "call a known function directly or pass a collection with ordinary storage" else "pass an ordinary array or explicitly convert with `mem.to_aos`",
+                .columnar => "pass an array with columnar storage",
+                .columnar_range => "pass a range borrowed from a columnar owner",
+                .columnar_vec => "pass a vector with columnar storage",
+            },
+            .field, .element, .variant_payload, .newtype_base, .capture => switch (tracked.use.required) {
+                .ordinary => if (growable) "supply a collection with ordinary storage" else "supply an ordinary array or convert with `mem.to_aos`",
                 .columnar => "supply a columnar array or convert with `mem.to_soa`",
-                .unresolved => unreachable,
+                .columnar_range => "supply a range borrowed from a columnar owner",
+                .columnar_vec => "supply a vector with columnar storage",
             },
         };
         try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
     }
     for (flow.calls.items) |call| {
         if (!live[call.site.instance.index()] or (call.selected and !call.refused)) continue;
-        if (call.layout_mismatch != .none) {
-            const argument = call.layout_mismatch;
-            try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument), program.ast.exprSpan(argument), "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`");
+        if (call.collection_refusal != .none) {
+            const expression = call.site.expr;
+            if (!(try refused_uses.getOrPut(flow.scratch, expression)).found_existing) {
+                const message, const help = switch (call.collection_refusal) {
+                    .row_observation => .{ typecheck.columnar_row_observation_message, typecheck.columnar_row_observation_help },
+                    .split_abi => .{ "a columnar split needs a callback with a verified columnar View ABI", "pass a statically resolved closure" },
+                    .contiguous_rows => .{ "this operation requires contiguous row storage", "use indexed row copies or supply an ordinary collection" },
+                    .none => unreachable,
+                };
+                try sink.addError(.t_soa_layout, program.ast.fileOfExpr(expression), program.ast.exprSpan(expression), message, help);
+            }
+            continue;
+        }
+        if (call.layout_mismatch) |argument| {
+            const message, const help = switch (argument.required.?) {
+                .columnar => .{ "this parameter requires a columnar array", "pass an array with columnar storage or explicitly use `mem.to_soa`" },
+                .columnar_vec => .{ "this parameter requires a columnar vector", "pass a vector with columnar storage" },
+                .columnar_range => .{ "this parameter requires a columnar row range", "pass a range borrowed from a columnar owner" },
+                .ordinary => unreachable,
+            };
+            try sink.addError(.t_soa_layout, program.ast.fileOfExpr(argument.expression), program.ast.exprSpan(argument.expression), message, help);
             continue;
         }
         const expression = call.site.expr;
@@ -2642,28 +3112,31 @@ fn settleArrayResults(
         const instance = &out.builder.instances.items[id.index()];
         const result = flow.results.items[id.index()] orelse continue;
         const fact = flow.nodes.items[result.index()];
-        const mode = if (fact.ready) fact.modes else 0;
-        const declaration = instance.key.body;
-        if (declaration == .declaration and typecheck.qualifiedResult(flow.ast, flow.resolution, declaration.declaration) and
-            mode != @intFromEnum(ArrayResultFlow.Mode.columnar))
-        {
-            const written = flow.ast.declReturnRef(declaration.declaration).at;
-            try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`");
-            continue;
+        const storage = fact.storage();
+        if (qualifiedResultStorage(flow.ast, flow.resolution, typing, instance.key)) |required| {
+            if (storage != required) {
+                const message, const help = switch (required) {
+                    .columnar => .{ "this result requires a columnar array on every returning path", "construct the array in the result or explicitly use `mem.to_soa`" },
+                    .columnar_vec => .{ "this result requires a columnar vector on every returning path", "return a vector with columnar storage" },
+                    .columnar_range => .{ "this result requires a columnar row range on every returning path", "return a range borrowed from a columnar owner" },
+                    .ordinary => unreachable,
+                };
+                const written = flow.ast.declReturnRef(instance.key.body.declaration).at;
+                try sink.addError(.t_soa_layout, flow.ast.fileOf(written), flow.ast.tokenSpan(written), message, help);
+                continue;
+            }
         }
-        switch (mode) {
-            @intFromEnum(ArrayResultFlow.Mode.ordinary) => instance.array_result = .ordinary,
-            @intFromEnum(ArrayResultFlow.Mode.columnar) => instance.array_result = .columnar,
-            else => {
-                const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
-                try sink.addError(
-                    .t_soa_layout,
-                    program.ast.fileOfExpr(source.body),
-                    program.ast.exprSpan(source.body),
-                    "cannot establish one physical layout for this array result",
-                    "all returning paths must produce compatible layouts",
-                );
-            },
+        if (storage) |layout| {
+            instance.array_result = layout;
+        } else {
+            const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
+            try sink.addError(
+                .t_soa_layout,
+                program.ast.fileOfExpr(source.body),
+                program.ast.exprSpan(source.body),
+                "cannot establish one physical layout for this array result",
+                "all returning paths must produce compatible layouts",
+            );
         }
     }
 
@@ -2686,11 +3159,13 @@ fn settleArrayResults(
         var calls = facts.calls.iterator();
         while (calls.next()) |entry| {
             const expression = entry.key_ptr.*;
-            if (typing.call_index.functionValueOf(typing, expression) == null) continue;
+            const value = typing.call_index.functionValueOf(typing, expression) orelse continue;
             const target = out.builder.instances.items[entry.value_ptr.index()];
-            const body = target.key.body;
-            const written = body == .declaration and typecheck.hasQualifiedArraySignature(flow.ast, flow.resolution, body.declaration);
-            if (!written and target.key.columnar_parameters.len == 0 and target.array_result == .ordinary) continue;
+            const signature = typing.get(value.signature).callable;
+            const matches = target.array_result == signature.result_storage and for (typing.callableParams(signature), 0..) |param, ordinal| {
+                if (target.key.parameterStorage(@intCast(ordinal)) != param.storage) break false;
+            } else true;
+            if (matches) continue;
             if ((try refused_uses.getOrPut(flow.scratch, expression)).found_existing) continue;
             try sink.addError(.t_soa_layout, flow.ast.fileOfExpr(expression), flow.ast.exprSpan(expression), "this function value requires a columnar callable ABI", "call the function directly or use a wrapper with ordinary array parameters and results");
         }
@@ -3079,11 +3554,12 @@ fn discoverReporting(
     // both halves here so the sealed pool already contains every handle the
     // function header names.
     const answer = try walk.through(source.returns);
-    if (key.body == .declaration and typecheck.qualifiedResult(ast, resolution, source.decl) and answer != .poison) {
+    if (qualifiedResultStorage(ast, resolution, typing, key)) |required| {
         builder.reaches_physical_result = true;
-        if (!try pool.prepareColumnarArray(answer)) {
+        if (required.isGrowableColumnar()) builder.has_growable_construction = true;
+        if (answer != .poison and !try prepareQualifiedStorage(pool, typing, answer, required)) {
             const written = ast.declReturnRef(source.decl);
-            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified result requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
         }
     }
     _ = try walk.through(source.signature);
@@ -3099,10 +3575,13 @@ fn discoverReporting(
         const concrete = try walk.through(typing.bindingType(parameter));
         const ordinal = resolution.paramIndexOf(parameter);
         if (key.body == .declaration and typecheck.qualifiedParameter(ast, resolution, source.decl, ordinal) and
-            concrete != .poison and !try pool.prepareColumnarArray(concrete))
+            concrete != .poison)
         {
-            const written = ast.declParams(source.decl)[ordinal].written;
-            try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", "use a fixed array of owned, copyable records");
+            const required = typecheck.writtenColumnarStorage(typing.raw_accesses, pool.view(), concrete).?;
+            if (!try prepareQualifiedStorage(pool, typing, concrete, required)) {
+                const written = ast.declParams(source.decl)[ordinal].written;
+                try sink.addError(.t_soa_layout, ast.fileOf(written.at), ast.tokenSpan(written.at), "this qualified parameter requires owned, copyable records with a representable column layout", qualifiedSignatureHelp(required));
+            }
         }
     }
 
@@ -3153,30 +3632,46 @@ const Discovery = struct {
 
     /// Physical layout evidence for known arguments. A parameter reads the
     /// ABI of this instance; an annotated local reads its checked binding.
-    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) bool {
+    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) ?types_mod.ArrayStorage {
         var at = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(at) == .marked or self.ast.exprTag(at) == .copy_)
             at = self.ast.withoutGroups(self.ast.unaryOperand(at));
-        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return false;
+        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return null;
         const key = self.table.instances.items[self.owner.index()].key;
-        return bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) == .columnar;
+        const storage = bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) orelse return null;
+        return if (storage == .ordinary) null else storage;
     }
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
         var formed = key;
-        var columns: std.ArrayList(u32) = .empty;
-        defer columns.deinit(self.gpa);
+        var layouts: std.ArrayList(InstanceKey.ParameterLayout) = .empty;
+        defer layouts.deinit(self.gpa);
         if (self.typing.columnar_bindings.count() != 0 and
             (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration) and !self.ast.declIsExport(key.body.declaration))))
         {
             if (self.calls.callOf(self.typing, expression)) |normal| {
+                const parameters = self.typing.callableParams(self.typing.get(normal.signature).callable);
                 for (normal.args, 0..) |argument, ordinal| {
                     const required = key.body == .declaration and typecheck.qualifiedParameter(self.ast, self.resolution, key.body.declaration, ordinal);
-                    if (required or (argument != .none and self.knownColumnarArgument(argument)))
-                        try columns.append(self.gpa, @intCast(ordinal));
+                    const storage = if (required) required: {
+                        const ty = try self.through(parameters[ordinal].ty);
+                        break :required typecheck.writtenColumnarStorage(self.typing.raw_accesses, self.pool.view(), ty) orelse continue;
+                    } else if (argument != .none)
+                        self.knownColumnarArgument(argument) orelse continue
+                    else
+                        continue;
+                    try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = storage });
                 }
-                formed.columnar_parameters = columns.items;
+                formed.parameter_layouts = layouts.items;
             }
+        }
+        if (self.calls.functionValueOf(self.typing, expression)) |value| {
+            const signature = self.typing.get(value.signature).callable;
+            for (self.typing.callableParams(signature), 0..) |param, ordinal| {
+                if (param.storage == .ordinary) continue;
+                try layouts.append(self.gpa, .{ .ordinal = @intCast(ordinal), .storage = param.storage });
+            }
+            formed.parameter_layouts = layouts.items;
         }
         const target = try self.table.intern(formed, self.program, self.pool);
         const facts = self.table.representation_facts.get(self.owner).?;
@@ -3526,23 +4021,105 @@ const Discovery = struct {
     }
 
     fn requireArrayStorage(self: *Discovery, value: ExprId, storage: types_mod.StorageType, kind: @FieldType(ArrayStorageUse, "kind")) !void {
-        const row = columnarRowType(self.pool.view(), storage.ty) orelse return;
-        if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
+        const types = self.pool.view();
+        if (columnarRowType(types, storage.ty)) |row| {
+            if (self.pool.get(row).struct_.ownership_policy != .copyable) return;
+        } else {
+            if (!self.table.has_growable_construction) return;
+            switch (kind) {
+                .field, .element, .variant_payload, .newtype_base, .capture, .row_walk => {},
+                else => return,
+            }
+            if (!columnarCollectionCandidate(types, storage.ty)) return;
+        }
         try self.retainStorageUse(.{ .at = value, .array = value, .required = storage.array, .kind = kind });
     }
 
     fn requireRowObservation(self: *Discovery, operand: ExprId) !void {
-        if (try fixedArrayRowBase(self.ast, self.typing, self.pool, self.instance, operand)) |base|
+        if (try columnarRowBase(self.ast, self.typing, self.pool, self.instance, operand, self.table.has_growable_construction)) |base|
             try self.retainStorageUse(.{ .at = self.ast.withoutGroups(operand), .array = base, .kind = .row_observation });
     }
 
     fn recordFixedABIArguments(self: *Discovery, call_row: types_mod.NormalizedCall) !void {
-        for (call_row.args) |argument| {
+        const signature = self.typing.get(call_row.signature).callable;
+        for (call_row.args, self.typing.callableParams(signature)) |argument, param| {
             if (argument == .none) continue;
             const held = try self.through(self.typing.exprType(argument));
-            const receiver = self.pool.view().observedReceiver(held).receiver;
-            try self.requireArrayStorage(argument, .{ .ty = receiver, .array = .ordinary }, .callable_abi);
+            const types = self.pool.view();
+            const receiver = types.observedReceiver(held).receiver;
+            if (self.table.has_growable_construction and columnarCollectionCandidate(types, receiver)) {
+                try self.retainStorageUse(.{ .at = argument, .array = argument, .required = param.storage, .kind = .callable_abi });
+            } else {
+                try self.requireArrayStorage(argument, .{ .ty = receiver, .array = param.storage }, .callable_abi);
+            }
         }
+    }
+
+    fn prepareGpuRowSubmission(self: *Discovery, normal: types_mod.NormalizedCall, mode: types_mod.ArrayStorage) !bool {
+        const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(normal.args[2])) orelse return false;
+        if (value.target != .declared or value.implementation != null or value.type_args.len != 0) return false;
+        const callback = value.target.declared;
+        if (self.ast.declIsExtern(callback) or self.resolution.implEnclosing(callback) != .none) return false;
+        const bindings = self.resolution.parametersOf(callback);
+        if (bindings.len != 1) return false;
+        const fields = try self.gpuRowFields(bindings[0]) orelse return false;
+
+        const signature = self.typing.get(value.signature).callable;
+        const row = self.typing.callableParams(signature)[0].ty;
+        if (self.pool.get(row) != .struct_) return false;
+        const left = self.pool.view().fieldStorage(row, fields[0].index());
+        const right = self.pool.view().fieldStorage(row, fields[1].index());
+        if (left.array != .ordinary or right.array != .ordinary or !Typing.gpuElementType(left.ty) or
+            !Typing.gpuElementType(right.ty) or !Typing.gpuElementType(signature.result)) return false;
+
+        const submit_columns = self.table.gpu_submit_columns;
+        if (submit_columns == .none) return false;
+        const arguments = [3]TypeId{ left.ty, right.ty, signature.result };
+        const params = [_]types_mod.CallableParam{
+            .{ .spelling = "left", .convention = .read, .ty = left.ty, .default = .absent },
+            .{ .spelling = "right", .convention = .read, .ty = right.ty, .default = .absent },
+        };
+        const scalar_signature = try self.pool.internCallable(&params, signature.result, &.{}, .read);
+        const slice = self.raw_accesses.slice;
+        const slice_template = self.pool.typeOfDecl(slice) orelse return false;
+        const slices = [2]TypeId{
+            try self.pool.instantiate(slice_template, slice, &.{left.ty}),
+            try self.pool.instantiate(slice_template, slice, &.{right.ty}),
+        };
+        try self.table.gpu_row_submissions.put(self.gpa, normal.at, .{
+            .submit_columns = submit_columns,
+            .inputs = fields,
+            .slice_types = slices,
+            .arguments = arguments,
+            .scalar_signature = scalar_signature,
+        });
+        try self.retainStorageUse(.{ .at = normal.args[1], .array = normal.args[1], .required = mode, .kind = .callable_abi });
+        _ = try self.reference(.{ .body = .{ .declaration = submit_columns }, .args = &arguments, .self_ty = .poison });
+        return true;
+    }
+
+    // Build the candidate index once. MIR independently proves that the row
+    // is only used through those reads before constructing a device adapter.
+    fn gpuRowFields(self: *Discovery, binding: BindingId) !?[2]types_mod.FieldOrdinal {
+        if (self.table.gpu_row_fields == null) {
+            var fields: std.AutoHashMapUnmanaged(BindingId, GpuRowSubmission.Fields) = .empty;
+            errdefer fields.deinit(self.gpa);
+            var projections = self.typing.place_projections.valueIterator();
+            while (projections.next()) |projection| {
+                const field = projection.field orelse continue;
+                if (projection.column or projection.observations != 0) continue;
+                const base = self.ast.withoutGroups(projection.base);
+                if (!self.ast.refersToBinding(base)) continue;
+                const source = self.resolution.targetOf(base);
+                if (source == .none or self.resolution.kindOf(source) != .parameter) continue;
+                const entry = try fields.getOrPut(self.gpa, source);
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                entry.value_ptr.note(field);
+            }
+            self.table.gpu_row_fields = fields;
+        }
+        const fields = self.table.gpu_row_fields.?.get(binding) orelse return null;
+        return fields.ordered();
     }
 
     fn call(self: *Discovery, id: ExprId) std.mem.Allocator.Error!void {
@@ -3560,6 +4137,12 @@ const Discovery = struct {
             if (self.pool.get(carrier) != .enum_) return;
             for (call_node.args, 0..) |arg, index| {
                 const ty = try self.pool.variantFieldType(carrier, variant, @intCast(index));
+                if (self.table.has_growable_construction) {
+                    const types = self.pool.view();
+                    if (types.columnarSumPayload(carrier)) |payload| {
+                        if (payload.variant == variant and columnarCollectionCandidate(types, carrier)) continue;
+                    }
+                }
                 try self.requireArrayStorage(arg, .{ .ty = ty, .array = .ordinary }, .variant_payload);
             }
             return;
@@ -3600,6 +4183,9 @@ const Discovery = struct {
                 return;
             },
         };
+        if ((named == self.table.gpu_submit_rows or named == self.table.gpu_submit_view_rows) and
+            try self.prepareGpuRowSubmission(normal, .columnar_range)) return;
+        if (named == self.table.gpu_submit_vector_rows and try self.prepareGpuRowSubmission(normal, .columnar_vec)) return;
         if (try self.renderedInterpolation(id, named)) return;
         try self.checkConstantPreconditions(normal, named);
 
@@ -3653,6 +4239,7 @@ const Discovery = struct {
             try self.prepareArrayRelayout(normal);
             return;
         }
+        if (decl == self.raw_accesses.put) try self.recordFixedABIArguments(normal);
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
         if (self.ast.declIsExtern(decl) or self.ast.declIsExport(decl)) try self.recordFixedABIArguments(normal);
         if (self.ast.declBody(decl) == ExprId.none and !self.ast.declIsExtern(decl)) return;
@@ -3893,7 +4480,7 @@ const Discovery = struct {
     }
 
     fn comparisonTarget(self: *Discovery, expression: ExprId, role: ProtocolRole, trait: DeclId, operand: TypeId, found: Implemented) !void {
-        if (!ArrayResultFlow.canCarryColumnar(self.pool, operand)) return self.internImplemented(found);
+        if (columnarRowType(self.pool.view(), operand) == null) return self.internImplemented(found);
         if (self.ast.declIsExtern(found.member) or self.ast.declIsExport(found.member)) {
             const pair = self.ast.binary(expression);
             const storage: types_mod.StorageType = .{ .ty = operand, .array = .ordinary };
@@ -3919,7 +4506,12 @@ const Discovery = struct {
     fn walkFor(self: *Discovery, id: ExprId, tag: node.Expr.Tag, head: ExprId) std.mem.Allocator.Error!void {
         const walked = try self.through(self.typing.exprType(head));
         try self.expr(head);
-        if (tag != .for_) try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
+        const slice_sequence = self.table.has_growable_construction and slice: {
+            const collection = self.pool.view().collectionOf(walked) orelse break :slice false;
+            break :slice collection.kind == .slice;
+        };
+        if (tag != .for_ or slice_sequence)
+            try self.requireArrayStorage(head, .{ .ty = walked, .array = .ordinary }, .row_walk);
 
         switch (self.pool.view().get(walked)) {
             // A walk whose head diverges never asks what it yields.
@@ -4153,7 +4745,7 @@ const RequestFlow = struct {
                         // are distinct. Explicit written requests still apply.
                         try frame.answers.append(self.gpa, question.known);
                     },
-                    .product => if (view.seeds.items.len == 0) {
+                    .product, .range => if (view.seeds.items.len == 0) {
                         frame.direct = .unsupported;
                         return;
                     },
@@ -4628,7 +5220,7 @@ const RequestFlow = struct {
         const remap = try gpa.alloc(InstanceId, count);
         defer gpa.free(remap);
         @memset(remap, .none);
-        const reached = try collectReachedInstances(gpa, builder, canonical, origins);
+        const reached = try collectReachedInstances(gpa, builder, canonical, origins, null);
         defer gpa.free(reached);
         for (reached) |id| remap[id.index()] = id;
         // Stable original order keeps identity numbering deterministic. Allocate
@@ -4718,7 +5310,7 @@ const RequestFlow = struct {
             gpa.free(instance.key.args);
             gpa.free(instance.key.impl_args);
             gpa.free(instance.key.representations);
-            gpa.free(instance.key.columnar_parameters);
+            gpa.free(instance.key.parameter_layouts);
             gpa.free(instance.key.input_profiles);
             freeRequestPaths(gpa, instance.key.creator_results);
             freeRequestPaths(gpa, instance.key.schema_requests);
@@ -4995,12 +5587,13 @@ fn carriesArray(typing: anytype, ty: TypeId) bool {
     };
 }
 
-/// Runtime value intent can also travel with a checked element descriptor.
-/// Written representation requests still apply only to array type uses.
+/// Preserve caller requests on arrays and checked collection descriptors.
 fn carriesLaneStorage(flow: *RequestFlow, ty: TypeId) bool {
     const view = flow.out.pool.view();
     if (carriesArray(&view, ty)) return true;
-    const element = RequestValues.checkedViewElement(flow, RequestValues.ordinaryType(flow, ty)) orelse return false;
+    const ordinary = RequestValues.ordinaryType(flow, ty);
+    if (view.collectionOf(ordinary) != null) return true;
+    const element = RequestValues.checkedViewElement(flow, ordinary) orelse return false;
     return laneScalar(element);
 }
 
@@ -6053,7 +6646,9 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
         // Physical discovery can replace tentative targets even when no
         // body requests SIMD. Publish those targets without a SIMD graph.
-        if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or out.builder.reaches_physical_result) {
+        if (typing.columnar_bindings.count() != 0 or typing.columnar_fields.len != 0 or
+            out.builder.reaches_physical_result or out.builder.has_growable_construction)
+        {
             const identity = try gpa.alloc(InstanceId, out.builder.instances.items.len);
             defer gpa.free(identity);
             for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
@@ -7569,6 +8164,14 @@ const RequestBody = struct {
         }
     }
 
+    fn retainRangeRequest(self: *RequestBody, source: FactId, range: FactId) !void {
+        const flow = self.flow;
+        // Borrowing creates a descriptor with its own physical identity.
+        flow.views.physicalRecipe(range, .computation);
+        try flow.graph().connect(source, range);
+        flow.views.rangeRequest(source, range);
+    }
+
     fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
         const flow = self.flow;
         const ast = &flow.program.ast;
@@ -7668,6 +8271,25 @@ const RequestBody = struct {
             try flow.graph().connect(arguments.items[0], result);
             return;
         }
+        if (normal.target == .declared) {
+            const raw = flow.typing.raw_accesses;
+            if (raw.columnarVectorSlice(normal.target.declared)) {
+                try self.retainRangeRequest(arguments.items[0], result);
+                return;
+            }
+            if (raw.columnarSliceSubspan(normal.target.declared)) {
+                const parent = flow.values.by_fact.get(result).?;
+                const variant = flow.out.pool.view().successVariantOf(flow.values.typeOf(parent)).?;
+                const part: ComponentProjection = .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } };
+                const payload = try flow.values.project(flow, parent, part);
+                const range = try flow.createValue(flow.values.typeOf(payload), false);
+                try self.retainRangeRequest(arguments.items[0], range);
+                flow.views.product(result);
+                try flow.views.field(flow.gpa, result, part, range);
+                try self.join(range, flow.values.rootFact(payload));
+                return;
+            }
+        }
         try self.keptCallbacks(normal, arguments.items);
         if (normal.target == .closure_recovery) {
             // Checking already selected this closure's exact capture record.
@@ -7697,6 +8319,21 @@ const RequestBody = struct {
         else
             try self.unplaced_calls.put(flow.gpa, id, {});
         const key = flow.out.builder.instances.items[logical.index()].key;
+        const caller = flow.out.builder.instances.items[self.owner.index()].key.body;
+        if (key.body == .closure and caller == .declaration and
+            flow.typing.raw_accesses.columnarSplitSource(caller.declaration) != null and
+            ast.blockOf(self.source.body).tail == id)
+        {
+            // The canonical split lends both ranges of the incoming owner.
+            // Transfer its request to the callback arguments only.
+            for (arguments.items[0..2]) |*argument| {
+                const ty = flow.values.typeOf(flow.values.by_fact.get(argument.*).?);
+                const range = try flow.createValue(ty, false);
+                try self.join(argument.*, range);
+                try self.retainRangeRequest(self.facts.parameters.items[0], range);
+                argument.* = range;
+            }
+        }
         if (key.body == .erased_entry) {
             const callable = key.body.erased_entry.callable;
             if (flow.out.pool.get(callable) == .closure and flow.out.pool.get(callable).closure.environment == .unit) {
@@ -8059,7 +8696,7 @@ const RequestPatterns = struct {
         state: types_mod.BoundAdmissionId,
         ordinal: u32,
     };
-    const Nominal = struct { declaration: DeclId, arguments: []const Id };
+    const Nominal = struct { declaration: DeclId, arguments: []const Id, requested: bool = false };
     const Node = struct {
         kind: enum { array, nominal, callable, parameter, call_input, creator_result, projection, admission, joined },
         requested: bool = false,
@@ -8076,11 +8713,12 @@ const RequestPatterns = struct {
         pub fn hash(_: @This(), key: Nominal) u64 {
             var h = std.hash.Wyhash.init(0);
             std.hash.autoHash(&h, key.declaration);
+            std.hash.autoHash(&h, key.requested);
             h.update(std.mem.sliceAsBytes(key.arguments));
             return h.final();
         }
         pub fn eql(_: @This(), a: Nominal, b: Nominal) bool {
-            return a.declaration == b.declaration and std.mem.eql(Id, a.arguments, b.arguments);
+            return a.declaration == b.declaration and a.requested == b.requested and std.mem.eql(Id, a.arguments, b.arguments);
         }
     };
     const CallableContext = struct {
@@ -8224,14 +8862,18 @@ const RequestPatterns = struct {
     }
 
     fn nominal(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id) !Id {
-        const key: Nominal = .{ .declaration = declaration, .arguments = arguments };
+        return self.nominalRequest(gpa, declaration, arguments, false);
+    }
+
+    fn nominalRequest(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id, requested: bool) !Id {
+        const key: Nominal = .{ .declaration = declaration, .arguments = arguments, .requested = requested };
         const entry = try self.nominals.getOrPut(gpa, key);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.nominals.remove(key);
         const owned = try gpa.dupe(Id, arguments);
         errdefer gpa.free(owned);
         const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned });
+        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned, .requested = requested });
         entry.key_ptr.arguments = owned;
         entry.value_ptr.* = id;
         return id;
@@ -8885,7 +9527,7 @@ const RequestTypeUses = struct {
                             continue;
                         };
                         const value = if (binding != .none and flow.resolution.kindOf(binding) == .declared_type)
-                            try self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{})
+                            try self.patterns.nominalRequest(flow.gpa, flow.resolution.declaredBy(binding), &.{}, ref.simd)
                         else
                             Id.ordinary;
                         try self.normalized.put(flow.gpa, query, value);
@@ -8917,7 +9559,18 @@ const RequestTypeUses = struct {
             }
             const value = switch (frame.action) {
                 .enter => unreachable,
-                .alias => results.pop().?,
+                .alias => alias: {
+                    const target = results.pop().?;
+                    if (!ref.simd or (ref.kind != .named and ref.kind != .selection))
+                        break :alias target;
+                    if (target != .ordinary) {
+                        const ordinal = @intFromEnum(target) - 1;
+                        if (self.patterns.nodes.items(.kind)[ordinal] == .nominal)
+                            break :alias try self.patterns.nominalRequest(flow.gpa, self.patterns.nodes.items(.declaration)[ordinal], self.patterns.nodes.items(.arguments)[ordinal], true);
+                    }
+                    const request = try self.patterns.nominalRequest(flow.gpa, .none, &.{}, true);
+                    break :alias try self.patterns.joined(flow.gpa, &.{ target, request });
+                },
                 .array => try self.patterns.array(flow.gpa, ref.simd, results.items[frame.start]),
                 .product => try self.patterns.nominal(flow.gpa, .none, results.items[frame.start..]),
                 .callable => try self.patterns.callable(flow.gpa, results.items[frame.start..]),
@@ -8978,7 +9631,7 @@ const RequestTypeUses = struct {
                     continue;
                 },
                 .application => application: {
-                    const environment_id = try self.patterns.nominal(flow.gpa, frame.declaration, results.items[frame.start..]);
+                    const environment_id = try self.patterns.nominalRequest(flow.gpa, frame.declaration, results.items[frame.start..], ref.simd);
                     results.shrinkRetainingCapacity(frame.start);
                     if (!frame.alias) break :application environment_id;
                     const accepted = flow.typing.typeApplicationArgumentsAt(ref.name).?;
@@ -9357,10 +10010,10 @@ const RequestValues = struct {
         const patterns = &flow.type_uses.patterns;
         const index = @intFromEnum(pattern) - 1;
         switch (patterns.nodes.items(.kind)[index]) {
-            .array => if (patterns.nodes.items(.requested)[index]) {
+            .array, .nominal => if (patterns.nodes.items(.requested)[index]) {
                 try flow.graph().connect(try flow.graph().add(true), self.rootFact(value));
             },
-            .nominal, .callable => {},
+            .callable => {},
             .joined => {
                 // Copy the owned run: recursive seeding may grow the pattern
                 // interner, but never changes this immutable argument slice.
@@ -9841,7 +10494,7 @@ const RequestViewGraph = struct {
         }
     };
     const Origin = struct { site: @import("../ownership/cfg.zig").ValueFlow.ValueSite, set: @import("../ownership/cfg.zig").AliasRoutes.SetId };
-    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed };
+    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed, range };
     // Request dependency is not value equality: negate(x), for example, may
     // inherit x's request while producing a different value. This recipe is
     // recorded by the existing expression consumer, never inferred from modes.
@@ -10009,6 +10662,18 @@ const RequestViewGraph = struct {
         try self.nodes.items(.sources)[to.index()].append(gpa, from);
     }
 
+    fn rangeRequest(self: *@This(), source: RepresentationFacts.FactId, destination: RepresentationFacts.FactId) void {
+        const from = self.by_fact.get(source) orelse return;
+        const to = self.by_fact.get(destination) orelse return;
+        const kind = self.nodes.items(.kind)[to.index()];
+        std.debug.assert(kind == .unknown or kind == .forward);
+        self.assertSourceMutable(to);
+        // A new descriptor inherits traversal intent. Its header fields do
+        // not project through the owner's type.
+        self.nodes.items(.kind)[to.index()] = .range;
+        self.nodes.items(.parent)[to.index()] = from;
+    }
+
     fn select(self: *@This(), destination: RepresentationFacts.FactId, parent: RepresentationFacts.FactId, step: ComponentProjection) void {
         const to = self.by_fact.get(destination) orelse return;
         const from = self.by_fact.get(parent) orelse return;
@@ -10095,7 +10760,7 @@ const RequestPhysicalValues = struct {
         switch (view.kind) {
             .ordinary => return if (query.field == null) .atom else .unknown,
             .input => return .atom,
-            .unknown, .unsupported => return .unknown,
+            .unknown, .unsupported, .range => return .unknown,
             .forward => return if (view.sources.items.len == 0) .unknown else .sources,
             .product => {
                 const field = query.field orelse return .atom;
@@ -10915,6 +11580,14 @@ const RequestViewEvaluator = struct {
                     .forward => for (view.sources.items) |source| {
                         try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
                     },
+                    .range => {
+                        if (query.path == .root)
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = .root })
+                        else if (view.sources.items.len == 0)
+                            merge(&frames.items[top].answer, null);
+                        for (view.sources.items) |source|
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                    },
                     .selected => {
                         const path = try self.prepend(view.projection, query.path);
                         try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = path });
@@ -11053,8 +11726,8 @@ const RequestViewContext = struct {
                 const patterns = &flow.type_uses.patterns;
                 const index = @intFromEnum(current) - 1;
                 break :result switch (patterns.nodes.items(.kind)[index]) {
-                    .array => patterns.nodes.items(.requested)[index],
-                    .nominal, .callable => false,
+                    .array, .nominal => patterns.nodes.items(.requested)[index],
+                    .callable => false,
                     .parameter, .call_input, .creator_result, .projection, .admission, .joined => null,
                 };
             }
@@ -11231,8 +11904,8 @@ const RequestProfileSeeds = struct {
                 const patterns = &seeds.flow.type_uses.patterns;
                 const ordinal = @intFromEnum(pattern) - 1;
                 return switch (patterns.nodes.items(.kind)[ordinal]) {
-                    .array => if (patterns.nodes.items(.requested)[ordinal]) seeds.store.input(.constant) else .empty,
-                    .nominal, .callable => .empty,
+                    .array, .nominal => if (patterns.nodes.items(.requested)[ordinal]) seeds.store.input(.constant) else .empty,
+                    .callable => .empty,
                     .parameter => selected: {
                         const parameter = patterns.nodes.items(.parameter_key)[ordinal];
                         const owner = source.written.owner;
@@ -11842,8 +12515,12 @@ const RequestProfileBuilder = struct {
                     },
                     .unsupported => frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed),
                     .selected => try frame.dependencies.append(self.gpa, .{ .source = .{ .view = view.parent.?, .owner = query.owner, .environment = query.environment } }),
-                    .forward => for (view.sources.items) |input| {
-                        try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                    .forward, .range => {
+                        for (view.sources.items) |input| {
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                        }
+                        if (view.kind == .range)
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = view.parent.?, .owner = query.owner, .environment = query.environment } });
                     },
                     .borrowed => {
                         if (view.parent) |target| try frame.dependencies.append(self.gpa, .{ .source = .{ .view = target, .owner = query.owner, .environment = query.environment } });
@@ -11931,6 +12608,7 @@ const RequestProfileBuilder = struct {
             .source => |source_query| {
                 const view = flow.views.nodes.get(source_query.view.index());
                 const fixed = if (view.seeds.items.len == 0) SupportId.empty else try self.seeds.written(view.seeds.items, try self.annotationOwner(source_query.owner));
+                const inputs = if (view.kind == .range) answers[0 .. answers.len - 1] else answers;
                 var base: Id = .none;
                 if (view.kind == .selected) {
                     std.debug.assert(answers.len == 2);
@@ -11938,7 +12616,7 @@ const RequestProfileBuilder = struct {
                 } else {
                     var different = false;
                     var have_source = false;
-                    for (answers) |answer| {
+                    for (inputs) |answer| {
                         if (!have_source) {
                             base = answer;
                             have_source = true;
@@ -11948,10 +12626,23 @@ const RequestProfileBuilder = struct {
                     if (different) {
                         if (self.numericLeaf(view.ty) or self.scalar(view.ty)) {
                             var merged: Mode = .ordinary;
-                            for (answers) |answer| merged = merge(merged, self.mode(answer));
+                            for (inputs) |answer| merged = merge(merged, self.mode(answer));
                             if (view.kind == .borrowed and view.parent == null) merged = merge(merged, .unknown);
                             base = try self.leaf(view.ty, merged);
-                        } else base = try self.choice(view.ty, answers);
+                        } else base = try self.choice(view.ty, inputs);
+                    }
+                }
+                if (view.kind == .range) {
+                    const intent = self.mode(answers[answers.len - 1]);
+                    if (base == .none) {
+                        base = try self.leaf(view.ty, intent);
+                    } else {
+                        const request = switch (intent) {
+                            .ordinary => SupportId.empty,
+                            .unknown => try self.seeds.leaf(.unknown),
+                            .requested => try self.seeds.store.input(.constant),
+                        };
+                        base = try self.annotation(base, view.ty, request);
                     }
                 }
                 return self.annotation(base, view.ty, fixed);
@@ -13709,7 +14400,7 @@ test "columnar field preparation leaves unrelated generic parts unwritten" {
     try testing.expect(pool.isShell(deferred));
 
     var prepared = Sink.init(gpa);
-    try prepareQualifiedFieldColumns(&prepared, &resolved.expanded, &pool);
+    try prepareQualifiedFields(&prepared, &resolved.expanded, &typing, &pool);
     try testing.expect(!prepared.hasErrors());
     try testing.expect(pool.isShell(deferred));
 }

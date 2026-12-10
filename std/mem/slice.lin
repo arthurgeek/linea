@@ -157,6 +157,8 @@ impl[T] Slice[T] {
 
     // Return the `count` elements from `start`, or None when they do not all
     // lie within the view. An empty span at the end of the view is accepted.
+    // For a columnar instance, the compiler narrows the live row descriptor
+    // and keeps its original backing and capacity.
     pub fn subspan(self: Self, start: UInt64, count: UInt64) -> Option[Slice[T]] where carries(self) {
         if start > self.len {
             .None

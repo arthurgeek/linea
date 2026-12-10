@@ -1705,6 +1705,19 @@ pub const Phase = struct {
         try self.set(dst.root, v);
     }
 
+    const StorageFacts = struct { deps: SetId, marks: MarkId };
+
+    fn borrowedStorage(self: *Phase, base: Base, ty: TypeId) !StorageFacts {
+        const window = self.accessOf(base, ty);
+        var deps = if (base.carrier != no_entity) try self.project(self.deps[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
+        const marks = if (base.carrier != no_entity) try self.projectMarks(self.stale[base.carrier], window, .pointee, viewsBorrowed(base)) else empty_set;
+        if (base.root != no_entity) {
+            const held = window.first();
+            deps = try self.cons(.{ .hoff = 0, .hlen = held.len, .root = base.root, .off = held.off, .len = held.len, .role = .view }, deps);
+        }
+        return .{ .deps = deps, .marks = marks };
+    }
+
     /// What a register value carries once stored through an address of
     /// `ty`: at the bytes written, or at the part of the first element for
     /// a strided write.
@@ -1856,13 +1869,85 @@ pub const Phase = struct {
                 // holds what those bytes hold, relative to them, and observes
                 // them as a whole -- the part of the first element, for an
                 // element chosen at run time.
-                const window = self.accessOf(b, mir.typeOf(a));
-                var deps = if (b.carrier != no_entity) try self.project(self.deps[b.carrier], window, .pointee, viewsBorrowed(b)) else empty_set;
-                const marks = if (b.carrier != no_entity) try self.projectMarks(self.stale[b.carrier], window, .pointee, viewsBorrowed(b)) else empty_set;
-                if (b.root != no_entity) {
-                    const r = window.first();
-                    deps = try self.cons(.{ .hoff = 0, .hlen = r.len, .root = b.root, .off = r.off, .len = r.len, .role = .view }, deps);
+                const borrowed = try self.borrowedStorage(b, mir.typeOf(a));
+                try self.define(id, borrowed.deps, borrowed.marks);
+            },
+            .columnar_vec_range => {
+                const p = mir.binaryOf(id);
+                const owner = self.base[p.rhs.index()];
+                const destination = self.base[p.lhs.index()];
+                const owner_type = mir.typeOf(p.rhs);
+                try self.use(id, p.rhs, owner, owner_type, false);
+                const borrowed = try self.borrowedStorage(owner, owner_type);
+                try self.writeFrom(id, p.lhs, destination, mir.typeOf(p.lhs), borrowed.deps, borrowed.marks);
+            },
+            .columnar_subspan => {
+                const part = mir.subspanOf(id);
+                const source = self.base[part.source.index()];
+                const destination = self.base[part.destination.index()];
+                const source_type = mir.typeOf(part.source);
+                try self.use(id, part.source, source, source_type, false);
+                const payload = self.module.types.columnarSumLayout(mir.storageOf(part.destination)).?;
+                const placement: Placement = .{ .at = .{
+                    .off = payload.offset,
+                    .len = self.module.layoutOfStorage(payload.payload).size,
+                    .structure = true,
+                } };
+                const from = self.accessOf(source, source_type);
+                const deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, placement, viewsRead(source)) else empty_set;
+                const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, placement, viewsRead(source)) else empty_set;
+                try self.writeFrom(id, part.destination, destination, mir.typeOf(part.destination), deps, marks);
+            },
+            .columnar_split => {
+                const split = mir.columnarSplitOf(id);
+                const owner = self.base[split.owner.index()];
+                const owner_type = mir.typeOf(split.owner);
+                try self.use(id, split.owner, owner, owner_type, false);
+                const borrowed = try self.borrowedStorage(owner, owner_type);
+                for ([_]InstId{ split.left, split.right }) |half|
+                    try self.writeFrom(id, half, self.base[half.index()], mir.typeOf(half), borrowed.deps, borrowed.marks);
+            },
+            .columnar_slice, .columnar_view => {
+                const column = mir.columnProjectionOf(id);
+                const source = self.base[column.owner.index()];
+                const ty = mir.typeOf(column.owner);
+                try self.use(id, column.owner, source, ty, false);
+                const borrowed: StorageFacts = if (mir.storageOf(column.owner).array == .columnar_vec)
+                    try self.borrowedStorage(source, ty)
+                else existing: {
+                    const from = self.accessOf(source, ty);
+                    break :existing .{
+                        .deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, .pointee, .keep) else empty_set,
+                        .marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, .pointee, .keep) else empty_set,
+                    };
+                };
+                try self.writeFrom(id, column.destination, self.base[column.destination.index()], mir.typeOf(column.destination), borrowed.deps, borrowed.marks);
+            },
+            .columnar_read, .columnar_write => {
+                const field = mir.columnTransferOf(id);
+                const collection = self.base[field.collection.index()];
+                const collection_type = mir.typeOf(field.collection);
+                const value = self.base[field.value.index()];
+                const value_type = mir.typeOf(field.value);
+                try self.use(id, field.collection, collection, collection_type, false);
+                if (mir.tagOf(id) == .columnar_write) {
+                    try self.use(id, field.value, value, value_type, false);
+                    if (collection.root != no_entity) try self.invalidate(collection.root, self.accessOf(collection, collection_type), id);
+                } else try self.writeFrom(id, field.value, value, value_type, empty_set, empty_set);
+            },
+            .columnar_field_addr => {
+                const owner = mir.columnTransferOf(id).collection;
+                const source = self.base[owner.index()];
+                const ty = mir.typeOf(owner);
+                try self.use(id, owner, source, ty, false);
+                if (mir.storageOf(owner).array == .columnar_vec) {
+                    const borrowed = try self.borrowedStorage(source, ty);
+                    try self.define(id, borrowed.deps, borrowed.marks);
+                    return;
                 }
+                const from = self.accessOf(source, ty);
+                const deps = if (source.carrier != no_entity) try self.project(self.deps[source.carrier], from, .pointee, .keep) else empty_set;
+                const marks = if (source.carrier != no_entity) try self.projectMarks(self.stale[source.carrier], from, .pointee, .keep) else empty_set;
                 try self.define(id, deps, marks);
             },
             .load_indirect => {
