@@ -7,18 +7,16 @@ runs:
 
     # The cache action merges the restored SQLite database into the running
     # store. Different schema versions can have different ValidPaths columns.
-    - name: Read the Nix store schema version
+    - name: Fingerprint the Nix store schema
       id: nix-schema
       shell: bash
       run: |
-        schema=$(cat /nix/var/nix/db/schema)
-        if [[ ! "$schema" =~ ^[0-9]+$ ]]; then
-          printf 'Unexpected Nix store schema version\n' >&2
-          exit 1
-        fi
-        printf 'version=%s\n' "$schema" >> "$GITHUB_OUTPUT"
+        db=/nix/var/nix/db/db.sqlite
+        query='SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name;'
+        fingerprint=$(sudo sqlite3 -readonly "$db" "$query" | sha256sum)
+        printf 'fingerprint=%s\n' "${fingerprint%% *}" >> "$GITHUB_OUTPUT"
 
     - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
       with:
-        primary-key: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.version }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-        restore-prefixes-first-match: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.version }}-
+        primary-key: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.fingerprint }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+        restore-prefixes-first-match: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.fingerprint }}-
