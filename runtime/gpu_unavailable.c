@@ -155,6 +155,13 @@ long linea_gpu_reduce_after(unsigned long predecessor, unsigned long input, unsi
     return linea_gpu_reduce(input, output, kernel, count, initial_bits);
 }
 
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                              unsigned long kernel, unsigned long batches, unsigned long rows,
+                              unsigned long inner, unsigned long columns) {
+    (void)batches;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns) {

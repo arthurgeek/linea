@@ -9,15 +9,19 @@ pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
 }
 
 pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !void {
-    return writeProduct(w, profile, Bindings.homogeneous(word), null);
+    return writeProduct(w, profile, Bindings.homogeneous(word), null, false);
 }
 
 pub fn writeEpilogue(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindings, entry: []const u8) !void {
-    return writeProduct(w, profile, bindings, entry);
+    return writeProduct(w, profile, bindings, entry, false);
 }
 
-fn writeProduct(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindings, epilogue: ?[]const u8) !void {
-    const Field = enum { value_type, initialize, step, store };
+pub fn writeBatched(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !void {
+    return writeProduct(w, profile, Bindings.homogeneous(word), null, true);
+}
+
+fn writeProduct(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindings, epilogue: ?[]const u8, batched: bool) !void {
+    const Field = enum { entry, value_type, initialize, right_base, right_index, step, store };
     const wide = bindings.input != .narrow;
     const native = profile != .software or wide;
     const float_type = if (wide) "f64" else "f32";
@@ -25,6 +29,20 @@ fn writeProduct(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindin
     try bindings.write(w, parts.first());
     while (parts.next()) |field| {
         switch (std.meta.stringToEnum(Field, field).?) {
+            .entry => try w.writeAll(if (batched) "linea_batched_matmul" else "linea_matmul"),
+            .right_base => if (batched) try w.writeAll(
+                \\      %rows_pointer = spirv.AccessChain %pc[%one] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+                \\      %rows = spirv.Load "PushConstant" %rows_pointer : i32
+                \\      %batch = spirv.UDiv %row, %rows : i32
+                \\      %right_size = spirv.IMul %inner, %columns : i32
+                \\      %right_base = spirv.IMul %batch, %right_size : i32
+                \\
+            ),
+            .right_index => if (batched) try w.writeAll(
+                \\        %relative = spirv.IAdd %bbase, %column : i32
+                \\        %bi = spirv.IAdd %right_base, %relative : i32
+                \\
+            ) else try w.writeAll("        %bi = spirv.IAdd %bbase, %column : i32\n"),
             .value_type => try w.writeAll(if (native) float_type else "i32"),
             .initialize => if (native) try w.print(
                 \\      %initial = spirv.Constant 0.0 : {0s}
