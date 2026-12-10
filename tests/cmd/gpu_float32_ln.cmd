@@ -3,11 +3,9 @@ Vulkan 1.1 images in every binary32 arithmetic profile without opening a device.
 
   $ cat > logarithm.lin <<'LINEA'
   > import std.gpu
-  >
   > fn logarithm_element(value: Float32) -> Float32 {
   >     value.ln()
   > }
-  >
   > fn main() -> UInt8 {
   >     defer let device = gpu.Device.open().unwrap()
   >     defer let input = device.matrix([[Float32(2.0), 4.0]]).unwrap()
