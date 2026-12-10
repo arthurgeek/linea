@@ -80,7 +80,10 @@ test "batches are seeded and targets are shifted by one raw byte" {
     testing.assert_eq(train[0].tokens, [UInt32(128), 255, 3], "first window did not preserve raw token IDs")?
     testing.assert_eq(train[0].targets, [UInt32(255), 3, 4], "first target window is out of alignment")?
     testing.assert_eq(train[1].tokens, [UInt32(0), 128, 255], "seeded sampling changed the second offset")?
+    testing.assert_eq(train[1].targets, [UInt32(128), 255, 3], "second training target is out of alignment")?
     testing.assert_eq(valid[0].tokens, [UInt32(241), 242, 243], "validation reached the training region")?
+    testing.assert_eq(valid[0].targets, [UInt32(242), 243, 244], "first validation target is out of alignment")?
+    testing.assert_eq(valid[1].tokens, [UInt32(240), 241, 242], "validation changed the second seeded offset")?
     testing.assert_eq(valid[1].targets, [UInt32(241), 242, 243], "validation reached beyond its region")?
 }
 
