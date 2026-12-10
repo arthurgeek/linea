@@ -1,0 +1,75 @@
+import std.tensor
+
+struct EmptyStorage { element: UInt8 }
+
+impl Release for EmptyStorage {
+    fn release(sink self: Self) {
+        let _ = self.element
+    }
+}
+
+impl tensor.Storage[Float32] for EmptyStorage {
+    type Error = tensor.CpuError
+
+    fn shape_error() -> Self.Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        UInt64(self.element)
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = initial
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = rows + inner + columns
+        .Err(.Shape)
+    }
+}
+
+impl tensor.BatchedMatmulStorage[Float32] for EmptyStorage {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        if batches == 2 && rows == 0 && inner == 3 && columns == 0 {
+            .Ok(.{ element = 0 })
+        } else {
+            .Err(.Shape)
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    let l: Result[tensor.Tensor[Float32, 3, EmptyStorage], tensor.CpuError] = tensor.Tensor.from_storage(EmptyStorage { element = 0 }, [UInt64(2), 0, 3])
+    let r: Result[tensor.Tensor[Float32, 3, EmptyStorage], tensor.CpuError] = tensor.Tensor.from_storage(EmptyStorage { element = 0 }, [UInt64(2), 3, 0])
+    defer let left = l.unwrap()
+    defer let right = r.unwrap()
+    match left.batched_matmul(right) {
+        Ok(value) => {
+            value.release()
+            0
+        },
+        Err(Shape) => 2,
+        Err(_) => 3,
+    }
+}
