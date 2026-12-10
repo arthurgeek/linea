@@ -60,7 +60,7 @@ impl tensor.PermutationStorage[Float32] for EmptyStorage {
         match check {
             Ok(value) => {
                 value.release()
-                .Ok(.{ element = 1 })
+                .Err(.Allocation(.Exhausted))
             },
             Err(err) => .Err(err),
         }
