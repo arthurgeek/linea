@@ -7737,6 +7737,16 @@ infinity, produces the canonical positive quiet NaN if any element is NaN,
 and prefers positive zero when both signs of zero occur at the maximum.
 Empty groups return the corresponding starting value.
 
+`tensor.slice(origin, extent)` is available to storage implementing
+`SliceStorage[T]`. Both arrays have the tensor's rank. The result has the same
+rank and the requested extents. Each origin and extent must describe a range
+inside the corresponding axis. A zero extent may start at the end of an axis.
+An invalid range reports the storage's shape error before output allocation.
+A rank-zero slice uses two empty arrays and copies the scalar. The result is
+owned in the input's allocation domain and preserves element bits. A device
+slice uses the same word-copy kernel as broadcasting and remains resident.
+See [ADR 0343](adr/0343-tensor-slices-copy-a-checked-window.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

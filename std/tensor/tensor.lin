@@ -284,6 +284,60 @@ fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64;
     .Some(.{ input = copy(input), output, selected, strides, count })
 }
 
+pub trait SliceStorage[T]: Storage[T] {
+    fn slice[let rank: UInt64](self: Self, plan: SlicePlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct SlicePlan[let rank: UInt64] {
+    relative: BroadcastPlan[rank],
+    first: UInt64,
+}
+
+impl[let rank: UInt64] SlicePlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        self.relative.dimensions()
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        self.relative.source_strides()
+    }
+
+    pub fn source_offset(self: Self) -> UInt64 {
+        self.first
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.relative.source_length()
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.relative.length()
+    }
+}
+
+fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], extent: [UInt64; rank]) -> Option[SlicePlan[rank]] {
+    for axis in UInt64(0)..rank {
+        if origin[axis] > input[axis] || extent[axis] > input[axis] - origin[axis] {
+            return .None
+        }
+    }
+    let source_count = element_count(input)?
+    let count = element_count(extent)?
+    var strides: [UInt64; rank] = mem.filled(0)
+    var first = UInt64(0)
+    if count != 0 {
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            first += origin[axis] * stride
+            strides[axis] = stride
+            stride *= input[axis]
+        }
+    }
+    .Some(.{ relative = .{ shape = copy(extent), strides, source_count, count }, first })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -708,6 +762,16 @@ test "tensor axis reductions drop only selected dimensions and preserve seeded s
     testing.assert_eq(dropped.dimensions(), [UInt64(1), 2], "dropping removed an unselected singleton")?
     testing.assert_eq(kept.values(), expected.as_slice(), "kept result lost a seeded sum")?
     testing.assert_eq(dropped.values(), expected.as_slice(), "dropped result lost a seeded sum")?
+}
+
+impl[T, let rank: UInt64, S: SliceStorage[T]] Tensor[T, rank, S] {
+    pub fn slice(self: Self, origin: [UInt64; rank], extent: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = slice_plan(self.shape, origin, extent) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.slice(plan)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

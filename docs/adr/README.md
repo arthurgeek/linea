@@ -157,6 +157,7 @@ true of a different implementation.
 | [0338](0338-tensor-axis-permutation-copies-within-its-storage-domain.md) | Tensor axis permutation copies within its storage domain | Accepted. Extends 0337 |
 | [0339](0339-tensor-axis-reductions-fold-in-row-major-order.md) | Tensor axis reductions fold in row-major order | Accepted. Extends 0337 |
 | [0342](0342-batched-matrix-products-share-strict-contraction.md) | Batched matrix products share strict contraction | Accepted. Extends 0309 |
+| [0343](0343-tensor-slices-copy-a-checked-window.md) | Tensor slices copy a checked window | Accepted. Extends 0337 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
