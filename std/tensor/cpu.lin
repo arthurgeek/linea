@@ -40,6 +40,23 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
     }
 }
 
+impl[A: Allocator] AxisReductionStorage[Float32] for Cpu[A] {
+    fn reduce_axes[let rank: UInt64, B: BinaryBody](self: Self, plan: AxisReductionPlan[rank], initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+        if plan.length() > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        for _index in UInt64(0)..plan.length() {
+            &values.push(initial).unwrap()
+        }
+        for index in UInt64(0)..self.values.length() {
+            let output = plan.output_index(index)
+            values[output] = body.call(values[output], self.values[index])
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] Storage[Float32] for Cpu[A] {
     type Error = CpuError
 
