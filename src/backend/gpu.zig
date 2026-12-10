@@ -1211,6 +1211,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
+            const axis_fold = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/axis_reduce.mlir"), "@COMBINE", entry);
+            defer gpa.free(axis_fold);
+            try w.writeAll(axis_fold);
+            try arithmetic.writeModes(w, profile, "linea_axis_reduce");
             try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, "linea_uniform", Bindings.homogeneous(.narrow));
         }
         switch (kind.base()) {
