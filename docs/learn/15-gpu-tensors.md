@@ -62,7 +62,7 @@ its values in row-major order from the supplied seed.
 ```linea
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
     let count = Float32(input.dimensions()[1])
-    defer let sums = input.reduce_axes_keep_dims([UInt64(1)], 0.0, add)?
+    defer let sums = input.sum_keep_dims([UInt64(1)])?
     defer let averages = sums.map(tensor.uniform(divide, count))?
     defer let rows = averages.broadcast_to(input.dimensions())?
     input.zip_with(rows, subtract)
