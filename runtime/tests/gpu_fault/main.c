@@ -1819,6 +1819,9 @@ static void narrowing(void) {
     long product = linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, 2, 2, 2);
     REQUIRE(product > 0 && linea_gpu_wait((unsigned long)product) == 0);
     linea_gpu_submission_drop((unsigned long)product);
+    long empty = linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, wide, 0, wide, 0);
+    REQUIRE(empty > 0 && linea_gpu_wait((unsigned long)empty) == 0);
+    linea_gpu_submission_drop((unsigned long)empty);
     owners(d, a, b, c); clean();
 }
 

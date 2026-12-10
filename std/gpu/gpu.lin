@@ -490,6 +490,11 @@ test "resident batched matmul isolates batch offsets and initializes empty contr
         testing.assert_eq(zero_values[i].to_bits(), UInt32(0), "resident empty contraction must yield positive zeros")?
     }
 
+    defer let empty_left = device.upload(empty.as_slice(), [UInt64(2), 0, UInt64.max]).unwrap()
+    defer let empty_right = device.upload(empty.as_slice(), [UInt64(2), UInt64.max, 0]).unwrap()
+    defer let empty_product = empty_left.batched_matmul(empty_right).unwrap()
+    testing.assert_eq(empty_product.dimensions(), [UInt64(2), 0, 0], "an empty product narrowed an unused extent")?
+
     var many_a: [Float32; 70] = mem.filled(0.0)
     var many_b: [Float32; 70] = mem.filled(0.0)
     for i in UInt64(0)..70 {

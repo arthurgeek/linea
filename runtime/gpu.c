@@ -3557,6 +3557,10 @@ long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned 
                               unsigned long kernel, unsigned long batches, unsigned long rows,
                               unsigned long inner, unsigned long columns) {
     if (!left || !right || !output) return -EINVAL;
+    /* When all three products have zero elements, no dimension reaches a shader. */
+    if (!batches || (!rows && !columns) || (!inner && (!rows || !columns))) {
+        batches = rows = inner = columns = 0;
+    }
     struct gpu_matrix_geometry geometry;
     if (!matrix_geometry(rows, inner, columns, &geometry) || batches > UINT32_MAX ||
         (geometry.left && batches > UINT32_MAX / geometry.left) ||
