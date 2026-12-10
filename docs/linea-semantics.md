@@ -7670,6 +7670,9 @@ separately in increasing inner-axis order. An inner extent of zero gives
 positive zero for each present output element. Shape incompatibility or an
 overflowing element count is reported as a shape error before allocation.
 The result belongs to the left input's allocation domain.
+An empty product with empty input storage preserves its result shape even if
+the leading dimensions have an unrepresentable product. The storage method
+receives four zero dimensions in this case and the actual geometry otherwise.
 See [ADR 0342](adr/0342-batched-matrix-products-share-strict-contraction.md).
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
