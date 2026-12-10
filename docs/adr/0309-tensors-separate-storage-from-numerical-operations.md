@@ -3,8 +3,10 @@
 Status: Accepted — 2026-11-26. Supersedes the library placement and result-session
 API of [0308](0308-device-tensors-run-ordinary-numerical-functions.md). Preserves
 its admission, numerical, explicit-transfer and native-lifetime contracts.
-Extended by [0310](0310-device-admission-is-sealed-from-public-callables.md) and
-[0322](0322-device-allocation-domains-retain-arena-observations.md).
+Extended by [0310](0310-device-admission-is-sealed-from-public-callables.md),
+[0322](0322-device-allocation-domains-retain-arena-observations.md),
+[0329](0329-device-tensors-preserve-their-element-type.md), and
+[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
 ## Context
 
