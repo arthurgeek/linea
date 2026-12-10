@@ -4127,7 +4127,7 @@ static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, u
 
 static void dependent_binary_join(enum dependent_join_kind kind) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
-    const bool matrix = kind == dependent_matmul_join || kind == dependent_batched_matmul_join;
+    const int matrix = kind == dependent_matmul_join || kind == dependent_batched_matmul_join;
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), matrix ? 2u : 1u};
     const unsigned long count = kind == dependent_batched_matmul_join ? 2 : 1;
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
