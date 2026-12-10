@@ -1,22 +1,8 @@
-name: Set up Nix and restore a compatible store
-description: Install Nix and scope the store cache to its database schema.
+name: Set up Nix
+description: Install Nix for Linea's pinned development environment.
 runs:
   using: composite
   steps:
+    # Use Nix's configured substituters for store paths. A GitHub archive of
+    # the live SQLite store can change schema between restore and job-end save.
     - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-    # The cache action merges the restored SQLite database into the running
-    # store. Different schema versions can have different ValidPaths columns.
-    - name: Fingerprint the Nix store schema
-      id: nix-schema
-      shell: bash
-      run: |
-        db=/nix/var/nix/db/db.sqlite
-        query='SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name;'
-        fingerprint=$(sudo sqlite3 -readonly "$db" "$query" | sha256sum)
-        printf 'fingerprint=%s\n' "${fingerprint%% *}" >> "$GITHUB_OUTPUT"
-
-    - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-      with:
-        primary-key: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.fingerprint }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-        restore-prefixes-first-match: nix-store-${{ runner.os }}-${{ runner.arch }}-schema-${{ steps.nix-schema.outputs.fingerprint }}-
