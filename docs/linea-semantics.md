@@ -7672,7 +7672,7 @@ The operation combines aligned elements with `left` as the first operand
 and `right` as the second, using the existing zip arithmetic rules. Its
 owned result uses the left allocation domain. Expanded temporary storage
 uses the corresponding input's domain and is settled after use. Operands with
-the result's element count are consumed by the zip in their existing flat
+the result's element count are read by the zip in their existing flat
 order. The existing `zip_with` requires identical input shapes.
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU

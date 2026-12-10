@@ -1,0 +1,87 @@
+import std.tensor
+
+use tensor.Storage
+use tensor.BroadcastStorage
+
+@derive(Release, Equatable)
+enum Error { Shape, SawMalformed }
+
+@derive(Release)
+struct Fake { count: UInt64 }
+
+impl Storage[Float32] for Fake {
+    type Error = Error
+
+    fn shape_error() -> Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Error] where B.Element == Float32 {
+        let _ = borrow body
+        .Ok(.{ count = self.count })
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Error] where B.Element == Float32 {
+        let _ = borrow body
+        if self.count != right.count {
+            .Err(.SawMalformed)
+        } else {
+            .Ok(.{ count = self.count })
+        }
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Error] where B.Element == Float32 {
+        let _ = borrow initial
+        let _ = borrow body
+        .Ok(.{ count = self.count })
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Error] {
+        let _ = borrow right
+        let _ = borrow rows
+        let _ = borrow inner
+        let _ = borrow columns
+        .Ok(.{ count = self.count })
+    }
+}
+
+impl BroadcastStorage[Float32] for Fake {
+    fn broadcast[let rank: UInt64](self: Self, plan: tensor.BroadcastPlan[rank]) -> Result[Self, Error] where carries(.Ok: self) {
+        let _ = borrow self
+        .Ok(.{ count = plan.length() - 1 })
+    }
+}
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn refuses_shape(sink result: Result[tensor.Tensor[Float32, 2, Fake], Error]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(SawMalformed) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    defer let narrow: tensor.Tensor[Float32, 2, Fake] = tensor.Tensor.from_storage(Fake { count = 2 }, [UInt64(2), 1]).unwrap()
+    defer let wide: tensor.Tensor[Float32, 2, Fake] = tensor.Tensor.from_storage(Fake { count = 6 }, [UInt64(2), 3]).unwrap()
+    if !refuses_shape(narrow.zip_broadcast(wide, add)) {
+        return 1
+    }
+    if !refuses_shape(wide.zip_broadcast(narrow, add)) {
+        return 2
+    }
+    if !refuses_shape(narrow.broadcast_to([UInt64(2), 3])) {
+        return 3
+    }
+    0
+}

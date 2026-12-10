@@ -342,8 +342,8 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         let plan = broadcast_plan(self.shape, shape) else {
             return .Err(S.shape_error())
         }
-        let data = self.data.broadcast(plan)?
-        Tensor.from_storage(data, shape)
+        let data = checked_broadcast[T, output_rank, S](self.data, plan)?
+        .Ok(.{ data, shape = copy(shape) })
     }
 
     pub fn zip_broadcast[let right_rank: UInt64, let output_rank: UInt64, B: BinaryBody](self: Self, right: Tensor[T, right_rank, S], body: B) -> Result[Tensor[T, output_rank, S], S.Error] where B.Element == T, carries(.Ok: self, right, body) {
@@ -360,7 +360,7 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         let data = if self.data.length() == left_plan.length() {
             zip_broadcast_right(self.data, right.data, right_plan, body)?
         } else {
-            defer let expanded = self.data.broadcast(left_plan)?
+            defer let expanded = checked_broadcast[T, output_rank, S](self.data, left_plan)?
             zip_broadcast_right(expanded, right.data, right_plan, body)?
         }
         Tensor.from_storage(data, shape)
@@ -386,8 +386,17 @@ fn zip_broadcast_right[T, let output_rank: UInt64, S: BroadcastStorage[T], B: Bi
     if right.length() == plan.length() {
         return left.zip_with(right, body)
     }
-    defer let expanded = right.broadcast(plan)?
+    defer let expanded = checked_broadcast[T, output_rank, S](right, plan)?
     left.zip_with(expanded, body)
+}
+
+fn checked_broadcast[T, let output_rank: UInt64, S: BroadcastStorage[T]](source: S, plan: BroadcastPlan[output_rank]) -> Result[S, S.Error] where carries(.Ok: source) {
+    let expanded = source.broadcast(plan)?
+    if expanded.length() != plan.length() {
+        expanded.release()
+        return .Err(S.shape_error())
+    }
+    .Ok(expanded)
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
