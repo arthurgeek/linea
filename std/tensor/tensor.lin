@@ -83,6 +83,59 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     .Some(.{ shape = copy(output), strides, count })
 }
 
+pub trait PermutationStorage[T]: Storage[T] {
+    fn permute[let rank: UInt64](self: Self, plan: PermutationPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct PermutationPlan[let rank: UInt64] {
+    indexing: BroadcastPlan[rank],
+}
+
+impl[let rank: UInt64] PermutationPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        self.indexing.dimensions()
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        self.indexing.source_strides()
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.indexing.length()
+    }
+}
+
+fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank]) -> Option[PermutationPlan[rank]] {
+    var used: [Bool; rank] = mem.filled(false)
+    var shape: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        let source = axes[axis]
+        if source >= rank || used[source] {
+            return .None
+        }
+        used[source] = true
+        shape[axis] = input[source]
+    }
+    let count = element_count(input) else {
+        return .None
+    }
+    var strides: [UInt64; rank] = mem.filled(0)
+    if count != 0 {
+        var input_strides: [UInt64; rank] = mem.filled(0)
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            input_strides[axis] = stride
+            stride *= input[axis]
+        }
+        for axis in UInt64(0)..rank {
+            strides[axis] = input_strides[axes[axis]]
+        }
+    }
+    .Some(.{ indexing = .{ shape, strides, count } })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -308,6 +361,16 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: PermutationStorage[T]] Tensor[T, rank, S] {
+    pub fn permute_axes(self: Self, axes: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = permutation_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.permute(plan)?
+        Tensor.from_storage(data, plan.dimensions())
     }
 }
 
