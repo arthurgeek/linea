@@ -1836,6 +1836,31 @@ static void broadcast_checks_geometry_before_dispatch(void) {
     clean();
 }
 
+static void axis_reduce_checks_geometry_before_dispatch(void) {
+    reset();
+    const long d = device(), input = buffer(d);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 16);
+    REQUIRE(output > 0);
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 1};
+    const unsigned long handle = (uintptr_t)&kernel;
+    const uint64_t source[] = {4, 4}, output_shape[] = {4, 1};
+    const uint64_t short_source[] = {4, 2}, impossible_output[] = {2, 2}, empty_source[] = {4, 0};
+    const unsigned long from = (uintptr_t)source, kept = (uintptr_t)output_shape;
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)short_source, kept, 2, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, (uintptr_t)impossible_output, 2, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, (uintptr_t)empty_source, kept, 2, 0) == -EINVAL);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, UINT32_MAX, 0) == -EOVERFLOW);
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, 0, kept, 2, 0) == -EINVAL);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0) == -ENOMEM);
+    state.fail_cpu = 0;
+    const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0);
+    REQUIRE(folded > 0 && linea_gpu_wait((unsigned long)folded) == 0);
+    linea_gpu_submission_drop((unsigned long)folded);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4753,7 +4778,7 @@ int main(int argc, char **argv) {
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        broadcast_checks_geometry_before_dispatch(); pending_and_aliases();
+        broadcast_checks_geometry_before_dispatch(); axis_reduce_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

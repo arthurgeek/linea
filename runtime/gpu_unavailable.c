@@ -225,6 +225,19 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
+                           unsigned long input_shape_at, unsigned long kept_shape_at,
+                           unsigned long rank, unsigned long initial_bits) {
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)input_shape_at;
+    (void)kept_shape_at;
+    (void)rank;
+    (void)initial_bits;
+    return -ENODEV;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {
