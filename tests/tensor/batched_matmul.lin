@@ -1,0 +1,36 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let a = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, 0.0, 2.0, 3.0, -2.0, 1.0]
+    let b = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 2.0, -1.0, 1.0, 4.0, 0.0]
+    defer let left = tensor.from_slice(a.as_slice(), [UInt64(2), 2, 3]).unwrap()
+    defer let right = tensor.from_slice(b.as_slice(), [UInt64(2), 3, 2]).unwrap()
+    defer let product = left.batched_matmul(right).unwrap()
+    let expected = [Float32(22.0), 28.0, 49.0, 64.0, 8.0, -2.0, 6.0, 4.0]
+    if product.dimensions() != [UInt64(2), 2, 2] || product.values() != expected.as_slice() {
+        return 1
+    }
+
+    let empty: [Float32; 0] = []
+    defer let no_inner_left = tensor.from_slice(empty.as_slice(), [UInt64(2), 2, 0]).unwrap()
+    defer let no_inner_right = tensor.from_slice(empty.as_slice(), [UInt64(2), 0, 2]).unwrap()
+    defer let zeros = no_inner_left.batched_matmul(no_inner_right).unwrap()
+    for i in UInt64(0)..8 {
+        if zeros.values()[i].to_bits() != 0 {
+            return 2
+        }
+    }
+
+    defer let incompatible = tensor.from_slice(b.as_slice(), [UInt64(1), 3, 4]).unwrap()
+    match left.batched_matmul(incompatible) {
+        Err(Shape) => 0,
+        Err(_) => 3,
+        Ok(value) => {
+            value.release()
+            4
+        },
+    }
+}

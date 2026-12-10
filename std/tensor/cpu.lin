@@ -116,29 +116,47 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        let left_count = element_count([rows, inner]) else {
+        self.matrix_product(right, 1, rows, inner, columns)
+    }
+}
+
+impl[A: Allocator] BatchedMatmulStorage[Float32] for Cpu[A] {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
+        self.matrix_product(right, batches, rows, inner, columns)
+    }
+}
+
+impl[A: Allocator] Cpu[A] {
+    fn matrix_product(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] where carries(.Ok: self) {
+        let left_count = element_count([batches, rows, inner]) else {
             return .Err(.Shape)
         }
-        let right_count = element_count([inner, columns]) else {
+        let right_count = element_count([batches, inner, columns]) else {
             return .Err(.Shape)
         }
-        let output_count = element_count([rows, columns]) else {
+        let output_count = element_count([batches, rows, columns]) else {
             return .Err(.Shape)
         }
         if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / 4 {
             return .Err(.Shape)
         }
         var values = self.allocate(output_count)?
-        if rows == 0 || columns == 0 {
+        if output_count == 0 {
             return .Ok(.{ values })
         }
-        for row in UInt64(0)..rows {
-            for column in UInt64(0)..columns {
-                var value = Float32(0.0)
-                for k in UInt64(0)..inner {
-                    value += self.values[row * inner + k] * right.values[k * columns + column]
+        let left_stride = rows * inner
+        let right_stride = inner * columns
+        for batch in UInt64(0)..batches {
+            let left_base = batch * left_stride
+            let right_base = batch * right_stride
+            for row in UInt64(0)..rows {
+                for column in UInt64(0)..columns {
+                    var value = Float32(0.0)
+                    for k in UInt64(0)..inner {
+                        value += self.values[left_base + row * inner + k] * right.values[right_base + k * columns + column]
+                    }
+                    &values.push(value).unwrap()
                 }
-                &values.push(value).unwrap()
             }
         }
         .Ok(.{ values })

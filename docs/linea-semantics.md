@@ -7660,6 +7660,18 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
+`left.batched_matmul(right)` requires `BatchedMatmulStorage[T]` and two tensors
+of the same rank, at least two. The leading dimensions must agree. The last
+two axes have the ordinary matrix product contract. For dimensions
+`[..., rows, inner]` and `[..., inner, columns]`, the result has dimensions
+`[..., rows, columns]`. Each matrix reads only its corresponding batch, starts
+each output at positive zero, and performs multiplication and addition
+separately in increasing inner-axis order. An inner extent of zero gives
+positive zero for each present output element. Shape incompatibility or an
+overflowing element count is reported as a shape error before allocation.
+The result belongs to the left input's allocation domain.
+See [ADR 0342](adr/0342-batched-matrix-products-share-strict-contraction.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
