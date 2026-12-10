@@ -401,6 +401,28 @@ test "resident tensor broadcast preserves arena allocation and empty scalar shap
     &arena.reset().unwrap()
 }
 
+fn subtract_broadcast_values(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+test "resident broadcast zip aligns trailing axes and preserves operand order" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer var arena = Arena.open(device, byte_limit: 1048576).unwrap()
+    let rows = arena.handle().upload([Float32(10.0), 20.0].as_slice(), [UInt64(2), 1]).unwrap()
+    let columns = arena.handle().upload([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    let result: Result[tensor.Matrix[Float32, ArenaStorage], GpuError] = rows.zip_broadcast(columns, subtract_broadcast_values)
+    let output = result.unwrap()
+    defer let actual = download(output).unwrap()
+    let expected = [Float32(9.0), 8.0, 7.0, 19.0, 18.0, 17.0]
+    testing.assert_eq(output.dimensions(), [UInt64(2), 3], "broadcast zip returned the wrong shape")?
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "broadcast zip changed row order or swapped operands")?
+    &arena.reset().unwrap()
+}
+
 impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] {
     type Error = GpuError
 

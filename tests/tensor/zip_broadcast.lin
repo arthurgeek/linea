@@ -1,0 +1,61 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn subtract(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+fn trailing_broadcast() -> Bool {
+    defer let rows = tensor.matrix([[Float32(10.0)], [20.0]]).unwrap()
+    defer let columns = tensor.from_slice([Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    let result: Result[tensor.Matrix[Float32, tensor.Cpu], tensor.CpuError] = rows.zip_broadcast(columns, subtract)
+    defer let values = result.unwrap()
+    let expected = [Float32(9.0), 8.0, 7.0, 19.0, 18.0, 17.0]
+    values.dimensions() == [UInt64(2), 3] && values.values() == expected.as_slice()
+}
+
+fn zero_broadcast() -> Bool {
+    let empty: [Float32; 0] = []
+    defer let rows = tensor.from_slice(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let scalar = tensor.from_slice([Float32(2.0)].as_slice(), []).unwrap()
+    let result: Result[tensor.Matrix[Float32, tensor.Cpu], tensor.CpuError] = rows.zip_broadcast(scalar, subtract)
+    defer let values = result.unwrap()
+    values.dimensions() == [UInt64(2), 0] && values.values().length() == 0
+}
+
+fn rejects_shape[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn rejects_incompatible_shapes() -> Bool {
+    defer let left = tensor.matrix([[Float32(10.0), 20.0]]).unwrap()
+    defer let right = tensor.matrix([[Float32(1.0), 2.0, 3.0]]).unwrap()
+    defer let singleton = tensor.matrix([[Float32(3.0)]]).unwrap()
+    let incompatible: Result[tensor.Matrix[Float32, tensor.Cpu], tensor.CpuError] = left.zip_broadcast(right, subtract)
+    let wrong_rank: Result[tensor.Vector[Float32, tensor.Cpu], tensor.CpuError] = left.zip_broadcast(singleton, subtract)
+    let rejects_incompatible = rejects_shape(incompatible)
+    let rejects_wrong_rank = rejects_shape(wrong_rank)
+    rejects_incompatible && rejects_wrong_rank && rejects_shape(left.zip_with(singleton, subtract))
+}
+
+fn main() -> UInt8 {
+    if !trailing_broadcast() {
+        return 1
+    }
+    if !zero_broadcast() {
+        return 2
+    }
+    if !rejects_incompatible_shapes() {
+        return 3
+    }
+    0
+}

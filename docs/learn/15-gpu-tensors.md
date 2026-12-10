@@ -51,6 +51,13 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+Use `matrix.zip_broadcast(bias, add)` when the operation should determine
+the common shape. An expected result type supplies the result rank, which
+must be the larger of the two input ranks. Trailing extents must match or
+one must be `1`. An extent of `1` paired with `0` produces an extent of
+`0`. The operation keeps both inputs in their original storage domains and
+places the result in the left input's domain.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

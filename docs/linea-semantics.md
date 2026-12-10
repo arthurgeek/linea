@@ -7660,6 +7660,21 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
+`left.zip_broadcast(right, combine)` aligns the input axes from the trailing
+end, treating absent leading axes as extent one. Aligned extents agree if
+they are equal or either is one. A one paired with another extent takes the
+other extent, including zero. The result rank must equal the larger input
+rank and can be supplied by the expected result type. Incompatible axes,
+a different output rank, and overflowing element counts report the
+storage's shape error before broadcast allocations or submissions.
+
+The operation combines aligned elements with `left` as the first operand
+and `right` as the second, using the existing zip arithmetic rules. Its
+owned result uses the left allocation domain. Expanded temporary storage
+uses the corresponding input's domain and is settled after use. Operands with
+the result's element count are consumed by the zip in their existing flat
+order. The existing `zip_with` requires identical input shapes.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
