@@ -101,6 +101,10 @@ impl[let rank: UInt64] AxisReductionPlan[rank] {
         copy(self.output)
     }
 
+    pub fn input_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.input)
+    }
+
     pub fn length(self: Self) -> UInt64 {
         self.count
     }
