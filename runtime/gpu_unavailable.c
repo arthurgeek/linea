@@ -227,6 +227,19 @@ long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned l
     return -ENODEV;
 }
 
+long linea_gpu_scatter_add_rows(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long indices_at, unsigned long index_count, unsigned long rows,
+                                unsigned long columns) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)indices_at;
+    (void)index_count;
+    (void)rows;
+    (void)columns;
+    return -ENODEV;
+}
+
 long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
                          unsigned long strides_at, unsigned long rank, unsigned long element_bytes) {
     (void)input;

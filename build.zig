@@ -390,9 +390,10 @@ fn runtimeObject(
     return b.addObject(.{ .name = name, .root_module = module });
 }
 
-fn embeddedGpuShader(b: *std.Build, name: []const u8) std.Build.LazyPath {
+fn embeddedGpuShader(b: *std.Build, name: []const u8, shader_source: std.Build.LazyPath) std.Build.LazyPath {
     const check = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module" });
-    check.addFileArg(b.path(b.fmt("runtime/{s}.mlir", .{name})));
+    check.addArg("--symbol-dce");
+    check.addFileArg(shader_source);
     check.addArg("-o");
     const checked = check.addOutputFileArg(b.fmt("{s}.mlir", .{name}));
     const translate = b.addSystemCommand(&.{ "mlir-translate", "--no-implicit-module", "--serialize-spirv" });
@@ -417,8 +418,12 @@ fn embeddedGpuShader(b: *std.Build, name: []const u8) std.Build.LazyPath {
 
 fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const files = b.addWriteFiles();
-    const first = files.addCopyFile(embeddedGpuShader(b, "gpu_broadcast"), "gpu_broadcast.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_gather_rows"), "gpu_gather_rows.inc");
+    const first = files.addCopyFile(embeddedGpuShader(b, "gpu_broadcast", b.path("runtime/gpu_broadcast.mlir")), "gpu_broadcast.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_gather_rows", b.path("runtime/gpu_gather_rows.mlir")), "gpu_gather_rows.inc");
+    const scatter = std.mem.trimEnd(u8, @embedFile("runtime/gpu_scatter_add_rows.mlir"), "\r\n \t");
+    const software = @embedFile("src/backend/gpu/float32.mlir");
+    const scatter_source = b.addWriteFiles().add("gpu_scatter_add_rows.mlir", b.fmt("{s}{s}\n}}\n", .{ scatter[0 .. scatter.len - 1], software }));
+    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_scatter_add_rows", scatter_source), "gpu_scatter_add_rows.inc");
     return first.dirname();
 }
 

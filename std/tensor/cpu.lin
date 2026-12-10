@@ -61,6 +61,29 @@ impl[A: Allocator] RowGatherStorage[Float32] for Cpu[A] {
     }
 }
 
+impl[A: Allocator] RowScatterStorage[Float32] for Cpu[A] {
+    fn scatter_add_rows(self: Self, plan: RowScatterPlan) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_length() || plan.length() > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        for _ in UInt64(0)..plan.length() {
+            &values.push(0.0).unwrap()
+        }
+        let columns = plan.dimensions()[1]
+        if columns != 0 {
+            let ids = plan.indices()
+            for row in UInt64(0)..ids.length() {
+                let destination = UInt64(ids[row]) * columns
+                for column in UInt64(0)..columns {
+                    values[destination + column] += self.values[row * columns + column]
+                }
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] Storage[Float32] for Cpu[A] {
     type Error = CpuError
 
