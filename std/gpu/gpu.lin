@@ -362,6 +362,9 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Reside
 
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.PermutationStorage[T] for Resident[B, T] {
     fn permute[let rank: UInt64](self: Self, plan: tensor.PermutationPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        if plan.length() != self.buffer.resident_bytes() / mem.gpu_size[T]() {
+            return .Err(.Shape)
+        }
         self.copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
     }
 }
