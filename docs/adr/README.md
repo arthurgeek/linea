@@ -145,14 +145,15 @@ true of a different implementation.
 | [0307](0307-a-length-may-be-a-parameter.md) | A length may be a parameter: `let n: UInt64` | Accepted; extends 0061, 0083, 0181 and 0189; supersedes the view rows of 0166 |
 | [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309, shader arithmetic implementation by 0328 |
 | [0328](0328-device-float32-selects-qualified-native-operations.md) | Device Float32 selects qualified native operations | Accepted. Supersedes the shader arithmetic implementation in 0308 |
-| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322 and 0329 |
+| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322, 0329 and 0337 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 and 0329 |
-| [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310; extended by 0329 |
+| [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310; extended by 0329 and 0337 |
 | [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332 and 0333 |
 | [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md) | Deferred device pipelines have one submission boundary | Accepted; extends 0329 |
 | [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
 | [0334](0334-fixed-array-columnar-storage-is-a-qualification.md) | Columnar storage qualifies a fixed array | Accepted; extended by 0336 |
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
+| [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |

@@ -8,6 +8,7 @@ pub fn add(
     archive: std.Build.LazyPath,
     gpu_flags: []const []const u8,
     shader: std.Build.LazyPath,
+    shader_directory: std.Build.LazyPath,
 ) *std.Build.Step {
     const step = b.step("test-gpu-arena", "Verify real GPU arena commitments, reuse and settlement");
     const compile = b.addSystemCommand(&.{"cc"});
@@ -15,6 +16,7 @@ pub fn add(
     if (b.graph.host.result.os.tag == .macos)
         compile.addArg(b.fmt("-mmacosx-version-min={f}", .{b.graph.host.result.os.version_range.semver.min}));
     compile.addArg("-UNDEBUG");
+    compile.addPrefixedDirectoryArg("-I", shader_directory);
     compile.addFileArg(b.path("runtime/tests/gpu_arena/main.c"));
     for ([_][]const u8{ "runtime/gpu.c", "runtime/gpu.h", "runtime/park.h", "runtime/fiber.h", "runtime/loop.h", "runtime/task.h" }) |path|
         compile.addFileInput(b.path(path));

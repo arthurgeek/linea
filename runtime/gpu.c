@@ -3450,6 +3450,70 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return submit_outer(columns, rows, output, kernel, width, height, NULL, NULL);
 }
 
+static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
+#include <gpu_broadcast.inc>
+};
+
+long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
+                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source->device != target->device ||
+        (element_bytes != 4 && element_bytes != 8) ||
+        source->bytes % element_bytes || target->bytes % element_bytes) return -EINVAL;
+    const unsigned long output_words = target->bytes / 4;
+    if (output_words > UINT32_MAX || source->bytes / 4 > UINT32_MAX || rank > UINT32_MAX / 2)
+        return -EOVERFLOW;
+    const struct gpu_kernel_selection image = {
+        .image = broadcast_image, .bytes = sizeof(broadcast_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)output_words, (uint32_t)rank, (uint32_t)(element_bytes / 4), 0 };
+    const unsigned long groups = ceil_div(output_words, gpu_workgroup_width);
+    if (!output_words)
+        return gpu_dispatch(input, input, output, image, "linea_broadcast", push, sizeof(push), 0, 0, NULL, NULL);
+
+    const unsigned long source_count = source->bytes / element_bytes;
+    const unsigned long target_count = target->bytes / element_bytes;
+    if (!source_count || (rank && (!shape_at || !strides_at))) return -EINVAL;
+    const uint64_t *dimensions = (const uint64_t *)(uintptr_t)shape_at;
+    const uint64_t *strides = (const uint64_t *)(uintptr_t)strides_at;
+    unsigned long count = 1;
+    uint64_t last = 0;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const uint64_t extent = dimensions[axis], stride = strides[axis];
+        if (!extent || extent > target_count / count || stride > UINT32_MAX) return -EINVAL;
+        const uint64_t delta = (extent - 1) * stride;
+        if (delta >= source_count - last) return -EINVAL;
+        last += delta;
+        count *= extent;
+    }
+    if (count != target_count) return -EINVAL;
+    if (!rank)
+        return gpu_dispatch(input, input, output, image, "linea_broadcast", push, sizeof(push), groups, 0, NULL, NULL);
+
+    const unsigned long bytes = rank * 2 * sizeof(uint32_t);
+    if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
+    uint32_t *axes = calloc(rank * 2, sizeof(*axes));
+    if (!axes) return -ENOMEM;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const unsigned long original = rank - 1 - axis;
+        axes[axis * 2] = (uint32_t)dimensions[original];
+        axes[axis * 2 + 1] = (uint32_t)strides[original];
+    }
+    long metadata = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
+    long result = metadata;
+    if (metadata >= 0) {
+        const unsigned long buffer = (unsigned long)metadata;
+        result = linea_gpu_buffer_write(buffer, axes, bytes);
+        if (result >= 0)
+            result = gpu_dispatch(input, buffer, output, image, "linea_broadcast", push, sizeof(push), groups, 0, NULL, NULL);
+        linea_gpu_buffer_drop(buffer);
+    }
+    free(axes);
+    return result;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

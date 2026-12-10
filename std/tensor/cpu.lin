@@ -27,6 +27,19 @@ impl[A: Allocator] Cpu[A] {
     }
 }
 
+impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
+    fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if plan.length() > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        for index in UInt64(0)..plan.length() {
+            &values.push(self.values[plan.source_index(index)]).unwrap()
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] Storage[Float32] for Cpu[A] {
     type Error = CpuError
 
@@ -212,6 +225,53 @@ test "CPU outputs preserve allocator refusal and can outlive the input vector" {
     defer let output = original.map(|value: Float32| value + 1.0).unwrap()
     original.release()
     testing.assert_eq(output.values()[0], Float32(8.0), "CPU output borrowed the input vector")?
+}
+
+test "tensor broadcast copies bit patterns across leading and interior singleton axes" {
+    let words = [UInt32(2147483648), 2143294004, 1065353216, 2143311480]
+    let values = [Float32.from_bits(words[0]), Float32.from_bits(words[1]), Float32.from_bits(words[2]), Float32.from_bits(words[3])]
+    let input = from_slice(values.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let output = input.broadcast_to([UInt64(2), 2, 3, 2]).unwrap()
+    input.release()
+    testing.assert_eq(output.dimensions(), [UInt64(2), 2, 3, 2], "broadcast returned the wrong shape")?
+    let actual = output.values()
+    testing.assert_eq(actual.length(), UInt64(24), "broadcast returned the wrong number of values")?
+    for i in UInt64(0)..actual.length() {
+        let source_index = (i / 6 % 2) * 2 + i % 2
+        testing.assert_eq(actual[i].to_bits(), words[source_index], "broadcast changed an element's bits or position")?
+    }
+}
+
+fn broadcast_failed_with[T: Release](sink result: Result[T, CpuError], expected: CpuError) -> Bool {
+    match result {
+        Err(error) => error == expected,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+test "tensor broadcast validates rank and extents before reserving storage" {
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    defer let input = matrix_in(arena.handle(), [[Float32(7.0)]]).unwrap()
+    testing.assert(broadcast_failed_with(input.broadcast_to([UInt64(1)]), .Shape), "broadcast shrank the rank")?
+    testing.assert(broadcast_failed_with(input.broadcast_to([UInt64.max, 2]), .Shape), "broadcast accepted element count overflow")?
+    testing.assert(broadcast_failed_with(input.broadcast_to([UInt64.max, 1]), .Shape), "broadcast accepted byte extent overflow")?
+    testing.assert(broadcast_failed_with(input.broadcast_to([UInt64(2), 2]), .Allocation(.Exhausted)), "broadcast did not use the input allocator")?
+    testing.assert_eq(input.values()[0], Float32(7.0), "failed broadcast altered the input")?
+
+    defer let empty = input.broadcast_to([UInt64.max, 2, 0]).unwrap()
+    testing.assert_eq(empty.values().length(), UInt64(0), "empty broadcast allocated an element")?
+    testing.assert(broadcast_failed_with(empty.broadcast_to([UInt64.max, 2, 1]), .Shape), "broadcast extended an empty input axis")?
+}
+
+test "tensor broadcast expands a rank-zero value" {
+    let value = [Float32(7.0)]
+    defer let scalar = from_slice(value.as_slice(), []).unwrap()
+    defer let output = scalar.broadcast_to([UInt64(2), 3]).unwrap()
+    let expected = [Float32(7.0), 7.0, 7.0, 7.0, 7.0, 7.0]
+    testing.assert_eq(output.values(), expected.as_slice(), "scalar broadcast did not fill the result")?
 }
 
 impl[let rank: UInt64, A: Allocator] Tensor[Float32, rank, Cpu[A]] {

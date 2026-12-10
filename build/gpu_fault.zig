@@ -9,6 +9,7 @@ pub fn add(
     archive: std.Build.LazyPath,
     headers: []const u8,
     runtime_flags: []const []const u8,
+    shader_directory: std.Build.LazyPath,
 ) *std.Build.Step {
     const step = b.step("test-gpu-runtime", "Check production GPU failures, lifetimes and single-carrier progress without hardware");
     const compile = b.addSystemCommand(&.{"cc"});
@@ -16,6 +17,7 @@ pub fn add(
     if (b.graph.host.result.os.tag == .macos)
         compile.addArg(b.fmt("-mmacosx-version-min={f}", .{b.graph.host.result.os.version_range.semver.min}));
     compile.addArgs(&.{ "-UNDEBUG", "-isystem", b.pathJoin(&.{ headers, "include" }) });
+    compile.addPrefixedDirectoryArg("-I", shader_directory);
     compile.addFileArg(b.path("runtime/tests/gpu_fault/main.c"));
     for ([_][]const u8{
         "runtime/tests/gpu_fault/vulkan.inc",

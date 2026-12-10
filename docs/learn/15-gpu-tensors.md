@@ -13,6 +13,44 @@ Rank does not prove the dimensions: two rank-two tensors can have different
 sizes. Matrix inner dimensions and elementwise shape compatibility are checked
 at runtime and reported as errors.
 
+## Reshape a tensor and broadcast a column bias
+
+`reshape` moves an owned tensor to a compatible shape without copying its
+elements. On failure its `Err` contains the original tensor. `broadcast_to`
+aligns the trailing axes and expands singleton axes into an owned tensor.
+The result uses the input's allocator or device. `zip_with` still expects equal
+shapes, so the example expands the bias explicitly before adding it.
+
+```linea
+import std.io
+import std.tensor
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn main() -> UInt8 {
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    let flat = tensor.from_slice(values.as_slice(), [UInt64(6)]).unwrap()
+    defer let matrix = flat.reshape([UInt64(2), 3]).unwrap()
+
+    let offsets = [Float32(10.0), 20.0, 30.0]
+    let bias = tensor.from_slice(offsets.as_slice(), [UInt64(3)]).unwrap()
+    defer let row = bias.reshape([UInt64(1), 3]).unwrap()
+    defer let expanded = row.broadcast_to(matrix.dimensions()).unwrap()
+    defer let answer = matrix.zip_with(expanded, add).unwrap()
+    let result = answer.values()
+    io.println("[{result[0]}, {result[1]}, {result[2]}]").unwrap()
+    io.println("[{result[3]}, {result[4]}, {result[5]}]").unwrap()
+    0
+}
+```
+
+```text
+[11.0, 22.0, 33.0]
+[14.0, 25.0, 36.0]
+```
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
@@ -193,12 +231,32 @@ fn compute[S: tensor.Storage[Float32]](left: tensor.Matrix[Float32, S], right: t
     combined.reduce(0.0, add)
 }
 
+fn biased_product[S: tensor.BroadcastStorage[Float32]](left: tensor.Matrix[Float32, S], right: tensor.Matrix[Float32, S], sink bias: tensor.Vector[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: left, right, bias) {
+    let columns = bias.dimensions()[0]
+    defer let row = bias.reshape([UInt64(1), columns]) else |original| {
+        original.release()
+        return .Err(S.shape_error())
+    }
+    defer let product = left.matmul(right)?
+    defer let expanded = row.broadcast_to(product.dimensions())?
+    product.zip_with(expanded, add)
+}
+
 fn main() -> Result[UInt8, PipelineError] {
     defer let host_left = tensor.matrix([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])?
     defer let host_right = tensor.matrix([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]])?
     defer let cpu = compute(host_left, host_right)?
     let reference = cpu.values()[0]
     println("CPU: {reference}")?
+    let bias_values = [Float32(10.0), -2.0]
+    let expected = [Float32(68.0), 62.0, 149.0, 152.0]
+    let host_bias = tensor.from_slice(bias_values.as_slice(), [UInt64(2)])?
+    defer let biased_cpu = biased_product(host_left, host_right, host_bias)?
+    let biased = biased_cpu.values()
+    if biased != expected.as_slice() {
+        return .Ok(3)
+    }
+    println("CPU with column bias: [{biased[0]}, {biased[1]}], [{biased[2]}, {biased[3]}]")?
 
     defer let device = match gpu.Device.open() {
         Ok(device) => device,
@@ -216,6 +274,12 @@ fn main() -> Result[UInt8, PipelineError] {
     if values[0].to_bits() != reference.to_bits() {
         return .Ok(1)
     }
+    let bias = device.upload(bias_values.as_slice(), [UInt64(2)])?
+    defer let biased_gpu = biased_product(left, right, bias)?
+    defer let biased_values = gpu.download(biased_gpu)?
+    if biased_values.as_slice() != expected.as_slice() {
+        return .Ok(4)
+    }
 
     defer var arena = gpu.Arena.open(device, byte_limit: 1048576)?
     for epoch in UInt64(0)..2 {
@@ -227,17 +291,24 @@ fn main() -> Result[UInt8, PipelineError] {
         if host[0].to_bits() != reference.to_bits() {
             return .Ok(2)
         }
+        let arena_bias = tensor.from_slice_in(arena.handle(), bias_values.as_slice(), [UInt64(2)])?
+        let biased_arena = biased_product(arena_left, arena_right, arena_bias)?
+        defer let biased_host = gpu.download(biased_arena)?
+        if biased_host.as_slice() != expected.as_slice() {
+            return .Ok(5)
+        }
         &arena.reset()?
     }
     .Ok(0)
 }
 ```
 
-The CPU, independent GPU storage and both arena epochs produce `622.5` on a
-supported device. Without GPU capability, the
-program still demonstrates the CPU pipeline and prints `GPU: unavailable`.
-Only construction and observation choose placement. `compute` performs no
-hidden transfer, and the final comparison checks exact Float32 bits.
+The CPU, device, and both arena epochs produce `622.5` on a supported device.
+They also apply the same flat column bias to the product using `biased_product`
+and check the result against `[68.0, 62.0, 149.0, 152.0]`. When the device is
+unavailable, the program verifies both CPU results and prints
+`GPU: unavailable`. Construction and observation select placement. The
+numerical functions use the same operations on every backend.
 
 ## Bounded device arenas
 
@@ -263,6 +334,12 @@ for epoch in UInt64(0)..2 {
     println("Arena epoch {epoch + 1}: {host[0]}")?
     if host[0].to_bits() != reference.to_bits() {
         return .Ok(2)
+    }
+    let arena_bias = tensor.from_slice_in(arena.handle(), bias_values.as_slice(), [UInt64(2)])?
+    let biased_arena = biased_product(arena_left, arena_right, arena_bias)?
+    defer let biased_host = gpu.download(biased_arena)?
+    if biased_host.as_slice() != expected.as_slice() {
+        return .Ok(5)
     }
     &arena.reset()?
 }
