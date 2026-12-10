@@ -1,0 +1,84 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn identity(value: Float32) -> Float32 {
+    value
+}
+
+fn matches(values: mem.Slice[Float32]) -> Bool {
+    if values.length() != 6 {
+        return false
+    }
+    let expected = [Float32(8.0).to_bits(), 1, Float32(4.0).to_bits(), 2143289344, 0, 0]
+    for index in UInt64(0)..6 {
+        if values[index].to_bits() != expected[index] {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    // Stable source order is observable: (huge + 3) + (-huge) + 4 equals 4.
+    let updates = [Float32(100000000000000000000.0), Float32.from_bits(2147483648), 3.0, Float32.from_bits(2143289410), -100000000000000000000.0, 1.0, 4.0, Float32.from_bits(1), 8.0, Float32.from_bits(1)]
+    let ids = [UInt32(1), 1, 1, 1, 0]
+    let input_shape = [UInt64(5), 2]
+    let output_shape = [UInt64(3), 2]
+    defer let host = tensor.from_slice(updates.as_slice(), input_shape).unwrap()
+    defer let result = host.scatter_add_rows(ids.as_slice(), 3).unwrap()
+    if result.dimensions() != output_shape || !matches(result.values()) {
+        return 1
+    }
+    match host.scatter_add_rows(ids.as_slice(), 1) {
+        Err(Shape) => {},
+        Err(_) => return 2,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 3
+        },
+    }
+    match host.scatter_add_rows([UInt32(0)].as_slice(), 3) {
+        Err(Shape) => {},
+        Err(_) => return 4,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 5
+        },
+    }
+
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 6,
+    }
+    defer let resident = device.upload(updates.as_slice(), input_shape).unwrap()
+    defer let eager = resident.scatter_add_rows(ids.as_slice(), 3).unwrap()
+    defer let eager_values = gpu.download(eager).unwrap()
+    if eager.dimensions() != output_shape || !matches(eager_values.as_slice()) {
+        return 8
+    }
+    let pending = gpu.submit_map(resident, identity).unwrap()
+    let scattered = pending.then_scatter_add_rows(ids.as_slice(), 3).unwrap()
+    defer let output = scattered.wait().unwrap()
+    defer let values = gpu.download(output).unwrap()
+    if output.dimensions() != output_shape || !matches(values.as_slice()) {
+        return 7
+    }
+    let empty: [Float32; 0] = []
+    let no_ids: [UInt32; 0] = []
+    defer let no_updates = device.upload(empty.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let zeros = no_updates.scatter_add_rows(no_ids.as_slice(), 3).unwrap()
+    defer let zero_values = gpu.download(zeros).unwrap()
+    if zeros.dimensions() != output_shape || zero_values.length() != 6 {
+        return 9
+    }
+    for index in UInt64(0)..6 {
+        if zero_values[index].to_bits() != 0 {
+            return 10
+        }
+    }
+    0
+}
