@@ -1,0 +1,371 @@
+import std.mem
+
+@derive(Equatable, Display, Debug, Release)
+pub enum GradientError {
+    Shape,
+    UnknownNode,
+    UnsupportedDerivative,
+    Allocation(mem.Oom),
+}
+
+internal trait GradientFloat: CpuArithmetic {
+    fn gradient_one() -> Self
+
+    fn gradient_subtract(self: Self, right: Self) -> Self where carries()
+}
+
+impl GradientFloat for Float32 {
+    fn gradient_one() -> Self {
+        1.0
+    }
+
+    fn gradient_subtract(self: Self, right: Self) -> Self where carries() {
+        self - right
+    }
+}
+
+impl GradientFloat for Float64 {
+    fn gradient_one() -> Self {
+        1.0
+    }
+
+    fn gradient_subtract(self: Self, right: Self) -> Self where carries() {
+        self - right
+    }
+}
+
+/// A differentiable equal-shape elementwise operation.
+@(copyable, derive(Equatable, Release))
+pub enum GradientBinary {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+@(copyable, derive(Release))
+enum GradientOp {
+    Input,
+    Binary(GradientBinary),
+    Broadcast,
+    Sum,
+    Matmul([UInt64; 2]),
+    OpaqueMap,
+}
+
+@(copyable, derive(Release))
+struct GradientNode[let rank: UInt64] {
+    shape: [UInt64; rank],
+    start: UInt64,
+    count: UInt64,
+    left: UInt64,
+    right: UInt64,
+    operation: GradientOp,
+}
+
+/// An eager reverse-mode recording for CPU Float32 or Float64 tensors.
+/// Node numbers are positions in this recording. Prepend singleton dimensions
+/// to represent a lower-rank input in a recording of greater rank.
+@(opaque, linear)
+struct GradientTape[T: GradientFloat + Owned, let rank: UInt64] {
+    nodes: mem.Vec[GradientNode[rank]],
+    values: mem.Vec[T],
+}
+
+/// Gradients of one recording, indexed by the corresponding node numbers.
+@(opaque, linear)
+struct Gradients[T: GradientFloat + Owned, let rank: UInt64] {
+    nodes: mem.Vec[GradientNode[rank]],
+    values: mem.Vec[T],
+}
+
+fn gradient_error(sink error: CpuError) -> GradientError {
+    match error {
+        Shape => .Shape,
+        Allocation(cause) => .Allocation(cause),
+    }
+}
+
+fn gradient_oom(sink cause: mem.Oom) -> GradientError {
+    .Allocation(cause)
+}
+
+fn gradient_tensor[T: GradientFloat + Owned, let rank: UInt64](
+    values: mem.Slice[T],
+    node: GradientNode[rank],
+) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
+    from_slice_typed(values.subspan(node.start, node.count).unwrap(), node.shape).map_err(gradient_error)
+}
+
+impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
+    pub fn new() -> Self {
+        .{ nodes = mem.Vec.new(), values = mem.Vec.new() }
+    }
+
+    fn reserve_node(inout self: Self, count: UInt64) -> Result[(), GradientError] {
+        let limit = UInt64.max / T.cpu_bytes()
+        if count > limit - self.values.length() {
+            return .Err(.Shape)
+        }
+        &self.nodes.reserve(1).map_err(gradient_oom)?
+        &self.values.reserve(count).map_err(gradient_oom)
+    }
+
+    fn record(inout self: Self, node: GradientNode[rank]) -> UInt64 {
+        let index = self.nodes.length()
+        &self.nodes.push(copy(node)).unwrap()
+        index
+    }
+
+    pub fn input[S: CpuValues[T]](inout self: Self, tensor: Tensor[T, rank, S]) -> Result[UInt64, GradientError] {
+        let values = tensor.values()
+        let start = self.values.length()
+        let count = values.length()
+        &self.reserve_node(count)?
+        for i in UInt64(0)..count {
+            &self.values.push(copy(values[i])).unwrap()
+        }
+        .Ok(&self.record(.{ shape = tensor.dimensions(), start, count, left = 0, right = 0, operation = .Input }))
+    }
+
+    pub fn binary(inout self: Self, left: UInt64, right: UInt64, operation: GradientBinary) -> Result[UInt64, GradientError] {
+        if left >= self.nodes.length() || right >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let a = copy(self.nodes[left])
+        let b = copy(self.nodes[right])
+        if a.shape != b.shape {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(a.count)?
+        for i in UInt64(0)..a.count {
+            let x = copy(self.values[a.start + i])
+            let y = copy(self.values[b.start + i])
+            let value = match operation {
+                Add => x.cpu_add(y),
+                Subtract => x.gradient_subtract(y),
+                Multiply => x.cpu_multiply(y),
+            }
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(.{ shape = copy(a.shape), start, count = a.count, left, right, operation = .Binary(operation) }))
+    }
+
+    pub fn broadcast_to(inout self: Self, input: UInt64, shape: [UInt64; rank]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = broadcast_plan(source.shape, shape) else {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        let count = plan.length()
+        &self.reserve_node(count)?
+        for i in UInt64(0)..count {
+            let value = copy(self.values[source.start + plan.source_index(i)])
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(.{ shape = copy(shape), start, count, left = input, right = 0, operation = .Broadcast }))
+    }
+
+    /// Record a CPU map without a derivative rule. Backward reports
+    /// UnsupportedDerivative if the selected output depends on this node.
+    pub fn map(inout self: Self, input: UInt64, body: fn(value: T) -> T where carries()) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let start = self.values.length()
+        &self.reserve_node(source.count)?
+        for i in UInt64(0)..source.count {
+            let value = body(self.values[source.start + i])
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(.{ shape = copy(source.shape), start, count = source.count, left = input, right = 0, operation = .OpaqueMap }))
+    }
+
+    /// Reduce all elements in row-major order and retain the recording rank
+    /// with singleton dimensions.
+    pub fn sum(inout self: Self, input: UInt64) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let start = self.values.length()
+        &self.reserve_node(1)?
+        var total = T.cpu_zero()
+        for i in UInt64(0)..source.count {
+            total = total.cpu_add(self.values[source.start + i])
+        }
+        &self.values.push(total).unwrap()
+        .Ok(&self.record(.{ shape = mem.filled(UInt64(1)), start, count = 1, left = input, right = 0, operation = .Sum }))
+    }
+
+    pub fn value(self: Self, node: UInt64) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
+        if node >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        gradient_tensor(self.values.as_slice(), self.nodes[node])
+    }
+
+    /// Seed a single-element output with one and accumulate its adjoints.
+    /// Nodes outside its dependency graph retain zero adjoints.
+    pub fn backward(self: Self, output: UInt64) -> Result[Gradients[T, rank], GradientError] {
+        if output >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let root = copy(self.nodes[output])
+        if root.count != 1 {
+            return .Err(.Shape)
+        }
+        defer var nodes: mem.Vec[GradientNode[rank]] = mem.Vec.new()
+        &nodes.reserve(self.nodes.length()).map_err(gradient_oom)?
+        defer var active: mem.Vec[Bool] = mem.Vec.new()
+        &active.reserve(self.nodes.length()).map_err(gradient_oom)?
+        for i in UInt64(0)..self.nodes.length() {
+            &nodes.push(copy(self.nodes[i])).unwrap()
+            &active.push(false).unwrap()
+        }
+        defer var adjoints: mem.Vec[T] = allocate_in(mem.system(), self.values.length()).map_err(gradient_error)?
+        for _ in UInt64(0)..self.values.length() {
+            &adjoints.push(T.cpu_zero()).unwrap()
+        }
+        active[output] = true
+        adjoints[root.start] = T.gradient_one()
+        var next = output + 1
+        while next != 0 {
+            next -= 1
+            if !active[next] {
+                continue
+            }
+            let node = copy(nodes[next])
+            match copy(node.operation) {
+                Input => (),
+                OpaqueMap => return .Err(.UnsupportedDerivative),
+                Binary(operation) => {
+                    active[node.left] = true
+                    active[node.right] = true
+                    let left = nodes[node.left].start
+                    let right = nodes[node.right].start
+                    for i in UInt64(0)..node.count {
+                        let incoming = copy(adjoints[node.start + i])
+                        let dx = if operation == .Multiply {
+                            incoming.cpu_multiply(self.values[right + i])
+                        } else {
+                            copy(incoming)
+                        }
+                        adjoints[left + i] = adjoints[left + i].cpu_add(dx)
+                        if operation == .Subtract {
+                            adjoints[right + i] = adjoints[right + i].gradient_subtract(incoming)
+                        } else {
+                            let dy = if operation == .Multiply {
+                                incoming.cpu_multiply(self.values[left + i])
+                            } else {
+                                incoming
+                            }
+                            adjoints[right + i] = adjoints[right + i].cpu_add(dy)
+                        }
+                    }
+                },
+                Broadcast => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    let plan = broadcast_plan(source.shape, node.shape).unwrap()
+                    for i in UInt64(0)..node.count {
+                        let target = source.start + plan.source_index(i)
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.start + i])
+                    }
+                },
+                Sum => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    for i in UInt64(0)..source.count {
+                        let target = source.start + i
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.start])
+                    }
+                },
+                Matmul(dimensions) => {
+                    active[node.left] = true
+                    active[node.right] = true
+                    let left = nodes[node.left].start
+                    let right = nodes[node.right].start
+                    let inner = dimensions[0]
+                    let columns = dimensions[1]
+                    for index in UInt64(0)..node.count {
+                        let row = index / columns
+                        let column = index % columns
+                        let incoming = copy(adjoints[node.start + index])
+                        for k in UInt64(0)..inner {
+                            let a = left + row * inner + k
+                            let b = right + k * columns + column
+                            adjoints[a] = adjoints[a].cpu_add(incoming.cpu_multiply(self.values[b]))
+                            adjoints[b] = adjoints[b].cpu_add(self.values[a].cpu_multiply(incoming))
+                        }
+                    }
+                },
+            }
+        }
+        .Ok(.{ nodes, values = adjoints })
+    }
+}
+
+impl[T: GradientFloat + Owned] GradientTape[T, 2] {
+    pub fn matmul(inout self: Self, left: UInt64, right: UInt64) -> Result[UInt64, GradientError] {
+        if left >= self.nodes.length() || right >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let a = copy(self.nodes[left])
+        let b = copy(self.nodes[right])
+        let rows = a.shape[0]
+        let inner = a.shape[1]
+        let right_rows = b.shape[0]
+        let columns = b.shape[1]
+        let shape = [rows, columns]
+        let count = element_count(shape) else {
+            return .Err(.Shape)
+        }
+        if inner != right_rows {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(count)?
+        for index in UInt64(0)..count {
+            let row = index / columns
+            let column = index % columns
+            var total = T.cpu_zero()
+            for k in UInt64(0)..inner {
+                let x = copy(self.values[a.start + row * inner + k])
+                let y = copy(self.values[b.start + k * columns + column])
+                total = total.cpu_add(x.cpu_multiply(y))
+            }
+            &self.values.push(total).unwrap()
+        }
+        .Ok(&self.record(.{ shape, start, count, left, right, operation = .Matmul([inner, columns]) }))
+    }
+}
+
+impl[T: GradientFloat + Owned, let rank: UInt64] Release for GradientTape[T, rank] {
+    fn release(sink self: Self) {
+        let GradientTape { nodes, values } = self
+        nodes.release()
+        values.release()
+    }
+}
+
+impl[T: GradientFloat + Owned, let rank: UInt64] Gradients[T, rank] {
+    pub fn value(self: Self, node: UInt64) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
+        if node >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        gradient_tensor(self.values.as_slice(), self.nodes[node])
+    }
+}
+
+impl[T: GradientFloat + Owned, let rank: UInt64] Release for Gradients[T, rank] {
+    fn release(sink self: Self) {
+        let Gradients { nodes, values } = self
+        nodes.release()
+        values.release()
+    }
+}
