@@ -262,6 +262,12 @@ give different computations separate streams. With
 `tensor.random_uniform_in(device, key, shape)`, the generator runs on the
 device and produces the same Float32 bits.
 
+CPU Float32 and Float64 tensors use separate real and imaginary components
+for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
+spectral components with the same shape. Call `spectrum_real.ifft(spectrum_imaginary, axis)`
+to return to the original domain. For a real signal, supply an imaginary
+tensor of zeros with the same shape. Prime and composite lengths are supported.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and
