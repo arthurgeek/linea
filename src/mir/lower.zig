@@ -586,7 +586,10 @@ fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]c
             const token = source.ast.declName(declaration);
             if (token == .none) continue;
             const name = source.ast.tokenText(token);
-            if (std.mem.eql(u8, name, "reduce_map") or std.mem.eql(u8, name, "then_reduce_map") or std.mem.eql(u8, name, "compile_pointwise_chain"))
+            if (std.mem.eql(u8, name, "compile_map_reduce") or
+                std.mem.eql(u8, name, "reduce_map") or
+                std.mem.eql(u8, name, "then_reduce_map") or
+                std.mem.eql(u8, name, "compile_pointwise_chain"))
                 try declarations.append(gpa, declaration);
         }
         break;
