@@ -1,0 +1,82 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn main() -> UInt8 {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let values = [Float32(2.0), 1.0, 1.0, 2.0]
+    defer let source = tensor.from_slice_typed_in(allocator.handle(), values.as_slice(), [UInt64(2), 2]).unwrap()
+    let factor = source.cholesky().unwrap()
+    // Closed form: diagonal sqrt(2), sqrt(3/2); lower entry sqrt(1/2).
+    let expected = [Float32(1.4142135623730950488), 0.0, 0.7071067811865475244, 1.2247448713915890491]
+    var correct = factor.dimensions() == [UInt64(2), 2]
+    for index in UInt64(0)..4 {
+        correct = correct && (factor.values()[index] - expected[index]).abs() <= 0.0000002
+    }
+    correct = correct && allocator.acquired() == 2 && allocator.outstanding() == 2
+    factor.release()
+    correct = correct && allocator.outstanding() == 1 && source.values() == values.as_slice()
+    if !correct {
+        return 1
+    }
+
+    let empty_values: [Float32; 0] = []
+    defer let empty = tensor.from_slice_typed(empty_values.as_slice(), [UInt64(0), 0]).unwrap()
+    defer let empty_factor = empty.cholesky().unwrap()
+    if empty_factor.dimensions() != [UInt64(0), 0] || empty_factor.values().length() != 0 {
+        return 2
+    }
+
+    defer let nonfinite = tensor.from_slice_typed_in(allocator.handle(), [Float32.from_bits(2139095040)].as_slice(), [UInt64(1), 1]).unwrap()
+    let before = allocator.attempts()
+    match nonfinite.cholesky() {
+        Err(NonFiniteInput) => (),
+        Err(_) => return 3,
+        Ok(result) => {
+            result.release()
+            return 4
+        },
+    }
+    if allocator.attempts() != before {
+        return 5
+    }
+
+    let singular_values = [Float32(1.0), 1.0, 1.0, 1.0]
+    defer let singular = tensor.from_slice_typed_in(allocator.handle(), singular_values.as_slice(), [UInt64(2), 2]).unwrap()
+    let live_before = allocator.outstanding()
+    let acquired_before = allocator.acquired()
+    match singular.cholesky() {
+        Err(NotPositiveDefinite(index)) => {
+            if index != 1 {
+                return 10
+            }
+        },
+        Err(_) => return 11,
+        Ok(result) => {
+            result.release()
+            return 12
+        },
+    }
+    if allocator.acquired() != acquired_before + 1 || allocator.outstanding() != live_before {
+        return 13
+    }
+
+    defer let failing = testing.TestAllocator.open(mem.system(), fail_at: .Some(2)).unwrap()
+    defer let input = tensor.from_slice_typed_in(failing.handle(), values.as_slice(), [UInt64(2), 2]).unwrap()
+    match input.cholesky() {
+        Err(Allocation(_)) => (),
+        Err(_) => return 6,
+        Ok(result) => {
+            result.release()
+            return 7
+        },
+    }
+    if input.values() != values.as_slice() || failing.outstanding() != 1 {
+        return 8
+    }
+    defer let retried = input.cholesky().unwrap()
+    if (retried.values()[3] - expected[3]).abs() > 0.0000002 {
+        return 9
+    }
+    0
+}
