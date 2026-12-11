@@ -1833,7 +1833,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
 struct gpu_kernel_selection {
     const void *image;
     unsigned long bytes, input_bytes, right_bytes, output_bytes;
-    int linear_grid, tune_workgroup, direct_f64;
+    int linear_grid, tune_workgroup, direct_f64, writes_right;
     uint32_t matrix_minimum;
 };
 
@@ -2067,7 +2067,7 @@ static void submission_discard_unattached(struct gpu_submission *s) {
 /* Repeated input occurrences have separate pins, including aliased matrix
  * operands. The public caller owns each buffer until pins are established. */
 static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, struct gpu_buffer *b,
-                              struct gpu_buffer *c) {
+                              struct gpu_buffer *c, int writes_right) {
     struct gpu_device *d = s->device;
     struct gpu_submission *predecessor = s->predecessor;
     struct gpu_buffer *buffers[submission_buffer_limit];
@@ -2096,6 +2096,8 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
     /* Reserve a distinct write generation even if queue admission fails. */
     b->content_identity = 0;
     s->result_identity = buffer_content_identity(d, b);
+    /* Only the primary output can be named by a pending successor. */
+    if (writes_right) c->content_identity = 0;
     for (unsigned i = 0; i < count; ++i) {
         if (buffers[i]->in_flight == ULONG_MAX || buffers[i]->references == ULONG_MAX) abort();
         ++buffers[i]->in_flight;
@@ -2110,7 +2112,8 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
 }
 
 static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struct gpu_buffer *c,
-                               struct gpu_submission *predecessor, struct gpu_submission *right_predecessor) {
+                               struct gpu_submission *predecessor, struct gpu_submission *right_predecessor,
+                               int writes_right) {
     long reserved = submission_begin(a->device, predecessor);
     if (reserved < 0) return reserved;
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
@@ -2118,7 +2121,7 @@ static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struc
         submission_retain(right_predecessor);
         s->right_predecessor = right_predecessor;
     }
-    long result = submission_attach(s, a, b, c);
+    long result = submission_attach(s, a, b, c, writes_right);
     if (result < 0) {
         submission_discard_unattached(s);
         return result;
@@ -2201,6 +2204,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     if (predecessor && predecessor->device != d) return -EINVAL;
     if (right_predecessor && (!predecessor || right_predecessor->device != d ||
         right_predecessor->credit_head == predecessor->credit_head)) return -EINVAL;
+    if (kernel.writes_right && (right_predecessor || a == c || buffer_overlap(a, c))) return -EINVAL;
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
         a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
@@ -2221,7 +2225,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     const struct gpu_launch *launch = &launches[legal[0]];
     struct gpu_classified_grid classified_grid;
     int classified = matrix_classified_grid(d, push_words, kernel.matrix_minimum, &classified_grid);
-    long reserved = submission_reserve(a, b, c, predecessor, right_predecessor);
+    long reserved = submission_reserve(a, b, c, predecessor, right_predecessor, kernel.writes_right);
     if (reserved < 0) return reserved;
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
     struct gpu_buffer *buffers[3] = { a, b, c };
@@ -3315,7 +3319,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     if (allocated < 0) { result = allocated; goto abandon; }
     const unsigned long buffer = (unsigned long)allocated;
     if (s) {
-        result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, NULL);
+        result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, NULL, 0);
         if (result < 0) submission_discard_unattached(s);
         else result = enqueue_map_batch(s, selected, choices, policy);
     } else {
@@ -3521,6 +3525,39 @@ static const unsigned char maximum_image[] __attribute__((aligned(4))) = {
 static const unsigned char axis_sort_image[] __attribute__((aligned(4))) = {
 #include <gpu_axis_sort.inc>
 };
+
+long linea_gpu_top_k(unsigned long input, unsigned long output, unsigned long coordinates,
+                     unsigned long width, unsigned long stride, unsigned long selected) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *values = (struct gpu_buffer *)(uintptr_t)output;
+    struct gpu_buffer *indices = (struct gpu_buffer *)(uintptr_t)coordinates;
+    if (!source || !values || !indices || source == values || source == indices || values == indices ||
+        source->device != values->device || source->device != indices->device ||
+        source->bytes % 4 || values->bytes % 4 || indices->bytes % 8 ||
+        values->bytes / 4 != indices->bytes / 8) return -EINVAL;
+    const unsigned long count = source->bytes / 4;
+    const unsigned long results = values->bytes / 4;
+    if (count > UINT32_MAX / 4) return -EOVERFLOW;
+    unsigned long lines = 0;
+    if (count) {
+        if (!width || !stride || selected > width || count % width) return -EINVAL;
+        lines = count / width;
+        if (lines % stride || lines * selected != results) return -EINVAL;
+        if (!selected) lines = 0;
+    } else {
+        if (results) return -EINVAL;
+        width = stride = selected = 0;
+    }
+    const struct gpu_kernel_selection image = {
+        .image = axis_sort_image, .bytes = sizeof(axis_sort_image),
+        /* The shader publishes each UInt64 coordinate as two i32 words. */
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4,
+        .linear_grid = 1, .writes_right = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, (uint32_t)selected };
+    return gpu_dispatch(input, coordinates, output, image, "linea_top_k", push, sizeof(push),
+                        ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
+}
 
 long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned long width,
                          unsigned long stride, unsigned long descending) {

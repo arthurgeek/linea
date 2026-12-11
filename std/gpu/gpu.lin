@@ -451,6 +451,21 @@ impl[B: mem.GpuResidentBuffer, T: SortElement] tensor.SortStorage[T] for Residen
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: SortElement] tensor.TopKStorage[T] for Resident[B, T] {
+    type Indices = Resident[B, UInt64]
+
+    fn top_k_lines(self: Self, plan: tensor.TopKPlan) -> Result[(Self, Self.Indices), GpuError] where carries(.Ok: self) {
+        let (job, coordinates) = match mem.GpuJob.top_k(self.buffer, plan.length(), plan.axis_width(), plan.axis_stride(), plan.selection_size()) {
+            Ok(pair) => pair,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        defer let pending_coordinates = coordinates
+        let selected: Self = completed(job)?
+        let indices: Self.Indices = .{ buffer = pending_coordinates }
+        .Ok((selected, indices))
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.ArgmaxStorage[T] for Resident[B, T] {
     type Indices = Resident[B, UInt64]
 

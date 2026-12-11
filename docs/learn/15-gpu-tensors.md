@@ -78,6 +78,11 @@ sorts use total order, which distinguishes negative zero from positive zero
 and orders NaN encodings. Float32 device tensors stay resident. On CPU,
 `sort_axis_by(axis, less)` lets you supply a stable sort's comparison.
 
+`tensor.top_k(axis, count)` returns the greatest values and their original
+coordinates along that axis. For example, the top two values of
+`[7, 2, 7, 3]` are `[7, 7]` at coordinates `[0, 2]`. Both output shapes
+keep the input rank, with the selected extent set to `count`.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and

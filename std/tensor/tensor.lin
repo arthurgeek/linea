@@ -47,6 +47,41 @@ pub trait SortStorage[T]: Storage[T] {
     fn sort_lines(self: Self, plan: SortPlan, descending: Bool) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait TopKStorage[T]: SortStorage[T] {
+    type Indices: Storage[UInt64]
+
+    fn top_k_lines(self: Self, plan: TopKPlan) -> Result[(Self, Self.Indices), Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct TopKPlan {
+    input: SortPlan,
+    selected: UInt64,
+    output_count: UInt64,
+}
+
+impl TopKPlan {
+    pub fn input_length(self: Self) -> UInt64 {
+        self.input.count
+    }
+
+    pub fn axis_width(self: Self) -> UInt64 {
+        self.input.width
+    }
+
+    pub fn axis_stride(self: Self) -> UInt64 {
+        self.input.stride
+    }
+
+    pub fn selection_size(self: Self) -> UInt64 {
+        self.selected
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+}
+
 @opaque
 struct SortPlan {
     count: UInt64,
@@ -76,7 +111,9 @@ fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[So
         return .None
     }
     if count == 0 {
-        return .Some(.{ count, width = 0, stride = 1 })
+        // Empty shapes can have an unrepresentable suffix product. There
+        // are no live lines to address, but the axis still has its extent.
+        return .Some(.{ count, width = shape[axis], stride = 1 })
     }
     var stride = UInt64(1)
     for index in (axis + 1)..rank {
@@ -788,6 +825,32 @@ impl[T, let rank: UInt64, S: SortStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.sort_lines(plan, descending)?
         Tensor.from_storage(data, self.shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: TopKStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
+    /// Return the greatest values and their original axis coordinates.
+    pub fn top_k(self: Self, axis: UInt64, count: UInt64) -> Result[(Self, Tensor[UInt64, rank, S.Indices]), S.Error] where carries(.Ok: self) {
+        let input = sort_plan(self.shape, axis) else {
+            return .Err(S.shape_error())
+        }
+        if count > self.shape[axis] {
+            return .Err(S.shape_error())
+        }
+        var shape = copy(self.shape)
+        shape[axis] = count
+        // Replacing an axis with a smaller extent cannot increase the count.
+        let length = if input.count == 0 {
+            0
+        } else {
+            (input.count / input.width) * count
+        }
+        let plan = TopKPlan { input, selected = count, output_count = length }
+        let (values, coordinates) = self.data.top_k_lines(plan)?
+        defer let pending_coordinates = coordinates
+        defer let selected: Self = Tensor.from_storage(values, shape)?
+        let indices: Tensor[UInt64, rank, S.Indices] = Tensor.from_storage(pending_coordinates, shape)?
+        .Ok((selected, indices))
     }
 }
 

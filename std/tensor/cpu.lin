@@ -628,6 +628,97 @@ impl[A: Allocator, T: CpuSortElement + Owned] SortStorage[T] for Cpu[A, T] {
     }
 }
 
+// A greater value wins. Earlier coordinates win equal encodings, including
+// when the heap evicts one of several equal candidates.
+fn top_k_precedes[T: CpuSortElement](left: (T, UInt64), right: (T, UInt64)) -> Bool {
+    if right.0.comes_before(left.0) {
+        true
+    } else if left.0.comes_before(right.0) {
+        false
+    } else {
+        left.1 < right.1
+    }
+}
+
+fn sift_top_k[T: CpuSortElement + Owned, A: Allocator](inout heap: mem.Vec[(T, UInt64), A], start: UInt64) {
+    let count = heap.length()
+    var parent = start
+    let candidate = copy(heap[parent])
+    while parent < count / 2 {
+        let left = parent * 2 + 1
+        let right = left + 1
+        let worst = if right < count && top_k_precedes(heap[left], heap[right]) {
+            right
+        } else {
+            left
+        }
+        if !top_k_precedes(candidate, heap[worst]) {
+            break
+        }
+        heap[parent] = copy(heap[worst])
+        parent = worst
+    }
+    heap[parent] = candidate
+}
+
+impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
+    type Indices = Cpu[A, UInt64]
+
+    fn top_k_lines(self: Self, plan: TopKPlan) -> Result[(Self, Self.Indices), CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.input_length() || plan.length() > UInt64.max / 8 {
+            return .Err(.Shape)
+        }
+        let allocator = self.values.allocator()
+        defer var values: mem.Vec[T, A] = allocate_in(allocator, plan.length())?
+        defer var indices: mem.Vec[UInt64, A] = allocate_in(allocator, plan.length())?
+        if plan.length() != 0 {
+            let k = plan.selection_size()
+            let stride = plan.axis_stride()
+            let width = plan.axis_width()
+            defer var heap: mem.Vec[(T, UInt64), A] = mem.Vec.new_in(allocator)
+            match &heap.reserve(k) {
+                Err(reason) => return .Err(.Allocation(reason)),
+                Ok(_) => {},
+            }
+            for _ in UInt64(0)..plan.length() {
+                &values.push(T.cpu_zero()).unwrap()
+                &indices.push(UInt64(0)).unwrap()
+            }
+            for line in UInt64(0)..(plan.length() / k) {
+                let outer = line / stride
+                let inner = line % stride
+                let start = outer * width * stride + inner
+                for coordinate in UInt64(0)..k {
+                    &heap.push((copy(self.values[start + coordinate * stride]), coordinate)).unwrap()
+                }
+                var parent = k / 2
+                while parent > 0 {
+                    parent -= 1
+                    sift_top_k(&heap, parent)
+                }
+                for coordinate in k..width {
+                    let candidate = (copy(self.values[start + coordinate * stride]), coordinate)
+                    if top_k_precedes(candidate, heap[0]) {
+                        heap[0] = candidate
+                        sift_top_k(&heap, 0)
+                    }
+                }
+                &heap.sort_by(|left, right| top_k_precedes(left, right))
+                let output = outer * k * stride + inner
+                for coordinate in UInt64(0)..k {
+                    let at = output + coordinate * stride
+                    values[at] = copy(heap[coordinate].0)
+                    indices[at] = heap[coordinate].1
+                }
+                &heap.clear()
+            }
+        }
+        let sorted: Self = .{ values }
+        let coordinates: Self.Indices = .{ values = indices }
+        .Ok((sorted, coordinates))
+    }
+}
+
 fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left: T, read right: T) -> Bool](allocator: A, source: mem.Slice[T], plan: SortPlan, inout less: F) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let count = source.length()
     if count != plan.count {

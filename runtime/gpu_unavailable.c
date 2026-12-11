@@ -225,6 +225,17 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_top_k(unsigned long input, unsigned long output, unsigned long coordinates,
+                     unsigned long width, unsigned long stride, unsigned long selected) {
+    (void)input;
+    (void)output;
+    (void)coordinates;
+    (void)width;
+    (void)stride;
+    (void)selected;
+    return -ENODEV;
+}
+
 long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned long width,
                          unsigned long stride, unsigned long descending) {
     (void)input;

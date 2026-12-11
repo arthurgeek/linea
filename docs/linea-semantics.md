@@ -7687,6 +7687,15 @@ ties. CPU `sort_axis_by(axis, less)` accepts a strict weak comparison with
 the same contract as `Vec.sort_by`. The result uses the input allocation
 domain. Float32 device sorts leave the result resident.
 
+`tensor.top_k(axis, count)` returns two tensors, the greatest values in
+descending order and their original UInt64 coordinates along the selected
+axis. Both have the input shape with its selected extent replaced by
+`count`. The comparison is the same total order used by `sort_axis`.
+Equal keys favor earlier source coordinates. An out-of-range axis or a
+count greater than the axis extent reports a shape error. A zero count
+or an empty set of lines returns empty tensors. Both results use the input
+allocation domain, and Float32 device selection keeps both results resident.
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left
