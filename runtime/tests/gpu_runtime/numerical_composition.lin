@@ -85,6 +85,73 @@ fn reusable_bindings(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(pairs.dimensions() == [left_values.length()] && paired_values.length() == 2 && paired_values[0] == separate(left_values[0], right_values[0]).to_bits() && paired_values[1] == separate(left_values[1], right_values[1]).to_bits())
 }
 
+fn identity_float(value: Float32) -> Float32 {
+    value
+}
+
+fn subtract_word(left: Float32, right: UInt32) -> UInt32 {
+    (left - Float32(right % 8)).to_bits()
+}
+
+fn rejected_shape[T: Release](sink result: Result[T, gpu.GpuError]) -> Result[Bool, gpu.GpuError] {
+    match result {
+        Ok(value) => {
+            value.release()
+            .Ok(false)
+        },
+        Err(Shape) => .Ok(true),
+        Err(error) => .Err(error),
+    }
+}
+
+fn compiled_zip_paths(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let operation = gpu.elementwise[Float32, UInt32, UInt32](subtract_word)?
+    let values = [Float32(-0.0), Float32.from_bits(1), 4.5, Float32.from_bits(2139095041)]
+    let words = [UInt32(0), 8, 2, UInt32.max]
+    let shape = [UInt64(2), 2]
+    defer let left = device.upload(values.as_slice(), shape)?
+    defer let right = device.upload(words.as_slice(), shape)?
+    defer let eager = gpu.zip_with(left, right, subtract_word)?
+    defer let expected = gpu.download(eager)?
+    defer let completed = operation.run_zip(left, right)?
+    defer let completed_host = gpu.download(completed)?
+    let plan = gpu.prepare_pipeline(left).then_zip_compiled(right, operation)?
+    defer let deferred = plan.submit()?.wait()?
+    defer let deferred_host = gpu.download(deferred)?
+    let predecessor = gpu.submit_map(left, identity_float)?
+    defer let pending = predecessor.then_zip_compiled(right, operation)?.wait()?
+    defer let pending_host = gpu.download(pending)?
+    if completed.dimensions() != shape || deferred.dimensions() != shape || pending.dimensions() != shape || expected.length() != values.length() {
+        return .Ok(false)
+    }
+    if completed_host.as_slice() != expected.as_slice() || deferred_host.as_slice() != expected.as_slice() || pending_host.as_slice() != expected.as_slice() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..values.length() {
+        if expected[i] != subtract_word(values[i], words[i]) {
+            return .Ok(false)
+        }
+    }
+
+    let empty_values: [Float32; 0] = []
+    let empty_words: [UInt32; 0] = []
+    let empty_shape = [UInt64(2), 0]
+    defer let empty_left = device.upload(empty_values.as_slice(), empty_shape)?
+    defer let empty_right = device.upload(empty_words.as_slice(), empty_shape)?
+    defer let empty = operation.run_zip(empty_left, empty_right)?
+    defer let empty_host = gpu.download(empty)?
+    if empty.dimensions() != empty_shape || empty_host.length() != 0 {
+        return .Ok(false)
+    }
+
+    defer let wrong = device.upload(words.as_slice(), [UInt64(1), 4])?
+    if !rejected_shape(operation.run_zip(left, wrong))? || !rejected_shape(gpu.prepare_pipeline(left).then_zip_compiled(wrong, operation))? {
+        return .Ok(false)
+    }
+    let rejected_predecessor = gpu.submit_map(left, identity_float)?
+    rejected_shape(rejected_predecessor.then_zip_compiled(wrong, operation))
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let xs = [Float32(0.0), -3.0, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1), Float32.from_bits(1065353217)]
     let ys = [Float32.from_bits(2139095040), 3.0, 4.0, 1.0, -1.0, Float32.from_bits(1065353215)]
@@ -104,6 +171,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     }
     if !reusable_bindings(device)? {
         return .Ok(5)
+    }
+    if !compiled_zip_paths(device)? {
+        return .Ok(6)
     }
     .Ok(0)
 }

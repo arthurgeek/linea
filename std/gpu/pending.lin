@@ -57,12 +57,29 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         right: tensor.Tensor[U, rank, Resident[R, U]],
         body: fn(left: T, right: U) -> V where carries(),
     ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let kernel = mem.gpu_binary_typed(body)
+        self.then_zip_kernel[U, V](right, kernel)
+    }
+
+    /// Queue an already admitted binary callable with this result and a resident tensor.
+    pub fn then_zip_compiled[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[R, U]],
+        operation: Elementwise[T, U, V],
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.then_zip_kernel[U, V](right, operation.kernel)
+    }
+
+    fn then_zip_kernel[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[R, U]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
         let Pending { job, shape, inputs } = self
         if shape != right.dimensions() {
             job.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
@@ -80,8 +97,25 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         map: fn(value: T) -> V where carries(),
         combine: fn(left: V, right: V) -> V where carries(),
     ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
-        let Pending { job, shape: _, inputs } = self
         let kernel = mem.gpu_map_reduce_typed(map, combine)
+        self.then_reduce_kernel(initial, kernel)
+    }
+
+    /// Queue an already compiled mapped reduction after this result.
+    pub fn then_reduce_compiled[V: Element](
+        sink self: Self,
+        initial: V,
+        compiled: CompiledMapReduce[T, V],
+    ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        self.then_reduce_kernel(initial, compiled.kernel)
+    }
+
+    fn then_reduce_kernel[V: Element](
+        sink self: Self,
+        initial: V,
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape: _, inputs } = self
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
@@ -107,12 +141,29 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
         right: tensor.Matrix[T, Resident[R, T]],
         body: fn(value: T) -> V where carries(),
     ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let kernel = mem.gpu_matmul_map_typed(body)
+        self.then_matmul_kernel[V](right, kernel)
+    }
+
+    /// Queue a matrix product with a reusable compiled epilogue.
+    pub fn then_matmul_compiled[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[R, T]],
+        compiled: CompiledMatmulMap[T, V],
+    ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.then_matmul_kernel[V](right, compiled.kernel)
+    }
+
+    fn then_matmul_kernel[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[R, T]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
         let Pending { job, shape: left_shape, inputs } = self
         let shape = product_shape[V](left_shape, right.dimensions()) else {
             job.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_matmul_map_typed(body)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)

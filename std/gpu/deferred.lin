@@ -124,13 +124,30 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Stage
         right: tensor.Tensor[U, rank, Resident[B, U]],
         body: fn(left: T, right: U) -> V where carries(),
     ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let kernel = mem.gpu_binary_typed(body)
+        self.then_zip_kernel[U, V](right, kernel)
+    }
+
+    /// Append an already admitted binary callable with a resident tensor.
+    pub fn then_zip_compiled[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        operation: Elementwise[T, U, V],
+    ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        self.then_zip_kernel[U, V](right, operation.kernel)
+    }
+
+    fn then_zip_kernel[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
         let Deferred { source, shape, stages, root } = self
         defer let retained_root = root
         if shape != right.dimensions() {
             stages.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
             stages.release()
             return .Err(.UnsupportedFunction)
@@ -146,15 +163,35 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Stage
         map: fn(value: T) -> V where carries(),
         combine: fn(left: V, right: V) -> V where carries(),
     ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
-        let Deferred { source, shape: _, stages, root } = self
-        defer let retained_root = root
         let kernel = mem.gpu_map_reduce_typed(map, combine)
         let mapper = mem.gpu_unary_typed(map)
         let reducer = mem.gpu_map_reduce_typed(reduction_identity[V], combine)
         if !kernel.is_available() && (!mapper.is_available() || !reducer.is_available()) {
-            stages.release()
+            self.release()
             return .Err(.UnsupportedFunction)
         }
+        self.append_reduction(initial, kernel, mapper, reducer)
+    }
+
+    /// Append an already compiled mapped reduction to this description.
+    pub fn then_reduce_compiled[V: Element](
+        sink self: Self,
+        initial: V,
+        compiled: CompiledMapReduce[T, V],
+    ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let no_fallback = mem.GpuKernel.none()
+        self.append_reduction(initial, compiled.kernel, no_fallback, no_fallback)
+    }
+
+    fn append_reduction[V: Element](
+        sink self: Self,
+        initial: V,
+        kernel: mem.GpuKernel,
+        mapper: mem.GpuKernel,
+        reducer: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let Deferred { source, shape: _, stages, root } = self
+        defer let retained_root = root
         let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T]())
         .Ok(.{ source, shape = [], stages = append_piece(stages, stage)?, root = retained_root })
     }
@@ -177,13 +214,30 @@ impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState, Root: Defer
         right: tensor.Matrix[T, Resident[B, T]],
         body: fn(value: T) -> V where carries(),
     ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let kernel = mem.gpu_matmul_map_typed(body)
+        self.then_matmul_kernel[V](right, kernel)
+    }
+
+    /// Append a matrix product with a reusable compiled epilogue.
+    pub fn then_matmul_compiled[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        compiled: CompiledMatmulMap[T, V],
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        self.then_matmul_kernel[V](right, compiled.kernel)
+    }
+
+    fn then_matmul_kernel[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
         let Deferred { source, shape: left_shape, stages, root } = self
         defer let retained_root = root
         let shape = product_shape[V](left_shape, right.dimensions()) else {
             stages.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_matmul_map_typed(body)
         if !kernel.is_available() {
             stages.release()
             return .Err(.UnsupportedFunction)
