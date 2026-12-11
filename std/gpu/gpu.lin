@@ -370,6 +370,20 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.ConcatStorage[T] for Resident[
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: Element] tensor.PadStorage[T] for Resident[B, T] {
+    fn pad_edges[let rank: UInt64](self: Self, plan: tensor.PadPlan[rank], value: T) -> Result[Self, GpuError] where carries(.Ok: self, value) {
+        let bytes = mem.gpu_size[T]()
+        let count = plan.length()
+        if count > UInt64(4294967295) / (bytes / 4) {
+            return .Err(.Shape)
+        }
+        match mem.GpuJob.pad(self.buffer, plan.input_dimensions(), plan.dimensions(), plan.lower_edges(), count * bytes, bytes, mem.gpu_bits(value)) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 internal trait ArgmaxElement: Element {}
 
 impl ArgmaxElement for Float32 {}

@@ -7687,6 +7687,16 @@ are refused before allocating output storage. A zero extent may produce an
 empty result.
 See [ADR 0347](adr/0347-concat-preserves-blocks-and-placement.md).
 
+`tensor.pad(low, high, value)` adds lower and upper extents to each source
+axis. The source starts at the `low` coordinate and its values retain their
+bits. Every other cell has the exact fill value. Shape and byte extent errors
+are reported before result allocation. The result uses the source allocation
+domain and retains any dependencies of the fill. Padding can expand an empty
+tensor into a tensor of fill values. If
+an output extent is zero, the result is empty. A rank-zero tensor has no edges
+and padding copies its scalar.
+See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

@@ -417,7 +417,7 @@ fn gpuShaderHeader(b: *std.Build, name: []const u8) std.Build.LazyPath {
 
 fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const files = b.addWriteFiles();
-    for ([_][]const u8{ "broadcast", "argmax", "concat" }) |name| {
+    for ([_][]const u8{ "broadcast", "argmax", "concat", "pad" }) |name| {
         _ = files.addCopyFile(gpuShaderHeader(b, name), b.fmt("gpu_{s}.inc", .{name}));
     }
     return files.getDirectory();

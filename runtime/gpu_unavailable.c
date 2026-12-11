@@ -243,6 +243,20 @@ long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long out
     return -ENODEV;
 }
 
+long linea_gpu_pad(unsigned long input, unsigned long output, unsigned long input_at,
+                   unsigned long output_at, unsigned long low_at, unsigned long rank,
+                   unsigned long element_bytes, unsigned long fill_bits) {
+    (void)input;
+    (void)output;
+    (void)input_at;
+    (void)output_at;
+    (void)low_at;
+    (void)rank;
+    (void)element_bytes;
+    (void)fill_bits;
+    return -ENODEV;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

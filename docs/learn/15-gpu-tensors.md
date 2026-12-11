@@ -78,6 +78,11 @@ appends columns in each row. The result uses the left allocation domain and
 retains the input element type, order, and bits. Resident operands must share
 a device.
 
+Use `tensor.pad(low, high, value)` to place a tensor inside a larger shape.
+The two arrays give the added extents at the lower and upper ends of each
+axis. Original values keep their bits and every added cell receives `value`.
+The result is owned in the source allocation domain.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

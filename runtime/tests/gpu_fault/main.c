@@ -1917,6 +1917,40 @@ static void concat_checks_geometry_before_dispatch(void) {
     clean();
 }
 
+static void pad_checks_geometry_before_dispatch(void) {
+    reset();
+    const long d = device(), input = buffer(d);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 96);
+    REQUIRE(output > 0);
+    const uint64_t input_shape[] = {4, 4}, output_shape[] = {4, 6}, low[] = {0, 1};
+    const uint64_t bad_input[] = {4, 3}, bad_output[] = {4, 7}, outside[] = {0, 3};
+    const unsigned long a = (uintptr_t)input_shape, b = (uintptr_t)output_shape, c = (uintptr_t)low;
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, 0, b, c, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, (uintptr_t)bad_input, b, c, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, (uintptr_t)bad_output, c, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, (uintptr_t)outside, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, UINT32_MAX, 4, 0) == -EOVERFLOW);
+    REQUIRE(state.queue_submits == 0);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, 2, 4, 0) == -ENOMEM);
+    state.fail_cpu = 0;
+    const long job = linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, 2, 4, 0);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
+    const long empty_result = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(empty > 0 && empty_result > 0);
+    REQUIRE(linea_gpu_pad((unsigned long)empty, (unsigned long)output, a, b, c, 2, 4, 0) == -EINVAL);
+    const long no_work = linea_gpu_pad((unsigned long)empty, (unsigned long)empty_result, 0, 0, 0, 2, 4, 0);
+    REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
+    REQUIRE(state.queue_submits == 1);
+    linea_gpu_submission_drop((unsigned long)no_work);
+    linea_gpu_buffer_drop((unsigned long)empty);
+    linea_gpu_buffer_drop((unsigned long)empty_result);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4836,7 +4870,7 @@ int main(int argc, char **argv) {
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch();
         argmax_accepts_word_aligned_coordinates();
-        concat_checks_geometry_before_dispatch(); pending_and_aliases();
+        concat_checks_geometry_before_dispatch(); pad_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

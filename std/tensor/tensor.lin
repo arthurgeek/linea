@@ -27,6 +27,76 @@ pub trait ConcatStorage[T]: Storage[T] {
     fn concatenate[let rank: UInt64](self: Self, right: Self, plan: ConcatPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait PadStorage[T]: Storage[T] {
+    fn pad_edges[let rank: UInt64](self: Self, plan: PadPlan[rank], value: T) -> Result[Self, Self.Error] where carries(.Ok: self, value)
+}
+
+@opaque
+struct PadPlan[let rank: UInt64] {
+    input: [UInt64; rank],
+    output: [UInt64; rank],
+    low: [UInt64; rank],
+    source_count: UInt64,
+    count: UInt64,
+}
+
+impl[let rank: UInt64] PadPlan[rank] {
+    pub fn input_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.input)
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.output)
+    }
+
+    pub fn lower_edges(self: Self) -> [UInt64; rank] {
+        copy(self.low)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn source_index(self: Self, index: UInt64) -> Option[UInt64] {
+        if self.source_count == 0 {
+            return .None
+        }
+        var remaining = index
+        var source = UInt64(0)
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let coordinate = remaining % self.output[axis]
+            let first = self.low[axis]
+            if coordinate < first || coordinate - first >= self.input[axis] {
+                return .None
+            }
+            source += (coordinate - first) * stride
+            stride *= self.input[axis]
+            remaining /= self.output[axis]
+        }
+        .Some(source)
+    }
+}
+
+fn pad_plan[let rank: UInt64](input: [UInt64; rank], low: [UInt64; rank], high: [UInt64; rank]) -> Option[PadPlan[rank]] {
+    var output: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        let space = UInt64.max - input[axis]
+        if low[axis] > space || high[axis] > space - low[axis] {
+            return .None
+        }
+        output[axis] = input[axis] + low[axis] + high[axis]
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    let source_count = element_count(input) else {
+        return .None
+    }
+    .Some(.{ input = copy(input), output, low = copy(low), source_count, count })
+}
+
 @opaque
 struct ConcatPlan[let rank: UInt64] {
     shape: [UInt64; rank],
@@ -516,6 +586,17 @@ impl[T, let rank: UInt64, S: ConcatStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.concatenate(right.data, plan)?
         Tensor.from_storage(data, plan.shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: PadStorage[T]] Tensor[T, rank, S] {
+    /// Add cells with value around the lower and upper edges of each axis.
+    pub fn pad(self: Self, low: [UInt64; rank], high: [UInt64; rank], value: T) -> Result[Self, S.Error] where carries(.Ok: self, value) {
+        let plan = pad_plan(self.shape, low, high) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.pad_edges(plan, value)?
+        Tensor.from_storage(data, plan.output)
     }
 }
 

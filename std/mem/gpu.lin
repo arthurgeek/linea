@@ -47,6 +47,8 @@ extern fn linea_gpu_argmax(input: UInt64, output: UInt64, width: UInt64, stride:
 
 extern fn linea_gpu_concat(left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
 
+extern fn linea_gpu_pad(input: UInt64, output: UInt64, input_at: UInt64, output_at: UInt64, low_at: UInt64, rank: UInt64, element_bytes: UInt64, fill_bits: UInt64) -> Int64
+
 extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_zip_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -495,6 +497,19 @@ fn submit_gpu_broadcast[B: GpuResidentBuffer, let rank: UInt64](input: B, output
     )
 }
 
+fn submit_gpu_pad[B: GpuResidentBuffer, let rank: UInt64](input: B, output: B, input_shape: [UInt64; rank], output_shape: [UInt64; rank], low: [UInt64; rank], element_bytes: UInt64, fill_bits: UInt64) -> Int64 {
+    linea_gpu_pad(
+        gpu_identity(input),
+        gpu_identity(output),
+        address.raw(slice_address(input_shape.as_slice())),
+        address.raw(slice_address(output_shape.as_slice())),
+        address.raw(slice_address(low.as_slice())),
+        rank,
+        element_bytes,
+        fill_bits,
+    )
+}
+
 impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn broadcast[let rank: UInt64](input: B, shape: [UInt64; rank], strides: [UInt64; rank], bytes: UInt64, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
         let output = input.sized_like(bytes)?
@@ -514,6 +529,12 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn concat(left: B, right: B, bytes: UInt64, left_words: UInt64, right_words: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
         let output = left.sized_like(bytes)?
         let handle = linea_gpu_concat(gpu_identity(left), gpu_identity(right), gpu_identity(output), left_words, right_words)
+        gpu_job(output, handle)
+    }
+
+    internal fn pad[let rank: UInt64](input: B, input_shape: [UInt64; rank], output_shape: [UInt64; rank], low: [UInt64; rank], bytes: UInt64, element_bytes: UInt64, fill_bits: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(bytes)?
+        let handle = submit_gpu_pad(input, output, input_shape, output_shape, low, element_bytes, fill_bits)
         gpu_job(output, handle)
     }
 

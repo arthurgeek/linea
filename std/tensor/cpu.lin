@@ -183,6 +183,23 @@ impl[A: Allocator, T: CpuArithmetic + Owned] ConcatStorage[T] for Cpu[A, T] {
     }
 }
 
+impl[A: Allocator, T: CpuArithmetic + Owned] PadStorage[T] for Cpu[A, T] {
+    fn pad_edges[let rank: UInt64](self: Self, plan: PadPlan[rank], value: T) -> Result[Self, CpuError] where carries(.Ok: self, value) {
+        if self.values.length() != plan.source_count || plan.count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var values: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
+        for i in UInt64(0)..plan.count {
+            let element = match plan.source_index(i) {
+                Some(index) => copy(self.values[index]),
+                None => copy(value),
+            }
+            &values.push(element).unwrap()
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
         if plan.length() > UInt64.max / T.cpu_bytes() {

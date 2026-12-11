@@ -156,6 +156,7 @@ true of a different implementation.
 | [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322 |
 | [0346](0346-argmax-returns-first-axis-coordinates.md) | Argmax returns first axis coordinates | Accepted |
 | [0347](0347-concat-preserves-blocks-and-placement.md) | Concatenation preserves blocks and placement | Accepted |
+| [0348](0348-padding-copies-a-checked-interior.md) | Padding copies a checked interior | Accepted |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |

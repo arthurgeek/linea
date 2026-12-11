@@ -1,0 +1,70 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn shape_error[T: Release](sink value: Result[T, tensor.CpuError]) -> Bool {
+    match value {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(result) => {
+            result.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let values = [Float32(-0.0), Float32.from_bits(2143289349)]
+    let fill = Float32.from_bits(4290772995)
+    let input = tensor.from_slice(values.as_slice(), [UInt64(1), 2]).unwrap()
+    let padded = input.pad([UInt64(1), 2], [UInt64(1), 1], fill)
+    input.release()
+    defer let result = padded.unwrap()
+    if result.dimensions() != [UInt64(3), 5] {
+        return 1
+    }
+    for i in UInt64(0)..15 {
+        let expected = if i == 7 {
+            values[0]
+        } else if i == 8 {
+            values[1]
+        } else {
+            fill
+        }
+        if result.values()[i].to_bits() != expected.to_bits() {
+            return 2
+        }
+    }
+
+    let no_values: [UInt64; 0] = []
+    defer let empty = tensor.from_slice_typed(no_values.as_slice(), [UInt64(0)]).unwrap()
+    defer let only_fill = empty.pad([UInt64(1)], [UInt64(2)], UInt64.max).unwrap()
+    let all_ones = [UInt64.max, UInt64.max, UInt64.max]
+    if only_fill.values() != all_ones.as_slice() {
+        return 3
+    }
+    if !shape_error(empty.pad([UInt64.max], [UInt64(1)], UInt64(0))) || !shape_error(empty.pad([UInt64.max], [UInt64(0)], UInt64(0))) {
+        return 4
+    }
+    defer let scalar = tensor.from_slice(values.as_slice().subspan(0, count: 1).unwrap(), []).unwrap()
+    defer let same = scalar.pad([], [], fill).unwrap()
+    if same.values()[0].to_bits() != values[0].to_bits() {
+        return 5
+    }
+
+    defer let arena = mem.Arena.open(mem.system(), 32)
+    defer let limited = tensor.from_slice_in(arena.handle(), values.as_slice(), [UInt64(2)]).unwrap()
+    match limited.pad([UInt64(1)], [UInt64(0)], fill) {
+        Err(Allocation(Exhausted)) => {},
+        Err(_) => return 6,
+        Ok(value) => {
+            value.release()
+            return 7
+        },
+    }
+    if limited.values()[1].to_bits() != values[1].to_bits() {
+        return 8
+    }
+    0
+}
