@@ -7698,6 +7698,18 @@ allocation domain, and Float32 device selection keeps both results resident.
 The resident sort and selection paths admit up to 1,073,741,823 Float32
 input elements, subject to device allocation limits.
 
+On CPU Float32 and Float64 tensors, `real.fft(imaginary, axis)` and
+`real.ifft(imaginary, axis)` transform the equal-shaped real and imaginary
+components of each line along the selected axis. Both results retain the
+input shape and use the real input's allocator. The forward transform uses
+`exp(-2π i j k / n)` with no normalization. The inverse uses the opposite
+sign and divides by `n`. Both work in Float64 internally and round to the
+input dtype when storing results. The implementation uses radix two for
+powers of two and Bluestein's algorithm for other lengths. Empty lines
+produce empty results, and singleton lines preserve their bits. A shape
+mismatch, invalid axis, or unrepresentable workspace reports `CpuError.Shape`.
+See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left

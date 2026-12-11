@@ -755,7 +755,7 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
 
     /// Stably order each axis line using a strict weak comparison.
     pub fn sort_axis_by[F: inout fn(read left: T, read right: T) -> Bool](self: Self, axis: UInt64, inout less: F) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
-        let plan = sort_plan(self.shape, axis) else {
+        let plan = axis_line_plan(self.shape, axis) else {
             return .Err(.Shape)
         }
         let storage = sort_cpu_lines(self.data.cpu_allocator(), self.data.cpu_values(), plan, &less)?

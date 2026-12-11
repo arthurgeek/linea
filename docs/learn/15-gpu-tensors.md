@@ -83,6 +83,12 @@ coordinates along that axis. For example, the top two values of
 `[7, 2, 7, 3]` are `[7, 7]` at coordinates `[0, 2]`. Both output shapes
 keep the input rank, with the selected extent set to `count`.
 
+CPU Float32 and Float64 tensors use separate real and imaginary components
+for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
+spectral components with the same shape. Call `spectrum_real.ifft(spectrum_imaginary, axis)`
+to return to the original domain. For a real signal, supply an imaginary
+tensor of zeros with the same shape. Prime and composite lengths are supported.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and
