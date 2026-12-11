@@ -1866,6 +1866,49 @@ static void argmax_checks_geometry_before_dispatch(void) {
     clean();
 }
 
+static void random_uniform_uses_only_output_storage(void) {
+    reset();
+    state.group_limit_x = 1;
+    state.group_limit_y = 2;
+    state.dispatched_x = 1;
+    state.dispatched_y = 2;
+    const long d = device();
+    const long output = linea_gpu_buffer_new((unsigned long)d, 259 * sizeof(uint32_t));
+    const long malformed = linea_gpu_buffer_new((unsigned long)d, 3);
+    const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(output > 0 && malformed > 0 && empty > 0);
+    REQUIRE(linea_gpu_random_uniform((unsigned long)malformed, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_random_uniform((unsigned long)output, 0, UINT64_C(4294967296)) == -EINVAL);
+    const long no_work = linea_gpu_random_uniform((unsigned long)empty, UINT64_MAX, UINT32_MAX);
+    REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
+    REQUIRE(state.queue_submits == 0);
+    linea_gpu_submission_drop((unsigned long)no_work);
+
+    state.selective_completion = 1;
+    const unsigned allocations = state.memory_calls;
+    const long job = linea_gpu_random_uniform((unsigned long)output, UINT64_MAX, UINT32_MAX);
+    REQUIRE(job > 0);
+    const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
+    const unsigned fence = ID(submission->recording.fence);
+    struct timespec end = deadline();
+    lock_state();
+    while (!state.fence_entered[fence]) wait_changed(&end);
+    REQUIRE(submission->input == submission->output && submission->right == submission->output);
+    REQUIRE(submission->output == (const struct gpu_buffer *)(uintptr_t)output);
+    REQUIRE(state.memory_calls == allocations && state.queue_submits == 1);
+    unlock_state();
+    uint32_t word;
+    REQUIRE(linea_gpu_buffer_read((unsigned long)output, &word, sizeof(word)) == -EBUSY);
+    lock_state();
+    state.fence_allowed[fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    owners(d, output, malformed, empty);
+    clean();
+}
+
 static void argmax_accepts_word_aligned_coordinates(void) {
     reset();
     state.descriptor_align = state.atom = 4;
@@ -4935,6 +4978,7 @@ int main(int argc, char **argv) {
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch();
         argmax_accepts_word_aligned_coordinates();
+        random_uniform_uses_only_output_storage();
         concat_checks_geometry_before_dispatch(); pad_checks_geometry_before_dispatch();
         max_pool_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();

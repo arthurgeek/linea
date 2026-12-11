@@ -137,6 +137,19 @@ impl tensor.AllocationDomain for Device {
     }
 }
 
+impl tensor.RandomDomain for Device {
+    fn uniform_samples(self: Self, key: tensor.RandomKey, count: UInt64) -> Result[Storage, GpuError] where carries() {
+        if count > UInt64(UInt32.max) {
+            return .Err(.Shape)
+        }
+        let buffer = match self.resource.allocate(count * 4) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        random_samples(buffer, key)
+    }
+}
+
 impl Release for Device {
     fn release(sink self: Self) {
         let Device { resource } = self
@@ -288,6 +301,27 @@ impl tensor.AllocationDomain for ArenaHandle {
             Ok(buffer) => .Ok(.{ buffer }),
             Err(code) => .Err(runtime_error(code)),
         }
+    }
+}
+
+impl tensor.RandomDomain for ArenaHandle {
+    fn uniform_samples(self: Self, key: tensor.RandomKey, count: UInt64) -> Result[ArenaStorage, GpuError] where carries(.Ok: self) {
+        if count > UInt64(UInt32.max) {
+            return .Err(.Shape)
+        }
+        let buffer = match self.resource.allocate(count * 4) {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        random_samples(buffer, key)
+    }
+}
+
+fn random_samples[B: mem.GpuResidentBuffer](sink buffer: B, key: tensor.RandomKey) -> Result[Resident[B, Float32], GpuError] where carries(.Ok: buffer) {
+    let (seed, stream) = key.parameters()
+    match mem.gpu_random_uniform(buffer, seed, stream) {
+        Ok(job) => completed(job),
+        Err(code) => .Err(runtime_error(code)),
     }
 }
 

@@ -7676,6 +7676,22 @@ most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
+`tensor.random_uniform(key, shape)` generates an owned Float32 tensor in
+row-major order. `RandomKey.from_seed(seed)` selects a UInt64 seed and
+stream zero. `key.with_stream(stream)` selects a UInt32 stream with the
+same seed. Philox4x32-10 uses the low and high 32 bits of the seed as key
+words zero and one. The counter holds the low and high 32 bits of the
+block number, the stream, and zero, in that order. Each block contributes
+its four words in order. Each output takes the upper 24 bits of one word
+and scales them by 2⁻²⁴ to produce a value in
+`[0, 1)`. Equal keys produce equal row-major prefixes regardless of shape.
+`random_uniform_in(domain, key, shape)` stores the result in the requested
+domain. CPU and resident device results have the same bits. Empty shapes
+have no samples, and an unsupported extent reports the domain's shape error.
+Resident generation admits up to 4,294,967,295 values, subject to device
+allocation limits.
+See the [Random123 known-answer vectors](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors).
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left
