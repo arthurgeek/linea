@@ -293,7 +293,7 @@ test "CI runs the optimised corpus and the soundness property in lanes every pul
         \\          nice -n 10 nix develop --command zig build conformance --release=fast -j4 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
     , try stepText(try workflowJob(workflow, "optimised-corpus"), "Conformance suite, optimised"));
     try expectPrunesCheckedLibraries(try workflowJob(workflow, "optimised-corpus"));
-    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 180", try onlyLineWith(try workflowJob(workflow, "optimised-corpus"), "timeout-minutes:"));
     try testing.expectEqualStrings(
         \\      - name: Soundness matrix and generated storage programs
         \\        run: |
