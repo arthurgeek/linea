@@ -55,6 +55,78 @@ impl CpuArithmetic for Float64 {
     }
 }
 
+impl CpuArithmetic for Int32 {
+    fn cpu_bytes() -> UInt64 {
+        4
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for UInt32 {
+    fn cpu_bytes() -> UInt64 {
+        4
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for Int64 {
+    fn cpu_bytes() -> UInt64 {
+        8
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for UInt64 {
+    fn cpu_bytes() -> UInt64 {
+        8
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
 @opaque
 struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float32] {
     values: mem.Vec[T, A],
@@ -449,4 +521,38 @@ test "typed CPU Float64 tensors preserve precision across products and casts" {
     defer let columns = left.broadcast_to([UInt64(2), 2]).unwrap()
     defer let sum = columns.reduce(0.0, add_wide_cpu_value).unwrap()
     testing.assert_eq(sum.values()[0], Float64(33554436.0), "wide broadcast or reduction lost precision")?
+}
+
+fn increment_wide_integer(value: UInt64) -> UInt64 {
+    value + 1
+}
+
+fn add_wide_integer(left: UInt64, right: UInt64) -> UInt64 {
+    left + right
+}
+
+fn widen_signed_integer(value: Int32) -> Int64 {
+    Int64(value)
+}
+
+test "typed CPU integers retain exact bits through checked operations" {
+    let base = UInt64(9007199254740993)
+    defer let input = from_slice_typed([base, 2].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let next = input.map(increment_wide_integer).unwrap()
+    let next_values = [base + 1, UInt64(3)]
+    testing.assert_eq(next.values(), next_values.as_slice(), "integer map rounded through floating point")?
+    defer let sum = next.reduce(0, add_wide_integer).unwrap()
+    testing.assert_eq(sum.values()[0], UInt64(9007199254740997), "integer reduction rounded its result")?
+
+    defer let left = from_slice_typed([Int64(-3), 4].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = from_slice_typed([Int64(2), 1].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let product = left.matmul(right).unwrap()
+    testing.assert_eq(product.values()[0], Int64(-2), "signed integer matrix product changed a sign")?
+
+    defer let narrow = from_slice_typed([Int32(-2147483648), 3].as_slice(), [UInt64(2)]).unwrap()
+    defer let widened = narrow.map_to(widen_signed_integer).unwrap()
+    let expected = [Int64(-2147483648), 3]
+    testing.assert_eq(widened.values(), expected.as_slice(), "signed integer widening changed its values")?
+    defer let unsigned = from_slice_typed([UInt32(4294967295)].as_slice(), []).unwrap()
+    testing.assert_eq(unsigned.values()[0], UInt32(4294967295), "UInt32 construction changed the input bits")?
 }

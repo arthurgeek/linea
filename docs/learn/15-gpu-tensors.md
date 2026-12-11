@@ -51,13 +51,14 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
-## CPU floating-point precision
+## Typed CPU elements
 
-`tensor.from_slice_typed` infers the element type from a Float32 or Float64
-slice. A typed CPU tensor uses the same shape, broadcast, map, and matrix
-operations as the default Float32 tensor. Use `to_float32` and `to_float64`
-to convert explicitly. `map_to` accepts a function whose result has another
-supported CPU element type. These operations allocate the result in the
+`tensor.from_slice_typed` infers the element type from a Float32, Float64,
+Int32, UInt32, Int64, or UInt64 slice. A typed CPU tensor uses the same shape, broadcast, map, and matrix
+operations as the default Float32 tensor. Float64 tensors offer
+`to_float32` and Float32 tensors offer `to_float64`. For integer or mixed
+conversions, `map_to` accepts a function returning the supported destination
+element type. These operations allocate the result in the
 input's allocation domain.
 
 ## Upload, compute and download
