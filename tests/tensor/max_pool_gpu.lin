@@ -1,11 +1,17 @@
+import std.env
 import std.gpu
 import std.mem
 import std.tensor
 
 fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 1,
     }
     let positive_smallest = Float32.from_bits(1)
