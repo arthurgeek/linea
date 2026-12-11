@@ -27,6 +27,7 @@ fn main() -> UInt8 {
     values[19] = 0.0
     values[20] = negative_smallest
     values[21] = negative_infinity
+    values[418] = positive_infinity
 
     let shape = [UInt64(70), 6]
     defer let cpu = tensor.from_slice(values.as_slice(), shape).unwrap()
@@ -44,7 +45,7 @@ fn main() -> UInt8 {
     if columns.dimensions() != [UInt64(1), 6] || column_indices.as_slice() != cpu_columns.values() {
         return 3
     }
-    if row_indices[0] != 3 || row_indices[1] != 2 || row_indices[2] != 0 || row_indices[3] != 0 || row_indices[69] != 3 {
+    if row_indices[0] != 3 || row_indices[1] != 2 || row_indices[2] != 0 || row_indices[3] != 0 || row_indices[69] != 4 {
         return 4
     }
     let no_values: [Float32; 0] = []
