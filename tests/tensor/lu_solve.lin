@@ -60,7 +60,20 @@ fn main() -> UInt8 {
     if !rejects_bad_inputs() || !allocation_failure_preserves_input() {
         return 7
     }
+    if !wide_pivot_tie() {
+        return 8
+    }
     0
+}
+
+fn wide_pivot_tie() -> Bool {
+    defer let input = tensor.matrix([[Float32(-4.0), 2.0, 6.0], [4.0, 5.0, 3.0]]).unwrap()
+    defer let factor = input.lu().unwrap()
+    defer let lower = factor.lower().unwrap()
+    defer let upper = factor.upper().unwrap()
+    let expected_lower = [Float32(1.0), 0.0, -1.0, 1.0]
+    let expected_upper = [Float32(-4.0), 2.0, 6.0, 0.0, 7.0, 9.0]
+    factor.row_permutation() == [UInt64(0), 1].as_slice() && lower.dimensions() == [UInt64(2), 2] && upper.dimensions() == [UInt64(2), 3] && lower.values() == expected_lower.as_slice() && upper.values() == expected_upper.as_slice()
 }
 
 fn rejects_bad_inputs() -> Bool {
@@ -127,7 +140,17 @@ fn rejects_bad_inputs() -> Bool {
             false
         },
     }
-    zero_pivot && rejected && elimination_overflow && nonfinite_right && shape_error && harmless.values()[0] == 1.0 && overflow
+    let none: [Float32; 0] = []
+    defer let oversized = tensor.from_slice(none.as_slice(), [UInt64.max, 0]).unwrap()
+    let permutation_overflow = match oversized.lu() {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(factor) => {
+            factor.release()
+            false
+        },
+    }
+    zero_pivot && rejected && elimination_overflow && nonfinite_right && shape_error && harmless.values()[0] == 1.0 && overflow && permutation_overflow
 }
 
 fn allocation_failure_preserves_input() -> Bool {
@@ -157,7 +180,11 @@ fn allocation_failure_preserves_input() -> Bool {
         },
     }
     let factors_preserved = factor.row_permutation() == [UInt64(1), 0].as_slice() && log.outstanding() == 3
+    log.fail_at(.None)
+    let recovered = factor.solve(right).unwrap()
+    let retry_succeeded = recovered.values() == [Float32(2.0), 3.0].as_slice()
+    recovered.release()
     factor.release()
     source.release()
-    failed && preserved && solve_failed && factors_preserved && log.all_disposed()
+    failed && preserved && solve_failed && factors_preserved && retry_succeeded && log.all_disposed()
 }

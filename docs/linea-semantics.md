@@ -7934,8 +7934,9 @@ See [ADR 0351](adr/0351-convolution-contracts-reversed-windows.md).
 CPU Float32 and Float64 matrices offer `lu()` with partial row pivoting.
 At each step the first remaining row with greatest pivot magnitude wins.
 The factorization exposes `lower()`, `upper()`, and `row_permutation()`,
-with `P A = L U` up to floating-point rounding. Entry `i` of the permutation gives the original index
-of row `i` of `P A`. For an `m × n` input and `r = min(m, n)`,
+with `P A = L U` up to floating-point rounding. Entry `i` of the permutation
+gives the original index of row `i` of `P A`. For an `m × n` input and
+`r = min(m, n)`,
 the unit-lower factor has shape `m × r` and the upper factor has shape
 `r × n`. The packed view stores lower multipliers below the diagonal and
 the upper factor on and above it. The diagonal of the lower factor is one.
