@@ -355,6 +355,21 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Reside
     }
 }
 
+internal trait ArgmaxElement: Element {}
+
+impl ArgmaxElement for Float32 {}
+
+impl[B: mem.GpuResidentBuffer, T: ArgmaxElement] tensor.ArgmaxStorage[T] for Resident[B, T] {
+    type Indices = Resident[B, UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: tensor.ArgmaxPlan[output_rank]) -> Result[Self.Indices, GpuError] where carries(.Ok: self) {
+        match mem.GpuJob.argmax(self.buffer, plan.length(), plan.axis_width(), plan.axis_stride()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 test "resident tensor broadcast preserves wide bits across an interior axis" {
     defer let device = match Device.open() {
         Ok(value) => value,

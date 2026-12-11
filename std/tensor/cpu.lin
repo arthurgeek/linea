@@ -434,42 +434,42 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
-impl[let rank: UInt64, S: CpuValues[Float32]] Tensor[Float32, rank, S] {
-    /// Return the first maximal coordinate of each line along axis.
-    pub fn argmax[let output_rank: UInt64](self: Self, axis: UInt64) -> Result[Tensor[UInt64, output_rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
-        self.argmax_lines[output_rank](axis, false)
-    }
+internal trait CpuArgmaxOrder: CpuArithmetic {
+    fn replaces_argmax(self: Self, best: Self) -> Bool where carries()
+}
 
-    /// Return the same coordinates with the reduced axis at extent one.
-    pub fn argmax_keep_dims(self: Self, axis: UInt64) -> Result[Tensor[UInt64, rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
-        self.argmax_lines[rank](axis, true)
+impl CpuArgmaxOrder for Float32 {
+    fn replaces_argmax(self: Self, best: Self) -> Bool where carries() {
+        !best.is_nan() && (self.is_nan() || self > best)
     }
+}
 
-    fn argmax_lines[let output_rank: UInt64](self: Self, axis: UInt64, keep_dims: Bool) -> Result[Tensor[UInt64, output_rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
-        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims)
-        let plan = selected else {
-            return .Err(.Shape)
-        }
+impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
+    type Indices = Cpu[A, UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, CpuError] where carries(.Ok: self) {
         if plan.count > UInt64.max / 8 {
             return .Err(.Shape)
         }
-        let source = self.data.cpu_values()
-        var output: mem.Vec[UInt64, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.count)?
+        let source = self.values.as_slice()
+        if plan.count != 0 && (source.length() % plan.count != 0 || source.length() / plan.count != plan.width) {
+            return .Err(.Shape)
+        }
+        var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
         for line in UInt64(0)..plan.count {
             let start = (line / plan.stride) * plan.width * plan.stride + line % plan.stride
-            var best = source[start]
+            var best = copy(source[start])
             var coordinate = UInt64(0)
             for index in UInt64(1)..plan.width {
-                let candidate = source[start + index * plan.stride]
-                if !best.is_nan() && (candidate.is_nan() || candidate > best) {
+                let candidate = copy(source[start + index * plan.stride])
+                if candidate.replaces_argmax(best) {
                     best = candidate
                     coordinate = index
                 }
             }
             &output.push(coordinate).unwrap()
         }
-        let store: Cpu[S.Alloc, UInt64] = .{ values = output }
-        Tensor.from_storage(store, plan.shape)
+        .Ok(.{ values = output })
     }
 }
 

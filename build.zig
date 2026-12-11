@@ -390,15 +390,15 @@ fn runtimeObject(
     return b.addObject(.{ .name = name, .root_module = module });
 }
 
-fn gpuBroadcastShader(b: *std.Build) std.Build.LazyPath {
+fn gpuShaderHeader(b: *std.Build, name: []const u8) std.Build.LazyPath {
     const check = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module" });
-    check.addFileArg(b.path("runtime/gpu_broadcast.mlir"));
+    check.addFileArg(b.path(b.fmt("runtime/gpu_{s}.mlir", .{name})));
     check.addArg("-o");
-    const checked = check.addOutputFileArg("gpu-broadcast.mlir");
+    const checked = check.addOutputFileArg("checked.mlir");
     const translate = b.addSystemCommand(&.{ "mlir-translate", "--no-implicit-module", "--serialize-spirv" });
     translate.addFileArg(checked);
     translate.addArg("-o");
-    const shader = translate.addOutputFileArg("broadcast.spv");
+    const shader = translate.addOutputFileArg("shader.spv");
     const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
     validate.addFileArg(shader);
     const include = b.addSystemCommand(&.{
@@ -410,9 +410,17 @@ fn gpuBroadcastShader(b: *std.Build) std.Build.LazyPath {
         "embed-gpu-shader",
     });
     include.addFileArg(shader);
-    const header = include.addOutputFileArg("gpu_broadcast.inc");
+    const header = include.addOutputFileArg(b.fmt("gpu_{s}.inc", .{name}));
     include.step.dependOn(&validate.step);
-    return header.dirname();
+    return header;
+}
+
+fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
+    const files = b.addWriteFiles();
+    for ([_][]const u8{ "broadcast", "argmax" }) |name| {
+        _ = files.addCopyFile(gpuShaderHeader(b, name), b.fmt("gpu_{s}.inc", .{name}));
+    }
+    return files.getDirectory();
 }
 
 /// The pinned rustls-ffi the development shell names in `LINEA_RUSTLS`: its
@@ -2437,7 +2445,7 @@ pub fn build(b: *std.Build) void {
         @panic("LINEA_VULKAN_HEADERS is not set: build inside `nix develop`") else "";
     const vulkan_loader = if (gpu_enabled) b.graph.environ_map.get("LINEA_VULKAN_LOADER") orelse
         @panic("LINEA_VULKAN_LOADER is not set: build inside `nix develop`") else "";
-    const gpu_shader_directory = if (gpu_enabled) gpuBroadcastShader(b) else null;
+    const gpu_shader_directory = if (gpu_enabled) gpuShaderDirectory(b) else null;
     var gpu_flags: std.ArrayList([]const u8) = .empty;
     gpu_flags.appendSlice(b.allocator, runtime_flags.items) catch @panic("OOM");
     if (gpu_enabled) gpu_flags.appendSlice(b.allocator, &.{
