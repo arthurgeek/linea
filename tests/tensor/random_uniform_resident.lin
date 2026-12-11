@@ -1,11 +1,17 @@
+import std.env
 import std.gpu
 import std.mem
 import std.tensor
 
 fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 1,
     }
     let key = tensor.RandomKey.from_seed(UInt64.max).with_stream(UInt32.max)
@@ -21,8 +27,8 @@ fn main() -> UInt8 {
     let baseline = tensor.RandomKey.from_seed(0)
     let arena_value = tensor.random_uniform_in(arena.handle(), baseline, [UInt64(7)]).unwrap()
     defer let in_arena = gpu.download(arena_value).unwrap()
-    let expected_bits = [UInt32(1053577168), 1063348677, 1060919212, 1058734299, 1064887500, 1052337152]
-    for index in UInt64(0)..6 {
+    let expected_bits = [UInt32(1053577168), 1063348677, 1060919212, 1058734299, 1064887500, 1052337152, 1060218228]
+    for index in UInt64(0)..7 {
         if in_arena[index].to_bits() != expected_bits[index] {
             return 3
         }

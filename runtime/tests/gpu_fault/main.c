@@ -1896,6 +1896,10 @@ static void random_uniform_uses_only_output_storage(void) {
     REQUIRE(submission->input == submission->output && submission->right == submission->output);
     REQUIRE(submission->output == (const struct gpu_buffer *)(uintptr_t)output);
     REQUIRE(state.memory_calls == allocations && state.queue_submits == 1);
+    unlock_state();
+    uint32_t word;
+    REQUIRE(linea_gpu_buffer_read((unsigned long)output, &word, sizeof(word)) == -EBUSY);
+    lock_state();
     state.fence_allowed[fence] = 1;
     changed();
     unlock_state();

@@ -76,6 +76,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "tests/tensor/pad_gpu.lin",
         "tests/tensor/max_pool_gpu.lin",
         "tests/tensor/mean_pool.lin",
+        "tests/tensor/random_uniform_resident.lin",
         "runtime/tests/gpu_runtime/resident_convolution.lin",
     }) |path| {
         const run = command(b, compiler, runtime, "run", path);

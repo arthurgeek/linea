@@ -7688,6 +7688,8 @@ and scales them by 2⁻²⁴ to produce a value in
 `random_uniform_in(domain, key, shape)` stores the result in the requested
 domain. CPU and resident device results have the same bits. Empty shapes
 have no samples, and an unsupported extent reports the domain's shape error.
+Resident generation admits up to 4,294,967,295 values, subject to device
+allocation limits.
 See the [Random123 known-answer vectors](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
