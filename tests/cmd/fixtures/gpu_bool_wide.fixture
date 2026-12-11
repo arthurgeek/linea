@@ -1,0 +1,20 @@
+import std.gpu
+
+fn choose(value: UInt64, enabled: Bool) -> UInt64 {
+    if enabled {
+        value
+    } else {
+        0
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let values = [UInt64.max, UInt64(4294967297)]
+    let flags = [true, false]
+    defer let wide = device.upload(values.as_slice(), [UInt64(2)])?
+    defer let mask = device.upload(flags.as_slice(), [UInt64(2)])?
+    defer let result = gpu.zip_with(wide, mask, choose)?
+    defer let host = gpu.download(result)?
+    .Ok(if host[0] == values[0] && host[1] == 0 { UInt8(0) } else { UInt8(1) })
+}

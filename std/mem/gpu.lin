@@ -23,6 +23,12 @@ extern fn linea_gpu_upload(buffer: UInt64, at: UInt64, bytes: UInt64) -> Int64
 
 extern fn linea_gpu_download_owned(buffer: UInt64, bytes: UInt64) -> Int64
 
+extern fn linea_gpu_upload_bool(buffer: UInt64, at: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_download_bool_into(buffer: UInt64, at: UInt64, count: UInt64) -> Int64
+
+extern fn linea_gpu_download_bool_owned(buffer: UInt64, count: UInt64) -> Int64
+
 extern fn linea_gpu_download_into(buffer: UInt64, at: UInt64, bytes: UInt64) -> Int64
 
 extern fn linea_gpu_map(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -342,7 +348,12 @@ fn gpu_copy_rows[B: GpuResidentBuffer, T: GpuElement, let rows: UInt64, let colu
     let answer = if bytes == 0 {
         Int64(0)
     } else {
-        linea_gpu_upload(gpu_identity(buffer), address.raw(slice_address(values.as_slice())), bytes)
+        let at = slice_address(values.as_slice())
+        if gpu_boolean_words[T]() {
+            linea_gpu_upload_bool(gpu_identity(buffer), address.raw(at), bytes / gpu_size[T]())
+        } else {
+            linea_gpu_upload(gpu_identity(buffer), address.raw(at), bytes)
+        }
     }
     if answer < 0 {
         buffer.release()
@@ -372,7 +383,12 @@ fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: S
     let answer = if bytes == 0 {
         Int64(0)
     } else {
-        linea_gpu_upload(gpu_identity(buffer), address.raw(slice_address(values)), bytes)
+        let at = slice_address(values)
+        if gpu_boolean_words[T]() {
+            linea_gpu_upload_bool(gpu_identity(buffer), address.raw(at), bytes / gpu_size[T]())
+        } else {
+            linea_gpu_upload(gpu_identity(buffer), address.raw(at), bytes)
+        }
     }
     if answer < 0 {
         buffer.release()
@@ -383,11 +399,14 @@ fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: S
 }
 
 impl Buffer[SystemAllocator] {
-    // The runtime fills exactly the requested extent. Every admitted element
-    // type can represent every bit pattern in that initialized storage.
-    fn download_gpu[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] where carries() {
-        let bytes = buffer.resident_bytes()
-        let answer = linea_gpu_download_owned(gpu_identity(buffer), bytes)
+    // The runtime fills exactly the host extent and decodes Boolean words
+    // to initialized native Bool values before this buffer can be adopted.
+    fn download_gpu[B: GpuResidentBuffer](buffer: B, bytes: UInt64, boolean_words: Bool) -> Result[Self, Int64] where carries() {
+        let answer = if boolean_words {
+            linea_gpu_download_bool_owned(gpu_identity(buffer), bytes)
+        } else {
+            linea_gpu_download_owned(gpu_identity(buffer), bytes)
+        }
         if answer < 0 {
             return .Err(answer)
         }
@@ -409,25 +428,30 @@ impl Buffer[SystemAllocator] {
 
 impl[T: GpuElement] Vec[T, SystemAllocator] {
     internal fn gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
-        Vec.gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T]())
+        Vec.gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T](), gpu_boolean_words[T]())
     }
 
     internal fn gpu_download_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
-        &self.replace_gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T]())
+        &self.replace_gpu_snapshot(buffer, buffer.resident_bytes() / gpu_size[T](), gpu_boolean_words[T]())
     }
 }
 
 internal fn gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UInt8], Int64] {
-    Vec.gpu_snapshot(buffer, buffer.resident_bytes())
+    Vec.gpu_snapshot(buffer, buffer.resident_bytes(), false)
 }
 
 impl[T] Storage[T, SystemAllocator] {
-    fn read_gpu_bytes[B: GpuResidentBuffer](inout self: Self, buffer: B, bytes: UInt64) -> Result[Bool, Int64] {
+    fn read_gpu_bytes[B: GpuResidentBuffer](inout self: Self, buffer: B, bytes: UInt64, boolean_words: Bool) -> Result[Bool, Int64] {
         if bytes > self.capacity() {
             return .Ok(false)
         }
         if bytes != 0 {
-            let answer = linea_gpu_download_into(gpu_identity(buffer), address.raw(self.address()), bytes)
+            let at = self.address()
+            let answer = if boolean_words {
+                linea_gpu_download_bool_into(gpu_identity(buffer), address.raw(at), bytes)
+            } else {
+                linea_gpu_download_into(gpu_identity(buffer), address.raw(at), bytes)
+            }
             if answer < 0 {
                 return .Err(answer)
             }
@@ -439,16 +463,26 @@ impl[T] Storage[T, SystemAllocator] {
 // The callers know the native representation is entirely initialized and
 // supply the count represented by the full byte extent.
 impl[T: Release] Vec[T, SystemAllocator] {
-    fn gpu_snapshot[B: GpuResidentBuffer](buffer: B, count: UInt64) -> Result[Self, Int64] where carries() {
-        let host = Buffer.download_gpu(buffer)?
+    fn gpu_snapshot[B: GpuResidentBuffer](buffer: B, count: UInt64, boolean_words: Bool) -> Result[Self, Int64] where carries() {
+        let bytes = if boolean_words {
+            count
+        } else {
+            buffer.resident_bytes()
+        }
+        let host = Buffer.download_gpu(buffer, bytes, boolean_words)?
         .Ok(.{ storage = Storage.from_buffer(host), len = count })
     }
 
-    fn replace_gpu_snapshot[B: GpuResidentBuffer](inout self: Self, buffer: B, count: UInt64) -> Result[(), Int64] {
-        if &self.storage.read_gpu_bytes(buffer, buffer.resident_bytes())? {
+    fn replace_gpu_snapshot[B: GpuResidentBuffer](inout self: Self, buffer: B, count: UInt64, boolean_words: Bool) -> Result[(), Int64] {
+        let bytes = if boolean_words {
+            count
+        } else {
+            buffer.resident_bytes()
+        }
+        if &self.storage.read_gpu_bytes(buffer, bytes, boolean_words)? {
             self.len = count
         } else {
-            let replacement: Self = Vec.gpu_snapshot(buffer, count)?
+            let replacement: Self = Vec.gpu_snapshot(buffer, count, boolean_words)?
             let previous = self
             self = replacement
             previous.release()
@@ -459,7 +493,7 @@ impl[T: Release] Vec[T, SystemAllocator] {
 
 impl Vec[UInt8, SystemAllocator] {
     internal fn gpu_download_bytes_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
-        &self.replace_gpu_snapshot(buffer, buffer.resident_bytes())
+        &self.replace_gpu_snapshot(buffer, buffer.resident_bytes(), false)
     }
 }
 
@@ -739,13 +773,46 @@ internal trait GpuElement: Release + Copyable {
 
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64
 
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool
+
     fn gpu_matrix(permit: GpuPermit) -> GpuKernel
+}
+
+impl GpuElement for Bool {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        4
+    }
+
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        true
+    }
+
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        if self {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
+        .{ handle = 0 }
+    }
 }
 
 impl GpuElement for Float32 {
     fn gpu_size(permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         4
+    }
+
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
     }
 
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
@@ -765,6 +832,11 @@ impl GpuElement for UInt32 {
         4
     }
 
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
+    }
+
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         UInt64(self)
@@ -780,6 +852,11 @@ impl GpuElement for Int32 {
     fn gpu_size(permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         4
+    }
+
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
     }
 
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
@@ -799,6 +876,11 @@ impl GpuElement for UInt64 {
         8
     }
 
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
+    }
+
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         self
@@ -814,6 +896,11 @@ impl GpuElement for Int64 {
     fn gpu_size(permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         8
+    }
+
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
     }
 
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
@@ -835,6 +922,11 @@ impl GpuElement for Float64 {
     fn gpu_size(permit: GpuPermit) -> UInt64 {
         let _ = borrow permit
         8
+    }
+
+    fn gpu_boolean_words(permit: GpuPermit) -> Bool {
+        let _ = borrow permit
+        false
     }
 
     fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
@@ -877,6 +969,10 @@ internal fn gpu_binary_typed[L: GpuElement, R: GpuElement, T: GpuElement](body: 
 
 internal fn gpu_size[T: GpuElement]() -> UInt64 {
     T.gpu_size(.{ seal = 0 })
+}
+
+fn gpu_boolean_words[T: GpuElement]() -> Bool {
+    T.gpu_boolean_words(.{ seal = 0 })
 }
 
 internal fn gpu_bits[T: GpuElement](value: T) -> UInt64 {

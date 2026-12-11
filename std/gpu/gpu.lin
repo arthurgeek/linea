@@ -295,6 +295,8 @@ impl tensor.AllocationDomain for ArenaHandle {
 // can represent. User types cannot provide their own native image or layout.
 pub trait Element: mem.GpuElement {}
 
+impl Element for Bool {}
+
 impl Element for Float32 {}
 
 impl Element for UInt32 {}
@@ -953,4 +955,90 @@ test "SIMD GPU Float32 operations and helper calls preserve raw component bits" 
     defer let actual = download(filled).unwrap()
     testing.assert_eq(actual.length(), UInt64(1), "filled array result length changed")?
     testing.assert_eq(actual[0].to_bits(), Float32(14.0).to_bits(), "filled array component changed")?
+}
+
+fn mask_less(left: Float32, right: Float32) -> Bool {
+    left < right
+}
+
+fn mask_select(keep: Bool, value: Float32) -> Float32 {
+    if keep {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn mask_select_right(value: Float32, keep: Bool) -> Float32 {
+    mask_select(keep, value)
+}
+
+fn mask_word(value: Bool) -> UInt32 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+fn mask_identity(value: Bool) -> Bool {
+    value
+}
+
+fn mask_or(left: Bool, right: Bool) -> Bool {
+    left || right
+}
+
+test "typed resident Boolean masks preserve logical values and device words" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed"),
+    }
+    let left = [Float32(-2.0), 3.0, Float32.from_bits(2143289344), 2.0]
+    let right = [Float32(0.0), 1.0, 4.0, 8.0]
+    defer let a = device.upload(left.as_slice(), [UInt64(4)]).unwrap()
+    defer let b = device.upload(right.as_slice(), [UInt64(4)]).unwrap()
+    defer let mask = zip_with(a, b, mask_less).unwrap()
+    let expected = [true, false, false, true]
+    defer let host = download(mask).unwrap()
+    testing.assert(host.as_slice() == expected.as_slice(), "computed mask differs")?
+    defer let bytes = download_bytes(mask).unwrap()
+    let words: [UInt8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    testing.assert(bytes.as_slice() == words.as_slice(), "Boolean device words are not canonical")?
+    defer let uploaded = device.upload(expected.as_slice(), [UInt64(4)]).unwrap()
+    defer let selected = zip_with(mask, a, mask_select).unwrap()
+    defer let host_selected = download(selected).unwrap()
+    let chosen = [Float32(-2.0), 0.0, 0.0, 2.0]
+    testing.assert(host_selected.as_slice() == chosen.as_slice(), "resident mask selection differs")?
+    defer let selected_right = zip_with(a, mask, mask_select_right).unwrap()
+    defer let host_right = download(selected_right).unwrap()
+    testing.assert(host_right.as_slice() == chosen.as_slice(), "right-hand resident mask selection differs")?
+    let pending = submit_map(mask, mask_identity).unwrap()
+    let packed = pending.then_map(mask_word).unwrap()
+    defer let packed_tensor = packed.wait().unwrap()
+    defer let packed_host = download(packed_tensor).unwrap()
+    let mask_words = [UInt32(1), 0, 0, 1]
+    testing.assert(packed_host.as_slice() == mask_words.as_slice(), "pending mask differs")?
+    defer let any = reduce_map(uploaded, false, mask_identity, mask_or).unwrap()
+    defer let host_any = download(any).unwrap()
+    testing.assert(host_any[0], "Boolean reduction lost a true value")?
+    defer let arena = Arena.open(device, 65536).unwrap()
+    defer let matrix = arena.handle().matrix([[true, false], [false, true]]).unwrap()
+    defer let matrix_host = download(matrix).unwrap()
+    let diagonal = [true, false, false, true]
+    testing.assert(matrix_host.as_slice() == diagonal.as_slice(), "Boolean row upload differs")?
+    let empty: [Bool; 0] = []
+    defer let no_rows = device.upload(empty.as_slice(), [UInt64(0)]).unwrap()
+    defer let none = reduce_map(no_rows, true, mask_identity, mask_or).unwrap()
+    defer let host_none = download(none).unwrap()
+    testing.assert(host_none[0], "empty Boolean reduction lost its seed")?
+    defer var reused = download(no_rows).unwrap()
+    download_into(mask, &reused).unwrap()
+    testing.assert(reused.as_slice() == expected.as_slice(), "Boolean download replacement differs")?
+    download_into(no_rows, &reused).unwrap()
+    testing.assert_eq(reused.length(), UInt64(0), "empty Boolean download retained rows")?
+    download_into(uploaded, &reused).unwrap()
+    testing.assert(reused.as_slice() == expected.as_slice(), "Boolean download reuse differs")?
+    .Ok(())
 }

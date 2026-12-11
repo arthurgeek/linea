@@ -148,9 +148,10 @@ true of a different implementation.
 | [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322, 0329 and 0337 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 and 0329 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310; extended by 0329 and 0337 |
-| [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332 and 0333 |
+| [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332, 0333 and 0354 |
 | [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md) | Deferred device pipelines have one submission boundary | Accepted; extends 0329 |
 | [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
+| [0354](0354-resident-boolean-tensors-use-device-words.md) | Resident Boolean tensors use device words | Accepted. Extends 0329 |
 | [0334](0334-fixed-array-columnar-storage-is-a-qualification.md) | Columnar storage qualifies a fixed array | Accepted; extended by 0336 |
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
 | [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322 |

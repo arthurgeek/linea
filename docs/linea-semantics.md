@@ -7638,7 +7638,10 @@ element type.
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
 Float32. The device storage types admit Float32, Float64, Int32, UInt32,
-Int64 and UInt64. Numerical dispatch over 64-bit integer elements requires
+Int64, UInt64 and Bool. A resident Bool occupies one 32-bit word. Upload and
+shader results encode false as zero and true as one. Typed downloads decode
+the words to host Bool values, and raw byte downloads expose the device
+words. Numerical dispatch over 64-bit integer elements requires
 shader Int64 support
 ([ADR 0333](adr/0333-device-tensors-admit-64-bit-integers.md)).
 Tensor ownership and borrowed dependencies follow its storage: system and device
@@ -7891,8 +7894,9 @@ and its observation.
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.
-`gpu.download_bytes` and `gpu.download_bytes_into` expose the same
-representations as UInt8 elements in native byte order. Each `_into`
+`gpu.download_bytes` and `gpu.download_bytes_into` expose the device's
+representations as UInt8 elements in native byte order, including four
+bytes per Bool. Each `_into`
 operation updates the destination contents and length only on success.
 The current profile admits
 Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,

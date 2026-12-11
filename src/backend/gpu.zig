@@ -336,6 +336,10 @@ const ElementwiseSignature = struct {
         return if (ty != .f64) .narrow else if (int64_storage) .wide else .float64;
     }
 
+    fn hasBoolean(self: ElementwiseSignature) bool {
+        return self.left == .bool_ or self.right == .bool_ or self.result == .bool_;
+    }
+
     fn bindings(self: ElementwiseSignature, int64_storage: bool) Bindings {
         const input = word(self.left, int64_storage);
         return .{
@@ -1000,28 +1004,10 @@ fn prepareReplay(plan: *Plan) !bool {
 fn writeEntryResult(w: *std.Io.Writer, result: TypeId, value: []const u8, bits: []const u8) !void {
     if (result == .f32) {
         try w.print("      %{s} = arith.bitcast %{s} : f32 to i32\n", .{ bits, value });
+    } else if (result == .bool_) {
+        try w.print("      %{s} = arith.extui %{s} : i1 to i32\n", .{ bits, value });
     }
-    try w.print("      return %{s} : i32\n", .{if (result == .f32) bits else value});
-}
-
-fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature) !void {
-    return writeNamedNativeEntry(w, root, signature, "@linea_native_entry");
-}
-
-fn writeNamedNativeEntry(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature, name: []const u8) !void {
-    const binary = signature.right != .unit;
-    const result = signature.result;
-    try w.print("    func.func {s}(%a: i32{s}) -> i32 {{\n", .{ name, if (binary) ", %b: i32" else "" });
-    if (signature.left == .f32) try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
-    if (signature.right == .f32) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
-    try w.print("      %value = func.call @linea_dev{d}(%{s}{s}) : ({s}", .{
-        root.index(),                                                         if (signature.left == .f32) "x" else "a",
-        if (!binary) "" else if (signature.right == .f32) ", %y" else ", %b", gpuType(signature.left, .guarded),
-    });
-    if (binary) try w.print(", {s}", .{gpuType(signature.right, .guarded)});
-    try w.print(") -> {s}\n", .{gpuType(result, .guarded)});
-    try writeEntryResult(w, result, "value", "bits");
-    try w.writeAll("    }\n");
+    try w.print("      return %{s} : i32\n", .{if (result == .f32 or result == .bool_) bits else value});
 }
 
 fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature, entry_qualified: bool) !void {
@@ -1206,8 +1192,9 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
         const native_entry = profile != .software;
-        if (native_entry) try writeNativeEntry(w, root, signature);
-        const entry = if (native_entry) "@linea_native_entry" else name.written();
+        const adapter = native_entry or signature.hasBoolean();
+        const entry = if (adapter) "@linea_native_entry" else name.written();
+        if (adapter) try writeNamedMixedEntry(w, root, projection, signature, Bindings.homogeneous(.narrow), profile, false, entry);
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
@@ -1277,30 +1264,42 @@ fn writeWideElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: [
 }
 
 fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings) !void {
-    return writeNamedMixedEntry(w, root, projection, signature, bindings, "@linea_f64_entry");
+    return writeNamedMixedEntry(w, root, projection, signature, bindings, .software, true, "@linea_f64_entry");
 }
 
-fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings, name: []const u8) !void {
+fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings, profile: Profile, native_integers: bool, name: []const u8) !void {
     const binary = signature.right != .unit;
-    const decode_left = signature.left == .f64 and bindings.input == .wide;
-    const decode_right = signature.right == .f64 and bindings.right == .wide;
-    const encode_result = signature.result == .f64 and bindings.output == .wide;
+    const left = registerType(signature.left, profile, native_integers);
+    const right = registerType(signature.right, profile, native_integers);
+    const result = registerType(signature.result, profile, native_integers);
     try w.print("    func.func {s}(%a: {s}", .{ name, bindings.input.ty() });
     if (binary) try w.print(", %b: {s}", .{bindings.right.ty()});
     try w.print(") -> {s} {{\n", .{bindings.output.ty()});
-    if (decode_left) try w.writeAll("      %x = arith.bitcast %a : i64 to f64\n");
-    if (decode_right) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
+    const a = try writeBindingConversion(w, "a", "x", bindings.input.ty(), left);
+    const b = if (binary) try writeBindingConversion(w, "b", "y", bindings.right.ty(), right) else "";
     try w.writeAll("      %value = func.call ");
     try writeDeviceName(w, root, projection);
-    try w.print("(%{s}{s}) : ({s}", .{
-        if (decode_left) "x" else "a",
-        if (!binary) "" else if (decode_right) ", %y" else ", %b",
-        if (decode_left) "f64" else bindings.input.ty(),
-    });
-    if (binary) try w.print(", {s}", .{if (decode_right) "f64" else bindings.right.ty()});
-    try w.print(") -> {s}\n", .{if (encode_result) "f64" else bindings.output.ty()});
-    if (encode_result) try w.writeAll("      %bits = arith.bitcast %value : f64 to i64\n");
-    try w.print("      return %{s} : {s}\n    }}\n", .{ if (encode_result) "bits" else "value", bindings.output.ty() });
+    try w.print("(%{s}", .{a});
+    if (binary) try w.print(", %{s}", .{b});
+    try w.print(") : ({s}", .{left});
+    if (binary) try w.print(", {s}", .{right});
+    try w.print(") -> {s}\n", .{result});
+    const output = try writeBindingConversion(w, "value", "bits", result, bindings.output.ty());
+    try w.print("      return %{s} : {s}\n    }}\n", .{ output, bindings.output.ty() });
+}
+
+// Storage bindings carry 32-bit Boolean words. Shader functions use i1 as
+// their logical Boolean type, which SPIR-V represents as OpTypeBool.
+fn writeBindingConversion(w: *std.Io.Writer, value: []const u8, converted: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, from, to)) return value;
+    if (std.mem.eql(u8, to, "i1")) {
+        try w.print("      %{s}_zero = arith.constant 0 : i32\n", .{converted});
+        try w.print("      %{s} = arith.cmpi ne, %{s}, %{s}_zero : i32\n", .{ converted, value, converted });
+    } else {
+        const op = if (std.mem.eql(u8, from, "i1")) "extui" else "bitcast";
+        try w.print("      %{s} = arith.{s} %{s} : {s} to {s}\n", .{ converted, op, value, from, to });
+    }
+    return converted;
 }
 
 fn wideCapabilities(strict_f64: bool, int64_storage: bool) []const u8 {
@@ -1469,16 +1468,11 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
         defer map_name.deinit();
         var combine_name: std.Io.Writer.Allocating = .init(gpa);
         defer combine_name.deinit();
-        if (plan.strict_f64) {
+        if (plan.strict_f64 or profile != .software or mapper.hasBoolean() or combine.hasBoolean()) {
             try map_name.writer.writeAll("@linea_reduce_map");
             try combine_name.writer.writeAll("@linea_reduce_combine");
-            try writeNamedMixedEntry(w, root.function, projection, mapper, bindings, map_name.written());
-            try writeNamedMixedEntry(w, root.other, projection, combine, Bindings.homogeneous(bindings.output), combine_name.written());
-        } else if (profile != .software) {
-            try map_name.writer.writeAll("@linea_reduce_map");
-            try combine_name.writer.writeAll("@linea_reduce_combine");
-            try writeNamedNativeEntry(w, root.function, mapper, map_name.written());
-            try writeNamedNativeEntry(w, root.other, combine, combine_name.written());
+            try writeNamedMixedEntry(w, root.function, projection, mapper, bindings, profile, plan.native_integers, map_name.written());
+            try writeNamedMixedEntry(w, root.other, projection, combine, Bindings.homogeneous(bindings.output), profile, plan.native_integers, combine_name.written());
         } else {
             try writeDeviceName(&map_name.writer, root.function, projection);
             try writeDeviceName(&combine_name.writer, root.other, projection);
