@@ -66,12 +66,12 @@ shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
 
-
 CPU Float32 and Float64 matrices support `a.solve(b)` for the system
 `A X = B`. Each column of `b` is a right-hand side. If you need to solve
 several systems with the same matrix, compute `a.lu()` once and reuse
 `factor.solve(b)`. The factor also provides `lower()`, `upper()`, and the
 original row coordinates in `row_permutation()`.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

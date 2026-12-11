@@ -7663,12 +7663,12 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
-
 CPU Float32 and Float64 matrices offer `lu()` with partial row pivoting.
 At each step the first remaining row with greatest pivot magnitude wins.
 The factorization exposes `lower()`, `upper()`, and `row_permutation()`,
-with `P A = L U` up to floating-point rounding. Entry `i` of the permutation gives the original index
-of row `i` of `P A`. For an `m × n` input and `r = min(m, n)`,
+with `P A = L U` up to floating-point rounding. Entry `i` of the permutation
+gives the original index of row `i` of `P A`. For an `m × n` input and
+`r = min(m, n)`,
 the unit-lower factor has shape `m × r` and the upper factor has shape
 `r × n`. The packed view stores lower multipliers below the diagonal and
 the upper factor on and above it. The diagonal of the lower factor is one.
@@ -7681,6 +7681,7 @@ coefficient matrix's allocation domain. A zero pivot reports its zero-based
 step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
 results have distinct errors. Empty shapes preserve their checked dimensions.
 Even a matrix with zero columns needs a representable row permutation.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
