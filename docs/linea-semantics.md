@@ -7630,7 +7630,8 @@ renumbered, including around these reserved entries.
 
 `std.tensor` supplies `Tensor[T, rank, S]`, where rank is a type-level length
 and `S: tensor.Storage[T]` determines storage and its error type. Sequential
-`tensor.Cpu[A]` stores Float32 elements in an allocator-backed Vec;
+`tensor.Cpu[A, T]` stores elements in an allocator-backed Vec. `T`
+defaults to Float32 and can also be Float64.
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
@@ -7700,6 +7701,13 @@ Transfers preserve every source element's bits, and each completed copy
 is independent of the source data. CPU tensor `values()` borrows its
 resident host data. GPU storage is accessed on the host through the
 explicit download operations described below.
+
+`tensor.from_slice_typed` and `tensor.from_slice_typed_in` infer the CPU
+element type from the slice. Both check dimensions, element count, and
+byte extent before allocation. CPU `map_to` uses its function's result
+type for the new tensor. `to_float32` and `to_float64` apply the ordinary
+scalar conversions. Each conversion retains the input shape and uses its
+allocator, with the original tensor available after success or refusal.
 
 The tensor methods use the input element type for the callable arguments
 and results. `map` applies a unary body and produces a fresh tensor of the
