@@ -1,10 +1,16 @@
+import std.env
 import std.gpu
 import std.mem
 
 fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 5,
     }
     var grid: [Float32; 140] = mem.filled(0.0)
@@ -15,6 +21,7 @@ fn main() -> UInt8 {
     let gpu_input = device.upload(grid.as_slice(), [UInt64(2), 70]).unwrap()
     let gpu_kernel = device.upload(gpu_weights.as_slice(), [UInt64(2), 2]).unwrap()
     defer let resident = gpu_input.convolve(gpu_kernel, [UInt64(1), 1]).unwrap()
+    defer let strided = gpu_input.convolve(gpu_kernel, [UInt64(1), 2]).unwrap()
     defer let none = gpu_kernel.convolve(gpu_input, [UInt64(1), 1]).unwrap()
     gpu_input.release()
     gpu_kernel.release()
@@ -25,6 +32,15 @@ fn main() -> UInt8 {
     for i in UInt64(0)..69 {
         if actual[i] != Float32(72 + 8 * i) {
             return 7
+        }
+    }
+    defer let strided_values = gpu.download(strided).unwrap()
+    if strided.dimensions() != [UInt64(1), 35] {
+        return 11
+    }
+    for i in UInt64(0)..35 {
+        if strided_values[i] != Float32(72 + 16 * i) {
+            return 12
         }
     }
     let above_one = Float32.from_bits(1065353217)

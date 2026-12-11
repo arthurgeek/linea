@@ -1,3 +1,4 @@
+import std.env
 import std.gpu
 import std.tensor
 
@@ -31,9 +32,14 @@ fn main() -> UInt8 {
         return 3
     }
 
+    let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 4,
     }
     let resident = device.upload(values.as_slice(), shape).unwrap()
