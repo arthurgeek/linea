@@ -40,6 +40,27 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
     }
 }
 
+impl[A: Allocator] RowGatherStorage[Float32] for Cpu[A] {
+    fn gather_rows(self: Self, plan: RowGatherPlan) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_length() || plan.length() > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        let input = plan.source_dimensions()
+        let columns = input[1]
+        if columns != 0 {
+            let ids = plan.indices()
+            for row in UInt64(0)..ids.length() {
+                let first = UInt64(ids[row]) * columns
+                for column in UInt64(0)..columns {
+                    &values.push(self.values[first + column]).unwrap()
+                }
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] Storage[Float32] for Cpu[A] {
     type Error = CpuError
 

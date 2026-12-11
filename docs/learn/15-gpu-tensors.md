@@ -51,6 +51,35 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+## Gather rows using token IDs
+
+`gather_rows` reads one matrix row per host index. Repeated indices produce
+repeated rows in the result. Invalid indices report a shape error before
+the result is allocated. The same method accepts a resident matrix.
+`gpu.submit_gather_rows` stages the indices and returns a pending tensor
+that can feed a device computation before you wait for the result.
+
+```linea
+import std.io
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    defer let table = tensor.matrix([[Float32(1.0), 2.0], [3.0, 4.0], [5.0, 6.0]]).unwrap()
+    let ids = [UInt32(2), 0, 2]
+    defer let rows = table.gather_rows(ids.as_slice()).unwrap()
+    let values = rows.values()
+    io.println("[{values[0]}, {values[1]}, {values[2]}, {values[3]}, {values[4]}, {values[5]}]").unwrap()
+    0
+}
+```
+
+```text
+[5.0, 6.0, 1.0, 2.0, 5.0, 6.0]
+```
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

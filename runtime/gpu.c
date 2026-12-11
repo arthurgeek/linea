@@ -3450,6 +3450,53 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return submit_outer(columns, rows, output, kernel, width, height, NULL, NULL);
 }
 
+static const unsigned char gather_rows_image[] __attribute__((aligned(4))) = {
+#include <gpu_gather_rows.inc>
+};
+
+long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned long indices_at,
+                           unsigned long index_count, unsigned long rows, unsigned long columns,
+                           unsigned long element_bytes) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source->device != target->device ||
+        (element_bytes != 4 && element_bytes != 8) ||
+        source->bytes % element_bytes || target->bytes % element_bytes ||
+        (index_count && !indices_at)) return -EINVAL;
+    if (index_count > ULONG_MAX / sizeof(uint32_t) ||
+        (columns && (rows > ULONG_MAX / columns || index_count > ULONG_MAX / columns)) ||
+        source->bytes / 4 > UINT32_MAX || target->bytes / 4 > UINT32_MAX)
+        return -EOVERFLOW;
+    if (rows * columns != source->bytes / element_bytes ||
+        index_count * columns != target->bytes / element_bytes) return -EINVAL;
+
+    const unsigned long words = target->bytes / 4;
+    const unsigned long index_bytes = index_count * sizeof(uint32_t);
+    if (words && index_bytes > source->device->properties.limits.maxStorageBufferRange)
+        return -EOVERFLOW;
+    const uint32_t *indices = (const uint32_t *)(uintptr_t)indices_at;
+    for (unsigned long i = 0; i < index_count; ++i)
+        if (indices[i] >= rows) return -EINVAL;
+
+    const struct gpu_kernel_selection image = {
+        .image = gather_rows_image, .bytes = sizeof(gather_rows_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)words, words ? (uint32_t)(columns * (element_bytes / 4)) : 0, 0, 0 };
+    if (!words)
+        return gpu_dispatch(input, input, output, image, "linea_gather_rows", push,
+                            sizeof(push), 0, 0, NULL, NULL);
+    long metadata = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, index_bytes);
+    if (metadata < 0) return metadata;
+    const unsigned long buffer = (unsigned long)metadata;
+    long result = linea_gpu_buffer_write(buffer, indices, index_bytes);
+    if (result >= 0)
+        result = gpu_dispatch(input, buffer, output, image, "linea_gather_rows", push,
+                              sizeof(push), ceil_div(words, gpu_workgroup_width), 0, NULL, NULL);
+    linea_gpu_buffer_drop(buffer);
+    return result;
+}
+
 static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
 #include <gpu_broadcast.inc>
 };

@@ -1836,6 +1836,29 @@ static void broadcast_checks_geometry_before_dispatch(void) {
     clean();
 }
 
+static void gather_checks_rows_before_staging(void) {
+    reset();
+    const long d = device(), source = buffer(d), target = buffer(d);
+    const unsigned long input = (unsigned long)source, output = (unsigned long)target;
+    const uint32_t good[] = {3, 0, 3, 1}, bad[] = {3, 0, 4, 1};
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)bad, 4, 4, 4, 4) == -EINVAL);
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)good, ULONG_MAX, 4, 4, 4) == -EOVERFLOW);
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)good, 4, 5, 4, 4) == -EINVAL);
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)good, 3, 4, 4, 4) == -EINVAL);
+    REQUIRE(linea_gpu_gather_rows(input, output, 0, 4, 4, 4, 4) == -EINVAL);
+    REQUIRE(state.queue_submits == 0);
+
+    inject("CreateBuffer", 1);
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)good, 4, 4, 4, 4) == -ENOMEM);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_gather_rows(input, output, (uintptr_t)good, 4, 4, 4, 4) == -ENOMEM);
+    const long job = linea_gpu_gather_rows(input, output, (uintptr_t)good, 4, 4, 4, 4);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    owners(d, source, target, 0);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4753,7 +4776,7 @@ int main(int argc, char **argv) {
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        broadcast_checks_geometry_before_dispatch(); pending_and_aliases();
+        broadcast_checks_geometry_before_dispatch(); gather_checks_rows_before_staging(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

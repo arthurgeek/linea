@@ -341,6 +341,28 @@ fn completed[B: mem.GpuResidentBuffer, T: Element](sink job: mem.GpuJob[B]) -> R
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
+    fn gather_job(self: Self, plan: tensor.RowGatherPlan) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: self) {
+        let element_bytes = mem.gpu_size[T]()
+        let source_bytes = self.buffer.resident_bytes()
+        let count = plan.length()
+        if source_bytes % element_bytes != 0 || source_bytes / element_bytes != plan.source_length() || count > UInt64.max / element_bytes {
+            return .Err(.Shape)
+        }
+        let dimensions = plan.source_dimensions()
+        match mem.GpuJob.gather_rows(self.buffer, plan.indices(), dimensions[0], dimensions[1], count * element_bytes, element_bytes) {
+            Ok(job) => .Ok(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element] tensor.RowGatherStorage[T] for Resident[B, T] {
+    fn gather_rows(self: Self, plan: tensor.RowGatherPlan) -> Result[Self, GpuError] where carries(.Ok: self) {
+        completed(self.gather_job(plan)?)
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Resident[B, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: tensor.BroadcastPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()

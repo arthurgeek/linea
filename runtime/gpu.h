@@ -157,6 +157,10 @@ long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
                         unsigned long kernel, unsigned long count);
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height);
+/* The checked host indices are copied before a successful submission returns. */
+long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned long indices_at,
+                           unsigned long index_count, unsigned long rows, unsigned long columns,
+                           unsigned long element_bytes);
 /* The two host arrays hold rank dimensions and element strides for one
  * checked broadcast. The submission retains its own uploaded metadata. */
 long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,

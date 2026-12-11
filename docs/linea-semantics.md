@@ -7660,6 +7660,19 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
+`tensor.gather_rows(indices)` is available to rank-two tensors whose
+storage implements `RowGatherStorage[T]`. Each `UInt32` in the host slice
+must be smaller than the number of input rows. The result has one row per
+index and retains the input column count. An empty index slice produces
+zero rows. Even when the column count is zero, each index must name a valid
+row. Bounds and shape errors report the storage's shape error before output
+allocation. Repeated indices copy the same row repeatedly, preserving its bits.
+The result is owned in the input allocation domain.
+`gpu.submit_gather_rows(input, indices)` stages the checked host indices
+and returns a pending resident result. The caller can release the host
+slice after submission.
+See [ADR 0344](adr/0344-row-gathers-stage-checked-host-indices.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

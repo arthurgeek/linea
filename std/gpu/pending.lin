@@ -177,6 +177,18 @@ pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
     }
 }
 
+/// Queue a resident row lookup from checked host indices.
+pub fn submit_gather_rows[B: mem.GpuResidentBuffer, T: Element](
+    input: tensor.Matrix[T, Resident[B, T]],
+    indices: mem.Slice[UInt32],
+) -> Result[Pending[B, T, 2], GpuError] where carries(.Ok.job: input) {
+    let plan = tensor.row_gather_plan(input.dimensions(), indices) else {
+        return .Err(.Shape)
+    }
+    let job = (*input.storage()).gather_job(plan)?
+    .Ok(.{ job, shape = plan.dimensions(), inputs = .{} })
+}
+
 /// Submit an ordinary numerical map and keep its result on the device.
 pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: PendingMapBody](
     input: tensor.Tensor[T, rank, Resident[R, T]],
