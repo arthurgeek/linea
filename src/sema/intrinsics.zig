@@ -459,7 +459,7 @@ pub const RawAccesses = struct {
         "tls_transmit",        "tls_decrypt",             "tls_encrypt",            "tls_alpn",
         "resolve_name",        "gpu_upload",              "gpu_copy_slice",         "gpu_copy_rows",
         "submit_gpu_pipeline", "submit_gpu_copy_strided", "submit_gpu_axis_reduce", "gather_gpu_rows",
-        "scatter_gpu_rows",    "submit_gpu_pad",          "submit_gpu_max_pool",
+        "scatter_gpu_rows",    "submit_gpu_pad",          "submit_gpu_window_pool",
     };
 
     /// Identify private storage declarations before checking their generic signatures.

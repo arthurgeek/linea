@@ -8,6 +8,8 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
   spirv.GlobalVariable @global built_in("GlobalInvocationId") : !spirv.ptr<vector<3xi32>, Input>
   spirv.GlobalVariable @groups built_in("NumWorkgroups") : !spirv.ptr<vector<3xi32>, Input>
 
+  // Strict Float32 functions
+
   spirv.func @maximum_order_key(%bits : i32, %order : i32) -> i32 "None" {
     %zero = spirv.Constant 0 : i32
     %sign = spirv.Constant -2147483648 : i32
@@ -175,13 +177,14 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
     spirv.ReturnValue %offset : i32
   }
 
-  spirv.func @linea_max_pool() "None" {
+  spirv.func @linea_window_pool() "None" {
     %tap_slot = spirv.Variable : !spirv.ptr<i32, Function>
     %best_slot = spirv.Variable : !spirv.ptr<i32, Function>
     %key_slot = spirv.Variable : !spirv.ptr<i32, Function>
     %zero = spirv.Constant 0 : i32
     %one = spirv.Constant 1 : i32
     %two = spirv.Constant 2 : i32
+    %three = spirv.Constant 3 : i32
     %local_width = spirv.Constant 64 : i32
     %is_origin = spirv.Constant true
     %is_tap = spirv.Constant false
@@ -204,16 +207,21 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
     ^scan:
       %rank_ptr = spirv.AccessChain %pc[%one] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
       %taps_ptr = spirv.AccessChain %pc[%two] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+      %mean_ptr = spirv.AccessChain %pc[%three] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
       %rank = spirv.Load "PushConstant" %rank_ptr : i32
       %taps = spirv.Load "PushConstant" %taps_ptr : i32
+      %mean_flag = spirv.Load "PushConstant" %mean_ptr : i32
+      %mean = spirv.INotEqual %mean_flag, %zero : i32
       %origin = spirv.FunctionCall @pool_offset(%index, %rank, %is_origin) : (i32, i32, i1) -> i32
       %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
       %first = spirv.AccessChain %in[%zero, %origin] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
       %initial = spirv.Load "StorageBuffer" %first : i32
       %initial_key = spirv.FunctionCall @maximum_order_key(%initial, %zero) : (i32, i32) -> i32
       spirv.Store "Function" %key_slot, %initial_key : i32
-      spirv.Store "Function" %best_slot, %initial : i32
-      spirv.Store "Function" %tap_slot, %one : i32
+      %initial_value = spirv.Select %mean, %zero, %initial : i1, i32
+      %first_tap = spirv.Select %mean, %zero, %one : i1, i32
+      spirv.Store "Function" %best_slot, %initial_value : i32
+      spirv.Store "Function" %tap_slot, %first_tap : i32
       spirv.mlir.loop {
         spirv.Branch ^header
       ^header:
@@ -225,20 +233,42 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
         %offset = spirv.IAdd %origin, %delta : i32
         %from = spirv.AccessChain %in[%zero, %offset] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
         %bits = spirv.Load "StorageBuffer" %from : i32
-        %key = spirv.FunctionCall @maximum_order_key(%bits, %zero) : (i32, i32) -> i32
-        %old_key = spirv.Load "Function" %key_slot : i32
         %old_best = spirv.Load "Function" %best_slot : i32
-        %larger = spirv.UGreaterThan %key, %old_key : i32
-        %best = spirv.Select %larger, %bits, %old_best : i1, i32
-        %best_key = spirv.Select %larger, %key, %old_key : i1, i32
-        spirv.Store "Function" %best_slot, %best : i32
-        spirv.Store "Function" %key_slot, %best_key : i32
+        spirv.mlir.selection {
+          spirv.BranchConditional %mean, ^accumulate, ^choose
+        ^accumulate:
+          %sum = spirv.FunctionCall @linea_f32_add(%old_best, %bits) : (i32, i32) -> i32
+          spirv.Store "Function" %best_slot, %sum : i32
+          spirv.Branch ^combined
+        ^choose:
+          %key = spirv.FunctionCall @maximum_order_key(%bits, %zero) : (i32, i32) -> i32
+          %old_key = spirv.Load "Function" %key_slot : i32
+          %larger = spirv.UGreaterThan %key, %old_key : i32
+          %best = spirv.Select %larger, %bits, %old_best : i1, i32
+          %best_key = spirv.Select %larger, %key, %old_key : i1, i32
+          spirv.Store "Function" %best_slot, %best : i32
+          spirv.Store "Function" %key_slot, %best_key : i32
+          spirv.Branch ^combined
+        ^combined:
+          spirv.mlir.merge
+        }
         spirv.Branch ^continue
       ^continue:
         %next = spirv.IAdd %tap, %one : i32
         spirv.Store "Function" %tap_slot, %next : i32
         spirv.Branch ^header
       ^done:
+        spirv.mlir.merge
+      }
+      spirv.mlir.selection {
+        spirv.BranchConditional %mean, ^divide, ^reduced
+      ^divide:
+        %sum = spirv.Load "Function" %best_slot : i32
+        %divisor = spirv.FunctionCall @linea_u32_to_f32(%taps) : (i32) -> i32
+        %average = spirv.FunctionCall @linea_f32_div(%sum, %divisor) : (i32, i32) -> i32
+        spirv.Store "Function" %best_slot, %average : i32
+        spirv.Branch ^reduced
+      ^reduced:
         spirv.mlir.merge
       }
       %best = spirv.Load "Function" %best_slot : i32
@@ -251,6 +281,6 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
     }
     spirv.Return
   }
-  spirv.EntryPoint "GLCompute" @linea_max_pool, @global, @groups
-  spirv.ExecutionMode @linea_max_pool "LocalSize", 64, 1, 1
+  spirv.EntryPoint "GLCompute" @linea_window_pool, @global, @groups
+  spirv.ExecutionMode @linea_window_pool "LocalSize", 64, 1, 1
 }
