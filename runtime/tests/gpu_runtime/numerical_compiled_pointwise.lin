@@ -10,8 +10,16 @@ fn encode(value: Float32) -> UInt32 {
     (value + 0.0).to_bits()
 }
 
+fn replace_zero(word: UInt32) -> UInt32 {
+    if word == 0 {
+        7
+    } else {
+        word
+    }
+}
+
 fn expression(value: Float32) -> UInt32 {
-    encode(halve(value))
+    replace_zero(encode(halve(value)))
 }
 
 fn checked_increment(value: UInt32) -> UInt32 {
@@ -51,8 +59,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if result.dimensions() != [UInt64(2), 3] || actual.length() != values.length() {
         return .Ok(1)
     }
+    let expected = [UInt32(7), 1073741824, 2, 2143289344, 3212836864, 2139095040]
     for i in UInt64(0)..values.length() {
-        if actual[i] != expression(values[i]) {
+        if actual[i] != expected[i] || actual[i] != expression(values[i]) {
             return .Ok(2)
         }
     }
@@ -63,7 +72,8 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         return .Ok(0)
     }
     defer let temporary = gpu.map(input, halve)?
-    defer let eager = gpu.map(temporary, encode)?
+    defer let encoded = gpu.map(temporary, encode)?
+    defer let eager = gpu.map(encoded, replace_zero)?
     let deferred = gpu.prepare_map(input, compiled)?
     defer let queued = deferred.submit()?.wait()?
     defer let eager_host = gpu.download(eager)?

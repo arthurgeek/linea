@@ -1,5 +1,6 @@
 import std.mem
 import std.tensor
+import std.testing
 
 use mem.Lender
 
@@ -13,6 +14,53 @@ fn encode(value: Float32) -> UInt32 {
 
 fn expression(value: Float32) -> UInt32 {
     encode(scale(value))
+}
+
+fn half_above(left: Float32, right: Float64) -> Bool {
+    Float64(scale(left)) > right
+}
+
+fn verify_binary_plan() -> Bool {
+    let compiled = tensor.elementwise[Float32, Float64, Bool](half_above)
+    defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let shape = [UInt64(2), 1]
+    defer let left = tensor.from_slice_typed_in(left_allocator.handle(), [Float32(6.0), 8.0].as_slice(), shape).unwrap()
+    defer let right = tensor.from_slice_typed_in(right_allocator.handle(), [Float64(2.0), 5.0].as_slice(), shape).unwrap()
+    defer let wrong = tensor.from_slice_typed_in(right_allocator.handle(), [Float64(2.0), 5.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let before = left_allocator.attempts()
+    let right_before = right_allocator.attempts()
+    match compiled.run_zip(left, wrong) {
+        Err(Shape) => (),
+        Err(_) => return false,
+        Ok(value) => {
+            value.release()
+            return false
+        },
+    }
+    if left_allocator.attempts() != before {
+        return false
+    }
+    defer let paired = compiled.run_zip(left, right).unwrap()
+    if paired.dimensions() != shape || paired.values() != [true, false].as_slice() {
+        return false
+    }
+    if left_allocator.attempts() != before + 1 || right_allocator.attempts() != right_before {
+        return false
+    }
+    left_allocator.fail_at(.Some(before + 2))
+    match compiled.run_zip(left, right) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return false,
+        Ok(value) => {
+            value.release()
+            return false
+        },
+    }
+    defer let one = tensor.from_slice_typed([Float32(8.0)].as_slice(), []).unwrap()
+    defer let two = tensor.from_slice_typed([Float64(3.0)].as_slice(), []).unwrap()
+    defer let another = compiled.run_zip(one, two).unwrap()
+    another.dimensions() == [] && another.values() == [true].as_slice()
 }
 
 fn main() -> UInt8 {
@@ -50,5 +98,9 @@ fn main() -> UInt8 {
             return 5
         },
     }
-    0
+    if verify_binary_plan() {
+        0
+    } else {
+        6
+    }
 }
