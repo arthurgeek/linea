@@ -1,5 +1,5 @@
 A guarded matrix image carries an input classifier and a native tiled
-entry. The portable image carries the ordinary matrix entry alone.
+entry. The portable image carries the ordinary and batched matrix entries.
 
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matmul.lin" -o product
   $ for image in product.gpu-*.guarded-fma.spv; do

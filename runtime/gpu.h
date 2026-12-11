@@ -168,6 +168,9 @@ long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pendin
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns);
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                              unsigned long kernel, unsigned long batches, unsigned long rows,
+                              unsigned long inner, unsigned long columns);
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns);

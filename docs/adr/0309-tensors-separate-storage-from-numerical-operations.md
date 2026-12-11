@@ -5,8 +5,9 @@ API of [0308](0308-device-tensors-run-ordinary-numerical-functions.md). Preserve
 its admission, numerical, explicit-transfer and native-lifetime contracts.
 Extended by [0310](0310-device-admission-is-sealed-from-public-callables.md),
 [0322](0322-device-allocation-domains-retain-arena-observations.md),
-[0329](0329-device-tensors-preserve-their-element-type.md), and
-[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
+[0329](0329-device-tensors-preserve-their-element-type.md),
+[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md), and
+[0342](0342-batched-matrix-products-share-strict-contraction.md).
 
 ## Context
 

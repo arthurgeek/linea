@@ -451,6 +451,65 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
     }
 }
 
+impl[R: mem.GpuResidentBuffer, T: Element] tensor.BatchedMatmulStorage[T] for Resident[R, T] {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, GpuError] where carries(.Ok: self, right) {
+        let kernel = mem.gpu_matrix[T]()
+        if !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        match mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, batches, rows, inner, columns, mem.gpu_size[T]()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+test "resident batched matmul isolates batch offsets and initializes empty contractions" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let a = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, 0.0, 2.0, 3.0, -2.0, 1.0]
+    let b = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 2.0, -1.0, 1.0, 4.0, 0.0]
+    defer let left = device.upload(a.as_slice(), [UInt64(2), 2, 3]).unwrap()
+    defer let right = device.upload(b.as_slice(), [UInt64(2), 3, 2]).unwrap()
+    defer let result = left.batched_matmul(right).unwrap()
+    defer let values = download(result).unwrap()
+    let expected = [Float32(22.0), 28.0, 49.0, 64.0, 8.0, -2.0, 6.0, 4.0]
+    testing.assert_eq(result.dimensions(), [UInt64(2), 2, 2], "resident products returned the wrong shape")?
+    testing.assert_eq(values.as_slice(), expected.as_slice(), "resident product crossed batch boundaries")?
+
+    let empty: [Float32; 0] = []
+    defer let no_inner_left = device.upload(empty.as_slice(), [UInt64(2), 2, 0]).unwrap()
+    defer let no_inner_right = device.upload(empty.as_slice(), [UInt64(2), 0, 2]).unwrap()
+    defer let zeros = no_inner_left.batched_matmul(no_inner_right).unwrap()
+    defer let zero_values = download(zeros).unwrap()
+    testing.assert_eq(zero_values.length(), UInt64(8), "resident empty contraction lost output positions")?
+    for i in UInt64(0)..8 {
+        testing.assert_eq(zero_values[i].to_bits(), UInt32(0), "resident empty contraction must yield positive zeros")?
+    }
+
+    defer let empty_left = device.upload(empty.as_slice(), [UInt64(2), 0, UInt64.max]).unwrap()
+    defer let empty_right = device.upload(empty.as_slice(), [UInt64(2), UInt64.max, 0]).unwrap()
+    defer let empty_product = empty_left.batched_matmul(empty_right).unwrap()
+    testing.assert_eq(empty_product.dimensions(), [UInt64(2), 0, 0], "an empty product narrowed an unused extent")?
+
+    var many_a: [Float32; 70] = mem.filled(0.0)
+    var many_b: [Float32; 70] = mem.filled(0.0)
+    for i in UInt64(0)..70 {
+        many_a[i] = Float32(i + 1)
+        many_b[i] = Float32(i + 2)
+    }
+    defer let many_left = device.upload(many_a.as_slice(), [UInt64(70), 1, 1]).unwrap()
+    defer let many_right = device.upload(many_b.as_slice(), [UInt64(70), 1, 1]).unwrap()
+    defer let many_products = many_left.batched_matmul(many_right).unwrap()
+    defer let many_values = download(many_products).unwrap()
+    for i in UInt64(0)..70 {
+        testing.assert_eq(many_values[i], many_a[i] * many_b[i], "resident product lost its batch at a workgroup boundary")?
+    }
+}
+
 @copyable
 enum ElementwiseLayout {
     Zip,

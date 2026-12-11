@@ -3553,6 +3553,39 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
     return submit_matmul(left, right, output, kernel, rows, inner, columns, NULL, NULL);
 }
 
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                              unsigned long kernel, unsigned long batches, unsigned long rows,
+                              unsigned long inner, unsigned long columns) {
+    if (!left || !right || !output || !kernel) return -EINVAL;
+    /* When all three products have zero elements, no dimension reaches a shader. */
+    if (!batches || (!rows && !columns) || (!inner && (!rows || !columns))) {
+        batches = rows = inner = columns = 0;
+    }
+    struct gpu_matrix_geometry geometry;
+    if (!matrix_geometry(rows, inner, columns, &geometry) || batches > UINT32_MAX ||
+        (geometry.left && batches > UINT32_MAX / geometry.left) ||
+        (geometry.right && batches > UINT32_MAX / geometry.right) ||
+        (geometry.result && batches > UINT32_MAX / geometry.result)) return -EOVERFLOW;
+
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
+    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
+    struct gpu_kernel_selection image;
+    long status = kernel_image(a->device, kernel, 1u << 2, &image);
+    if (status < 0) return status;
+    const unsigned long count = batches * geometry.result;
+    if (batches * geometry.left > a->bytes / image.input_bytes ||
+        batches * geometry.right > b->bytes / image.right_bytes ||
+        count > c->bytes / image.output_bytes) return -EINVAL;
+
+    /* The tiled classifier addresses a single matrix. The strict entry
+     * computes its batch from the flat output row. */
+    image.matrix_minimum = 0;
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
+    return gpu_dispatch(left, right, output, image, "linea_batched_matmul", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+}
+
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns) {

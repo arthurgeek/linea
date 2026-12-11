@@ -1199,6 +1199,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     }
     if (launch and kind == .matmul) {
         try matmul.write(w, profile);
+        try matmul.writeBatched(w, profile, .narrow);
         if (profile == .guarded) try matmul.writeClassified(w, null);
     }
     if (launch and staged) {
@@ -1242,6 +1243,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
                 }
             }
         }
+        if (kind == .matmul) try arithmetic.writeModes(w, profile, "linea_batched_matmul");
     }
     try w.writeAll(if (staged) "  }\n}\n" else "}\n");
     return true;
@@ -1333,6 +1335,8 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
             try writeBoundGlobals(w, kind, Bindings.homogeneous(.float64));
             try matmul.writeFor(w, .software, .float64);
             try writeWideModes(w, "linea_matmul", false);
+            try matmul.writeBatched(w, .software, .float64);
+            try writeWideModes(w, "linea_batched_matmul", false);
         }
         try w.writeAll("}\n");
         return true;

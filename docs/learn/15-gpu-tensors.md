@@ -421,6 +421,34 @@ dimension in order, rounding each product and sum separately. A zero shared
 dimension produces positive zeros; zero output rows or columns produce an empty
 matrix.
 
+Use `batched_matmul` to multiply independent pairs of matrices. Both operands
+must have the same leading dimensions. For attention, dimensions such as
+`[batch, heads, time, width]` and `[batch, heads, width, time]` produce one
+`[time, time]` matrix for each batch and head. On resident device storage one
+dispatch computes the whole product.
+
+```linea
+import std.io
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let a = [Float32(1.0), 2.0, 3.0, 4.0]
+    let b = [Float32(2.0), 3.0, 4.0, 5.0]
+    defer let left = tensor.from_slice(a.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = tensor.from_slice(b.as_slice(), [UInt64(2), 2, 1]).unwrap()
+    defer let result = left.batched_matmul(right).unwrap()
+    io.println("Products: {result.values()[0]}, {result.values()[1]}.").unwrap()
+    0
+}
+```
+
+```text
+Products: 8.0, 32.0.
+```
+
 Use `gpu.matmul_map(left, right, body)` when every completed dot product
 immediately feeds the same ordinary unary function. Each dot product rounds
 as in `matmul` and then becomes the function's argument. The function's
