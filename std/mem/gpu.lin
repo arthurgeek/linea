@@ -45,6 +45,8 @@ extern fn linea_gpu_broadcast(input: UInt64, output: UInt64, shape_at: UInt64, s
 
 extern fn linea_gpu_argmax(input: UInt64, output: UInt64, width: UInt64, stride: UInt64) -> Int64
 
+extern fn linea_gpu_axis_sort(input: UInt64, output: UInt64, width: UInt64, stride: UInt64, descending: UInt64) -> Int64
+
 extern fn linea_gpu_window(input: UInt64, output: UInt64, shape_at: UInt64, window_at: UInt64, strides_at: UInt64, rank: UInt64, operation: UInt64) -> Int64
 
 extern fn linea_gpu_concat(left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
@@ -537,6 +539,20 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         }
         let output = input.sized_like(count * 8)?
         let handle = linea_gpu_argmax(gpu_identity(input), gpu_identity(output), width, stride)
+        gpu_job(output, handle)
+    }
+
+    internal fn sort_axis(input: B, count: UInt64, width: UInt64, stride: UInt64, descending: Bool) -> Result[Self, Int64] where carries(.Ok: input) {
+        if count > UInt64(1073741823) {
+            return .Err(-75)
+        }
+        let output = input.sized_like(count * 4)?
+        let order = if descending {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+        let handle = linea_gpu_axis_sort(gpu_identity(input), gpu_identity(output), width, stride, order)
         gpu_job(output, handle)
     }
 

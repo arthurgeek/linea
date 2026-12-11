@@ -162,6 +162,8 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
 long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
                          unsigned long strides_at, unsigned long rank, unsigned long element_bytes);
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride);
+long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned long width,
+                         unsigned long stride, unsigned long descending);
 long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
                            unsigned long window_at, unsigned long strides_at, unsigned long rank,
                            unsigned long operation);

@@ -1887,6 +1887,48 @@ static void argmax_accepts_word_aligned_coordinates(void) {
     clean();
 }
 
+static void axis_sort_checks_geometry_and_scratch(void) {
+    reset();
+    const long d = device(), input = buffer(d), output = buffer(d);
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 0, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 3, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 2, 3, 0) == -EINVAL);
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 2, 4, 2) == -EINVAL);
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)input, 2, 4, 0) == -EINVAL);
+    REQUIRE(state.queue_submits == 0);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 2, 4, 1) == -ENOMEM);
+    state.fail_cpu = 0;
+    state.selective_completion = 1;
+    const long job = linea_gpu_axis_sort((unsigned long)input, (unsigned long)output, 2, 4, 1);
+    REQUIRE(job > 0);
+    struct gpu_submission *submission = (struct gpu_submission *)(uintptr_t)job;
+    const unsigned fence = ID(submission->recording.fence);
+    struct timespec end = deadline();
+    lock_state();
+    while (!state.fence_entered[fence]) wait_changed(&end);
+    REQUIRE(submission->right != submission->input && submission->right != submission->output);
+    REQUIRE(submission->right->references == 1 && submission->right->in_flight == 1);
+    REQUIRE(state.queue_submits == 1);
+    state.fence_allowed[fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+
+    const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
+    const long empty_output = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(empty > 0 && empty_output > 0);
+    const long no_work = linea_gpu_axis_sort((unsigned long)empty, (unsigned long)empty_output, ULONG_MAX, 0, 0);
+    REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
+    REQUIRE(state.queue_submits == 1);
+    linea_gpu_submission_drop((unsigned long)no_work);
+    linea_gpu_buffer_drop((unsigned long)empty);
+    linea_gpu_buffer_drop((unsigned long)empty_output);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void concat_checks_geometry_before_dispatch(void) {
     reset();
     const long d = device(), left = buffer(d), right = buffer(d);
@@ -4935,6 +4977,7 @@ int main(int argc, char **argv) {
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch();
         argmax_accepts_word_aligned_coordinates();
+        axis_sort_checks_geometry_and_scratch();
         concat_checks_geometry_before_dispatch(); pad_checks_geometry_before_dispatch();
         max_pool_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();

@@ -43,6 +43,48 @@ pub trait ConvolutionStorage[T]: Storage[T] {
     fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait SortStorage[T]: Storage[T] {
+    fn sort_lines(self: Self, plan: SortPlan, descending: Bool) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct SortPlan {
+    count: UInt64,
+    width: UInt64,
+    stride: UInt64,
+}
+
+impl SortPlan {
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn axis_width(self: Self) -> UInt64 {
+        self.width
+    }
+
+    pub fn axis_stride(self: Self) -> UInt64 {
+        self.stride
+    }
+}
+
+fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
+    if axis >= rank {
+        return .None
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    if count == 0 {
+        return .Some(.{ count, width = 0, stride = 1 })
+    }
+    var stride = UInt64(1)
+    for index in (axis + 1)..rank {
+        stride *= shape[index]
+    }
+    .Some(.{ count, width = shape[axis], stride })
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -735,6 +777,17 @@ impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.convolve_windows(kernel.data, plan)?
         Tensor.from_storage(data, plan.output)
+    }
+}
+
+impl[T, let rank: UInt64, S: SortStorage[T]] Tensor[T, rank, S] {
+    /// Stably order each axis line, keeping the shape and element bits.
+    pub fn sort_axis(self: Self, axis: UInt64, descending: Bool = false) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = sort_plan(self.shape, axis) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.sort_lines(plan, descending)?
+        Tensor.from_storage(data, self.shape)
     }
 }
 

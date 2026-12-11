@@ -3518,6 +3518,44 @@ static const unsigned char maximum_image[] __attribute__((aligned(4))) = {
 #include <gpu_maximum.inc>
 };
 
+static const unsigned char axis_sort_image[] __attribute__((aligned(4))) = {
+#include <gpu_axis_sort.inc>
+};
+
+long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned long width,
+                         unsigned long stride, unsigned long descending) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source == target || source->device != target->device ||
+        source->bytes != target->bytes || source->bytes % 4 || descending > 1) return -EINVAL;
+    const unsigned long count = source->bytes / 4;
+    /* The merge loop adds up to two runs to a coordinate before clamping. */
+    if (count > UINT32_MAX / 4) return -EOVERFLOW;
+    unsigned long lines = 0;
+    if (count) {
+        if (!width || !stride || count % width) return -EINVAL;
+        lines = count / width;
+        if (lines % stride) return -EINVAL;
+    } else {
+        width = stride = 0;
+    }
+    const struct gpu_kernel_selection image = {
+        .image = axis_sort_image, .bytes = sizeof(axis_sort_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, (uint32_t)descending };
+    const unsigned long groups = ceil_div(lines, gpu_workgroup_width);
+    if (width <= 1)
+        return gpu_dispatch(input, input, output, image, "linea_axis_sort", push, sizeof(push), groups, 0, NULL, NULL);
+    /* Scratch is private to this submission. After admission the queue pins it. */
+    const long scratch = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, source->bytes);
+    if (scratch < 0) return scratch;
+    const long result = gpu_dispatch(input, (unsigned long)scratch, output, image, "linea_axis_sort",
+                                     push, sizeof(push), groups, 0, NULL, NULL);
+    linea_gpu_buffer_drop((unsigned long)scratch);
+    return result;
+}
+
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;

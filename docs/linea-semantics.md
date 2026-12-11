@@ -7676,6 +7676,17 @@ most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
+`tensor.sort_axis(axis, descending: false)` returns a stable sort of each
+line along the selected axis, preserving shape and element bits. An invalid
+axis reports the storage's shape error, and a valid empty tensor has an
+empty result. Integers use numerical order and Boolean false precedes true.
+Floats use the same total order as `Float32.total_less` or
+`Float64.total_less`, including signed zeros and distinct NaN encodings.
+A descending sort reverses the comparison and still preserves the order of
+ties. CPU `sort_axis_by(axis, less)` accepts a strict weak comparison with
+the same contract as `Vec.sort_by`. The result uses the input allocation
+domain. Float32 device sorts leave the result resident.
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left

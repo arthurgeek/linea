@@ -72,6 +72,12 @@ length one. When a line contains a NaN, its first NaN wins. A line of length
 zero has no coordinate and reports `Shape`. Device results stay resident and
 can be downloaded as UInt64 values.
 
+Use `tensor.sort_axis(axis)` to sort each line independently while keeping
+the shape. Pass `descending: true` for descending order. Floating-point
+sorts use total order, which distinguishes negative zero from positive zero
+and orders NaN encodings. Float32 device tensors stay resident. On CPU,
+`sort_axis_by(axis, less)` lets you supply a stable sort's comparison.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and
