@@ -432,7 +432,8 @@ even when several updates share that destination.
 each incoming gradient by the corresponding forward value.
 `&tape.softmax(logits, axis)` records stable normalization along one axis.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
-on each line. The tape never constructs a full Jacobian matrix.
+on each line. Compensated sums keep small contributions in the normalization
+and in the weighted gradient. The tape never constructs a full Jacobian matrix.
 An ordinary function recorded with `tape.map` can supply a
 forward value. Differentiating a result that depends on it reports
 `UnsupportedDerivative`.

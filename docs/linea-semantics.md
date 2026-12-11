@@ -7730,10 +7730,13 @@ incoming gradient of its destination, including each row with a repeated index.
 Backward multiplies the incoming gradient by the recorded exponential at
 each coordinate, using the tape's floating-point type.
 `softmax` normalizes one axis without changing the shape. It subtracts each
-line's maximum before exponentiation and sums the weights in axis order.
+line's maximum before exponentiation and uses a compensated sum of the
+weights in axis order.
 Backward multiplies each probability by its incoming gradient minus the
-probability-weighted sum of incoming gradients on that line. Empty lines
-produce no values or gradients. Non-finite arithmetic follows the scalar rules.
+probability-weighted sum of incoming gradients on that line. Backward uses
+the same compensation for that weighted sum when its arithmetic stays
+finite. A nonfinite intermediate uses the ordinary scalar addition and
+clears the correction. Empty lines produce no values or gradients.
 
 `backward(output)` starts with gradient one for a one-element output.
 `backward_seeded(output, seed)` accepts a seed tensor of the output shape.
