@@ -1825,6 +1825,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.tensor reshape moves the same values across ranks and returns the original on refusal
   ok    tensor.typed CPU Float64 tensors preserve precision across products and casts
   ok    tensor.typed CPU conversion settles the selected allocator on refusal
+  ok    tensor.typed CPU integers retain exact bits through checked operations
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
   ok    testing.a failure displays the caller's message
   ok    testing.a new recorder holds nothing

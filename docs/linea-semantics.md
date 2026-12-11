@@ -7631,7 +7631,9 @@ renumbered, including around these reserved entries.
 `std.tensor` supplies `Tensor[T, rank, S]`, where rank is a type-level length
 and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `tensor.Cpu[A, T]` stores elements in an allocator-backed Vec. `T`
-defaults to Float32 and can also be Float64.
+defaults to Float32. It also accepts Float64, Int32, UInt32, Int64 and UInt64.
+Integer matrix products use checked multiplication and addition in the
+element type.
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
