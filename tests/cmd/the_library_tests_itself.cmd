@@ -1903,6 +1903,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.typed CPU conversion settles the selected allocator on refusal
   ok    tensor.typed CPU integers retain exact bits through checked operations
   ok    tensor.typed CPU mixed zip builds and computes Boolean masks
+  ok    tensor.typed CPU promotion checks integer and floating representability
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
   ok    tensor.window plan counts only complete windows at the requested strides
   ok    testing.a failure displays the caller's message
