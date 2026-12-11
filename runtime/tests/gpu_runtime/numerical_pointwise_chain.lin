@@ -1,0 +1,106 @@
+import std.env
+import std.gpu
+
+fn scale_bits(value: Float32) -> UInt32 {
+    (value * 0.5).to_bits()
+}
+
+fn half(value: Float32) -> Float32 {
+    value * 0.5
+}
+
+fn observe_bits(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn shift(bits: UInt32) -> Float32 {
+    Float32.from_bits(bits) + 1.0
+}
+
+let words: [UInt32; 4] = [19, 31, 41, 59]
+
+fn lookup(bits: UInt32) -> UInt32 {
+    words[UInt64(bits) % 4]
+}
+
+fn increment(bits: UInt32) -> UInt32 {
+    bits + 1
+}
+
+fn widen(bits: UInt32) -> UInt64 {
+    UInt64(bits)
+}
+
+fn remainder(value: UInt32) -> UInt32 {
+    value % 1024
+}
+
+fn check_wide(device: gpu.Device) -> Result[UInt8, gpu.GpuError] {
+    let compiled = gpu.compile_pointwise_chain[UInt32, UInt32, UInt64](remainder, widen)?
+    defer let input = device.upload([UInt32.max, 1024, 5].as_slice(), [UInt64(3)])?
+    defer let output = compiled.run(input)?
+    defer let actual = gpu.download(output)?
+    .Ok(
+        if actual.as_slice() == [UInt64(1023), 0, 5].as_slice() {
+            0
+        } else {
+            1
+        },
+    )
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let mode = env.args().at(1)
+    defer let device = gpu.Device.open()?
+    if mode == .Some("--wide") {
+        return check_wide(device)
+    }
+    let compiled = gpu.compile_pointwise_chain[Float32, UInt32, Float32](scale_bits, shift)?
+    let values = [Float32(-0.0), 4.0, Float32.from_bits(3), Float32.from_bits(2143289345), -2.0, Float32.from_bits(2139095040)]
+    defer let input = device.upload(values.as_slice(), [UInt64(2), 3])?
+    defer let output = compiled.run(input)?
+    defer let actual = gpu.download(output)?
+    if output.dimensions() != [UInt64(2), 3] || actual.length() != values.length() {
+        return .Ok(2)
+    }
+    for i in UInt64(0)..values.length() {
+        if actual[i].to_bits() != shift(scale_bits(values[i])).to_bits() {
+            return .Ok(3)
+        }
+    }
+    // On MoltenVK, MVK_CONFIG_TRACE_VULKAN_CALLS=1 with this mode must
+    // show one dispatch and two allocations, for input and final output.
+    if mode == .Some("--one-dispatch") {
+        return .Ok(0)
+    }
+    defer let middle = gpu.map(input, scale_bits)?
+    defer let eager = gpu.map(middle, shift)?
+    defer let expected = gpu.download(eager)?
+    let deferred = gpu.prepare_map(input, compiled)?
+    defer let queued = deferred.submit()?.wait()?
+    defer let deferred_host = gpu.download(queued)?
+    let other = gpu.compile_pointwise_chain[Float32, UInt32, UInt32](scale_bits, lookup)?
+    defer let raw = other.run(input)?
+    defer let raw_host = gpu.download(raw)?
+    let floating = gpu.compile_pointwise_chain[Float32, Float32, UInt32](half, observe_bits)?
+    defer let floating_result = floating.run(input)?
+    defer let floating_host = gpu.download(floating_result)?
+    defer let eager_float = gpu.map(input, half)?
+    defer let eager_bits = gpu.map(eager_float, observe_bits)?
+    defer let eager_bits_host = gpu.download(eager_bits)?
+    for i in UInt64(0)..values.length() {
+        if actual[i].to_bits() != expected[i].to_bits() || actual[i].to_bits() != deferred_host[i].to_bits() || raw_host[i] != lookup(scale_bits(values[i])) {
+            return .Ok(4)
+        }
+    }
+    let exact_bits = [UInt32(2147483648), 1073741824, 2, 2143289344, 3212836864, 2139095040]
+    if floating_host.as_slice() != exact_bits.as_slice() || floating_host.as_slice() != eager_bits_host.as_slice() {
+        return .Ok(6)
+    }
+    match gpu.compile_pointwise_chain[Float32, UInt32, UInt32](scale_bits, increment) {
+        Err(UnsupportedFunction) => (),
+        Err(error) => return .Err(error),
+        Ok(_) => return .Ok(5),
+    }
+    .Ok(0)
+}

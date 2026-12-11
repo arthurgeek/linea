@@ -57,6 +57,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
     "runtime/tests/gpu_runtime/numerical_composition.lin",
     "runtime/tests/gpu_runtime/numerical_compiled_pointwise.lin",
+    "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin",
     "runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin",
     "runtime/tests/gpu_runtime/numerical_map_reduce.lin",
     "runtime/tests/gpu_runtime/numerical_entry_ranges.lin",
@@ -126,6 +127,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         run.addArgs(&.{ "--", "--require-device" });
         step.dependOn(&run.step);
     }
+    const wide_chain = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin");
+    wide_chain.addArgs(&.{ "--", "--wide" });
+    checked_int64.dependOn(&wide_chain.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
