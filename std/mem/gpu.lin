@@ -45,6 +45,8 @@ extern fn linea_gpu_broadcast(input: UInt64, output: UInt64, shape_at: UInt64, s
 
 extern fn linea_gpu_argmax(input: UInt64, output: UInt64, width: UInt64, stride: UInt64) -> Int64
 
+extern fn linea_gpu_concat(left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
+
 extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_zip_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -506,6 +508,12 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         }
         let output = input.sized_like(count * 8)?
         let handle = linea_gpu_argmax(gpu_identity(input), gpu_identity(output), width, stride)
+        gpu_job(output, handle)
+    }
+
+    internal fn concat(left: B, right: B, bytes: UInt64, left_words: UInt64, right_words: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
+        let output = left.sized_like(bytes)?
+        let handle = linea_gpu_concat(gpu_identity(left), gpu_identity(right), gpu_identity(output), left_words, right_words)
         gpu_job(output, handle)
     }
 

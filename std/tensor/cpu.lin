@@ -163,6 +163,26 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
     }
 }
 
+impl[A: Allocator, T: CpuArithmetic + Owned] ConcatStorage[T] for Cpu[A, T] {
+    fn concatenate[let rank: UInt64](self: Self, right: Self, plan: ConcatPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if plan.count > UInt64.max / T.cpu_bytes() || self.values.length() != plan.blocks * plan.left_block || right.values.length() != plan.blocks * plan.right_block {
+            return .Err(.Shape)
+        }
+        var values: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
+        for block in UInt64(0)..plan.blocks {
+            let left_start = block * plan.left_block
+            let right_start = block * plan.right_block
+            for i in UInt64(0)..plan.left_block {
+                &values.push(copy(self.values[left_start + i])).unwrap()
+            }
+            for i in UInt64(0)..plan.right_block {
+                &values.push(copy(right.values[right_start + i])).unwrap()
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
         if plan.length() > UInt64.max / T.cpu_bytes() {

@@ -23,6 +23,65 @@ pub trait BroadcastStorage[T]: Storage[T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait ConcatStorage[T]: Storage[T] {
+    fn concatenate[let rank: UInt64](self: Self, right: Self, plan: ConcatPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct ConcatPlan[let rank: UInt64] {
+    shape: [UInt64; rank],
+    count: UInt64,
+    blocks: UInt64,
+    left_block: UInt64,
+    right_block: UInt64,
+}
+
+impl[let rank: UInt64] ConcatPlan[rank] {
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn left_block_length(self: Self) -> UInt64 {
+        self.left_block
+    }
+
+    pub fn right_block_length(self: Self) -> UInt64 {
+        self.right_block
+    }
+}
+
+fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], axis: UInt64) -> Option[ConcatPlan[rank]] {
+    if axis >= rank || right[axis] > UInt64.max - left[axis] {
+        return .None
+    }
+    for dimension in UInt64(0)..rank {
+        if dimension != axis && left[dimension] != right[dimension] {
+            return .None
+        }
+    }
+    var shape = copy(left)
+    shape[axis] += right[axis]
+    let count = element_count(shape) else {
+        return .None
+    }
+    if count == 0 {
+        return .Some(.{ shape, count, blocks = 0, left_block = 0, right_block = 0 })
+    }
+    // Each subproduct of a live output is bounded by its checked count.
+    var suffix = UInt64(1)
+    for dimension in (axis + 1)..rank {
+        suffix *= shape[dimension]
+    }
+    let blocks = count / (shape[axis] * suffix)
+    .Some(.{
+        shape,
+        count,
+        blocks,
+        left_block = left[axis] * suffix,
+        right_block = right[axis] * suffix,
+    })
+}
+
 pub trait ArgmaxStorage[T]: Storage[T] {
     type Indices: Storage[UInt64]
 
@@ -445,6 +504,18 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: ConcatStorage[T]] Tensor[T, rank, S] {
+    /// Join equal-rank tensors along axis in the left allocation domain.
+    pub fn concat(self: Self, right: Self, axis: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let selected: Option[ConcatPlan[rank]] = concat_plan(self.shape, right.shape, axis)
+        let plan = selected else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.concatenate(right.data, plan)?
+        Tensor.from_storage(data, plan.shape)
     }
 }
 

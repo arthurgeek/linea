@@ -3543,6 +3543,34 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
                         ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
 }
 
+static const unsigned char concat_image[] __attribute__((aligned(4))) = {
+#include <gpu_concat.inc>
+};
+
+long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long output,
+                      unsigned long left_words, unsigned long right_words) {
+    const struct gpu_buffer *a = (const struct gpu_buffer *)(uintptr_t)left;
+    const struct gpu_buffer *b = (const struct gpu_buffer *)(uintptr_t)right;
+    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
+    if (!a || !b || !target || a->device != b->device || a->device != target->device ||
+        a->bytes % 4 || b->bytes % 4 || target->bytes % 4) return -EINVAL;
+    const unsigned long count = target->bytes / 4;
+    if (count > UINT32_MAX) return -EOVERFLOW;
+    if (left_words > count || right_words > count - left_words) return -EINVAL;
+    const unsigned long width = left_words + right_words;
+    if (count && (!width || count % width)) return -EINVAL;
+    const unsigned long blocks = count ? count / width : 0;
+    if (a->bytes / 4 != blocks * left_words || b->bytes / 4 != blocks * right_words) return -EINVAL;
+
+    const struct gpu_kernel_selection image = {
+        .image = concat_image, .bytes = sizeof(concat_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)left_words, (uint32_t)right_words, 0 };
+    return gpu_dispatch(left, right, output, image, "linea_concat", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

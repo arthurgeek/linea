@@ -1887,6 +1887,36 @@ static void argmax_accepts_word_aligned_coordinates(void) {
     clean();
 }
 
+static void concat_checks_geometry_before_dispatch(void) {
+    reset();
+    const long d = device(), left = buffer(d), right = buffer(d);
+    const long output = linea_gpu_buffer_new((unsigned long)d, 128);
+    REQUIRE(output > 0);
+    REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 7, 8) == -EINVAL);
+    REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 4, 12) == -EINVAL);
+    REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, ULONG_MAX, 1) == -EINVAL);
+    REQUIRE(state.queue_submits == 0);
+    state.fail_cpu = state.cpu_calls + 1;
+    REQUIRE(linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 8, 8) == -ENOMEM);
+    state.fail_cpu = 0;
+    const long job = linea_gpu_concat((unsigned long)left, (unsigned long)right, (unsigned long)output, 8, 8);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    REQUIRE(state.queue_submits == 1);
+    linea_gpu_submission_drop((unsigned long)job);
+    const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
+    const long empty_result = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(empty > 0 && empty_result > 0);
+    const long no_work = linea_gpu_concat((unsigned long)empty, (unsigned long)empty, (unsigned long)empty_result, 0, 0);
+    REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
+    REQUIRE(state.queue_submits == 1);
+    linea_gpu_submission_drop((unsigned long)no_work);
+    linea_gpu_buffer_drop((unsigned long)empty);
+    linea_gpu_buffer_drop((unsigned long)empty_result);
+    owners(d, left, right, output);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4805,7 +4835,8 @@ int main(int argc, char **argv) {
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch();
-        argmax_accepts_word_aligned_coordinates(); pending_and_aliases();
+        argmax_accepts_word_aligned_coordinates();
+        concat_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

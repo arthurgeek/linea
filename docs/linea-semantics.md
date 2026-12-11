@@ -7676,6 +7676,17 @@ most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
+`tensor.concat(right, axis)` joins two tensors of the same rank, element type,
+and storage type. Axes other than the selected axis must agree. The selected
+extent is the checked sum of both inputs. Each output block holds the left
+block followed by the right block. Elements retain their exact bits, and the
+owned result uses the left allocation domain. Resident operands must use the
+same device, and the result stays resident there.
+Invalid axes, incompatible dimensions, and overflowing shape or byte extents
+are refused before allocating output storage. A zero extent may produce an
+empty result.
+See [ADR 0347](adr/0347-concat-preserves-blocks-and-placement.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

@@ -72,6 +72,12 @@ length one. When a line contains a NaN, its first NaN wins. A line of length
 zero has no coordinate and reports `Shape`. Device results stay resident and
 can be downloaded as UInt64 values.
 
+Use `left.concat(right, axis)` to join tensors whose other axes match.
+Joining two matrices along axis zero appends rows. Joining them along axis one
+appends columns in each row. The result uses the left allocation domain and
+retains the input element type, order, and bits. Resident operands must share
+a device.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
