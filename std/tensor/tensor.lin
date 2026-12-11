@@ -162,6 +162,47 @@ fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64;
     .Some(.{ input = copy(input), output, selected, strides, count })
 }
 
+pub trait AxisScanStorage[T]: Storage[T] {
+    fn scan_axis[B: BinaryBody](self: Self, plan: AxisScanPlan, initial: T, body: B) -> Result[Self, Self.Error] where B.Element == T, carries(.Ok: self, initial, body)
+}
+
+@opaque
+struct AxisScanPlan {
+    count: UInt64,
+    axis_width: UInt64,
+    axis_stride: UInt64,
+}
+
+impl AxisScanPlan {
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn width(self: Self) -> UInt64 {
+        self.axis_width
+    }
+
+    pub fn stride(self: Self) -> UInt64 {
+        self.axis_stride
+    }
+}
+
+fn axis_scan_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
+    if axis >= rank {
+        return .None
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    var stride = UInt64(1)
+    if count != 0 {
+        for index in axis + 1..rank {
+            stride *= shape[index]
+        }
+    }
+    .Some(.{ count, axis_width = shape[axis], axis_stride = stride })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -540,6 +581,29 @@ test "element count handles scalar empty and overflowing dimensions" {
     testing.assert_eq(element_count([UInt64.max, 2]), .None, "shape overflow was accepted")?
 }
 
+impl[T, let rank: UInt64, S: AxisScanStorage[T]] Tensor[T, rank, S] {
+    /// Keep the shape and replace each element by the seeded prefix fold along its axis.
+    pub fn scan_axis[B: BinaryBody](self: Self, axis: UInt64, initial: T, body: B) -> Result[Self, S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
+        let plan = axis_scan_plan(self.shape, axis) else {
+            return .Err(S.shape_error())
+        }
+        let result = self.data.scan_axis(plan, initial, body)?
+        Tensor.from_storage(result, self.shape)
+    }
+}
+
+impl[let rank: UInt64, S: AxisScanStorage[Float32]] Tensor[Float32, rank, S] {
+    /// Compute inclusive Float32 prefix sums along one axis, in coordinate order.
+    pub fn cumulative_sum(self: Self, axis: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        self.scan_axis(axis, 0.0, add_elements)
+    }
+
+    /// Compute inclusive maxima with the same NaN and signed-zero rules as max.
+    pub fn cumulative_max(self: Self, axis: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        self.scan_axis(axis, Float32.from_bits(4286578688), max_elements)
+    }
+}
+
 fn max_elements(left: Float32, right: Float32) -> Float32 {
     if left.is_nan() || right.is_nan() {
         return Float32.from_bits(2143289344)
@@ -712,4 +776,48 @@ test "named mean settles both allocations on refusal" {
         mean_allocation_refusal,
     )?
     testing.assert_eq(attempts, UInt64(3), "the input, reduction and final map allocations were not all exercised")?
+}
+
+fn encode_scan_prefix(prefix: Float32, value: Float32) -> Float32 {
+    prefix * 10.0 + value
+}
+
+test "named scans keep shape and follow independent axis lines" {
+    defer let input = matrix([[Float32(100000000.0), 1.0, -100000000.0], [2.0, 3.0, 4.0]]).unwrap()
+    defer let row_sums = input.cumulative_sum(1).unwrap()
+    defer let column_sums = input.cumulative_sum(0).unwrap()
+    let rows = [Float32(100000000.0), 100000000.0, 0.0, 2.0, 5.0, 9.0]
+    let columns = [Float32(100000000.0), 1.0, -100000000.0, 100000000.0, 4.0, -100000000.0]
+    testing.assert_eq(row_sums.dimensions(), [UInt64(2), 3], "row scan changed the shape")?
+    testing.assert_eq(row_sums.values(), rows.as_slice(), "row scan changed the order of addition")?
+    testing.assert_eq(column_sums.values(), columns.as_slice(), "column scan mixed independent lines")?
+
+    defer let digits = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let encoded = digits.scan_axis(0, 2.0, encode_scan_prefix).unwrap()
+    let expected = [Float32(21.0), 22.0, 23.0, 214.0, 225.0, 236.0]
+    testing.assert_eq(encoded.values(), expected.as_slice(), "scan did not fold each prefix from its seed")?
+}
+
+test "named scans handle exceptional values and empty shapes" {
+    let negative_zero = Float32.from_bits(2147483648)
+    let payload_nan = Float32.from_bits(4290772993)
+    defer let input = from_slice([negative_zero, 0.0, payload_nan, 5.0].as_slice(), [UInt64(4)]).unwrap()
+    defer let maxima = input.cumulative_max(0).unwrap()
+    let bits = [UInt32(2147483648), 0, 2143289344, 2143289344]
+    for i in UInt64(0)..4 {
+        testing.assert_eq(maxima.values()[i].to_bits(), bits[i], "prefix maximum changed exceptional-value semantics")?
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty = from_slice(no_values.as_slice(), [UInt64.max, 2, 0]).unwrap()
+    defer let scanned = empty.cumulative_sum(0).unwrap()
+    testing.assert_eq(scanned.dimensions(), [UInt64.max, 2, 0], "empty scan changed dimensions")?
+    testing.assert_eq(scanned.values().length(), UInt64(0), "empty scan produced a value")?
+    match empty.cumulative_sum(3) {
+        Err(Shape) => {},
+        Err(error) => return testing.assert_eq(error, CpuError.Shape, "invalid scan axis returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "an out-of-range scan axis was accepted")
+        },
+    }
 }

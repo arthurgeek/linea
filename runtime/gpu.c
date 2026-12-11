@@ -3592,6 +3592,34 @@ long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned l
     return result;
 }
 
+long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned long kernel,
+                         unsigned long width, unsigned long stride, unsigned long initial_bits) {
+    const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
+    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || !kernel || source->device != target->device ||
+        source->bytes != target->bytes || source->bytes % 4 || initial_bits > UINT32_MAX)
+        return -EINVAL;
+    const unsigned long count = source->bytes / 4;
+    if (count > UINT32_MAX / 4) return -EOVERFLOW;
+
+    uint32_t push[4] = { 0, 0, 0, (uint32_t)initial_bits };
+    if (count) {
+        if (!width || !stride || width > count || stride > count / width ||
+            count % (width * stride)) return -EINVAL;
+        push[0] = (uint32_t)(count / width);
+        push[1] = (uint32_t)width;
+        push[2] = (uint32_t)stride;
+    }
+    struct gpu_kernel_selection image;
+    const long status = kernel_image(source->device, kernel, 1u << 1, &image);
+    if (status < 0) return status;
+    if (image.input_bytes != 4 || image.right_bytes != 4 || image.output_bytes != 4) return -EINVAL;
+    image.linear_grid = 1;
+    image.tune_workgroup = 0;
+    return gpu_dispatch(input, input, output, image, "linea_axis_scan", push, sizeof(push),
+        ceil_div(push[0], gpu_workgroup_width), 0, NULL, NULL);
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

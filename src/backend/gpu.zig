@@ -1215,6 +1215,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             defer gpa.free(axis_fold);
             try w.writeAll(axis_fold);
             try arithmetic.writeModes(w, profile, "linea_axis_reduce");
+            try arithmetic.writeModes(w, profile, "linea_axis_scan");
             try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, "linea_uniform", Bindings.homogeneous(.narrow));
         }
         switch (kind.base()) {

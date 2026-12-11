@@ -74,6 +74,15 @@ broadcasts and subtracts each row mean.
 Its device test uses the same function over a device arena and compares the
 complete result with independently calculated values.
 
+### Scan along an axis
+
+A scan keeps the input shape and produces an inclusive prefix at each
+position. For example, `cumulative_sum(1)` on the rows `[[1.0, 2.0, 3.0],
+[4.0, 7.0, 10.0]]` gives `[[1.0, 3.0, 6.0], [4.0, 11.0, 21.0]]`.
+Each row starts a new prefix. `cumulative_max` computes running maxima,
+and `scan_axis` accepts an explicit seed and combiner. CPU and GPU
+storage fold each line in increasing axis order.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

@@ -40,6 +40,28 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
     }
 }
 
+impl[A: Allocator] AxisScanStorage[Float32] for Cpu[A] {
+    fn scan_axis[B: BinaryBody](self: Self, plan: AxisScanPlan, initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+        let count = plan.length()
+        if count != self.values.length() || count > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(count)?
+        let stride = plan.stride()
+        let width = plan.width()
+        for index in UInt64(0)..count {
+            let starts_line = (index / stride) % width == 0
+            let prior = if starts_line {
+                initial
+            } else {
+                values[index - stride]
+            }
+            &values.push(body.call(prior, self.values[index])).unwrap()
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] AxisReductionStorage[Float32] for Cpu[A] {
     fn reduce_axes[let rank: UInt64, B: BinaryBody](self: Self, plan: AxisReductionPlan[rank], initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
         let input_count = element_count(plan.input_dimensions()) else {
