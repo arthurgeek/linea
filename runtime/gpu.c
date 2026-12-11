@@ -3593,11 +3593,12 @@ long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned l
 }
 
 long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned long kernel,
-                         unsigned long width, unsigned long stride, unsigned long initial_bits) {
+                         unsigned long width, unsigned long stride, unsigned long initial_bits,
+                         unsigned long exclusive) {
     const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
     const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
-    if (!source || !target || !kernel || source->device != target->device ||
-        source->bytes != target->bytes || source->bytes % 4 || initial_bits > UINT32_MAX)
+    if (!source || !target || source == target || !kernel || source->device != target->device ||
+        source->bytes != target->bytes || source->bytes % 4 || initial_bits > UINT32_MAX || exclusive > 1)
         return -EINVAL;
     const unsigned long count = source->bytes / 4;
     if (count > UINT32_MAX / 4) return -EOVERFLOW;
@@ -3607,7 +3608,8 @@ long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned lon
         if (!width || !stride || width > count || stride > count / width ||
             count % (width * stride)) return -EINVAL;
         push[0] = (uint32_t)(count / width);
-        push[1] = (uint32_t)width;
+        /* The element limit above leaves the high width bit available. */
+        push[1] = (uint32_t)width | ((uint32_t)exclusive << 31);
         push[2] = (uint32_t)stride;
     }
     struct gpu_kernel_selection image;

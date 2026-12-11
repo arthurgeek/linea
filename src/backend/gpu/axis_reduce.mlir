@@ -124,6 +124,8 @@
     %one = spirv.Constant 1 : i32
     %two = spirv.Constant 2 : i32
     %three = spirv.Constant 3 : i32
+    %mode_bit = spirv.Constant 31 : i32
+    %width_mask = spirv.Constant 2147483647 : i32
     %workgroup = spirv.Constant 64 : i32
     %invocation = spirv.mlir.addressof @element_global : !spirv.ptr<vector<3xi32>, Input>
     %ids = spirv.Load "Input" %invocation : vector<3xi32>
@@ -138,7 +140,9 @@
       %width_ptr = spirv.AccessChain %push[%one] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
       %stride_ptr = spirv.AccessChain %push[%two] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
       %initial_ptr = spirv.AccessChain %push[%three] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
-      %width = spirv.Load "PushConstant" %width_ptr : i32
+      %encoded_width = spirv.Load "PushConstant" %width_ptr : i32
+      %width = spirv.BitwiseAnd %encoded_width, %width_mask : i32
+      %exclusive = spirv.ShiftRightLogical %encoded_width, %mode_bit : i32, i32
       %stride = spirv.Load "PushConstant" %stride_ptr : i32
       %initial = spirv.Load "PushConstant" %initial_ptr : i32
       %outer = spirv.UDiv %line, %stride : i32
@@ -148,19 +152,32 @@
       %base = spirv.IAdd %block_start, %inner : i32
       %input = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
       %output = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+      %is_exclusive = spirv.INotEqual %exclusive, %z : i32
+      spirv.mlir.selection {
+        spirv.BranchConditional %is_exclusive, ^seed, ^seed_done
+      ^seed:
+        %first = spirv.AccessChain %output[%z, %base] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+        spirv.Store "StorageBuffer" %first, %initial : i32
+        spirv.Branch ^seed_done
+      ^seed_done:
+        spirv.mlir.merge
+      }
+      %bound = spirv.ISub %width, %exclusive : i32
+      %shift = spirv.IMul %exclusive, %stride : i32
       spirv.Store "Function" %position, %z : i32
       spirv.Store "Function" %accumulator, %initial : i32
       spirv.mlir.loop {
         spirv.Branch ^header
       ^header:
         %at = spirv.Load "Function" %position : i32
-        %inside = spirv.ULessThan %at, %width : i32
+        %inside = spirv.ULessThan %at, %bound : i32
         spirv.BranchConditional %inside, ^publish, ^complete
       ^publish:
         %offset = spirv.IMul %at, %stride : i32
         %element = spirv.IAdd %base, %offset : i32
         %source = spirv.AccessChain %input[%z, %element] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
-        %target = spirv.AccessChain %output[%z, %element] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+        %output_offset = spirv.IAdd %element, %shift : i32
+        %target = spirv.AccessChain %output[%z, %output_offset] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
         %prior = spirv.Load "Function" %accumulator : i32
         %value = spirv.Load "StorageBuffer" %source : i32
         %result = func.call @COMBINE(%prior, %value) : (i32, i32) -> i32

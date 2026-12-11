@@ -239,13 +239,15 @@ long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned l
 }
 
 long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned long kernel,
-                         unsigned long width, unsigned long stride, unsigned long initial_bits) {
+                         unsigned long width, unsigned long stride, unsigned long initial_bits,
+                         unsigned long exclusive) {
     (void)input;
     (void)output;
     (void)kernel;
     (void)width;
     (void)stride;
     (void)initial_bits;
+    (void)exclusive;
     return -ENODEV;
 }
 

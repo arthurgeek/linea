@@ -41,7 +41,7 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
 }
 
 impl[A: Allocator] AxisScanStorage[Float32] for Cpu[A] {
-    fn scan_axis[B: BinaryBody](self: Self, plan: AxisScanPlan, initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+    fn scan_axis[B: BinaryBody](self: Self, plan: AxisScanPlan, initial: Float32, body: B, exclusive: Bool) -> Result[Self, CpuError] where B.Element == Float32 {
         let count = plan.length()
         if count != self.values.length() || count > UInt64.max / 4 {
             return .Err(.Shape)
@@ -56,7 +56,14 @@ impl[A: Allocator] AxisScanStorage[Float32] for Cpu[A] {
             } else {
                 values[index - stride]
             }
-            &values.push(body.call(prior, self.values[index])).unwrap()
+            let prefix = if !exclusive {
+                body.call(prior, self.values[index])
+            } else if starts_line {
+                initial
+            } else {
+                body.call(prior, self.values[index - stride])
+            }
+            &values.push(prefix).unwrap()
         }
         .Ok(.{ values })
     }

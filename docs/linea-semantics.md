@@ -7678,11 +7678,15 @@ See [ADR 0339](adr/0339-tensor-axis-reductions-fold-in-row-major-order.md).
 
 `tensor.scan_axis(axis, seed, combine)` retains the input shape and requires
 `AxisScanStorage[T]`. It folds each independent line in increasing order
-along the selected axis and publishes each inclusive prefix. An out-of-range
-axis reports the storage's shape error before allocation. Empty input
+along the selected axis and publishes each inclusive prefix by default.
+Pass `exclusive: true` to publish the seed at the first coordinate and omit
+the current value from each prefix. The combiner does not receive the final
+input of an exclusive line. An out-of-range axis reports the storage's shape
+error before allocation. Empty input
 produces empty output, and the result uses the input's allocation domain.
 Float32 `cumulative_sum(axis)` uses the seed and combiner of `sum`, while
-`cumulative_max(axis)` uses those of `max`. Device scans require an admitted
+`cumulative_max(axis)` uses those of `max`. Both accept `exclusive: true`.
+Device scans require an admitted
 Float32 combiner. Missing device support reports `GpuError.UnsupportedFunction`.
 
 Float32 `mean(axes)` and `mean_keep_dims(axes)` use the axis and shape
