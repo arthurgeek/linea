@@ -372,6 +372,25 @@ unavailable, the program verifies both CPU results and prints
 `GPU: unavailable`. Construction and observation select placement. The
 numerical functions use the same operations on every backend.
 
+## Differentiate a CPU tensor calculation
+
+A `tensor.GradientTape[Float32, rank]` or `GradientTape[Float64, rank]`
+records inputs and numerical operations and returns node numbers.
+`tape.value(node)` recovers a forward value. For an output with one
+element, `tape.backward(node)` starts with a gradient of one. For a tensor
+output, `tape.backward_seeded(node, seed)` takes the gradient of each
+output element from a tensor with the same dimensions.
+Use `gradients.value(input_node)` to recover an input's gradient.
+
+`&tape.sum_axis_keep_dims(node, axis)` sums each line on one axis and
+keeps that axis at extent one. For an input of shape `[2, 3, 2]`,
+summing axis one gives shape `[2, 1, 2]`. During backward evaluation,
+the gradient at each output coordinate is added to the gradients at all
+three contributing input coordinates. An empty line sums to zero and contributes no input
+gradients. An ordinary function recorded with `tape.map` can supply a
+forward value. Differentiating a result that depends on it reports
+`UnsupportedDerivative`.
+
 ## Bounded device arenas
 
 `gpu.Arena.open(device, byte_limit)` owns blocks independently of the public

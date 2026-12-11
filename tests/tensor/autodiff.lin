@@ -97,6 +97,60 @@ fn rectangular_gradient() -> Bool {
     dx.values() == [Float64(4.0), -2.0, 7.0, 10.0, -4.0, 17.0].as_slice() && dy.values() == [Float64(13.0), 18.0, 17.0, 24.0, 21.0, 30.0].as_slice() && seeded_dx.values() == dx.values() && seeded_dy.values() == dy.values() && seeded_output.values() == [Float64(1.0), 2.0, 3.0, 4.0].as_slice()
 }
 
+fn strided_sum_gradient() -> Bool {
+    defer var tape: tensor.GradientTape[Float64, 3] = tensor.GradientTape.new()
+    let data = [Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    defer let input = tensor.from_slice_typed(data.as_slice(), [UInt64(2), 3, 2]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    match &tape.sum_axis_keep_dims(leaf, 3) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let sum = &tape.sum_axis_keep_dims(leaf, 1).unwrap()
+    defer let total = tape.value(sum).unwrap()
+    let shape = [UInt64(2), 1, 2]
+    if total.dimensions() != shape || total.values() != [Float64(9.0), 12.0, 27.0, 30.0].as_slice() {
+        return false
+    }
+    defer let seed = tensor.from_slice_typed([Float64(-2.0), 3.0, 5.0, -7.0].as_slice(), shape).unwrap()
+    defer let gradients = tape.backward_seeded(sum, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    let expected = [Float64(-2.0), 3.0, -2.0, 3.0, -2.0, 3.0, 5.0, -7.0, 5.0, -7.0, 5.0, -7.0]
+    if gradient.dimensions() != input.dimensions() || gradient.values() != expected.as_slice() {
+        return false
+    }
+    let repeated = &tape.sum_axis_keep_dims(leaf, 1).unwrap()
+    let doubled = &tape.binary(sum, repeated, .Add).unwrap()
+    defer let both = tape.backward_seeded(doubled, seed).unwrap()
+    defer let combined = both.value(leaf).unwrap()
+    for index in UInt64(0)..12 {
+        if combined.values()[index] != 2.0 * expected[index] {
+            return false
+        }
+    }
+    true
+}
+
+fn empty_axis_sum_gradient() -> Bool {
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    let no_values: [Float64; 0] = []
+    let shape = [UInt64(2), 0]
+    defer let input = tensor.from_slice_typed(no_values.as_slice(), shape).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    defer let oversized = tensor.from_slice_typed(no_values.as_slice(), [UInt64.max, 0]).unwrap()
+    let overflow_leaf = &tape.input(oversized).unwrap()
+    match &tape.sum_axis_keep_dims(overflow_leaf, 1) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let sum = &tape.sum_axis_keep_dims(leaf, 1).unwrap()
+    defer let total = tape.value(sum).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(-1.0), 5.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let gradients = tape.backward_seeded(sum, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    total.dimensions() == [UInt64(2), 1] && total.values() == [Float64(0.0), 0.0].as_slice() && gradient.dimensions() == shape && gradient.values().length() == 0
+}
+
 fn main() -> UInt8 {
     defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
     defer let data = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
@@ -152,6 +206,9 @@ fn main() -> UInt8 {
     }
     if !broadcast_gradient() || !rectangular_gradient() {
         return 9
+    }
+    if !strided_sum_gradient() || !empty_axis_sum_gradient() {
+        return 10
     }
     0
 }
