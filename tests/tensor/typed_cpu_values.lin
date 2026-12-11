@@ -1,0 +1,38 @@
+import std.tensor
+import std.mem
+
+use mem.Lender
+
+fn above(left: Float64, right: Float32) -> Bool {
+    left > Float64(right)
+}
+
+fn main() -> UInt8 {
+    defer let arena = mem.Arena.open(mem.system(), 4096)
+    let input = tensor.from_slice_typed_in(arena.handle(), [Float64(16777217.0), -0.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let converted = input.to_float32().unwrap()
+    if converted.dimensions() != [UInt64(1), 2] || converted.values()[0] != 16777216.0 {
+        return 1
+    }
+    if converted.values()[1].to_bits() != UInt32(2147483648) {
+        return 2
+    }
+    if input.values()[0] != 16777217.0 {
+        return 3
+    }
+    let threshold = tensor.from_slice_typed([Float32(16777216.0), 1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let mask = input.zip_to(threshold, above).unwrap()
+    threshold.release()
+    if mask.values()[0] != true || mask.values()[1] != false {
+        return 4
+    }
+
+    let no_flags: [Bool; 0] = []
+    let left = tensor.from_slice_typed_in(arena.handle(), no_flags.as_slice(), [UInt64(2), 0]).unwrap()
+    let right = tensor.from_slice_typed_in(arena.handle(), no_flags.as_slice(), [UInt64(0), 2]).unwrap()
+    let zeros = left.matmul(right).unwrap()
+    if zeros.dimensions() != [UInt64(2), 2] || zeros.values() != [false, false, false, false].as_slice() {
+        return 5
+    }
+    0
+}

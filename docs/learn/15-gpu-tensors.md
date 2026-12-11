@@ -51,6 +51,21 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+## Typed CPU elements
+
+`tensor.from_slice_typed` infers the element type from a Float32, Float64,
+Int32, UInt32, Int64, UInt64, or Bool slice. A typed CPU tensor uses the same shape, broadcast, map, and matrix
+operations as the default Float32 tensor. Float64 tensors offer
+`to_float32` and Float32 tensors offer `to_float64`. For integer or mixed
+conversions, `map_to` accepts a function returning the supported destination
+element type. These operations allocate the result in the
+input's allocation domain.
+
+A CPU `zip_to` applies a typed binary function to tensors with equal
+shapes. For example, a comparison between Float32 and Float64 elements
+can produce a Bool mask. The result uses the left allocator. A Boolean
+matrix product uses conjunction for products and disjunction for sums.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

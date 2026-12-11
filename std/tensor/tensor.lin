@@ -107,6 +107,46 @@ impl MapBody for fn(value: Float64) -> Float64 {
     }
 }
 
+impl MapBody for fn(value: Int32) -> Int32 {
+    type Element = Int32
+
+    fn call(self: Self, value: Int32) -> Int32 {
+        self(value)
+    }
+}
+
+impl MapBody for fn(value: UInt32) -> UInt32 {
+    type Element = UInt32
+
+    fn call(self: Self, value: UInt32) -> UInt32 {
+        self(value)
+    }
+}
+
+impl MapBody for fn(value: Int64) -> Int64 {
+    type Element = Int64
+
+    fn call(self: Self, value: Int64) -> Int64 {
+        self(value)
+    }
+}
+
+impl MapBody for fn(value: UInt64) -> UInt64 {
+    type Element = UInt64
+
+    fn call(self: Self, value: UInt64) -> UInt64 {
+        self(value)
+    }
+}
+
+impl MapBody for fn(value: Bool) -> Bool {
+    type Element = Bool
+
+    fn call(self: Self, value: Bool) -> Bool {
+        self(value)
+    }
+}
+
 pub trait BinaryBody: DeviceBinaryBody {
     type Element
 
@@ -125,6 +165,46 @@ impl BinaryBody for fn(left: Float64, right: Float64) -> Float64 {
     type Element = Float64
 
     fn call(self: Self, left: Float64, right: Float64) -> Float64 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Int32, right: Int32) -> Int32 {
+    type Element = Int32
+
+    fn call(self: Self, left: Int32, right: Int32) -> Int32 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: UInt32, right: UInt32) -> UInt32 {
+    type Element = UInt32
+
+    fn call(self: Self, left: UInt32, right: UInt32) -> UInt32 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Int64, right: Int64) -> Int64 {
+    type Element = Int64
+
+    fn call(self: Self, left: Int64, right: Int64) -> Int64 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: UInt64, right: UInt64) -> UInt64 {
+    type Element = UInt64
+
+    fn call(self: Self, left: UInt64, right: UInt64) -> UInt64 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Bool, right: Bool) -> Bool {
+    type Element = Bool
+
+    fn call(self: Self, left: Bool, right: Bool) -> Bool {
         self(left, right)
     }
 }

@@ -9,38 +9,174 @@ pub enum CpuError {
     Allocation(mem.Oom),
 }
 
-@opaque
-struct Cpu[A: Allocator = mem.SystemAllocator] {
-    values: mem.Vec[Float32, A],
+internal trait CpuArithmetic: Copyable + Release {
+    fn cpu_bytes() -> UInt64
+
+    fn cpu_zero() -> Self
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries()
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries()
 }
 
-impl[A: Allocator] Release for Cpu[A] {
+impl CpuArithmetic for Float32 {
+    fn cpu_bytes() -> UInt64 {
+        4
+    }
+
+    fn cpu_zero() -> Self {
+        0.0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for Float64 {
+    fn cpu_bytes() -> UInt64 {
+        8
+    }
+
+    fn cpu_zero() -> Self {
+        0.0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for Int32 {
+    fn cpu_bytes() -> UInt64 {
+        4
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for UInt32 {
+    fn cpu_bytes() -> UInt64 {
+        4
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for Int64 {
+    fn cpu_bytes() -> UInt64 {
+        8
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for UInt64 {
+    fn cpu_bytes() -> UInt64 {
+        8
+    }
+
+    fn cpu_zero() -> Self {
+        0
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self + right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self * right
+    }
+}
+
+impl CpuArithmetic for Bool {
+    fn cpu_bytes() -> UInt64 {
+        1
+    }
+
+    fn cpu_zero() -> Self {
+        false
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self || right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self && right
+    }
+}
+
+@opaque
+struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float32] {
+    values: mem.Vec[T, A],
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] Release for Cpu[A, T] {
     fn release(sink self: Self) {
         let Cpu { values } = self
         values.release()
     }
 }
 
-impl[A: Allocator] Cpu[A] {
-    fn allocate(self: Self, count: UInt64) -> Result[mem.Vec[Float32, A], CpuError] where carries(.Ok: self) {
+impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
+    fn allocate(self: Self, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: self) {
         allocate_in(self.values.allocator(), count)
     }
 }
 
-impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
+impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        if plan.length() > UInt64.max / 4 {
+        if plan.length() > UInt64.max / T.cpu_bytes() {
             return .Err(.Shape)
         }
         var values = self.allocate(plan.length())?
         for index in UInt64(0)..plan.length() {
-            &values.push(self.values[plan.source_index(index)]).unwrap()
+            &values.push(copy(self.values[plan.source_index(index)])).unwrap()
         }
         .Ok(.{ values })
     }
 }
 
-impl[A: Allocator] Storage[Float32] for Cpu[A] {
+impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     type Error = CpuError
 
     fn shape_error() -> CpuError {
@@ -51,7 +187,7 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
         self.values.length()
     }
 
-    fn map[B: MapBody](self: Self, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+    fn map[B: MapBody](self: Self, body: B) -> Result[Self, CpuError] where B.Element == T {
         var values = self.allocate(self.values.length())?
         for index in UInt64(0)..self.values.length() {
             &values.push(body.call(self.values[index])).unwrap()
@@ -59,7 +195,7 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
         .Ok(.{ values })
     }
 
-    fn zip_with[B: BinaryBody](self: Self, right: Self, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+    fn zip_with[B: BinaryBody](self: Self, right: Self, body: B) -> Result[Self, CpuError] where B.Element == T {
         if self.values.length() != right.values.length() {
             return .Err(.Shape)
         }
@@ -72,14 +208,14 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
 
     // Mirror the device's 64 strided lanes and six descending tree stages.
     // Missing lanes contribute no synthetic identity. Initial is applied once.
-    fn reduce[B: BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
-        var partial: [Float32; 64] = mem.filled(Float32(0.0))
+    fn reduce[B: BinaryBody](self: Self, initial: T, body: B) -> Result[Self, CpuError] where B.Element == T {
+        var partial: [T; 64] = mem.filled(T.cpu_zero())
         var present: [Bool; 64] = mem.filled(false)
         let count = self.values.length()
         for lane in UInt64(0)..64 {
             if lane < count {
                 present[lane] = true
-                partial[lane] = self.values[lane]
+                partial[lane] = copy(self.values[lane])
                 var index = lane + 64
                 while index < count {
                     partial[lane] = body.call(partial[lane], self.values[index])
@@ -98,7 +234,7 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
                     partial[lane] = if present[lane] {
                         body.call(partial[lane], partial[other])
                     } else {
-                        partial[other]
+                        copy(partial[other])
                     }
                     present[lane] = true
                 }
@@ -106,7 +242,7 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
             width /= 2
         }
         let answer = if count == 0 {
-            initial
+            copy(initial)
         } else {
             body.call(initial, partial[0])
         }
@@ -125,7 +261,7 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
         let output_count = element_count([rows, columns]) else {
             return .Err(.Shape)
         }
-        if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / 4 {
+        if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / T.cpu_bytes() {
             return .Err(.Shape)
         }
         var values = self.allocate(output_count)?
@@ -134,9 +270,9 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
         }
         for row in UInt64(0)..rows {
             for column in UInt64(0)..columns {
-                var value = Float32(0.0)
+                var value = T.cpu_zero()
                 for k in UInt64(0)..inner {
-                    value += self.values[row * inner + k] * right.values[k * columns + column]
+                    value = value.cpu_add(self.values[row * inner + k].cpu_multiply(right.values[k * columns + column]))
                 }
                 &values.push(value).unwrap()
             }
@@ -147,8 +283,8 @@ impl[A: Allocator] Storage[Float32] for Cpu[A] {
 
 // Allocate all output slots before invoking a caller's body. No later push
 // grows the vector, and errors release the empty vector before returning.
-fn allocate_in[A: Allocator](allocator: A, count: UInt64) -> Result[mem.Vec[Float32, A], CpuError] where carries(.Ok: allocator) {
-    var values: mem.Vec[Float32, A] = mem.Vec.new_in(allocator)
+fn allocate_in[A: Allocator, T: CpuArithmetic + Owned](allocator: A, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: allocator) {
+    var values: mem.Vec[T, A] = mem.Vec.new_in(allocator)
     match &values.reserve(count) {
         Err(reason) => {
             values.release()
@@ -158,26 +294,30 @@ fn allocate_in[A: Allocator](allocator: A, count: UInt64) -> Result[mem.Vec[Floa
     }
 }
 
+fn copy_cpu_slice[A: Allocator, T: CpuArithmetic + Owned](allocator: A, values: mem.Slice[T]) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let count = values.length()
+    if count > UInt64.max / T.cpu_bytes() {
+        return .Err(.Shape)
+    }
+    var copied: mem.Vec[T, A] = allocate_in(allocator, count)?
+    for index in UInt64(0)..count {
+        &copied.push(copy(values[index])).unwrap()
+    }
+    .Ok(.{ values = copied })
+}
+
 impl[A: Allocator] AllocationDomain for A {
     type Store = Cpu[A]
 
     fn copy_slice(self: Self, values: mem.Slice[Float32]) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
-        let count = values.length()
-        if count > UInt64.max / 4 {
-            return .Err(.Shape)
-        }
-        var copied = allocate_in(self, count)?
-        for index in UInt64(0)..count {
-            &copied.push(values[index]).unwrap()
-        }
-        .Ok(.{ values = copied })
+        copy_cpu_slice(self, values)
     }
 
     fn copy_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
         let count = float_count([rows, columns]) else {
             return .Err(.Shape)
         }
-        var copied = allocate_in(self, count)?
+        var copied: mem.Vec[Float32, A] = allocate_in(self, count)?
         if count != 0 {
             for row in UInt64(0)..rows {
                 for column in UInt64(0)..columns {
@@ -274,8 +414,212 @@ test "tensor broadcast expands a rank-zero value" {
     testing.assert_eq(output.values(), expected.as_slice(), "scalar broadcast did not fill the result")?
 }
 
-impl[let rank: UInt64, A: Allocator] Tensor[Float32, rank, Cpu[A]] {
-    pub fn values(self: Self) -> mem.Slice[Float32] where borrows(self) {
-        self.data.values.as_slice()
+internal trait CpuValues[T]: Storage[T] {
+    type Alloc: Allocator
+
+    fn cpu_values(self: Self) -> mem.Slice[T] where borrows(self)
+
+    fn cpu_allocator(self: Self) -> Self.Alloc where carries(self)
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
+    type Alloc = A
+
+    fn cpu_values(self: Self) -> mem.Slice[T] where borrows(self) {
+        self.values.as_slice()
     }
+
+    fn cpu_allocator(self: Self) -> A where carries(self) {
+        self.values.allocator()
+    }
+}
+
+impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+    pub fn values(self: Self) -> mem.Slice[T] where borrows(self) {
+        self.data.cpu_values()
+    }
+
+    /// Apply an element conversion while preserving dimensions and the CPU allocator.
+    pub fn map_to[U: CpuArithmetic + Owned](self: Self, body: fn(value: T) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        let source = self.data.cpu_values()
+        let count = source.length()
+        if count > UInt64.max / U.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
+        for index in UInt64(0)..count {
+            &converted.push(body(source[index])).unwrap()
+        }
+        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        Tensor.from_storage(store, self.shape)
+    }
+
+    /// Combine equal-shaped CPU tensors into a chosen element type using the left allocator.
+    pub fn zip_to[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R]](self: Self, right: Tensor[R, rank, RS], body: fn(left: T, right: R) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        if self.shape != right.shape {
+            return .Err(.Shape)
+        }
+        let left_values = self.data.cpu_values()
+        let right_values = right.data.cpu_values()
+        let count = left_values.length()
+        if count > UInt64.max / U.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
+        for index in UInt64(0)..count {
+            &converted.push(body(left_values[index], right_values[index])).unwrap()
+        }
+        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        Tensor.from_storage(store, self.shape)
+    }
+}
+
+/// Copy a typed numeric slice into CPU storage with a checked tensor shape.
+pub fn from_slice_typed[T: CpuArithmetic + Owned, let rank: UInt64](values: mem.Slice[T], shape: [UInt64; rank]) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], CpuError] {
+    from_slice_typed_in(mem.system(), values, shape)
+}
+
+pub fn from_slice_typed_in[A: Allocator, T: CpuArithmetic + Owned, let rank: UInt64](allocator: A, values: mem.Slice[T], shape: [UInt64; rank]) -> Result[Tensor[T, rank, Cpu[A, T]], CpuError] where carries(.Ok: allocator) {
+    let count = element_count(shape) else {
+        return .Err(.Shape)
+    }
+    if count != values.length() {
+        return .Err(.Shape)
+    }
+    let store = copy_cpu_slice(allocator, values)?
+    Tensor.from_storage(store, shape)
+}
+
+fn widen_cpu_float(value: Float32) -> Float64 {
+    Float64(value)
+}
+
+fn narrow_cpu_float(value: Float64) -> Float32 {
+    Float32(value)
+}
+
+impl[let rank: UInt64, A: Allocator] Tensor[Float32, rank, Cpu[A]] {
+    pub fn to_float64(self: Self) -> Result[Tensor[Float64, rank, Cpu[A, Float64]], CpuError] where carries(.Ok: self) {
+        self.map_to(widen_cpu_float)
+    }
+}
+
+impl[let rank: UInt64, A: Allocator] Tensor[Float64, rank, Cpu[A, Float64]] {
+    pub fn to_float32(self: Self) -> Result[Tensor[Float32, rank, Cpu[A]], CpuError] where carries(.Ok: self) {
+        self.map_to(narrow_cpu_float)
+    }
+}
+
+fn add_wide_cpu_value(left: Float64, right: Float64) -> Float64 {
+    left + right
+}
+
+fn double_wide_cpu_value(value: Float64) -> Float64 {
+    value * 2.0
+}
+
+fn typed_cpu_refusal(error: CpuError) -> Bool {
+    match read error {
+        Allocation(cause) => cause.is_refusal(),
+        Shape => false,
+    }
+}
+
+test "typed CPU conversion settles the selected allocator on refusal" {
+    let attempts = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), CpuError] {
+            defer let input = from_slice_typed_in(allocator, [Float64(16777217.0)].as_slice(), [UInt64(1)])?
+            defer let converted = input.to_float32()?
+            testing.assert_eq(input.values()[0], Float64(16777217.0), "conversion changed its input").unwrap()
+            testing.assert_eq(converted.values()[0], Float32(16777216.0), "selected allocator conversion changed the value").unwrap()
+            return .Ok(())
+        },
+        typed_cpu_refusal,
+    )?
+    testing.assert_eq(attempts, UInt64(2), "the allocation walker did not reach construction and conversion")?
+}
+
+test "typed CPU Float64 tensors preserve precision across products and casts" {
+    let wide = Float64(16777217.0)
+    defer let left = from_slice_typed([wide, 1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let product = left.matmul(right).unwrap()
+    testing.assert_eq(product.dimensions(), [UInt64(1), 1], "typed CPU product changed shape")?
+    testing.assert_eq(product.values()[0], Float64(16777219.0), "typed CPU product lost Float64 precision")?
+    defer let narrowed = product.to_float32().unwrap()
+    testing.assert_eq(narrowed.values()[0], Float32(16777220.0), "Float32 cast rounded incorrectly")?
+    defer let widened = narrowed.to_float64().unwrap()
+    testing.assert_eq(widened.values()[0], Float64(16777220.0), "Float64 cast altered the Float32 value")?
+
+    defer let doubled = left.map(double_wide_cpu_value).unwrap()
+    defer let tripled = doubled.zip_with(left, add_wide_cpu_value).unwrap()
+    testing.assert_eq(tripled.values()[0], Float64(50331651.0), "wide map or zip lost Float64 precision")?
+    defer let columns = left.broadcast_to([UInt64(2), 2]).unwrap()
+    defer let sum = columns.reduce(0.0, add_wide_cpu_value).unwrap()
+    testing.assert_eq(sum.values()[0], Float64(33554436.0), "wide broadcast or reduction lost precision")?
+}
+
+fn increment_wide_integer(value: UInt64) -> UInt64 {
+    value + 1
+}
+
+fn add_wide_integer(left: UInt64, right: UInt64) -> UInt64 {
+    left + right
+}
+
+fn widen_signed_integer(value: Int32) -> Int64 {
+    Int64(value)
+}
+
+test "typed CPU integers retain exact bits through checked operations" {
+    let base = UInt64(9007199254740993)
+    defer let input = from_slice_typed([base, 2].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let next = input.map(increment_wide_integer).unwrap()
+    let next_values = [base + 1, UInt64(3)]
+    testing.assert_eq(next.values(), next_values.as_slice(), "integer map rounded through floating point")?
+    defer let sum = next.reduce(0, add_wide_integer).unwrap()
+    testing.assert_eq(sum.values()[0], UInt64(9007199254740997), "integer reduction rounded its result")?
+
+    defer let left = from_slice_typed([Int64(-3), 4].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = from_slice_typed([Int64(2), 1].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let product = left.matmul(right).unwrap()
+    testing.assert_eq(product.values()[0], Int64(-2), "signed integer matrix product changed a sign")?
+
+    defer let narrow = from_slice_typed([Int32(-2147483648), 3].as_slice(), [UInt64(2)]).unwrap()
+    defer let widened = narrow.map_to(widen_signed_integer).unwrap()
+    let expected = [Int64(-2147483648), 3]
+    testing.assert_eq(widened.values(), expected.as_slice(), "signed integer widening changed its values")?
+    defer let unsigned = from_slice_typed([UInt32(4294967295)].as_slice(), []).unwrap()
+    testing.assert_eq(unsigned.values()[0], UInt32(4294967295), "UInt32 construction changed the input bits")?
+}
+
+fn cpu_wider_than(left: Float32, right: Float64) -> Bool {
+    Float64(left) > right
+}
+
+fn flip_cpu_flag(value: Bool) -> Bool {
+    !value
+}
+
+fn any_cpu_flag(left: Bool, right: Bool) -> Bool {
+    left || right
+}
+
+test "typed CPU mixed zip builds and computes Boolean masks" {
+    defer let arena = mem.Arena.open(mem.system(), 4096)
+    let left = from_slice_typed_in(arena.handle(), [Float32(4.0), -1.0, 3.0, 0.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let right = from_slice_typed([Float64(3.0), -2.0, 3.5, 0.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let mask = left.zip_to(right, cpu_wider_than).unwrap()
+    let expected = [true, true, false, false]
+    testing.assert_eq(mask.dimensions(), [UInt64(2), 2], "mixed zip changed dimensions")?
+    testing.assert_eq(mask.values(), expected.as_slice(), "mixed zip changed Boolean element values")?
+    let inverted = mask.map(flip_cpu_flag).unwrap()
+    let any = inverted.reduce(false, any_cpu_flag).unwrap()
+    testing.assert(any.values()[0], "Boolean reduction lost a true element")?
+    let product = mask.matmul(inverted).unwrap()
+    let any_path = [true, true, false, false]
+    testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
+    defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
+    testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
 }

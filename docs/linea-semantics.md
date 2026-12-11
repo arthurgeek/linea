@@ -7630,7 +7630,10 @@ renumbered, including around these reserved entries.
 
 `std.tensor` supplies `Tensor[T, rank, S]`, where rank is a type-level length
 and `S: tensor.Storage[T]` determines storage and its error type. Sequential
-`tensor.Cpu[A]` stores Float32 elements in an allocator-backed Vec;
+`tensor.Cpu[A, T]` stores elements in an allocator-backed Vec. `T`
+defaults to Float32. It also accepts Float64, Int32, UInt32, Int64, UInt64 and Bool.
+Integer matrix products use checked multiplication and addition in the
+element type.
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
@@ -7701,8 +7704,20 @@ is independent of the source data. CPU tensor `values()` borrows its
 resident host data. GPU storage is accessed on the host through the
 explicit download operations described below.
 
-The tensor methods use the input element type for the callable arguments
-and results. `map` applies a unary body and produces a fresh tensor of the
+`tensor.from_slice_typed` and `tensor.from_slice_typed_in` infer the CPU
+element type from the slice. Both check dimensions, element count, and
+byte extent before allocation. CPU `map_to` uses its function's result
+type for the new tensor. `to_float32` and `to_float64` apply the ordinary
+scalar conversions. Each conversion retains the input shape and uses its
+allocator, with the original tensor available after success or refusal.
+
+CPU `zip_to(right, body)` requires equal shapes. Its operands and result
+can have different supported CPU element types. The result uses the left
+tensor's allocator. Boolean matrix products use conjunction as the
+element product, disjunction as the sum, and false for an empty sum.
+
+`map`, `zip_with`, and `reduce` use the input element type for callable
+arguments and results. `map` applies a unary body and produces a fresh tensor of the
 same shape. `tensor.uniform(body, value)` supplies a runtime Float32
 argument to a binary function for each map element. `zip_with` applies a
 binary body to corresponding elements of two identically shaped tensors.
