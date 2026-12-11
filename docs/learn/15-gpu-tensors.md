@@ -87,6 +87,8 @@ The result is owned in the source allocation domain.
 Float32 window on CPU or device. The window and stride arrays give one
 positive value per axis. Call `pad` first when windows need added edge cells.
 An oversized window yields an empty result on that axis.
+`tensor.mean_pool(window, strides)` uses the same windows and computes each
+mean with a row-major Float32 sum followed by division.
 
 ## Upload, compute and download
 

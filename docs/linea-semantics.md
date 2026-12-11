@@ -7708,6 +7708,13 @@ element retains its bits. Results use the source allocation domain and
 remain resident for device inputs. Rank-zero pooling copies the scalar.
 See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
 
+`tensor.mean_pool(window, strides)` uses the same complete Float32 windows.
+It adds each window's elements in row-major order starting at positive zero,
+converts the tap count to Float32, and divides the sum by that count. The normal
+Float32 rules for rounding, NaNs and overflow apply at each step. Empty outputs
+contain no means, and a rank-zero input is a window of one element.
+See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

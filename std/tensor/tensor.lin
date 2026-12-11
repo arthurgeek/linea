@@ -35,6 +35,10 @@ pub trait MaxPoolStorage[T]: Storage[T] {
     fn max_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait MeanPoolStorage[T]: Storage[T] {
+    fn mean_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -699,6 +703,17 @@ impl[T, let rank: UInt64, S: MaxPoolStorage[T]] Tensor[T, rank, S] {
             return .Err(S.shape_error())
         }
         let data = self.data.max_pool_windows(plan)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+impl[T, let rank: UInt64, S: MeanPoolStorage[T]] Tensor[T, rank, S] {
+    /// Average each complete window in row-major tap order.
+    pub fn mean_pool(self: Self, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, window, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.mean_pool_windows(plan)?
         Tensor.from_storage(data, plan.output)
     }
 }

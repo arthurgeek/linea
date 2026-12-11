@@ -1,6 +1,7 @@
 # 349. Pooling reduces complete windows
 
-Status: Accepted, 2026-12-11.
+Status: Accepted, 2026-12-11. Extended by
+[0350](0350-mean-pooling-folds-in-window-order.md).
 
 ## Context
 

@@ -390,7 +390,19 @@ impl MaximumElement for Float32 {}
 
 impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.MaxPoolStorage[T] for Resident[B, T] {
     fn max_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        match mem.GpuJob.max_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length()) {
+        self.pool_windows(plan, false)
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.MeanPoolStorage[T] for Resident[B, T] {
+    fn mean_pool_windows[let output_rank: UInt64](self: Self, plan: tensor.WindowPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        self.pool_windows(plan, true)
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] Resident[B, T] {
+    fn pool_windows[let output_rank: UInt64](self: Self, plan: tensor.WindowPlan[output_rank], mean: Bool) -> Result[Self, GpuError] where carries(.Ok: self) {
+        match mem.GpuJob.window_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length(), mean) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }

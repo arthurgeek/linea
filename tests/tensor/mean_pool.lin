@@ -1,0 +1,67 @@
+import std.gpu
+import std.tensor
+
+fn main() -> UInt8 {
+    let smallest = Float32.from_bits(1)
+    let values = [Float32(16777216.0), 1.0, smallest, smallest, -16777216.0, 4.0, smallest, smallest]
+    let shape = [UInt64(2), 4]
+    let window = [UInt64(2), 2]
+    let strides = [UInt64(1), 2]
+    defer let input = tensor.from_slice(values.as_slice(), shape).unwrap()
+    defer let cpu = input.mean_pool(window, strides).unwrap()
+    if cpu.dimensions() != [UInt64(1), 2] || cpu.values()[0].to_bits() != Float32(1.0).to_bits() || cpu.values()[1].to_bits() != smallest.to_bits() {
+        return 1
+    }
+
+    let largest = Float32.from_bits(2139095039)
+    let thirds_data = [Float32(1.0), 0.0, 0.0, Float32.from_bits(4290772995), 1.0, 1.0, largest, largest, 0.0]
+    let thirds_shape = [UInt64(3), 3]
+    let thirds_window = [UInt64(1), 3]
+    let ones = [UInt64(1), 1]
+    defer let thirds_input = tensor.from_slice(thirds_data.as_slice(), thirds_shape).unwrap()
+    defer let cpu_thirds = thirds_input.mean_pool(thirds_window, ones).unwrap()
+    if cpu_thirds.values()[0].to_bits() != 1051372203 || cpu_thirds.values()[1].to_bits() != 2143289344 || cpu_thirds.values()[2].to_bits() != 2139095040 {
+        return 2
+    }
+
+    let zero_data = [Float32(-0.0)]
+    defer let cpu_scalar = tensor.from_slice(zero_data.as_slice(), []).unwrap()
+    defer let cpu_zero = cpu_scalar.mean_pool([], []).unwrap()
+    if cpu_zero.values()[0].to_bits() != 0 {
+        return 3
+    }
+
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 4,
+    }
+    let resident = device.upload(values.as_slice(), shape).unwrap()
+    defer let averaged = resident.mean_pool(window, strides).unwrap()
+    defer let empty = resident.mean_pool([UInt64(3), 2], ones).unwrap()
+    resident.release()
+    defer let actual = gpu.download(averaged).unwrap()
+    if averaged.dimensions() != cpu.dimensions() || empty.dimensions() != [UInt64(0), 3] {
+        return 5
+    }
+    for i in UInt64(0)..2 {
+        if actual[i].to_bits() != cpu.values()[i].to_bits() {
+            return 6
+        }
+    }
+    defer let device_thirds = device.upload(thirds_data.as_slice(), thirds_shape).unwrap()
+    defer let averaged_thirds = device_thirds.mean_pool(thirds_window, ones).unwrap()
+    defer let thirds_values = gpu.download(averaged_thirds).unwrap()
+    for i in UInt64(0)..3 {
+        if thirds_values[i].to_bits() != cpu_thirds.values()[i].to_bits() {
+            return 7
+        }
+    }
+    defer let device_scalar = device.upload(zero_data.as_slice(), []).unwrap()
+    defer let device_zero = device_scalar.mean_pool([], []).unwrap()
+    defer let zero_values = gpu.download(device_zero).unwrap()
+    if zero_values[0].to_bits() != cpu_zero.values()[0].to_bits() {
+        return 8
+    }
+    0
+}
