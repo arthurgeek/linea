@@ -124,6 +124,15 @@ Run `zig build test-gpu-named-reductions` to require the Float32 `sum` and
 `max` tests on a device. They check row-major rounding, signed zero, NaN,
 nonadjacent axes, and empty groups.
 
+### Scan along an axis
+
+A scan keeps the input shape and produces an inclusive prefix at each
+position. For example, `cumulative_sum(1)` on the rows `[[1.0, 2.0, 3.0],
+[4.0, 7.0, 10.0]]` gives `[[1.0, 3.0, 6.0], [4.0, 11.0, 21.0]]`.
+Each row starts a new prefix. `cumulative_max` computes running maxima,
+and `scan_axis` accepts an explicit seed and combiner. CPU and GPU
+storage fold each line in increasing axis order.
+
 ## Typed CPU elements
 
 `tensor.from_slice_typed` infers the element type from a Float32, Float64,
