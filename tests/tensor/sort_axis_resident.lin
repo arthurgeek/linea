@@ -1,0 +1,74 @@
+import std.env
+import std.gpu
+import std.mem
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let words = [UInt32(2143289345), 2147483648, 1, 4290772994, 0]
+    let order = [UInt64(3), 1, 4, 2, 0]
+    var samples: [Float32; 350] = mem.filled(0.0)
+    for index in UInt64(0)..350 {
+        let line = (index / 175) * 35 + index % 35
+        let coordinate = index / 35 % 5
+        samples[index] = Float32.from_bits(word_at(words, (coordinate + line) % 5, line))
+    }
+    let source = device.upload(samples.as_slice(), [UInt64(2), 5, 35]).unwrap()
+    defer let increasing = source.sort_axis(1).unwrap()
+    defer let decreasing = source.sort_axis(1, descending: true).unwrap()
+    source.release()
+    defer let ascending = gpu.download(increasing).unwrap()
+    defer let descending = gpu.download(decreasing).unwrap()
+    if increasing.dimensions() != [UInt64(2), 5, 35] || decreasing.dimensions() != [UInt64(2), 5, 35] {
+        return 2
+    }
+    for index in UInt64(0)..350 {
+        let line = (index / 175) * 35 + index % 35
+        let coordinate = index / 35 % 5
+        if ascending[index].to_bits() != word_at(words, order[coordinate], line) || descending[index].to_bits() != word_at(words, order[4 - coordinate], line) {
+            return 3
+        }
+    }
+
+    let simple = [Float32(5.0), -2.0, 2.0, 5.0, 5.0, -3.0]
+    defer let columns = device.upload(simple.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let ordered = columns.sort_axis(0, descending: true).unwrap()
+    defer let result = gpu.download(ordered).unwrap()
+    if result.as_slice() != [Float32(5.0), 5.0, 5.0, -2.0, 2.0, -3.0].as_slice() {
+        return 4
+    }
+
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let no_values = empty.sort_axis(0).unwrap()
+    defer let downloaded = gpu.download(no_values).unwrap()
+    if no_values.dimensions() != [UInt64(0), 2] || downloaded.length() != 0 {
+        return 5
+    }
+
+    let singleton = [Float32.from_bits(2147483648)]
+    defer let single = device.upload(singleton.as_slice(), [UInt64(1)]).unwrap()
+    defer let unchanged = single.sort_axis(0).unwrap()
+    defer let exactly = gpu.download(unchanged).unwrap()
+    if exactly[0].to_bits() != 2147483648 {
+        return 6
+    }
+    0
+}
+
+fn word_at(words: [UInt32; 5], position: UInt64, line: UInt64) -> UInt32 {
+    if position == 0 {
+        // Distinct positive NaN payloads detect addressed lines being exchanged.
+        words[position] + UInt32(line)
+    } else {
+        words[position]
+    }
+}

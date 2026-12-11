@@ -7676,6 +7676,28 @@ most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
+`tensor.sort_axis(axis, descending: false)` returns a stable sort of each
+line along the selected axis, preserving shape and element bits. An invalid
+axis reports the storage's shape error, and a valid empty tensor has an
+empty result. Integers use numerical order and Boolean false precedes true.
+Floats use the same total order as `Float32.total_less` or
+`Float64.total_less`, including signed zeros and distinct NaN encodings.
+A descending sort reverses the comparison and still preserves the order of
+ties. CPU `sort_axis_by(axis, less)` accepts a strict weak comparison with
+the same contract as `Vec.sort_by`. The result uses the input allocation
+domain. Float32 device sorts leave the result resident.
+
+`tensor.top_k(axis, count)` returns two tensors, the greatest values in
+descending order and their original UInt64 coordinates along the selected
+axis. Both have the input shape with its selected extent replaced by
+`count`. The comparison is the same total order used by `sort_axis`.
+Equal keys favor earlier source coordinates. An out-of-range axis or a
+count greater than the axis extent reports a shape error. A zero count
+or an empty set of lines returns empty tensors. Both results use the input
+allocation domain, and Float32 device selection keeps both results resident.
+The resident sort and selection paths admit up to 1,073,741,823 Float32
+input elements, subject to device allocation limits.
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left
