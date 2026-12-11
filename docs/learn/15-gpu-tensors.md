@@ -72,6 +72,13 @@ length one. When a line contains a NaN, its first NaN wins. A line of length
 zero has no coordinate and reports `Shape`. Device results stay resident and
 can be downloaded as UInt64 values.
 
+`tensor.random_uniform(key, shape)` generates reproducible Float32 values
+between zero inclusive and one exclusive. Obtain a key with
+`tensor.RandomKey.from_seed(seed)` and use `key.with_stream(stream)` to
+give different computations separate streams. With
+`tensor.random_uniform_in(device, key, shape)`, the generator runs on the
+device and produces the same Float32 bits.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and

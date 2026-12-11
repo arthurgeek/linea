@@ -1833,7 +1833,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
 struct gpu_kernel_selection {
     const void *image;
     unsigned long bytes, input_bytes, right_bytes, output_bytes;
-    int linear_grid, tune_workgroup, direct_f64;
+    int linear_grid, tune_workgroup, direct_f64, output_only;
     uint32_t matrix_minimum;
 };
 
@@ -2194,14 +2194,18 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
                          const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
                          uint32_t grid_rows, struct gpu_submission *predecessor,
                          struct gpu_submission *right_predecessor) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
+    /* A generator references only binding 1. The other descriptor bindings
+     * use the same allocation without introducing input storage. */
+    if (kernel.output_only && (input || right || predecessor || right_predecessor)) return -EINVAL;
+    struct gpu_buffer *a = kernel.output_only ? b : (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *c = kernel.output_only ? b : (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_device *d = a->device;
     if (predecessor && predecessor->device != d) return -EINVAL;
     if (right_predecessor && (!predecessor || right_predecessor->device != d ||
         right_predecessor->credit_head == predecessor->credit_head)) return -EINVAL;
-    if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
+    if (b->device != d || c->device != d ||
+        (!kernel.output_only && (buffer_overlap(a, b) || buffer_overlap(c, b))) ||
         a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
     struct gpu_launch launches[workgroup_variants];
@@ -3518,6 +3522,24 @@ static const unsigned char maximum_image[] __attribute__((aligned(4))) = {
 #include <gpu_maximum.inc>
 };
 
+
+static const unsigned char random_image[] __attribute__((aligned(4))) = {
+#include <gpu_random.inc>
+};
+
+long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream) {
+    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
+    if (!target || target->bytes % 4 || stream > UINT32_MAX) return -EINVAL;
+    const unsigned long count = target->bytes / 4;
+    if (count > UINT32_MAX) return -EOVERFLOW;
+    const struct gpu_kernel_selection image = {
+        .image = random_image, .bytes = sizeof(random_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1, .output_only = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)stream };
+    return gpu_dispatch(0, 0, output, image, "linea_random_uniform", push, sizeof(push),
+                        ceil_div(ceil_div(count, 4), gpu_workgroup_width), 0, NULL, NULL);
+}
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;

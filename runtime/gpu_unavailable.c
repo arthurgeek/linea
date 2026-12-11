@@ -225,6 +225,13 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream) {
+    (void)output;
+    (void)seed;
+    (void)stream;
+    return -ENODEV;
+}
+
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
     (void)input;
     (void)output;

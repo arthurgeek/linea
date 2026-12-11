@@ -45,6 +45,8 @@ extern fn linea_gpu_broadcast(input: UInt64, output: UInt64, shape_at: UInt64, s
 
 extern fn linea_gpu_argmax(input: UInt64, output: UInt64, width: UInt64, stride: UInt64) -> Int64
 
+extern fn linea_gpu_random_uniform(output: UInt64, seed: UInt64, stream: UInt64) -> Int64
+
 extern fn linea_gpu_window(input: UInt64, output: UInt64, shape_at: UInt64, window_at: UInt64, strides_at: UInt64, rank: UInt64, operation: UInt64) -> Int64
 
 extern fn linea_gpu_concat(left: UInt64, right: UInt64, output: UInt64, left_words: UInt64, right_words: UInt64) -> Int64
@@ -207,7 +209,7 @@ struct GpuArenaHandle {
 }
 
 impl GpuArenaHandle {
-    fn allocate(self: Self, bytes: UInt64) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
+    internal fn allocate(self: Self, bytes: UInt64) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
         let handle = linea_gpu_arena_buffer_new((*self.owner).handle, bytes)
         if handle < 0 {
             .Err(handle)
@@ -778,6 +780,11 @@ impl[B: GpuResidentBuffer] Release for GpuJob[B] {
 
 internal fn gpu_kernel(body: fn(value: Float32) -> Float32) -> GpuKernel {
     .{ handle = linea_gpu_function(body) }
+}
+
+internal fn gpu_random_uniform[B: GpuResidentBuffer](sink output: B, seed: UInt64, stream: UInt32) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
+    let handle = linea_gpu_random_uniform(gpu_identity(output), seed, UInt64(stream))
+    gpu_job(output, handle)
 }
 
 fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
