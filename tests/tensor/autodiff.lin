@@ -151,6 +151,52 @@ fn empty_axis_sum_gradient() -> Bool {
     total.dimensions() == [UInt64(2), 1] && total.values() == [Float64(0.0), 0.0].as_slice() && gradient.dimensions() == shape && gradient.values().length() == 0
 }
 
+fn fraction_loss(b0: Float64, b1: Float64) -> Float64 {
+    6.0 / b0 + 4.0 / b1 + 10.0 / b0 + 8.0 / b1
+}
+
+fn division_gradient() -> Bool {
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    defer let numerator = tensor.from_slice_typed([Float64(6.0), 4.0, 10.0, 8.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let denominator = tensor.from_slice_typed([Float64(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let numerator_leaf = &tape.input(numerator).unwrap()
+    let denominator_leaf = &tape.input(denominator).unwrap()
+    let expanded = &tape.broadcast_to(denominator_leaf, [UInt64(2), 2]).unwrap()
+    let quotient = &tape.binary(numerator_leaf, expanded, .Divide).unwrap()
+    let output = &tape.sum(quotient).unwrap()
+    defer let forward = tape.value(output).unwrap()
+    defer let result = tape.backward(output).unwrap()
+    defer let dx = result.value(numerator_leaf).unwrap()
+    defer let dy = result.value(denominator_leaf).unwrap()
+    if forward.values()[0] != fraction_loss(2.0, 4.0) || dx.values() != [Float64(0.5), 0.25, 0.5, 0.25].as_slice() || dy.values() != [Float64(-4.0), -0.75].as_slice() {
+        return false
+    }
+    let h = Float64(0.00001)
+    near(dy.values()[0], (fraction_loss(2.0 + h, 4.0) - fraction_loss(2.0 - h, 4.0)) / (2.0 * h)) && near(dy.values()[1], (fraction_loss(2.0, 4.0 + h) - fraction_loss(2.0, 4.0 - h)) / (2.0 * h))
+}
+
+fn seeded_division_denominator(numerator: Float64, denominator: Float64, incoming: Float64) -> UInt64 {
+    defer var tape: tensor.GradientTape[Float64, 0] = tensor.GradientTape.new()
+    defer let numerator_value = tensor.from_slice_typed([numerator].as_slice(), []).unwrap()
+    defer let denominator_value = tensor.from_slice_typed([denominator].as_slice(), []).unwrap()
+    defer let seed = tensor.from_slice_typed([incoming].as_slice(), []).unwrap()
+    let x = &tape.input(numerator_value).unwrap()
+    let y = &tape.input(denominator_value).unwrap()
+    let quotient = &tape.binary(x, y, .Divide).unwrap()
+    defer let result = tape.backward_seeded(quotient, seed).unwrap()
+    defer let gradient = result.value(y).unwrap()
+    gradient.values()[0].to_bits()
+}
+
+fn division_gradient_retains_range() -> Bool {
+    let large = Float64.from_bits(9214364837600034816)
+    let smallest = Float64.from_bits(1)
+    let small = Float64.from_bits(1125899906842624)
+    // The numerator derivative rounds to zero in the first case and
+    // overflows in the second. Both denominator derivatives fit exactly.
+    seeded_division_denominator(large, 4.0, smallest) == 13582856476149415936 && seeded_division_denominator(smallest, small, 1.0) == 18217060492713656320
+}
+
 fn main() -> UInt8 {
     defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
     defer let data = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
@@ -209,6 +255,9 @@ fn main() -> UInt8 {
     }
     if !strided_sum_gradient() || !empty_axis_sum_gradient() {
         return 10
+    }
+    if !division_gradient() || !division_gradient_retains_range() {
+        return 11
     }
     0
 }

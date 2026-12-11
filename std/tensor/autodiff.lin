@@ -8,10 +8,12 @@ pub enum GradientError {
     Allocation(mem.Oom),
 }
 
-internal trait GradientFloat: CpuArithmetic {
+internal trait GradientFloat: CpuArithmetic + Equatable {
     fn gradient_one() -> Self
 
     fn gradient_subtract(self: Self, right: Self) -> Self where carries()
+
+    fn gradient_divide(self: Self, right: Self) -> Self where carries()
 }
 
 impl GradientFloat for Float32 {
@@ -21,6 +23,10 @@ impl GradientFloat for Float32 {
 
     fn gradient_subtract(self: Self, right: Self) -> Self where carries() {
         self - right
+    }
+
+    fn gradient_divide(self: Self, right: Self) -> Self where carries() {
+        self / right
     }
 }
 
@@ -32,6 +38,30 @@ impl GradientFloat for Float64 {
     fn gradient_subtract(self: Self, right: Self) -> Self where carries() {
         self - right
     }
+
+    fn gradient_divide(self: Self, right: Self) -> Self where carries() {
+        self / right
+    }
+}
+
+fn gradient_finite[T: GradientFloat](value: T) -> Bool {
+    value.gradient_subtract(value) == T.cpu_zero()
+}
+
+fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, denominator: T, quotient: T) -> T where carries() {
+    let zero = T.cpu_zero()
+    let term = numerator_term.cpu_multiply(quotient)
+    if gradient_finite(term) && term != zero {
+        return term
+    }
+    if incoming != zero && denominator != zero && quotient != zero && gradient_finite(incoming) && gradient_finite(denominator) && gradient_finite(quotient) {
+        // Try the alternate evaluation order if the earlier rounding lost range.
+        let alternate = incoming.cpu_multiply(quotient).gradient_divide(denominator)
+        if gradient_finite(alternate) && alternate != zero {
+            return alternate
+        }
+    }
+    term
 }
 
 /// A differentiable equal-shape elementwise operation.
@@ -40,6 +70,7 @@ pub enum GradientBinary {
     Add,
     Subtract,
     Multiply,
+    Divide,
 }
 
 @(copyable, derive(Release))
@@ -146,6 +177,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                 Add => x.cpu_add(y),
                 Subtract => x.gradient_subtract(y),
                 Multiply => x.cpu_multiply(y),
+                Divide => x.gradient_divide(y),
             }
             &self.values.push(value).unwrap()
         }
@@ -298,21 +330,19 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     let right = nodes[node.right].start
                     for i in UInt64(0)..node.count {
                         let incoming = copy(adjoints[node.start + i])
-                        let dx = if operation == .Multiply {
-                            incoming.cpu_multiply(self.values[right + i])
-                        } else {
-                            copy(incoming)
+                        let dx = match operation {
+                            Multiply => incoming.cpu_multiply(self.values[right + i]),
+                            Divide => incoming.gradient_divide(self.values[right + i]),
+                            _ => copy(incoming),
                         }
                         adjoints[left + i] = adjoints[left + i].cpu_add(dx)
-                        if operation == .Subtract {
-                            adjoints[right + i] = adjoints[right + i].gradient_subtract(incoming)
-                        } else {
-                            let dy = if operation == .Multiply {
-                                incoming.cpu_multiply(self.values[left + i])
-                            } else {
-                                incoming
-                            }
-                            adjoints[right + i] = adjoints[right + i].cpu_add(dy)
+                        let other = copy(adjoints[right + i])
+                        adjoints[right + i] = match operation {
+                            Add => other.cpu_add(incoming),
+                            Subtract => other.gradient_subtract(incoming),
+                            Multiply => other.cpu_add(incoming.cpu_multiply(self.values[left + i])),
+                            // Reuse the rounded quotient and avoid squaring the denominator.
+                            Divide => other.gradient_subtract(quotient_denominator_term(incoming, dx, self.values[right + i], self.values[node.start + i])),
                         }
                     }
                 },
