@@ -1,0 +1,110 @@
+// Prepare shifted byte-token batches from disjoint parts of a corpus.
+import std.io
+import std.mem
+import std.testing
+
+use mem.Lender
+
+@(copyable)
+struct TrainingWindow[let context: UInt64] {
+    tokens: [UInt32; context],
+    targets: [UInt32; context],
+}
+
+struct BatchSampler {
+    state: UInt64,
+}
+
+impl BatchSampler {
+    fn seeded(seed: UInt64) -> Self {
+        .{
+            state = if seed == 0 {
+                UInt64(1)
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn next(inout self: Self) -> UInt64 {
+        var word = self.state
+        word = word ^ (word << 13)
+        word = word ^ (word >> 7)
+        word = word ^ (word << 17)
+        self.state = word
+        word
+    }
+
+    // The generator has one state for each nonzero word. Discard the
+    // incomplete interval so every window has the same number of choices.
+    fn window_start(inout self: Self, starts: UInt64) -> UInt64 {
+        let limit = UInt64.max - UInt64.max % starts
+        var sample = (&self.next()) - 1
+        while sample >= limit {
+            sample = (&self.next()) - 1
+        }
+        sample % starts
+    }
+}
+
+fn split_bytes(corpus: mem.Slice[UInt8], training_bytes: UInt64) -> Option[(mem.Slice[UInt8], mem.Slice[UInt8])] where carries(.Some: corpus) {
+    let training = corpus.subspan(0, training_bytes)?
+    let validation = corpus.subspan(training_bytes, corpus.length() - training_bytes)?
+    .Some((training, validation))
+}
+
+fn sample_batch[let context: UInt64, let size: UInt64](region: mem.Slice[UInt8], inout sampler: BatchSampler) -> Option[[TrainingWindow[context]; size]] {
+    if context == 0 || region.length() <= context {
+        return .None
+    }
+    let zero: [UInt32; context] = mem.filled(0)
+    var batch: [TrainingWindow[context]; size] = mem.filled(TrainingWindow[context] { tokens = copy(zero), targets = zero })
+    let starts = region.length() - context
+    for example in UInt64(0)..size {
+        let start = &sampler.window_start(starts)
+        for time in UInt64(0)..context {
+            batch[example].tokens[time] = UInt32(region[start + time])
+            batch[example].targets[time] = UInt32(region[start + time + 1])
+        }
+    }
+    .Some(batch)
+}
+
+test "batches are seeded and targets are shifted by one raw byte" {
+    let corpus = [UInt8(0), 128, 255, 3, 4, 240, 241, 242, 243, 244]
+    let (training, validation) = split_bytes(corpus.as_slice(), 5).unwrap()
+    var training_sampler = BatchSampler.seeded(42)
+    var validation_sampler = BatchSampler.seeded(42)
+    let train = sample_batch[3, 2](training, &training_sampler).unwrap()
+    let valid = sample_batch[3, 2](validation, &validation_sampler).unwrap()
+    testing.assert_eq(train[0].tokens, [UInt32(128), 255, 3], "first window did not preserve raw token IDs")?
+    testing.assert_eq(train[0].targets, [UInt32(255), 3, 4], "first target window is out of alignment")?
+    testing.assert_eq(train[1].tokens, [UInt32(0), 128, 255], "seeded sampling changed the second offset")?
+    testing.assert_eq(train[1].targets, [UInt32(128), 255, 3], "second training target is out of alignment")?
+    testing.assert_eq(valid[0].tokens, [UInt32(241), 242, 243], "validation reached the training region")?
+    testing.assert_eq(valid[0].targets, [UInt32(242), 243, 244], "first validation target is out of alignment")?
+    testing.assert_eq(valid[1].tokens, [UInt32(240), 241, 242], "validation changed the second seeded offset")?
+    testing.assert_eq(valid[1].targets, [UInt32(241), 242, 243], "validation reached beyond its region")?
+}
+
+test "batch creation refuses regions with no next-byte target" {
+    let corpus = [UInt8(0), 1, 2]
+    var sampler = BatchSampler.seeded(0)
+    testing.assert(split_bytes(corpus.as_slice(), 4).is_none(), "a split exceeded the corpus")?
+    testing.assert(sample_batch[3, 1](corpus.as_slice(), &sampler).is_none(), "a full context without a next byte became a window")?
+    testing.assert(sample_batch[0, 1](corpus.as_slice(), &sampler).is_none(), "an empty context became a window")?
+    let batch = sample_batch[2, 1](corpus.as_slice(), &sampler).unwrap()
+    testing.assert_eq(batch[0].targets, [UInt32(1), 2], "the only complete window was lost")?
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let corpus = "The moon follows the evening sun. The stars return when the evening grows quiet. Rain crosses an empty lane. The wind moves the reeds beside the river."
+    let (training, validation) = split_bytes(corpus.as_bytes(), 80).unwrap()
+    var training_sampler = BatchSampler.seeded(42)
+    var validation_sampler = BatchSampler.seeded(43)
+    let train = sample_batch[64, 2](training, &training_sampler).unwrap()
+    let valid = sample_batch[64, 1](validation, &validation_sampler).unwrap()
+    io.println("Training: {training.length()} bytes, 2 windows of 64 transitions. First pair: {train[0].tokens[0]} -> {train[0].targets[0]}.")?
+    io.println("Validation: {validation.length()} bytes, 1 window of 64 transitions. First pair: {valid[0].tokens[0]} -> {valid[0].targets[0]}.")?
+    .Ok(0)
+}
