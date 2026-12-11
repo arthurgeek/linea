@@ -1,0 +1,47 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+fn main() -> UInt8 {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 1,
+    }
+    let left_shape = [UInt64(17), 1, 2]
+    let right_shape = [UInt64(17), 2, 2]
+    var left_values: [UInt64; 34] = mem.filled(0)
+    var right_values: [UInt64; 68] = mem.filled(0)
+    for i in UInt64(0)..34 {
+        left_values[i] = UInt64.max - i
+    }
+    for i in UInt64(0)..68 {
+        right_values[i] = UInt64(Int64.max) + 1 + i
+    }
+    defer let cpu_left = tensor.from_slice_typed(left_values.as_slice(), left_shape).unwrap()
+    defer let cpu_right = tensor.from_slice_typed(right_values.as_slice(), right_shape).unwrap()
+    defer let expected = cpu_left.concat(cpu_right, 1).unwrap()
+    let left = device.upload(left_values.as_slice(), left_shape).unwrap()
+    let right = device.upload(right_values.as_slice(), right_shape).unwrap()
+    defer let output = left.concat(right, 1).unwrap()
+    let empty_words: [UInt64; 0] = []
+    defer let empty = device.upload(empty_words.as_slice(), [UInt64(17), 0, 2]).unwrap()
+    defer let copies_right = empty.concat(right, 1).unwrap()
+    defer let copies_left = left.concat(empty, 1).unwrap()
+    defer let no_result = empty.concat(empty, 1).unwrap()
+    left.release()
+    right.release()
+    defer let words = gpu.download(output).unwrap()
+    defer let left_copy = gpu.download(copies_left).unwrap()
+    defer let right_copy = gpu.download(copies_right).unwrap()
+    if output.dimensions() != [UInt64(17), 3, 2] || words.as_slice() != expected.values() {
+        return 2
+    }
+    if left_copy.as_slice() != left_values.as_slice() || right_copy.as_slice() != right_values.as_slice() {
+        return 3
+    }
+    if no_result.dimensions() != [UInt64(17), 0, 2] {
+        return 4
+    }
+    0
+}

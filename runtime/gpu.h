@@ -177,6 +177,8 @@ long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned lon
                          unsigned long width, unsigned long stride, unsigned long initial_bits,
                          unsigned long exclusive);
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order);
+long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long output,
+                      unsigned long left_words, unsigned long right_words);
 /* Successful admission consumes both independently owned pending handles. */
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,

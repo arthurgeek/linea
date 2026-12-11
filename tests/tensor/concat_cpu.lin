@@ -1,0 +1,68 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn shape_error[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let left_values = [UInt64.max, UInt64(2), 3, 9223372036854775808]
+    let right_values = [UInt64(10), 11, 12, 13, 20, 21, 22, 23]
+    defer let left = tensor.from_slice_typed(left_values.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = tensor.from_slice_typed(right_values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    if !shape_error(left.concat(right, 3)) || !shape_error(left.concat(right, 0)) {
+        return 1
+    }
+    defer let joined = left.concat(right, 1).unwrap()
+    let empty_words: [UInt64; 0] = []
+    defer let empty = tensor.from_slice_typed(empty_words.as_slice(), [UInt64(2), 0, 2]).unwrap()
+    defer let unchanged = empty.concat(right, 1).unwrap()
+    left.release()
+    right.release()
+    let expected = [UInt64.max, UInt64(2), 10, 11, 12, 13, 3, 9223372036854775808, 20, 21, 22, 23]
+    if joined.dimensions() != [UInt64(2), 3, 2] || joined.values() != expected.as_slice() {
+        return 2
+    }
+    if unchanged.dimensions() != [UInt64(2), 2, 2] || unchanged.values() != right_values.as_slice() {
+        return 3
+    }
+
+    defer let huge = tensor.from_slice_typed(empty_words.as_slice(), [UInt64.max, 0]).unwrap()
+    defer let one = tensor.from_slice_typed(empty_words.as_slice(), [UInt64(1), 0]).unwrap()
+    if !shape_error(huge.concat(one, 0)) {
+        return 4
+    }
+    defer let empty_joined = huge.concat(huge, 1).unwrap()
+    if empty_joined.dimensions() != [UInt64.max, 0] || empty_joined.values().length() != 0 {
+        return 5
+    }
+    defer let left_arena = mem.Arena.open(mem.system(), 32)
+    defer let right_arena = mem.Arena.open(mem.system(), 128)
+    defer let limited = tensor.from_slice_in(left_arena.handle(), [Float32(4.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let available = tensor.from_slice_in(right_arena.handle(), [Float32(6.0)].as_slice(), [UInt64(1)]).unwrap()
+    match limited.concat(available, 0) {
+        Err(Allocation(Exhausted)) => {},
+        Err(_) => return 6,
+        Ok(value) => {
+            value.release()
+            return 7
+        },
+    }
+    defer let from_right = available.concat(limited, 0).unwrap()
+    limited.release()
+    left_arena.release()
+    let reversed = [Float32(6.0), 4.0]
+    if from_right.values() != reversed.as_slice() {
+        return 8
+    }
+    0
+}
