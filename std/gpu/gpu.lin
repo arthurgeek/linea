@@ -545,6 +545,8 @@ internal trait ArgmaxElement: Element {
     fn argmax_order() -> UInt64
 }
 
+internal trait MaximumElement: Element {}
+
 // These modes select the comparison in the resident argmax shader.
 impl ArgmaxElement for Float32 {
     fn argmax_order() -> UInt64 {
@@ -561,6 +563,17 @@ impl ArgmaxElement for Int32 {
 impl ArgmaxElement for UInt32 {
     fn argmax_order() -> UInt64 {
         2
+    }
+}
+
+impl MaximumElement for Float32 {}
+
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.MaxPoolStorage[T] for Resident[B, T] {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        match mem.GpuJob.max_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
     }
 }
 

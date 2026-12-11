@@ -1,0 +1,54 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+fn main() -> UInt8 {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 1,
+    }
+    let positive_smallest = Float32.from_bits(1)
+    let negative_smallest = Float32.from_bits(2147483649)
+    let nan = Float32.from_bits(2143289349)
+    var values: [Float32; 140] = mem.filled(0.0)
+    for i in UInt64(0)..140 {
+        values[i] = Float32(i)
+    }
+    values[0] = negative_smallest
+    values[1] = 0.0
+    values[70] = -0.0
+    values[71] = positive_smallest
+    values[69] = nan
+    values[139] = Float32.from_bits(4290772995)
+    let shape = [UInt64(2), 70]
+    let window = [UInt64(2), 2]
+    defer let cpu = tensor.from_slice(values.as_slice(), shape).unwrap()
+    defer let expected = cpu.max_pool(window, [UInt64(1), 1]).unwrap()
+    let input = device.upload(values.as_slice(), shape).unwrap()
+    defer let pooled = input.max_pool(window, [UInt64(1), 1]).unwrap()
+    defer let first = input.max_pool(window, [UInt64.max, UInt64.max]).unwrap()
+    defer let empty = input.max_pool([UInt64(3), 2], [UInt64(1), 1]).unwrap()
+    input.release()
+    defer let actual = gpu.download(pooled).unwrap()
+    defer let first_values = gpu.download(first).unwrap()
+    if pooled.dimensions() != [UInt64(1), 69] || first.dimensions() != [UInt64(1), 1] || empty.dimensions() != [UInt64(0), 69] {
+        return 2
+    }
+    if actual[0].to_bits() != positive_smallest.to_bits() || actual[68].to_bits() != nan.to_bits() || first_values[0].to_bits() != positive_smallest.to_bits() {
+        return 3
+    }
+    for i in UInt64(0)..69 {
+        if actual[i].to_bits() != expected.values()[i].to_bits() {
+            return 4
+        }
+    }
+    let zeros = [Float32(-0.0), 0.0]
+    defer let zero_input = device.upload(zeros.as_slice(), [UInt64(2)]).unwrap()
+    defer let zero_result = zero_input.max_pool([UInt64(2)], [UInt64(1)]).unwrap()
+    defer let zero_values = gpu.download(zero_result).unwrap()
+    if zero_values[0].to_bits() != zeros[0].to_bits() {
+        return 5
+    }
+    0
+}
