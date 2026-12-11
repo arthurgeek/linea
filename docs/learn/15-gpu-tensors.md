@@ -440,8 +440,11 @@ each incoming gradient by the corresponding forward value.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization
 and in the weighted gradient. The tape never constructs a full Jacobian matrix.
-An ordinary function recorded with `tape.map` can supply a
-forward value. Differentiating a result that depends on it reports
+Use `&tape.map_with_derivative(node, body)` to supply a derivative for a
+custom pointwise function. For example, a squaring function returns
+`(x * x, 2.0 * x)`. The tape saves both values and uses the slope during
+backward. An ordinary function recorded with `tape.map` supplies a forward
+value. Differentiating a result that depends on it reports
 `UnsupportedDerivative`.
 
 ## Bounded device arenas

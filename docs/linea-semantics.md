@@ -7757,10 +7757,12 @@ quotient. If this right contribution is zero or non-finite, the tape tries
 quotient are finite and nonzero. If the quotient rounded to zero or
 infinity from finite nonzero operands and `g` is finite and nonzero, the
 tape instead tries `((g / y) * x) / y`. It uses an alternative only when it
-is finite and nonzero. An ordinary callable recorded with `map` has a
-forward value.
-If backward evaluation reaches that node, it reports
-`UnsupportedDerivative`. Unreached nodes have zero gradients, and
+is finite and nonzero. `map_with_derivative` calls its body once per input
+element in row-major order. The body returns the forward value and the
+derivative with respect to that element. The tape saves both and multiplies
+each incoming gradient by the corresponding derivative during backward.
+An ordinary callable recorded with `map` supplies a forward value. Backward
+reports `UnsupportedDerivative` if it reaches that node. Unreached nodes have zero gradients, and
 `Gradients.value` returns an independently owned tensor.
 
 On CPU Float32 and Float64 tensors, `real.fft(imaginary, axis)` and

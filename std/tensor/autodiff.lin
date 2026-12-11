@@ -128,6 +128,7 @@ enum GradientOp[let rank: UInt64] {
     GatherRows([UInt64; 3]),
     ScatterAddRows([UInt64; 3]),
     Exp,
+    MapDerivative(UInt64),
     Sum,
     AxisTotal(Option[UInt64]),
     SoftmaxAxis(UInt64),
@@ -153,6 +154,7 @@ struct GradientNode[let rank: UInt64] {
 struct GradientTape[T: GradientFloat + Owned, let rank: UInt64] {
     nodes: mem.Vec[GradientNode[rank]],
     values: mem.Vec[T],
+    slopes: mem.Vec[T],
     row_indices: mem.Vec[UInt32],
     adjoint_count: UInt64,
 }
@@ -185,7 +187,7 @@ fn gradient_tensor[T: GradientFloat + Owned, let rank: UInt64](
 
 impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
     pub fn new() -> Self {
-        .{ nodes = mem.Vec.new(), values = mem.Vec.new(), row_indices = mem.Vec.new(), adjoint_count = 0 }
+        .{ nodes = mem.Vec.new(), values = mem.Vec.new(), slopes = mem.Vec.new(), row_indices = mem.Vec.new(), adjoint_count = 0 }
     }
 
     fn reserve_node(inout self: Self, count: UInt64, store_forward: Bool = true) -> Result[(), GradientError] {
@@ -339,6 +341,27 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &self.values.push(value).unwrap()
         }
         .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .OpaqueMap))
+    }
+
+    /// Record a pointwise function and its derivative at each input value.
+    /// The callable returns the mapped value followed by its local slope.
+    pub fn map_with_derivative[F: fn(value: T) -> (T, T) where carries()](inout self: Self, input: UInt64, body: F) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let start = self.values.length()
+        let slope_start = self.slopes.length()
+        &self.reserve_node(source.count)?
+        // Every stored slope belongs to an adjoint slot of a recorded map.
+        // The adjoint bound above also bounds this smaller allocation.
+        &self.slopes.reserve(source.count).map_err(gradient_oom)?
+        for index in UInt64(0)..source.count {
+            let (value, slope) = body(self.values[source.start + index])
+            &self.values.push(value).unwrap()
+            &self.slopes.push(slope).unwrap()
+        }
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .MapDerivative(slope_start)))
     }
 
     /// Record elementwise exponentiation with its derivative.
@@ -531,6 +554,16 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                         let target = start + i
                         let incoming = copy(adjoints[node.adjoint_start + i])
                         let contribution = incoming.cpu_multiply(self.values[node.start + i])
+                        adjoints[target] = adjoints[target].cpu_add(contribution)
+                    }
+                },
+                MapDerivative(slope_start) => {
+                    active[node.left] = true
+                    let start = nodes[node.left].adjoint_start
+                    for index in UInt64(0)..node.count {
+                        let target = start + index
+                        let incoming = copy(adjoints[node.adjoint_start + index])
+                        let contribution = incoming.cpu_multiply(self.slopes[slope_start + index])
                         adjoints[target] = adjoints[target].cpu_add(contribution)
                     }
                 },
@@ -808,9 +841,10 @@ impl[T: GradientFloat + Owned] GradientTape[T, 2] {
 
 impl[T: GradientFloat + Owned, let rank: UInt64] Release for GradientTape[T, rank] {
     fn release(sink self: Self) {
-        let GradientTape { nodes, values, row_indices, adjoint_count: _ } = self
+        let GradientTape { nodes, values, slopes, row_indices, adjoint_count: _ } = self
         nodes.release()
         values.release()
+        slopes.release()
         row_indices.release()
     }
 }

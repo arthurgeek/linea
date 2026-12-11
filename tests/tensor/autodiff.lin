@@ -17,6 +17,97 @@ fn custom_map(value: Float64) -> Float64 {
     value + 1.0
 }
 
+fn inverse_deviation(variance: Float64) -> (Float64, Float64) {
+    let inverse = 1.0 / (variance + 0.25).sqrt()
+    (inverse, -0.5 * inverse * inverse * inverse)
+}
+
+fn half_square(value: Float64) -> (Float64, Float64) {
+    (0.5 * value * value, value)
+}
+
+fn normalized_energy(row: [Float64; 3]) -> [Float64; 3] {
+    let mean = (row[0] + row[1] + row[2]) / 3.0
+    let a = (row[0] - mean) * (row[0] - mean)
+    let b = (row[1] - mean) * (row[1] - mean)
+    let c = (row[2] - mean) * (row[2] - mean)
+    let scale = 2.0 * ((a + b + c) / 3.0 + 0.25)
+    [a / scale, b / scale, c / scale]
+}
+
+fn weighted_energy(row: [Float64; 3], weights: [Float64; 3]) -> Float64 {
+    let energy = normalized_energy(row)
+    energy[0] * weights[0] + energy[1] * weights[1] + energy[2] * weights[2]
+}
+
+fn custom_map_gradient() -> Bool {
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    match &tape.map_with_derivative(UInt64.max, half_square) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let data = [[Float64(1.0), 2.0, 5.0], [Float64(-3.0), 1.0, 2.0]]
+    let seed_rows = [[Float64(2.0), -1.0, 0.5], [Float64(-1.0), 3.0, -0.25]]
+    defer let input = tensor.from_slice_typed([data[0][0], data[0][1], data[0][2], data[1][0], data[1][1], data[1][2]].as_slice(), [UInt64(2), 3]).unwrap()
+    defer let seed = tensor.from_slice_typed([seed_rows[0][0], seed_rows[0][1], seed_rows[0][2], seed_rows[1][0], seed_rows[1][1], seed_rows[1][2]].as_slice(), [UInt64(2), 3]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let mean = &tape.mean_axes_keep_dims(leaf, [UInt64(1)]).unwrap()
+    let centered = &tape.binary_broadcast(leaf, mean, .Subtract).unwrap()
+    let squared = &tape.binary(centered, centered, .Multiply).unwrap()
+    let variance = &tape.mean_axes_keep_dims(squared, [UInt64(1)]).unwrap()
+    let scale = &tape.map_with_derivative(variance, inverse_deviation).unwrap()
+    let normalized = &tape.binary_broadcast(centered, scale, .Multiply).unwrap()
+    let energy = &tape.map_with_derivative(normalized, half_square).unwrap()
+    defer let output = tape.value(energy).unwrap()
+    defer let gradients = tape.backward_seeded(energy, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    let step = Float64(0.000030517578125)
+    for row in UInt64(0)..2 {
+        let expected = normalized_energy(data[row])
+        for column in UInt64(0)..3 {
+            var upper = copy(data[row])
+            var lower = copy(data[row])
+            upper[column] += step
+            lower[column] -= step
+            let difference = (weighted_energy(upper, seed_rows[row]) - weighted_energy(lower, seed_rows[row])) / (2.0 * step)
+            let index = row * 3 + column
+            if !near(output.values()[index], expected[column]) || !near(gradient.values()[index], difference) {
+                return false
+            }
+        }
+    }
+    let without_slope = &tape.map(leaf, custom_map).unwrap()
+    let mapped = &tape.map_with_derivative(without_slope, half_square).unwrap()
+    match tape.backward_seeded(mapped, seed) {
+        Err(UnsupportedDerivative) => true,
+        Err(_) => false,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn custom_map_releases_callback_capture() -> Bool {
+    let (leaf, derivatives) = {
+        defer var tape: tensor.GradientTape[Float32, 0] = tensor.GradientTape.new()
+        defer let input = tensor.from_slice_typed([Float32(3.0)].as_slice(), []).unwrap()
+        let leaf_node = &tape.input(input).unwrap()
+        let mapped = {
+            defer let factor = tensor.from_slice_typed([Float32(7.0)].as_slice(), []).unwrap()
+            let view = factor.values()
+            let body = [view] |value: Float32| -> (Float32, Float32) where carries() {
+                (value * view[0], view[0])
+            }
+            &tape.map_with_derivative(leaf_node, body).unwrap()
+        }
+        (leaf_node, tape.backward(mapped).unwrap())
+    }
+    defer let gradients = derivatives
+    defer let gradient = gradients.value(leaf).unwrap()
+    gradient.values()[0] == 7.0
+}
+
 fn scalar_gradient() -> Bool {
     defer let result = {
         defer var tape: tensor.GradientTape[Float32, 0] = tensor.GradientTape.new()
@@ -376,6 +467,9 @@ fn main() -> UInt8 {
     }
     if !multi_axis_mean_gradient() || !float32_mean_gradient() {
         return 13
+    }
+    if !custom_map_gradient() || !custom_map_releases_callback_capture() {
+        return 14
     }
     0
 }
