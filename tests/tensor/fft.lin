@@ -42,8 +42,11 @@ fn main() -> UInt8 {
             return 4
         }
     }
-    if !checks_shapes() || !checks_singleton() || !checks_allocation_refusals() {
+    if !checks_shapes() || !checks_singleton() || !checks_allocation_refusals() || !checks_strided_prime() {
         return 5
+    }
+    if !checks_intermediate_precision() {
+        return 6
     }
     0
 }
@@ -58,6 +61,39 @@ fn close(left: mem.Slice[Float64], right: mem.Slice[Float64], tolerance: Float64
         }
     }
     true
+}
+
+fn checks_strided_prime() -> Bool {
+    let real = [Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let imag = [Float64(-2.0), -4.0, -6.0, -8.0, -10.0, -12.0, -14.0, -16.0, -18.0, -20.0, -22.0, -24.0]
+    let shape = [UInt64(2), 3, 2]
+    defer let source_real = tensor.from_slice_typed(real.as_slice(), shape).unwrap()
+    defer let source_imag = tensor.from_slice_typed(imag.as_slice(), shape).unwrap()
+    let (result_real, result_imag) = source_real.fft(source_imag, 1).unwrap()
+    defer let r = result_real
+    defer let i = result_imag
+    // Each real line increases by two, so its non-DC bins are
+    // -3 ± sqrt(3)i. The complex input multiplies those bins by 1 - 2i.
+    let root = Float64(3.0).sqrt()
+    let upper_real = -3.0 + 2.0 * root
+    let lower_real = -3.0 - 2.0 * root
+    let upper_imag = 6.0 + root
+    let lower_imag = 6.0 - root
+    let expected_real = [Float64(9.0), 12.0, upper_real, upper_real, lower_real, lower_real, 27.0, 30.0, upper_real, upper_real, lower_real, lower_real]
+    let expected_imag = [Float64(-18.0), -24.0, upper_imag, upper_imag, lower_imag, lower_imag, -54.0, -60.0, upper_imag, upper_imag, lower_imag, lower_imag]
+    r.dimensions() == shape && i.dimensions() == shape && close(r.values(), expected_real.as_slice(), 1e-12) && close(i.values(), expected_imag.as_slice(), 1e-12)
+}
+
+fn checks_intermediate_precision() -> Bool {
+    let samples = [Float32(16777216.0), -16777216.0, 1.0, 0.0]
+    let zeros = [Float32(0.0), 0.0, 0.0, 0.0]
+    defer let source_real = tensor.from_slice(samples.as_slice(), [UInt64(4)]).unwrap()
+    defer let source_imag = tensor.from_slice(zeros.as_slice(), [UInt64(4)]).unwrap()
+    let (result_real, result_imag) = source_real.fft(source_imag, 0).unwrap()
+    defer let real = result_real
+    defer let imag = result_imag
+    // The first butterfly would lose the one if rounded to Float32.
+    real.values()[0].to_bits() == Float32(1.0).to_bits() && imag.values()[0].to_bits() == 0
 }
 
 fn checks_shapes() -> Bool {
