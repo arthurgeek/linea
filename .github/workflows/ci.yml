@@ -98,13 +98,12 @@ jobs:
     # the library's and examples' own tests. Without the `slow:` tests the
     # Debug unit tests take about a quarter as long (12 minutes rather than 44
     # on a laptop), which is what a pull request now runs here.
-    # The outcome cache is keyed on the emitted IR and a stamp of every tool,
-    # so a change to the toolchain invocation re-records every case -- the
-    # whole corpus builds and runs from nothing, which fits under this bound
-    # and not under a bound sized to the warm run alone. It still fires on a
-    # stall, because a job that hangs and a job that is merely slow look
-    # identical until someone cancels one.
-    timeout-minutes: 180
+    # A cold toolchain stamp invalidates the recorded outcomes. In PR #227
+    # the checked corpus was still advancing after 5,624 cases when the
+    # old 180-minute job limit expired. Allow the rest of the corpus,
+    # generated properties, example tests, and outcome cache save to finish
+    # in the same job.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
@@ -117,9 +116,9 @@ jobs:
       # answers therefore mean the same thing here as they did there, and a
       # changed program simply misses and rebuilds.
       #
-      # A cold hosted suite takes most of an hour. Persisting its recorded
-      # outcomes keeps later revisions from rebuilding every case from zero.
-      # Save each run separately so a retry can extend a partial snapshot.
+      # Persisting recorded outcomes lets later revisions reuse the cases
+      # whose inputs and tool stamps agree. Save each run separately so a
+      # retry can extend a partial snapshot.
       # Prefer snapshots of this revision before trying other revisions.
       - name: Restore program outcomes
         id: outcomes_restore
