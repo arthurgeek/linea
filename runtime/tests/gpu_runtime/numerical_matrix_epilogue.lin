@@ -109,7 +109,8 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let no_values: [Float32; 0] = []
     defer let no_columns = device.upload(no_values.as_slice(), [UInt64(2), 0])?
     defer let no_rows = device.upload(no_values.as_slice(), [UInt64(0), 3])?
-    defer let zero_inner = gpu.matmul_map(no_columns, no_rows, finished)?
+    let compiled = gpu.compile_matmul_map[Float32, UInt32](finished)?
+    defer let zero_inner = compiled.run(no_columns, no_rows)?
     defer let zeros = gpu.download(zero_inner)?
     if zero_inner.dimensions() != [UInt64(2), 3] || zeros.length() != 6 {
         return .Ok(3)
@@ -120,7 +121,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         }
     }
     defer let empty_right = device.upload(multipliers.as_slice(), [UInt64(3), 2])?
-    defer let empty = gpu.matmul_map(no_rows, empty_right, finished)?
+    defer let empty = compiled.run(no_rows, empty_right)?
     if empty.dimensions() != [UInt64(0), 2] {
         return .Ok(5)
     }
@@ -134,6 +135,33 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             if error != .Unavailable {
                 return .Err(error)
             }
+        },
+    }
+    defer let replayed = compiled.run(left, right)?
+    defer let replayed_values = gpu.download(replayed)?
+    if replayed_values.as_slice() != actual.as_slice() {
+        return .Ok(9)
+    }
+    let plan = gpu.prepare_pipeline(left).then_matmul_map(right, finished)?
+    defer let deferred = plan.submit()?.wait()?
+    defer let deferred_values = gpu.download(deferred)?
+    if deferred_values.as_slice() != replayed_values.as_slice() {
+        return .Ok(11)
+    }
+    match compiled.run(right, left) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(wrong) => {
+            wrong.release()
+            return .Ok(10)
+        },
+    }
+    match gpu.prepare_pipeline(right).then_matmul_map(left, finished) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(wrong) => {
+            wrong.release()
+            return .Ok(12)
         },
     }
     match gpu.matmul_map(right, left, finished) {

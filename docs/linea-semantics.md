@@ -7821,8 +7821,20 @@ reduction is the result of applying `map` to the corresponding input.
 The combine order and empty input result follow ordinary device reduction.
 The seed has the mapper's result type and is passed directly to the reduction.
 Both ordinary callables must form a pair the compiler can establish at a
-reached direct call to `gpu.reduce_map` or `then_reduce_map`. A pair for which
-no admitted image exists returns `.UnsupportedFunction`.
+reached direct call through `gpu.reduce_map`, `gpu.compile_map_reduce`, or
+`then_reduce_map`. Eager `gpu.reduce_map` and `gpu.compile_map_reduce`
+report `.UnsupportedFunction` when the pair has no admitted image.
+A deferred plan may run the map and reduction separately when both
+component kernels are available.
+
+`gpu.compile_map_reduce[I, T](map, combine)` and
+`gpu.compile_matmul_map[I, T](body)` select kernels without binding a
+tensor, seed, shape or device. Compilation reports unsupported callables
+before submitting work. Calling `run(input, seed)` or `run(left, right)`
+uses the same ordered arithmetic, shape checks, output allocation and
+completion rules as the corresponding eager operation. Eager matrix
+products validate geometry before selecting the epilogue. A compiled
+matrix product validates geometry when its operands are supplied.
 
 `gpu.submit_map(input, body)` queues a map and returns a pending result with
 the input shape and the callable's result element type.

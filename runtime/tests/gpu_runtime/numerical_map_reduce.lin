@@ -64,7 +64,8 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let mapped = gpu.map(input, encode)?
     defer let eager = mapped.reduce(1.0, subtract)?
     defer let expected = gpu.download(eager)?
-    defer let fused = gpu.reduce_map(input, 1.0, encode, subtract)?
+    let compiled = gpu.compile_map_reduce[Float32, Float32](encode, subtract)?
+    defer let fused = compiled.run(input, Float32(1.0))?
     defer let actual = gpu.download(fused)?
     if actual.length() != 1 || expected.length() != 1 || actual[0].to_bits() != expected[0].to_bits() {
         return .Ok(1)
@@ -75,9 +76,18 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if other.length() != 1 || other[0] != -9.0 {
         return .Ok(2)
     }
+    let reuse_add = gpu.compile_map_reduce[Float32, Float32](invert, add)?
+    defer let reused = reuse_add.run(input, Float32(0.0))?
+    let plan = gpu.prepare_pipeline(input).then_reduce_map(0.0, invert, add)?
+    defer let deferred = plan.submit()?.wait()?
+    defer let before = gpu.download(reused)?
+    defer let after = gpu.download(deferred)?
+    if before.length() != 1 || after.length() != 1 || before[0].to_bits() != after[0].to_bits() || before[0].to_bits() != other[0].to_bits() {
+        return .Ok(9)
+    }
     let empty: [Float32; 0] = []
     defer let empty_input = device.upload(empty.as_slice(), [UInt64(0)])?
-    defer let empty_result = gpu.reduce_map(empty_input, Float32.from_bits(2139095041), encode, subtract)?
+    defer let empty_result = compiled.run(empty_input, Float32.from_bits(2139095041))?
     defer let empty_value = gpu.download(empty_result)?
     if empty_value.length() != 1 || empty_value[0].to_bits() != 2139095041 {
         return .Ok(3)
@@ -95,6 +105,21 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         },
     }
 
+    match gpu.compile_map_reduce[Float32, Float32](select_map(values[2]), add) {
+        Err(UnsupportedFunction) => (),
+        Err(error) => return .Err(error),
+        Ok(_) => return .Ok(8),
+    }
+
+    // A deferred plan may use separately admitted kernels when no fused
+    // pair was selected. Explicit compilation still requires the fused pair.
+    let fallback_plan = gpu.prepare_pipeline(input).then_reduce_map(0.0, select_map(values[2]), add)?
+    defer let fallback = fallback_plan.submit()?.wait()?
+    defer let fallback_value = gpu.download(fallback)?
+    if fallback_value.length() != 1 || fallback_value[0] != 23.0 {
+        return .Ok(10)
+    }
+
     defer let word = gpu.reduce_map(input, UInt32(2), units, bounded_sum)?
     defer let word_value = gpu.download(word)?
     if word_value.length() != 1 || word_value[0] != 17 {
@@ -105,7 +130,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let long_input = device.upload(repeated.as_slice(), [repeated.length()])?
     defer let long_mapped = gpu.map(long_input, encode)?
     defer let long_eager = long_mapped.reduce(1.0, subtract)?
-    defer let long_fused = gpu.reduce_map(long_input, 1.0, encode, subtract)?
+    defer let long_fused = compiled.run(long_input, Float32(1.0))?
     defer let long_expected = gpu.download(long_eager)?
     defer let long_actual = gpu.download(long_fused)?
     if long_actual.length() != 1 || long_expected.length() != 1 || long_actual[0].to_bits() != long_expected[0].to_bits() {

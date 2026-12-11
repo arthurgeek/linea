@@ -325,6 +325,21 @@ unavailable, the program verifies both CPU results and prints
 `GPU: unavailable`. Construction and observation select placement. The
 numerical functions use the same operations on every backend.
 
+## Reuse a compiled device operation
+
+`gpu.compile_map_reduce[I, T](map, combine)` admits a map and reduction once.
+Call `compiled.run(tensor, seed)` to supply the resident input and its seed.
+For a Float32 or Float64 matrix product followed by a pointwise operation,
+use `gpu.compile_matmul_map[I, T](body)` and call `compiled.run(left, right)`.
+The matrix epilogue sees the rounded product elements and can write a
+different admitted element type.
+
+Compilation selects a kernel without binding a device or allocating tensor
+storage. Running it validates the input shapes and allocates the result in
+the input allocation domain. The same compiled value accepts different
+compatible shapes. Both forms use the reduction and rounding rules of the
+corresponding eager operations.
+
 ## Bounded device arenas
 
 `gpu.Arena.open(device, byte_limit)` owns blocks independently of the public
