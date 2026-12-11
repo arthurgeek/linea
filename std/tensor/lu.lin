@@ -5,6 +5,8 @@ pub enum LinearError {
     Shape,
     Allocation(mem.Oom),
     Singular(UInt64),
+    NotSymmetric,
+    NotPositiveDefinite(UInt64),
     NonFiniteInput,
     NonFiniteResult,
 }

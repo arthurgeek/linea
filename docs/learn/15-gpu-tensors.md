@@ -72,6 +72,13 @@ several systems with the same matrix, compute `a.lu()` once and reuse
 `factor.solve(b)`. The factor also provides `lower()`, `upper()`, and the
 original row coordinates in `row_permutation()`.
 
+For a finite, symmetric positive-definite CPU matrix, `a.cholesky()`
+returns a lower-triangular matrix whose product with its transpose
+reconstructs the input up to rounding. It supports Float32 and Float64
+and allocates in the input's domain. The two triangles must agree.
+A nonpositive rounded diagonal update reports its zero-based index.
+At or near singularity, roundoff can change the sign of a diagonal update.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
