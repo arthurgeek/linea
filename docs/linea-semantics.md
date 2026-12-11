@@ -7695,6 +7695,8 @@ Equal keys favor earlier source coordinates. An out-of-range axis or a
 count greater than the axis extent reports a shape error. A zero count
 or an empty set of lines returns empty tensors. Both results use the input
 allocation domain, and Float32 device selection keeps both results resident.
+The resident sort and selection paths admit up to 1,073,741,823 Float32
+input elements, subject to device allocation limits.
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
