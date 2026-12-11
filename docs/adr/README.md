@@ -153,7 +153,7 @@ true of a different implementation.
 | [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
 | [0334](0334-fixed-array-columnar-storage-is-a-qualification.md) | Columnar storage qualifies a fixed array | Accepted; extended by 0336 |
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
-| [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322; extended by 0338 and 0339 |
+| [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322; extended by 0338, 0339 and 0343 |
 | [0338](0338-tensor-axis-permutation-copies-within-its-storage-domain.md) | Tensor axis permutation copies within its storage domain | Accepted. Extends 0337 |
 | [0339](0339-tensor-axis-reductions-fold-in-row-major-order.md) | Tensor axis reductions fold in row-major order | Accepted. Extends 0337 |
 | [0342](0342-batched-matrix-products-share-strict-contraction.md) | Batched matrix products share strict contraction | Accepted. Extends 0309 |
