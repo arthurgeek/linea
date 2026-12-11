@@ -554,6 +554,10 @@ fn max_elements(left: Float32, right: Float32) -> Float32 {
     }
 }
 
+fn divide_mean(sum: Float32, divisor: Float32) -> Float32 {
+    sum / divisor
+}
+
 impl[let rank: UInt64, S: AxisReductionStorage[Float32]] Tensor[Float32, rank, S] {
     pub fn sum[let output_rank: UInt64, let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
         self.reduce_axes(axes, 0.0, add_elements)
@@ -561,6 +565,39 @@ impl[let rank: UInt64, S: AxisReductionStorage[Float32]] Tensor[Float32, rank, S
 
     pub fn sum_keep_dims[let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Self, S.Error] where carries(.Ok: self) {
         self.reduce_axes_keep_dims(axes, 0.0, add_elements)
+    }
+
+    /// Average selected axes after a row-major Float32 sum. Empty groups yield NaN.
+    pub fn mean[let output_rank: UInt64, let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
+        if axes_count > rank || output_rank != rank - axes_count {
+            return .Err(S.shape_error())
+        }
+        let plan = axis_reduction_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        self.mean_with_plan(plan, plan.dropped_dimensions[output_rank]())
+    }
+
+    /// Average selected axes and retain them as singleton dimensions.
+    pub fn mean_keep_dims[let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = axis_reduction_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        self.mean_with_plan(plan, plan.dimensions())
+    }
+
+    fn mean_with_plan[let output_rank: UInt64](self: Self, plan: AxisReductionPlan[rank], shape: [UInt64; output_rank]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
+        // There is no group width to compute for an empty output. A live group
+        // of width zero instead divides its positive-zero sum by zero.
+        let groups = plan.length()
+        let width = if groups == 0 {
+            UInt64(1)
+        } else {
+            self.data.length() / groups
+        }
+        let storage = self.data.reduce_axes(plan, 0.0, add_elements)?
+        defer let sums: Tensor[Float32, output_rank, S] = Tensor.from_storage(storage, shape)?
+        sums.map(uniform(divide_mean, Float32(width)))
     }
 
     pub fn max[let output_rank: UInt64, let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
@@ -610,4 +647,69 @@ test "named kept maximum canonicalizes NaN and selects positive zero on a zero t
     testing.assert_eq(output.values()[1].to_bits(), negative_zero.to_bits(), "max lost an unopposed negative zero")?
     testing.assert_eq(output.values()[2].to_bits(), UInt32(2143289344), "max lost an earlier NaN")?
     testing.assert_eq(output.values()[3].to_bits(), UInt32(2143289344), "max lost a later NaN")?
+}
+
+test "named mean divides row-major sums by the selected widths" {
+    let values = [Float32(100000000.0), 1.0, -100000000.0, 2.0, 3.0, 4.0, 8.0, 10.0, 12.0, 5.0, 7.0, 15.0]
+    let shape = [UInt64(2), 2, 3]
+    defer let input = from_slice(values.as_slice(), shape).unwrap()
+    let dropped: Result[Vector[Float32, Cpu], CpuError] = input.mean([UInt64(2), 0])
+    defer let means = dropped.unwrap()
+    testing.assert_eq(means.dimensions(), [UInt64(2)], "mean did not drop both axes")?
+    testing.assert_eq(means.values()[0], Float32(5.0), "mean changed row-major summation order")?
+    testing.assert_eq(means.values()[1], Float32(6.0), "mean divided by the wrong group width")?
+    defer let kept = input.mean_keep_dims([UInt64(0), 2]).unwrap()
+    testing.assert_eq(kept.dimensions(), [UInt64(1), 2, 1], "mean did not keep both axes")?
+    testing.assert_eq(kept.values(), means.values(), "selected-axis order changed the mean")?
+}
+
+test "named mean handles empty groups and refuses invalid axes" {
+    let empty: [Float32; 0] = []
+    defer let input = from_slice(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let means = input.mean_keep_dims([UInt64(1)]).unwrap()
+    testing.assert_eq(means.dimensions(), [UInt64(2), 1], "mean lost empty groups")?
+    for group in UInt64(0)..2 {
+        testing.assert_eq(means.values()[group].to_bits(), UInt32(2143289344), "an empty group's mean is not canonical NaN")?
+    }
+    defer let wide = from_slice(empty.as_slice(), [UInt64.max, 2, 0]).unwrap()
+    defer let no_groups = wide.mean_keep_dims([UInt64(0), 1]).unwrap()
+    testing.assert_eq(no_groups.dimensions(), [UInt64(1), 1, 0], "empty output did not retain singleton axes")?
+    testing.assert_eq(no_groups.values().length(), UInt64(0), "empty output contains a value")?
+    match input.mean_keep_dims([UInt64(1), 1]) {
+        Err(Shape) => {},
+        Err(error) => return testing.assert_eq(error, CpuError.Shape, "duplicate mean axes returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "duplicate mean axes were accepted")
+        },
+    }
+    let wrong_rank: Result[Matrix[Float32, Cpu], CpuError] = input.mean([UInt64(0)])
+    match wrong_rank {
+        Err(Shape) => {},
+        Err(error) => return testing.assert_eq(error, CpuError.Shape, "mean rank mismatch returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "mean accepted an incorrect output rank")
+        },
+    }
+}
+
+fn mean_allocation_refusal(error: CpuError) -> Bool {
+    match read error {
+        Allocation(cause) => cause.is_refusal(),
+        Shape => false,
+    }
+}
+
+test "named mean settles both allocations on refusal" {
+    let attempts = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), CpuError] {
+            defer let input = matrix_in(allocator, [[Float32(2.0), 4.0]])?
+            defer let _averages = input.mean_keep_dims([UInt64(1)])?
+            return .Ok(())
+        },
+        mean_allocation_refusal,
+    )?
+    testing.assert_eq(attempts, UInt64(3), "the input, reduction and final map allocations were not all exercised")?
 }

@@ -18,18 +18,12 @@ fn subtract(left: Float32, right: Float32) -> Float32 {
     left - right
 }
 
-fn divide(value: Float32, by: Float32) -> Float32 {
-    value / by
-}
-
 fn encode(left: Float32, right: Float32) -> Float32 {
     left * 10.0 + right
 }
 
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
-    let count = Float32(input.dimensions()[1])
-    defer let sums = input.sum_keep_dims([UInt64(1)])?
-    defer let averages = sums.map(tensor.uniform(divide, count))?
+    defer let averages = input.mean_keep_dims([UInt64(1)])?
     defer let rows = averages.broadcast_to(input.dimensions())?
     input.zip_with(rows, subtract)
 }
@@ -123,4 +117,28 @@ test "resident named reductions preserve strict sum order and maximum value bits
     testing.assert_eq(actual_maxima[0], Float32(100000000.0), "resident max lost the largest value")?
     testing.assert_eq(actual_maxima[1].to_bits(), UInt32(0), "resident max did not prefer positive zero")?
     testing.assert_eq(actual_maxima[2].to_bits(), UInt32(2143289344), "resident max lost the canonical NaN")?
+}
+
+test "resident axis mean preserves shapes and canonicalizes empty groups" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let input = device.matrix([[Float32(1.0), 2.0, 6.0], [4.0, 8.0, 12.0]]).unwrap()
+    let result: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.mean([UInt64(1)])
+    defer let rows = result.unwrap()
+    defer let host = gpu.download(rows).unwrap()
+    testing.assert_eq(rows.dimensions(), [UInt64(2)], "resident mean preserved a dropped axis")?
+    testing.assert_eq(host[0], Float32(3.0), "first resident row mean is incorrect")?
+    testing.assert_eq(host[1], Float32(8.0), "second resident row mean is incorrect")?
+
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let empty_groups = empty.mean_keep_dims([UInt64(1)]).unwrap()
+    defer let values = gpu.download(empty_groups).unwrap()
+    testing.assert_eq(empty_groups.dimensions(), [UInt64(2), 1], "resident mean lost empty groups")?
+    for i in UInt64(0)..2 {
+        testing.assert_eq(values[i].to_bits(), UInt32(2143289344), "resident empty mean is not canonical NaN")?
+    }
 }
