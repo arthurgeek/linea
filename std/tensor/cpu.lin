@@ -452,7 +452,11 @@ impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
             return .Err(.Shape)
         }
         let source = self.values.as_slice()
-        if plan.count != 0 && (source.length() % plan.count != 0 || source.length() / plan.count != plan.width) {
+        if plan.count == 0 {
+            if source.length() != 0 {
+                return .Err(.Shape)
+            }
+        } else if source.length() % plan.count != 0 || source.length() / plan.count != plan.width {
             return .Err(.Shape)
         }
         var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
