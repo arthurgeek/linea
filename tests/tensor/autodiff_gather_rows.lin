@@ -1,0 +1,88 @@
+import std.tensor
+
+fn weighted_lookup(table: [Float64; 6], ids: [UInt32; 4], weights: [Float64; 8]) -> Float64 {
+    var loss = Float64(0.0)
+    for row in UInt64(0)..4 {
+        let first = UInt64(ids[row]) * 2
+        loss += table[first] * weights[row * 2] + table[first + 1] * weights[row * 2 + 1]
+    }
+    loss
+}
+
+fn repeated_indices() -> Bool {
+    let table = [Float64(2.0), 4.0, 11.0, 13.0, -3.0, 8.0]
+    let original_ids = [UInt32(2), 0, 2, 2]
+    var ids = copy(original_ids)
+    let weights = [Float64(1.0), 2.0, 3.0, 4.0, -5.0, 6.0, 7.0, -8.0]
+    defer let input = tensor.from_slice_typed(table.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let seed = tensor.from_slice_typed(weights.as_slice(), [UInt64(4), 2]).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    match &tape.gather_rows(leaf, [UInt32(2), 3].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let result = &tape.gather_rows(leaf, ids.as_slice()).unwrap()
+    ids[2] = 1
+    defer let rows = tape.value(result).unwrap()
+    defer let gradients = tape.backward_seeded(result, seed).unwrap()
+    defer let dx = gradients.value(leaf).unwrap()
+    let expected_rows = [Float64(-3.0), 8.0, 2.0, 4.0, -3.0, 8.0, -3.0, 8.0]
+    let expected_gradient = [Float64(3.0), 4.0, 0.0, 0.0, 3.0, 0.0]
+    if result != 1 || rows.dimensions() != [UInt64(4), 2] || rows.values() != expected_rows.as_slice() || dx.dimensions() != [UInt64(3), 2] || dx.values() != expected_gradient.as_slice() {
+        return false
+    }
+    let epsilon = Float64(0.0001)
+    for index in UInt64(0)..6 {
+        var plus = copy(table)
+        var minus = copy(table)
+        plus[index] += epsilon
+        minus[index] -= epsilon
+        let estimate = (weighted_lookup(plus, original_ids, weights) - weighted_lookup(minus, original_ids, weights)) / (2.0 * epsilon)
+        if (estimate - dx.values()[index]).abs() > 0.000001 {
+            return false
+        }
+    }
+    true
+}
+
+fn ordered_and_empty() -> Bool {
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    defer let input = tensor.from_slice_typed([Float32(4.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let rows = &tape.gather_rows(leaf, [UInt32(0), 0, 0].as_slice()).unwrap()
+    defer let seed = tensor.from_slice_typed([Float32(1e20), -1e20, 1.0].as_slice(), [UInt64(3), 1]).unwrap()
+    defer let gradients = tape.backward_seeded(rows, seed).unwrap()
+    defer let dx = gradients.value(leaf).unwrap()
+    if dx.values()[0] != 1.0 {
+        return false
+    }
+    let no_ids: [UInt32; 0] = []
+    let selection = &tape.gather_rows(leaf, no_ids.as_slice()).unwrap()
+    let sum = &tape.sum(selection).unwrap()
+    defer let no_gradients = tape.backward(sum).unwrap()
+    defer let zeros = no_gradients.value(leaf).unwrap()
+    if zeros.values()[0] != 0.0 {
+        return false
+    }
+    let empty: [Float32; 0] = []
+    defer let zero_width = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    let empty_leaf = &tape.input(zero_width).unwrap()
+    match &tape.gather_rows(empty_leaf, [UInt32(2)].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let empty_rows = &tape.gather_rows(empty_leaf, [UInt32(1), 0, 1].as_slice()).unwrap()
+    defer let empty_result = tape.value(empty_rows).unwrap()
+    empty_result.dimensions() == [UInt64(3), 0] && empty_result.values().length() == 0
+}
+
+fn main() -> UInt8 {
+    if !repeated_indices() {
+        return 1
+    }
+    if !ordered_and_empty() {
+        return 2
+    }
+    0
+}
