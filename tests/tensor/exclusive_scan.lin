@@ -1,0 +1,22 @@
+import std.tensor
+
+fn encode(previous: Float32, digit: Float32) -> Float32 {
+    previous * 10.0 + digit
+}
+
+fn main() -> UInt8 {
+    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let columns = input.scan_axis(0, 2.0, encode, exclusive: true).unwrap()
+    defer let rows = input.scan_axis(1, 2.0, encode, exclusive: true).unwrap()
+    let expected_columns = [Float32(2.0), 2.0, 2.0, 21.0, 22.0, 23.0]
+    let expected_rows = [Float32(2.0), 21.0, 212.0, 2.0, 24.0, 245.0]
+    if columns.dimensions() != [UInt64(2), 3] || columns.values() != expected_columns.as_slice() || rows.values() != expected_rows.as_slice() {
+        return 1
+    }
+    defer let maxima = input.cumulative_max(1, exclusive: true).unwrap()
+    let identity = Float32.from_bits(4286578688)
+    if maxima.values() != [identity, 1.0, 2.0, identity, 4.0, 5.0].as_slice() {
+        return 2
+    }
+    0
+}
