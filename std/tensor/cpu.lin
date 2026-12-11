@@ -145,6 +145,96 @@ impl CpuArithmetic for Bool {
     }
 }
 
+internal trait CpuPromote[U: CpuArithmetic + Owned] {
+    fn cpu_promote(self: Self) -> Option[U] where carries()
+}
+
+impl[T: CpuArithmetic + Owned] CpuPromote[T] for T {
+    fn cpu_promote(self: Self) -> Option[T] where carries() {
+        .Some(copy(self))
+    }
+}
+
+impl CpuPromote[Float64] for Float32 {
+    fn cpu_promote(self: Self) -> Option[Float64] where carries() {
+        .Some(Float64(self))
+    }
+}
+
+impl CpuPromote[Int64] for Int32 {
+    fn cpu_promote(self: Self) -> Option[Int64] where carries() {
+        .Some(Int64(self))
+    }
+}
+
+impl CpuPromote[Int64] for UInt32 {
+    fn cpu_promote(self: Self) -> Option[Int64] where carries() {
+        .Some(Int64(self))
+    }
+}
+
+impl CpuPromote[UInt64] for UInt32 {
+    fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
+        .Some(UInt64(self))
+    }
+}
+
+impl CpuPromote[Float64] for Int32 {
+    fn cpu_promote(self: Self) -> Option[Float64] where carries() {
+        .Some(Float64(self))
+    }
+}
+
+impl CpuPromote[Float64] for UInt32 {
+    fn cpu_promote(self: Self) -> Option[Float64] where carries() {
+        .Some(Float64(self))
+    }
+}
+
+impl CpuPromote[Float64] for Int64 {
+    fn cpu_promote(self: Self) -> Option[Float64] where carries() {
+        let converted = Float64(self)
+        if converted >= 9223372036854775808.0 || Int64(converted) != self {
+            return .None
+        }
+        .Some(converted)
+    }
+}
+
+impl CpuPromote[Float64] for UInt64 {
+    fn cpu_promote(self: Self) -> Option[Float64] where carries() {
+        let converted = Float64(self)
+        if converted >= 18446744073709551616.0 || UInt64(converted) != self {
+            return .None
+        }
+        .Some(converted)
+    }
+}
+
+impl CpuPromote[Int64] for UInt64 {
+    fn cpu_promote(self: Self) -> Option[Int64] where carries() {
+        if self > UInt64(Int64.max) {
+            return .None
+        }
+        .Some(Int64(self))
+    }
+}
+
+impl CpuPromote[UInt64] for Int64 {
+    fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
+        if self < 0 {
+            return .None
+        }
+        .Some(UInt64(self))
+    }
+}
+
+@derive(Equatable, Display, Debug, Release, From[CpuError])
+pub enum CpuPromotionError {
+    Storage(CpuError),
+    Inexact(UInt64),
+}
+
 @opaque
 struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float32] {
     values: mem.Vec[T, A],
@@ -472,6 +562,54 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let store: Cpu[S.Alloc, U] = .{ values = converted }
         Tensor.from_storage(store, self.shape)
     }
+
+    /// Convert both inputs exactly to the callback's parameter type, then apply it.
+    pub fn zip_promoted[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, V: CpuArithmetic + Owned, RS: CpuValues[R]](self: Self, right: Tensor[R, rank, RS], body: fn(left: U, right: U) -> V where carries()) -> Result[Tensor[V, rank, Cpu[S.Alloc, V]], CpuPromotionError] where T: CpuPromote[U], R: CpuPromote[U], carries(.Ok: self) {
+        if self.shape != right.shape {
+            return .Err(.Storage(.Shape))
+        }
+        let left_values = self.data.cpu_values()
+        let right_values = right.data.cpu_values()
+        let count = left_values.length()
+        if count > UInt64.max / V.cpu_bytes() {
+            return .Err(.Storage(.Shape))
+        }
+        defer var converted: mem.Vec[V, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
+        for index in UInt64(0)..count {
+            let promoted_left: Option[U] = left_values[index].cpu_promote()
+            let left = promoted_left else {
+                return .Err(.Inexact(index))
+            }
+            let promoted_right: Option[U] = right_values[index].cpu_promote()
+            let right = promoted_right else {
+                return .Err(.Inexact(index))
+            }
+            &converted.push(body(left, right)).unwrap()
+        }
+        let store: Cpu[S.Alloc, V] = .{ values = converted }
+        let answer: Tensor[V, rank, Cpu[S.Alloc, V]] = Tensor.from_storage(store, self.shape)?
+        .Ok(answer)
+    }
+
+    /// Convert each element exactly, retaining dimensions and the allocator.
+    pub fn cast_exact[U: CpuArithmetic + Owned](self: Self) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuPromotionError] where T: CpuPromote[U], carries(.Ok: self) {
+        let source = self.data.cpu_values()
+        let count = source.length()
+        if count > UInt64.max / U.cpu_bytes() {
+            return .Err(.Storage(.Shape))
+        }
+        defer var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
+        for index in UInt64(0)..count {
+            let promoted: Option[U] = source[index].cpu_promote()
+            let value = promoted else {
+                return .Err(.Inexact(index))
+            }
+            &converted.push(value).unwrap()
+        }
+        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        let answer: Tensor[U, rank, Cpu[S.Alloc, U]] = Tensor.from_storage(store, self.shape)?
+        .Ok(answer)
+    }
 }
 
 /// Copy a typed numeric slice into CPU storage with a checked tensor shape.
@@ -622,4 +760,57 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
     testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
     defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
     testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
+}
+
+fn add_promoted_integer(left: Int64, right: Int64) -> Int64 {
+    left + right
+}
+
+test "typed CPU promotion checks integer and floating representability" {
+    defer let signed = from_slice_typed([Int32(-2), 1].as_slice(), [UInt64(2)]).unwrap()
+    defer let unsigned = from_slice_typed([UInt32(4294967295), 2].as_slice(), [UInt64(2)]).unwrap()
+    defer let wide = signed.zip_promoted[UInt32, Int64, Int64, Cpu[mem.SystemAllocator, UInt32]](unsigned, add_promoted_integer).unwrap()
+    let expected = [Int64(4294967293), 3]
+    testing.assert_eq(wide.values(), expected.as_slice(), "mixed integer promotion lost an exact value")?
+    defer let widened_unsigned = unsigned.cast_exact[UInt64]().unwrap()
+    let widened_expected = [UInt64(4294967295), 2]
+    testing.assert_eq(widened_unsigned.values(), widened_expected.as_slice(), "exact cast changed the input values")?
+    testing.assert_eq(widened_unsigned.dimensions(), [UInt64(2)], "exact cast changed the shape")?
+
+    let wide_input = [UInt64(9007199254740992), UInt64.max]
+    defer let left = from_slice_typed(wide_input.as_slice(), [UInt64(2)]).unwrap()
+    defer let right = from_slice_typed([Float64(0.0), 0.0].as_slice(), [UInt64(2)]).unwrap()
+    match left.zip_promoted[Float64, Float64, Float64, Cpu[mem.SystemAllocator, Float64]](right, add_wide_cpu_value) {
+        Err(Inexact(index)) => {
+            testing.assert_eq(index, UInt64(1), "promotion did not identify the first inexact element")?
+        },
+        Err(_) => return testing.assert(false, "promotion returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "inexact integer promotion was accepted")
+        },
+    }
+    testing.assert_eq(left.values(), wide_input.as_slice(), "failed promotion changed its source")?
+    match left.cast_exact[Float64]() {
+        Err(Inexact(index)) => {
+            testing.assert_eq(index, UInt64(1), "exact cast did not report the first inexact element")?
+        },
+        Err(_) => return testing.assert(false, "exact cast returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "exact cast accepted an inexact integer")
+        },
+    }
+
+    defer let signed_limits = from_slice_typed([Int64.min, Int64.max].as_slice(), [UInt64(2)]).unwrap()
+    match signed_limits.zip_promoted[Float64, Float64, Float64, Cpu[mem.SystemAllocator, Float64]](right, add_wide_cpu_value) {
+        Err(Inexact(index)) => {
+            testing.assert_eq(index, UInt64(1), "promotion did not accept the exact minimum Int64")?
+        },
+        Err(_) => return testing.assert(false, "signed promotion returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "out-of-range Float64 round trip was accepted")
+        },
+    }
 }

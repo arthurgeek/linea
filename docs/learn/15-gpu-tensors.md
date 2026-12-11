@@ -66,6 +66,19 @@ shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
 
+Use `cast_exact[U]()` to convert a tensor to a supported destination type
+with the same dimensions. Float32 widens to Float64 with the scalar conversion
+rules. Int32 and UInt32 both widen to Int64. Int64 and UInt64 values can convert
+to Float64 when the result represents the integer exactly. Conversion between
+Int64 and UInt64 checks the destination range.
+
+Use `zip_promoted` with a common callback input type to apply these conversions
+to corresponding elements before arithmetic. Both operations visit elements
+in row-major order and report the first failed conversion as
+`CpuPromotionError.Inexact` with its flat index. A zip callback may have run
+for earlier pairs. The output uses the input allocator for a cast and the
+left allocator for a zip. The inputs remain available after either call.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
