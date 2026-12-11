@@ -1,0 +1,57 @@
+import std.gpu
+import std.mem
+
+use mem.Lender
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn increase(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn main() -> UInt8 {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return 0,
+        Err(_) => return 1,
+    }
+    let a = [Float32(1.0), 2.0, 3.0, 4.0]
+    let b = [Float32(2.0), 3.0, 4.0, 5.0]
+    defer let left = device.upload(a.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = device.upload(b.as_slice(), [UInt64(2), 2, 1]).unwrap()
+    let before_left = gpu.submit_map(left, double).unwrap()
+    let before_right = gpu.submit_map(right, increase).unwrap()
+    let product = gpu.batched_matmul_pending(before_left, before_right).unwrap()
+    let final = product.then_map(increase).unwrap()
+    defer let result = final.wait().unwrap()
+    defer let values = gpu.download(result).unwrap()
+    if result.dimensions() != [UInt64(2), 1, 1] || values.length() != 2 || values[0] != 23.0 || values[1] != 79.0 {
+        return 2
+    }
+
+    let invalid_left = gpu.submit_map(left, double).unwrap()
+    let invalid_right = gpu.submit_map(left, increase).unwrap()
+    match gpu.batched_matmul_pending(invalid_left, invalid_right) {
+        Err(Shape) => {},
+        Err(_) => return 3,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 4
+        },
+    }
+
+    let empty: [Float32; 0] = []
+    defer let empty_left = device.upload(empty.as_slice(), [UInt64(2), 1, 0]).unwrap()
+    defer let empty_right = device.upload(empty.as_slice(), [UInt64(2), 0, 1]).unwrap()
+    let pending_left = gpu.submit_map(empty_left, double).unwrap()
+    let pending_right = gpu.submit_map(empty_right, increase).unwrap()
+    let pending_zero = gpu.batched_matmul_pending(pending_left, pending_right).unwrap()
+    defer let zero_product = pending_zero.wait().unwrap()
+    defer let zeros = gpu.download(zero_product).unwrap()
+    if zero_product.dimensions() != [UInt64(2), 1, 1] || zeros.length() != 2 || zeros[0].to_bits() != 0 || zeros[1].to_bits() != 0 {
+        return 5
+    }
+    0
+}

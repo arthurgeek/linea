@@ -587,6 +587,9 @@ For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
 If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
 to queue the product without waiting for either input on the calling fiber.
+Use `gpu.batched_matmul_pending(left, right)` for independent matrix products
+on pending tensors with matching leading dimensions. The result can feed the
+next pending operation before either input completes.
 `pending.then_reduce_map(initial, map, combine)` uses the same ordered
 reduction as `gpu.reduce_map` and returns a
 pending scalar tensor. Each call still submits its operation and can report

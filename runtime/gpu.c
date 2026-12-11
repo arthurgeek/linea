@@ -3553,9 +3553,10 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
     return submit_matmul(left, right, output, kernel, rows, inner, columns, NULL, NULL);
 }
 
-long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
-                              unsigned long kernel, unsigned long batches, unsigned long rows,
-                              unsigned long inner, unsigned long columns) {
+static long submit_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns,
+                                  struct gpu_submission *prior, struct gpu_submission *right_prior) {
     if (!left || !right || !output || !kernel) return -EINVAL;
     /* When all three products have zero elements, no dimension reaches a shader. */
     if (!batches || (!rows && !columns) || (!inner && (!rows || !columns))) {
@@ -3583,7 +3584,29 @@ long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned 
     image.matrix_minimum = 0;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_batched_matmul", push, sizeof(push),
-                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+                        ceil_div(count, gpu_workgroup_width), 0, prior, right_prior);
+}
+
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                             unsigned long kernel, unsigned long batches, unsigned long rows,
+                             unsigned long inner, unsigned long columns) {
+    return submit_batched_matmul(left, right, output, kernel, batches, rows, inner, columns, NULL, NULL);
+}
+
+long linea_gpu_batched_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns) {
+    if (!left_pending || !right_pending) return -EINVAL;
+    struct gpu_submission *left_prior = (struct gpu_submission *)(uintptr_t)left_pending;
+    struct gpu_submission *right_prior = (struct gpu_submission *)(uintptr_t)right_pending;
+    long result = submit_batched_matmul(left, right, output, kernel, batches, rows, inner, columns,
+                                       left_prior, right_prior);
+    if (result >= 0) {
+        submission_release(left_prior);
+        submission_release(right_prior);
+    }
+    return result;
 }
 
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
