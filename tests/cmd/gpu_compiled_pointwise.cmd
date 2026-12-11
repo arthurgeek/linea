@@ -9,3 +9,4 @@ The entry points are launch-width alternatives for the same expression.
   >   END { exit !(length(bindings) == 2 && bindings[0] == 1 && bindings[1] == 1) }
   > ' expression.dis
   $ grep -q 'OpFunctionCall .*%linea_f32_mul ' expression.dis
+  $ grep -q 'OpStore .* %uint_7$' expression.dis

@@ -7835,6 +7835,10 @@ admitted combined kernel.
 `tensor.compile_pointwise[I, T](body)` retains a typed CPU callable.
 Running it maps each input element to one output in row-major order,
 preserving the input shape and using its CPU allocator.
+`tensor.elementwise[L, R, T](body)` retains a binary CPU callable.
+The plan's `run_zip(left, right)` accepts equally shaped inputs, combines
+corresponding elements in row-major order, and allocates the result in
+the left input's domain. It can be reused across shapes and ranks.
 `gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
 `gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
 statically established callables with the same intermediate type `M`.

@@ -327,7 +327,17 @@ unavailable, the program verifies both CPU results and prints
 `GPU: unavailable`. Construction and observation select placement. The
 numerical functions use the same operations on every backend.
 
-## Reuse a compiled device operation
+## Reuse a compiled tensor operation
+
+For a reusable binary CPU expression, select the callable with
+`tensor.elementwise(body)` and apply the plan with `run_zip(left, right)`.
+Each call pairs equally shaped tensors and allocates the output in the
+left input's domain. The same plan accepts a different shape or rank on
+another call.
+
+Use `gpu.compile_pointwise(body)` when a single scalar function composes
+several admitted helpers. Values passed between those helpers stay inside
+each device invocation.
 
 Compile two pointwise functions together when the second only needs the
 first result for the same element. The intermediate stays inside the
@@ -335,9 +345,9 @@ device invocation. Here the same compiled value accepts tensors of
 different ranks.
 
 On macOS with MoltenVK available, `nix develop --command zig build
-test-gpu-pointwise-fusion` checks the actual Vulkan calls for a compiled
-chain. It requires one compute dispatch and two device buffers and
-allocations, one each for the input and final output.
+test-gpu-pointwise-fusion` checks the actual Vulkan calls for both forms.
+Each run requires one compute dispatch, one queue submission, and two
+device buffers and allocations, one each for the input and final output.
 
 <!-- guide: check requires an available GPU device -->
 ```linea

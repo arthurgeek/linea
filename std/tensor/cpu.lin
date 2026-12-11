@@ -496,6 +496,30 @@ impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledPointwise[I, T]
     }
 }
 
+/// A reusable CPU expression over a pair of elements.
+@(opaque, copyable)
+struct Elementwise[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(left: L, right: R) -> T where carries(),
+}
+
+/// Prepare one CPU traversal of a binary expression.
+pub fn elementwise[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Elementwise[L, R, T] {
+    .{ body = copy(body) }
+}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned] Elementwise[L, R, T] {
+    /// Apply the expression to corresponding elements of equal-shaped tensors.
+    pub fn run_zip[let rank: UInt64, LS: CpuValues[L], RS: CpuValues[R]](
+        self: Self,
+        left: Tensor[L, rank, LS],
+        right: Tensor[R, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        left.zip_to(right, self.body)
+    }
+}
+
 /// Copy a typed numeric slice into CPU storage with a checked tensor shape.
 pub fn from_slice_typed[T: CpuArithmetic + Owned, let rank: UInt64](values: mem.Slice[T], shape: [UInt64; rank]) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], CpuError] {
     from_slice_typed_in(mem.system(), values, shape)
