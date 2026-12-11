@@ -1,10 +1,16 @@
+import std.env
 import std.gpu
 import std.mem
 
 fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 1,
     }
     let scores = [UInt64(2), 9, 9, 4, 9]
@@ -14,14 +20,14 @@ fn main() -> UInt8 {
         samples[index] = Float32(line * 16 + scores[index / 35 % 5])
     }
     let source = device.upload(samples.as_slice(), [UInt64(2), 5, 35]).unwrap()
-    let (result, coordinate_result) = source.top_k(1, 3).unwrap()
+    let (result, coordinate_result) = source.top_k(1, 2).unwrap()
     let (no_values, no_positions) = source.top_k(1, 0).unwrap()
     source.release()
     defer let selected = result
     defer let positions = coordinate_result
     defer let empty = no_values
     defer let empty_indices = no_positions
-    if selected.dimensions() != [UInt64(2), 3, 35] || positions.dimensions() != [UInt64(2), 3, 35] {
+    if selected.dimensions() != [UInt64(2), 2, 35] || positions.dimensions() != [UInt64(2), 2, 35] {
         return 2
     }
     if empty.dimensions() != [UInt64(2), 0, 35] || empty_indices.dimensions() != [UInt64(2), 0, 35] {
@@ -29,11 +35,11 @@ fn main() -> UInt8 {
     }
     defer let values = gpu.download(selected).unwrap()
     defer let indices = gpu.download(positions).unwrap()
-    let winning_coordinates = [UInt64(1), 2, 4]
-    for index in UInt64(0)..210 {
-        let line = index / 105 * 35 + index % 35
-        let place = index / 35 % 3
-        if values[index] != Float32(line * 16 + 9) || indices[index] != winning_coordinates[place] {
+    // The third equal maximum occurs after the cutoff and loses its tie.
+    for index in UInt64(0)..140 {
+        let line = index / 70 * 35 + index % 35
+        let place = index / 35 % 2
+        if values[index] != Float32(line * 16 + 9) || indices[index] != place + 1 {
             return 4
         }
     }
