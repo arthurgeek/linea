@@ -17,7 +17,7 @@ const required_device_programs = [_][]const u8{
     "tests/tensor/pad_gpu.lin",
     "tests/tensor/max_pool_gpu.lin",
     "tests/tensor/mean_pool.lin",
-    "tests/cmd/fixtures/resident_convolution.lin",
+    "runtime/tests/gpu_runtime/resident_convolution.lin",
 };
 
 const programs = [_][]const u8{
