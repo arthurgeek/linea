@@ -153,7 +153,7 @@ true of a different implementation.
 | [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
 | [0334](0334-fixed-array-columnar-storage-is-a-qualification.md) | Columnar storage qualifies a fixed array | Accepted; extended by 0336 |
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
-| [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322 |
+| [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322, extended by 0343 |
 | [0343](0343-tensor-slices-copy-a-checked-window.md) | Tensor slices copy a checked window | Accepted. Extends 0337 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
