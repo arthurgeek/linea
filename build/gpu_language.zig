@@ -12,6 +12,7 @@ const required_device_programs = [_][]const u8{
     "tests/tensor/gather_rows.lin",
     "tests/tensor/scatter_add_rows.lin",
     "tests/tensor/scatter_add_rows_workgroups.lin",
+    "tests/tensor/argmax_gpu.lin",
 };
 
 const programs = [_][]const u8{
