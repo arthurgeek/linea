@@ -1812,6 +1812,7 @@ static void narrowing(void) {
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 1, UINT32_MAX, 2) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, UINT32_MAX, 1, 2) == -EOVERFLOW);
     const unsigned long batched = (uintptr_t)&kernel;
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, 0, 1, 1, 1, 1) == -EINVAL);
     REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, wide, 1, 1, 1) == -EOVERFLOW);
     REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, UINT32_MAX, 0, 1) == -EOVERFLOW);
     REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, 1, UINT32_MAX, 1) == -EOVERFLOW);
