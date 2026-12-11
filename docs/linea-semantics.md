@@ -7827,6 +7827,19 @@ report `.UnsupportedFunction` when the pair has no admitted image.
 A deferred plan may run the map and reduction separately when both
 component kernels are available.
 
+`tensor.compile_pointwise[I, T](body)` retains a typed CPU callable.
+Running it maps each input element to one output in row-major order,
+preserving the input shape and using its CPU allocator.
+`gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
+`gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
+statically established callables with the same intermediate type `M`.
+It passes the first result's scalar bits to the second callable within the
+device invocation. The executable allocates the output in the input's
+allocation domain and creates no intermediate tensor. A nonempty run
+uses one dispatch. Unsupported functions or pairs report
+`.UnsupportedFunction` during compilation. A compiled device pointwise
+operation can also be submitted through the pending and deferred map APIs.
+
 `gpu.compile_map_reduce[I, T](map, combine)` and
 `gpu.compile_matmul_map[I, T](body)` select kernels without binding a
 tensor, seed, shape or device. Compilation reports unsupported callables

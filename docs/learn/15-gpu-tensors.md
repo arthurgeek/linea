@@ -327,6 +327,40 @@ numerical functions use the same operations on every backend.
 
 ## Reuse a compiled device operation
 
+Compile two pointwise functions together when the second only needs the
+first result for the same element. The intermediate stays inside the
+device invocation. Here the same compiled value accepts tensors of
+different ranks.
+
+<!-- guide: check requires an available GPU device -->
+```linea
+import std.gpu
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let operation = gpu.compile_pointwise_chain[Float32, Float32, Float32](double, shift)?
+    defer let device = gpu.Device.open()?
+    defer let vector = device.upload([Float32(3.0), 5.0].as_slice(), [UInt64(2)])?
+    defer let matrix = device.upload([Float32(3.0), 5.0].as_slice(), [UInt64(1), 2])?
+    defer let vector_result = operation.run(vector)?
+    defer let matrix_result = operation.run(matrix)?
+    defer let vector_values = gpu.download(vector_result)?
+    defer let matrix_values = gpu.download(matrix_result)?
+    let expected = [Float32(7.0), 11.0]
+    if vector_values.as_slice() != expected.as_slice() || matrix_values.as_slice() != expected.as_slice() {
+        return .Ok(1)
+    }
+    .Ok(0)
+}
+```
+
 `gpu.compile_map_reduce[I, T](map, combine)` admits a map and reduction once.
 Call `compiled.run(tensor, seed)` to supply the resident input and its seed.
 For a Float32 or Float64 matrix product followed by a pointwise operation,
