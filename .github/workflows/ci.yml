@@ -974,7 +974,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.fibers == 'run' && !github.event.pull_request.draft }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # A cold ARM64 runner builds the native and conformance tools before testing.
+    timeout-minutes: ${{ matrix.runner == 'ubuntu-24.04-arm' && 90 || 45 }}
     permissions:
       contents: read
     strategy:
