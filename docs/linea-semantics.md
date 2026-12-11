@@ -7718,6 +7718,10 @@ the same row-major accumulation order as the eager reduction.
 Each input coordinate receives the seed of its output group during
 backward evaluation. Duplicate and out-of-range axes report `Shape`.
 `sum_axis_keep_dims` is the one-axis form. An empty group sums to zero.
+`mean_axes_keep_dims` uses the same groups and divides each row-major sum
+by the group width. Backward divides each seed by that width before adding
+it to the matching input gradients. An empty group yields NaN and has no
+input gradients.
 Rank-two `matmul` records the ordinary matrix product.
 `batched_matmul` takes two nodes of rank at least two with equal leading
 extents and matching contraction extents. It multiplies and differentiates
