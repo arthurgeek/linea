@@ -3556,7 +3556,7 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
 long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
                               unsigned long kernel, unsigned long batches, unsigned long rows,
                               unsigned long inner, unsigned long columns) {
-    if (!left || !right || !output) return -EINVAL;
+    if (!left || !right || !output || !kernel) return -EINVAL;
     /* When all three products have zero elements, no dimension reaches a shader. */
     if (!batches || (!rows && !columns) || (!inner && (!rows || !columns))) {
         batches = rows = inner = columns = 0;
