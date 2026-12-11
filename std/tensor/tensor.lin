@@ -101,6 +101,10 @@ impl SortPlan {
     pub fn axis_stride(self: Self) -> UInt64 {
         self.stride
     }
+
+    fn line_origin(self: Self, index: UInt64) -> UInt64 {
+        (index / self.stride) * self.width * self.stride + index % self.stride
+    }
 }
 
 fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
@@ -424,6 +428,51 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
         }
         source
     }
+
+    fn input_index(self: Self, index: UInt64, input_length: UInt64) -> UInt64 {
+        // Valid broadcasting with the same element count keeps the flat order.
+        if input_length == self.count {
+            index
+        } else {
+            self.source_index(index)
+        }
+    }
+}
+
+fn broadcast_extent(left: UInt64, right: UInt64) -> Option[UInt64] {
+    if left == right || right == 1 {
+        .Some(left)
+    } else if left == 1 {
+        .Some(right)
+    } else {
+        .None
+    }
+}
+
+fn broadcast_shape[let left_rank: UInt64, let right_rank: UInt64, let output_rank: UInt64](left: [UInt64; left_rank], right: [UInt64; right_rank]) -> Option[[UInt64; output_rank]] {
+    let rank = if left_rank >= right_rank {
+        left_rank
+    } else {
+        right_rank
+    }
+    if output_rank != rank {
+        return .None
+    }
+    var shape: [UInt64; output_rank] = mem.filled(1)
+    for offset in UInt64(0)..output_rank {
+        let a = if offset < left_rank {
+            left[left_rank - 1 - offset]
+        } else {
+            UInt64(1)
+        }
+        let b = if offset < right_rank {
+            right[right_rank - 1 - offset]
+        } else {
+            UInt64(1)
+        }
+        shape[output_rank - 1 - offset] = broadcast_extent(a, b)?
+    }
+    .Some(shape)
 }
 
 fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
@@ -438,7 +487,7 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     for offset in UInt64(0)..input_rank {
         let input_extent = input[input_rank - 1 - offset]
         let axis = output_rank - 1 - offset
-        if input_extent != output[axis] && input_extent != 1 {
+        if broadcast_extent(input_extent, output[axis]) != .Some(output[axis]) {
             return .None
         }
         // Empty output has no source addresses to compute. For live output,
@@ -451,6 +500,139 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
         }
     }
     .Some(.{ shape = copy(output), strides, count })
+}
+
+@opaque
+struct PermutationPlan[let rank: UInt64] {
+    indexing: BroadcastPlan[rank],
+}
+
+impl[let rank: UInt64] PermutationPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        self.indexing.dimensions()
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        self.indexing.source_strides()
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.indexing.length()
+    }
+}
+
+fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank]) -> Option[PermutationPlan[rank]] {
+    var used: [Bool; rank] = mem.filled(false)
+    var shape: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        let source = axes[axis]
+        if source >= rank || used[source] {
+            return .None
+        }
+        used[source] = true
+        shape[axis] = input[source]
+    }
+    let count = element_count(input) else {
+        return .None
+    }
+    var strides: [UInt64; rank] = mem.filled(0)
+    if count != 0 {
+        var input_strides: [UInt64; rank] = mem.filled(0)
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            input_strides[axis] = stride
+            stride *= input[axis]
+        }
+        for axis in UInt64(0)..rank {
+            strides[axis] = input_strides[axes[axis]]
+        }
+    }
+    .Some(.{ indexing = .{ shape, strides, count } })
+}
+
+@opaque
+struct RowGatherPlan {
+    ids: mem.Slice[UInt32],
+    input: [UInt64; 2],
+    input_count: UInt64,
+    output_count: UInt64,
+}
+
+impl RowGatherPlan {
+    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
+        copy(self.ids)
+    }
+
+    pub fn source_dimensions(self: Self) -> [UInt64; 2] {
+        copy(self.input)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        [self.ids.length(), self.input[1]]
+    }
+}
+
+fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
+    for row in UInt64(0)..ids.length() {
+        if UInt64(ids[row]) >= rows {
+            return false
+        }
+    }
+    true
+}
+
+internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
+    let input_count = element_count(input)?
+    let output_count = element_count([ids.length(), input[1]])?
+    if !row_ids_in_bounds(ids, input[0]) {
+        return .None
+    }
+    .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
+}
+
+@opaque
+struct RowScatterPlan {
+    ids: mem.Slice[UInt32],
+    output: [UInt64; 2],
+    input_count: UInt64,
+    output_count: UInt64,
+}
+
+impl RowScatterPlan {
+    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
+        copy(self.ids)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        copy(self.output)
+    }
+}
+
+internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: UInt64) -> Option[RowScatterPlan] where carries(.Some: ids) {
+    if ids.length() != input[0] || !row_ids_in_bounds(ids, rows) {
+        return .None
+    }
+    let output = [rows, input[1]]
+    let output_count = element_count(output)?
+    let input_count = element_count(input)?
+    .Some(.{ ids = copy(ids), output, input_count, output_count })
 }
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
@@ -943,19 +1125,41 @@ test "tensor reshape handles scalar and empty shapes without allocating element 
     testing.assert_eq(empty_matrix.values().length(), UInt64(0), "empty reshape acquired a value")?
 }
 
+struct MatrixProductPlan[let rank: UInt64] {
+    shape: [UInt64; rank],
+    count: UInt64,
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+}
+
+fn matrix_product_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank]) -> Option[MatrixProductPlan[rank]] {
+    if rank < 2 {
+        return .None
+    }
+    let rows_axis = rank - 2
+    let columns_axis = rank - 1
+    for axis in UInt64(0)..rows_axis {
+        if left[axis] != right[axis] {
+            return .None
+        }
+    }
+    if left[columns_axis] != right[rows_axis] {
+        return .None
+    }
+    var shape = copy(left)
+    shape[columns_axis] = right[columns_axis]
+    let count = element_count(shape)?
+    .Some(.{ shape, count, rows = left[rows_axis], inner = left[columns_axis], columns = right[columns_axis] })
+}
+
 impl[T, S: Storage[T]] Tensor[T, 2, S] {
     pub fn matmul(self: Self, right: Self) -> Result[Self, S.Error] where carries(.Ok: self, right) {
-        let rows = self.shape[0]
-        let inner = self.shape[1]
-        let columns = right.shape[1]
-        if inner != right.shape[0] {
+        let plan = matrix_product_plan(self.shape, right.shape) else {
             return .Err(S.shape_error())
         }
-        if element_count([rows, columns]).is_none() {
-            return .Err(S.shape_error())
-        }
-        let data = self.data.matmul(right.data, rows, inner, columns)?
-        Tensor.from_storage(data, [rows, columns])
+        let data = self.data.matmul(right.data, plan.rows, plan.inner, plan.columns)?
+        Tensor.from_storage(data, plan.shape)
     }
 }
 

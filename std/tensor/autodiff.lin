@@ -14,6 +14,10 @@ internal trait GradientFloat: CpuArithmetic + Equatable {
     fn gradient_subtract(self: Self, right: Self) -> Self where carries()
 
     fn gradient_divide(self: Self, right: Self) -> Self where carries()
+
+    fn gradient_less(self: Self, right: Self) -> Bool
+
+    fn gradient_exp(self: Self) -> Self
 }
 
 impl GradientFloat for Float32 {
@@ -27,6 +31,14 @@ impl GradientFloat for Float32 {
 
     fn gradient_divide(self: Self, right: Self) -> Self where carries() {
         self / right
+    }
+
+    fn gradient_less(self: Self, right: Self) -> Bool {
+        self < right
+    }
+
+    fn gradient_exp(self: Self) -> Self {
+        self.exp()
     }
 }
 
@@ -42,29 +54,44 @@ impl GradientFloat for Float64 {
     fn gradient_divide(self: Self, right: Self) -> Self where carries() {
         self / right
     }
+
+    fn gradient_less(self: Self, right: Self) -> Bool {
+        self < right
+    }
+
+    fn gradient_exp(self: Self) -> Self {
+        self.exp()
+    }
 }
 
 fn gradient_finite[T: GradientFloat](value: T) -> Bool {
     value.gradient_subtract(value) == T.cpu_zero()
 }
 
-fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, denominator: T, quotient: T) -> T where carries() {
+fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, numerator: T, denominator: T, quotient: T) -> T where carries() {
     let zero = T.cpu_zero()
     let term = numerator_term.cpu_multiply(quotient)
     if gradient_finite(term) && term != zero {
         return term
     }
-    if incoming != zero && denominator != zero && quotient != zero && gradient_finite(incoming) && gradient_finite(denominator) && gradient_finite(quotient) {
-        // Try the alternate evaluation order if the earlier rounding lost range.
-        let alternate = incoming.cpu_multiply(quotient).gradient_divide(denominator)
-        if gradient_finite(alternate) && alternate != zero {
-            return alternate
-        }
+    if incoming == zero || denominator == zero || !gradient_finite(incoming) || !gradient_finite(denominator) {
+        return term
+    }
+    let alternate = if quotient != zero && gradient_finite(quotient) {
+        incoming.cpu_multiply(quotient).gradient_divide(denominator)
+    } else if numerator != zero && gradient_finite(numerator) {
+        // If the forward quotient lost range, apply the seed before completing division.
+        numerator_term.cpu_multiply(numerator).gradient_divide(denominator)
+    } else {
+        return term
+    }
+    if gradient_finite(alternate) && alternate != zero {
+        return alternate
     }
     term
 }
 
-/// A differentiable equal-shape elementwise operation.
+/// A differentiable elementwise operation.
 @(copyable, derive(Equatable, Release))
 pub enum GradientBinary {
     Add,
@@ -74,13 +101,19 @@ pub enum GradientBinary {
 }
 
 @(copyable, derive(Release))
-enum GradientOp {
+enum GradientOp[let rank: UInt64] {
     Input,
     Binary(GradientBinary),
     Broadcast,
+    Reshape,
+    Permute([UInt64; rank]),
+    GatherRows([UInt64; 3]),
+    ScatterAddRows([UInt64; 3]),
+    Exp,
     Sum,
     SumAxis,
-    Matmul([UInt64; 2]),
+    SoftmaxAxis(UInt64),
+    Matmul([UInt64; 3]),
     OpaqueMap,
 }
 
@@ -88,10 +121,11 @@ enum GradientOp {
 struct GradientNode[let rank: UInt64] {
     shape: [UInt64; rank],
     start: UInt64,
+    adjoint_start: UInt64,
     count: UInt64,
     left: UInt64,
     right: UInt64,
-    operation: GradientOp,
+    operation: GradientOp[rank],
 }
 
 /// An eager reverse-mode recording for CPU Float32 or Float64 tensors.
@@ -101,6 +135,8 @@ struct GradientNode[let rank: UInt64] {
 struct GradientTape[T: GradientFloat + Owned, let rank: UInt64] {
     nodes: mem.Vec[GradientNode[rank]],
     values: mem.Vec[T],
+    row_indices: mem.Vec[UInt32],
+    adjoint_count: UInt64,
 }
 
 /// Gradients of one recording, indexed by the corresponding node numbers.
@@ -124,28 +160,42 @@ fn gradient_oom(sink cause: mem.Oom) -> GradientError {
 fn gradient_tensor[T: GradientFloat + Owned, let rank: UInt64](
     values: mem.Slice[T],
     node: GradientNode[rank],
+    start: UInt64,
 ) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
-    from_slice_typed(values.subspan(node.start, node.count).unwrap(), node.shape).map_err(gradient_error)
+    from_slice_typed(values.subspan(start, node.count).unwrap(), node.shape).map_err(gradient_error)
 }
 
 impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
     pub fn new() -> Self {
-        .{ nodes = mem.Vec.new(), values = mem.Vec.new() }
+        .{ nodes = mem.Vec.new(), values = mem.Vec.new(), row_indices = mem.Vec.new(), adjoint_count = 0 }
     }
 
-    fn reserve_node(inout self: Self, count: UInt64) -> Result[(), GradientError] {
+    fn reserve_node(inout self: Self, count: UInt64, store_forward: Bool = true) -> Result[(), GradientError] {
         let limit = UInt64.max / T.cpu_bytes()
-        if count > limit - self.values.length() {
+        if count > limit - self.adjoint_count {
             return .Err(.Shape)
         }
         &self.nodes.reserve(1).map_err(gradient_oom)?
-        &self.values.reserve(count).map_err(gradient_oom)
+        if store_forward {
+            &self.values.reserve(count).map_err(gradient_oom)?
+        }
+        .Ok(())
     }
 
-    fn record(inout self: Self, node: GradientNode[rank]) -> UInt64 {
+    fn record(inout self: Self, shape: [UInt64; rank], start: UInt64, count: UInt64, left: UInt64, right: UInt64, operation: GradientOp[rank]) -> UInt64 {
         let index = self.nodes.length()
-        &self.nodes.push(copy(node)).unwrap()
+        &self.nodes.push(.{ shape = copy(shape), start, adjoint_start = self.adjoint_count, count, left, right, operation = copy(operation) }).unwrap()
+        self.adjoint_count += count
         index
+    }
+
+    fn record_row_indices(inout self: Self, ids: mem.Slice[UInt32], rows: UInt64) -> Result[UInt64, GradientError] {
+        let first = self.row_indices.length()
+        &self.row_indices.reserve(rows).map_err(gradient_oom)?
+        for row in UInt64(0)..rows {
+            &self.row_indices.push(ids[row]).unwrap()
+        }
+        .Ok(first)
     }
 
     pub fn input[S: CpuValues[T]](inout self: Self, tensor: Tensor[T, rank, S]) -> Result[UInt64, GradientError] {
@@ -156,23 +206,46 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         for i in UInt64(0)..count {
             &self.values.push(copy(values[i])).unwrap()
         }
-        .Ok(&self.record(.{ shape = tensor.dimensions(), start, count, left = 0, right = 0, operation = .Input }))
+        .Ok(&self.record(tensor.dimensions(), start, count, left: 0, right: 0, operation: .Input))
     }
 
     pub fn binary(inout self: Self, left: UInt64, right: UInt64, operation: GradientBinary) -> Result[UInt64, GradientError] {
         if left >= self.nodes.length() || right >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
-        let a = copy(self.nodes[left])
-        let b = copy(self.nodes[right])
-        if a.shape != b.shape {
+        let shape = copy(self.nodes[left].shape)
+        if shape != self.nodes[right].shape {
             return .Err(.Shape)
         }
+        &self.record_binary(left, right, shape, operation)
+    }
+
+    /// Record one binary operation over compatible shapes without expanding either input.
+    pub fn binary_broadcast(inout self: Self, left: UInt64, right: UInt64, operation: GradientBinary) -> Result[UInt64, GradientError] {
+        if left >= self.nodes.length() || right >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let shape = broadcast_shape[rank, rank, rank](self.nodes[left].shape, self.nodes[right].shape) else {
+            return .Err(.Shape)
+        }
+        &self.record_binary(left, right, shape, operation)
+    }
+
+    fn record_binary(inout self: Self, left: UInt64, right: UInt64, shape: [UInt64; rank], operation: GradientBinary) -> Result[UInt64, GradientError] {
+        let a = copy(self.nodes[left])
+        let b = copy(self.nodes[right])
+        let left_plan = broadcast_plan(a.shape, shape) else {
+            return .Err(.Shape)
+        }
+        let right_plan = broadcast_plan(b.shape, shape) else {
+            return .Err(.Shape)
+        }
+        let count = left_plan.length()
         let start = self.values.length()
-        &self.reserve_node(a.count)?
-        for i in UInt64(0)..a.count {
-            let x = copy(self.values[a.start + i])
-            let y = copy(self.values[b.start + i])
+        &self.reserve_node(count)?
+        for i in UInt64(0)..count {
+            let x = copy(self.values[a.start + left_plan.input_index(i, a.count)])
+            let y = copy(self.values[b.start + right_plan.input_index(i, b.count)])
             let value = match operation {
                 Add => x.cpu_add(y),
                 Subtract => x.gradient_subtract(y),
@@ -181,7 +254,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             }
             &self.values.push(value).unwrap()
         }
-        .Ok(&self.record(.{ shape = copy(a.shape), start, count = a.count, left, right, operation = .Binary(operation) }))
+        .Ok(&self.record(shape, start, count, left, right, .Binary(operation)))
     }
 
     pub fn broadcast_to(inout self: Self, input: UInt64, shape: [UInt64; rank]) -> Result[UInt64, GradientError] {
@@ -199,7 +272,39 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             let value = copy(self.values[source.start + plan.source_index(i)])
             &self.values.push(value).unwrap()
         }
-        .Ok(&self.record(.{ shape = copy(shape), start, count, left = input, right = 0, operation = .Broadcast }))
+        .Ok(&self.record(shape, start, count, input, right: 0, operation: .Broadcast))
+    }
+
+    /// Reinterpret the same forward values with a different shape at this tape's rank.
+    pub fn reshape(inout self: Self, input: UInt64, shape: [UInt64; rank]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        if element_count(shape) != .Some(source.count) {
+            return .Err(.Shape)
+        }
+        &self.reserve_node(source.count, store_forward: false)?
+        .Ok(&self.record(shape, source.start, source.count, input, right: 0, operation: .Reshape))
+    }
+
+    /// Reorder axes using an output-axis to input-axis mapping.
+    pub fn permute_axes(inout self: Self, input: UInt64, axes: [UInt64; rank]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = permutation_plan(source.shape, axes) else {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(source.count)?
+        for i in UInt64(0)..source.count {
+            let index = source.start + plan.indexing.source_index(i)
+            let value = copy(self.values[index])
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(plan.dimensions(), start, source.count, input, right: 0, operation: .Permute(copy(axes))))
     }
 
     /// Record a CPU map without a derivative rule. Backward reports
@@ -215,7 +320,22 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             let value = body(self.values[source.start + i])
             &self.values.push(value).unwrap()
         }
-        .Ok(&self.record(.{ shape = copy(source.shape), start, count = source.count, left = input, right = 0, operation = .OpaqueMap }))
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .OpaqueMap))
+    }
+
+    /// Record elementwise exponentiation with its derivative.
+    pub fn exp(inout self: Self, input: UInt64) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let start = self.values.length()
+        &self.reserve_node(source.count)?
+        for i in UInt64(0)..source.count {
+            let value = self.values[source.start + i].gradient_exp()
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .Exp))
     }
 
     /// Reduce all elements in row-major order and retain the recording rank
@@ -232,7 +352,8 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             total = total.cpu_add(self.values[source.start + i])
         }
         &self.values.push(total).unwrap()
-        .Ok(&self.record(.{ shape = mem.filled(UInt64(1)), start, count = 1, left = input, right = 0, operation = .Sum }))
+        let shape: [UInt64; rank] = mem.filled(1)
+        .Ok(&self.record(shape, start, 1, input, right: 0, operation: .Sum))
     }
 
     /// Sum each line along an axis and keep that axis at extent one.
@@ -252,21 +373,61 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         let start = self.values.length()
         &self.reserve_node(count)?
         for i in UInt64(0)..count {
-            let origin = (i / line.stride) * line.width * line.stride + i % line.stride
+            let origin = line.line_origin(i)
             var total = T.cpu_zero()
             for coordinate in UInt64(0)..line.width {
                 total = total.cpu_add(self.values[source.start + origin + coordinate * line.stride])
             }
             &self.values.push(total).unwrap()
         }
-        .Ok(&self.record(.{ shape, start, count, left = input, right = 0, operation = .SumAxis }))
+        .Ok(&self.record(shape, start, count, input, right: 0, operation: .SumAxis))
+    }
+
+    /// Normalize along one axis after centering each line at its maximum.
+    pub fn softmax(inout self: Self, input: UInt64, axis: UInt64) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let line = axis_line_plan(source.shape, axis) else {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(source.count)?
+        for _ in UInt64(0)..source.count {
+            &self.values.push(T.cpu_zero()).unwrap()
+        }
+        if source.count != 0 {
+            for group in UInt64(0)..(source.count / line.width) {
+                let origin = line.line_origin(group)
+                var maximum = copy(self.values[source.start + origin])
+                for coordinate in UInt64(1)..line.width {
+                    let value = copy(self.values[source.start + origin + coordinate * line.stride])
+                    if value != value || maximum.gradient_less(value) {
+                        maximum = value
+                    }
+                }
+                var total = T.cpu_zero()
+                for coordinate in UInt64(0)..line.width {
+                    let index = origin + coordinate * line.stride
+                    let weight = self.values[source.start + index].gradient_subtract(maximum).gradient_exp()
+                    self.values[start + index] = copy(weight)
+                    total = total.cpu_add(weight)
+                }
+                for coordinate in UInt64(0)..line.width {
+                    let index = start + origin + coordinate * line.stride
+                    self.values[index] = self.values[index].gradient_divide(total)
+                }
+            }
+        }
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .SoftmaxAxis(axis)))
     }
 
     pub fn value(self: Self, node: UInt64) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
         if node >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
-        gradient_tensor(self.values.as_slice(), self.nodes[node])
+        gradient_tensor(self.values.as_slice(), self.nodes[node], self.nodes[node].start)
     }
 
     /// Seed a single-element output with one and accumulate its adjoints.
@@ -280,7 +441,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             return .Err(.Shape)
         }
         let seed = [T.gradient_one()]
-        self.reverse(output, root.start, seed.as_slice())
+        self.reverse(output, root.adjoint_start, seed.as_slice())
     }
 
     /// Backpropagate a caller-supplied gradient with the output's exact shape.
@@ -293,7 +454,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         if root.shape != seed.dimensions() {
             return .Err(.Shape)
         }
-        self.reverse(output, root.start, seed.values())
+        self.reverse(output, root.adjoint_start, seed.values())
     }
 
     fn reverse(self: Self, output: UInt64, start: UInt64, seed: mem.Slice[T]) -> Result[Gradients[T, rank], GradientError] {
@@ -305,8 +466,8 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &nodes.push(copy(self.nodes[i])).unwrap()
             &active.push(false).unwrap()
         }
-        defer var adjoints: mem.Vec[T] = allocate_in(mem.system(), self.values.length()).map_err(gradient_error)?
-        for _ in UInt64(0)..self.values.length() {
+        defer var adjoints: mem.Vec[T] = allocate_in(mem.system(), self.adjoint_count).map_err(gradient_error)?
+        for _ in UInt64(0)..self.adjoint_count {
             &adjoints.push(T.cpu_zero()).unwrap()
         }
         active[output] = true
@@ -323,26 +484,42 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             match copy(node.operation) {
                 Input => (),
                 OpaqueMap => return .Err(.UnsupportedDerivative),
+                Exp => {
+                    active[node.left] = true
+                    let start = nodes[node.left].adjoint_start
+                    for i in UInt64(0)..node.count {
+                        let target = start + i
+                        let incoming = copy(adjoints[node.adjoint_start + i])
+                        let contribution = incoming.cpu_multiply(self.values[node.start + i])
+                        adjoints[target] = adjoints[target].cpu_add(contribution)
+                    }
+                },
                 Binary(operation) => {
                     active[node.left] = true
                     active[node.right] = true
-                    let left = nodes[node.left].start
-                    let right = nodes[node.right].start
+                    let a = copy(nodes[node.left])
+                    let b = copy(nodes[node.right])
+                    let left_plan = broadcast_plan(a.shape, node.shape).unwrap()
+                    let right_plan = broadcast_plan(b.shape, node.shape).unwrap()
                     for i in UInt64(0)..node.count {
-                        let incoming = copy(adjoints[node.start + i])
+                        let left_index = left_plan.input_index(i, a.count)
+                        let right_index = right_plan.input_index(i, b.count)
+                        let left = a.adjoint_start + left_index
+                        let right = b.adjoint_start + right_index
+                        let incoming = copy(adjoints[node.adjoint_start + i])
                         let dx = match operation {
-                            Multiply => incoming.cpu_multiply(self.values[right + i]),
-                            Divide => incoming.gradient_divide(self.values[right + i]),
+                            Multiply => incoming.cpu_multiply(self.values[b.start + right_index]),
+                            Divide => incoming.gradient_divide(self.values[b.start + right_index]),
                             _ => copy(incoming),
                         }
-                        adjoints[left + i] = adjoints[left + i].cpu_add(dx)
-                        let other = copy(adjoints[right + i])
-                        adjoints[right + i] = match operation {
+                        adjoints[left] = adjoints[left].cpu_add(dx)
+                        let other = copy(adjoints[right])
+                        adjoints[right] = match operation {
                             Add => other.cpu_add(incoming),
                             Subtract => other.gradient_subtract(incoming),
-                            Multiply => other.cpu_add(incoming.cpu_multiply(self.values[left + i])),
+                            Multiply => other.cpu_add(incoming.cpu_multiply(self.values[a.start + left_index])),
                             // Reuse the rounded quotient and avoid squaring the denominator.
-                            Divide => other.gradient_subtract(quotient_denominator_term(incoming, dx, self.values[right + i], self.values[node.start + i])),
+                            Divide => other.gradient_subtract(quotient_denominator_term(incoming, dx, self.values[a.start + left_index], self.values[b.start + right_index], self.values[node.start + i])),
                         }
                     }
                 },
@@ -351,16 +528,63 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     let source = copy(nodes[node.left])
                     let plan = broadcast_plan(source.shape, node.shape).unwrap()
                     for i in UInt64(0)..node.count {
-                        let target = source.start + plan.source_index(i)
-                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.start + i])
+                        let target = source.adjoint_start + plan.source_index(i)
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + i])
+                    }
+                },
+                Reshape => {
+                    active[node.left] = true
+                    let start = nodes[node.left].adjoint_start
+                    for i in UInt64(0)..node.count {
+                        let target = start + i
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + i])
+                    }
+                },
+                Permute(axes) => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    let plan = permutation_plan(source.shape, axes).unwrap()
+                    for i in UInt64(0)..node.count {
+                        let target = source.adjoint_start + plan.indexing.source_index(i)
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + i])
+                    }
+                },
+                GatherRows(geometry) => {
+                    active[node.left] = true
+                    let start = nodes[node.left].adjoint_start
+                    let first_index = geometry[0]
+                    let rows = geometry[1]
+                    let width = geometry[2]
+                    for row in UInt64(0)..rows {
+                        let source = UInt64(self.row_indices[first_index + row]) * width
+                        for column in UInt64(0)..width {
+                            let target = start + source + column
+                            let incoming = copy(adjoints[node.adjoint_start + row * width + column])
+                            adjoints[target] = adjoints[target].cpu_add(incoming)
+                        }
+                    }
+                },
+                ScatterAddRows(geometry) => {
+                    active[node.left] = true
+                    let start = nodes[node.left].adjoint_start
+                    let first_index = geometry[0]
+                    let rows = geometry[1]
+                    let width = geometry[2]
+                    for row in UInt64(0)..rows {
+                        let destination = UInt64(self.row_indices[first_index + row]) * width
+                        for column in UInt64(0)..width {
+                            let target = start + row * width + column
+                            let incoming = copy(adjoints[node.adjoint_start + destination + column])
+                            adjoints[target] = adjoints[target].cpu_add(incoming)
+                        }
                     }
                 },
                 Sum => {
                     active[node.left] = true
                     let source = copy(nodes[node.left])
                     for i in UInt64(0)..source.count {
-                        let target = source.start + i
-                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.start])
+                        let target = source.adjoint_start + i
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start])
                     }
                 },
                 SumAxis => {
@@ -368,27 +592,55 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     let source = copy(nodes[node.left])
                     let plan = broadcast_plan(node.shape, source.shape).unwrap()
                     for i in UInt64(0)..source.count {
-                        let target = source.start + i
-                        let incoming = copy(adjoints[node.start + plan.source_index(i)])
+                        let target = source.adjoint_start + i
+                        let incoming = copy(adjoints[node.adjoint_start + plan.source_index(i)])
                         adjoints[target] = adjoints[target].cpu_add(incoming)
+                    }
+                },
+                SoftmaxAxis(axis) => {
+                    active[node.left] = true
+                    if node.count == 0 {
+                        continue
+                    }
+                    let source = nodes[node.left].adjoint_start
+                    let line = axis_line_plan(node.shape, axis).unwrap()
+                    for group in UInt64(0)..(node.count / line.width) {
+                        let origin = line.line_origin(group)
+                        var dot = T.cpu_zero()
+                        for coordinate in UInt64(0)..line.width {
+                            let index = origin + coordinate * line.stride
+                            let weight = self.values[node.start + index].cpu_multiply(adjoints[node.adjoint_start + index])
+                            dot = dot.cpu_add(weight)
+                        }
+                        for coordinate in UInt64(0)..line.width {
+                            let index = origin + coordinate * line.stride
+                            let incoming = adjoints[node.adjoint_start + index].gradient_subtract(dot)
+                            let contribution = self.values[node.start + index].cpu_multiply(incoming)
+                            let target = source + index
+                            adjoints[target] = adjoints[target].cpu_add(contribution)
+                        }
                     }
                 },
                 Matmul(dimensions) => {
                     active[node.left] = true
                     active[node.right] = true
-                    let left = nodes[node.left].start
-                    let right = nodes[node.right].start
-                    let inner = dimensions[0]
-                    let columns = dimensions[1]
+                    let left = copy(nodes[node.left])
+                    let right = copy(nodes[node.right])
+                    let rows = dimensions[0]
+                    let inner = dimensions[1]
+                    let columns = dimensions[2]
                     for index in UInt64(0)..node.count {
                         let row = index / columns
+                        let batch = row / rows
                         let column = index % columns
-                        let incoming = copy(adjoints[node.start + index])
+                        let incoming = copy(adjoints[node.adjoint_start + index])
                         for k in UInt64(0)..inner {
-                            let a = left + row * inner + k
-                            let b = right + k * columns + column
-                            adjoints[a] = adjoints[a].cpu_add(incoming.cpu_multiply(self.values[b]))
-                            adjoints[b] = adjoints[b].cpu_add(self.values[a].cpu_multiply(incoming))
+                            let a_index = row * inner + k
+                            let b_index = (batch * inner + k) * columns + column
+                            let a = left.adjoint_start + a_index
+                            let b = right.adjoint_start + b_index
+                            adjoints[a] = adjoints[a].cpu_add(incoming.cpu_multiply(self.values[right.start + b_index]))
+                            adjoints[b] = adjoints[b].cpu_add(self.values[left.start + a_index].cpu_multiply(incoming))
                         }
                     }
                 },
@@ -396,48 +648,114 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         }
         .Ok(.{ nodes, values = adjoints })
     }
-}
 
-impl[T: GradientFloat + Owned] GradientTape[T, 2] {
-    pub fn matmul(inout self: Self, left: UInt64, right: UInt64) -> Result[UInt64, GradientError] {
+    /// Record one matrix product for each matching pair of leading coordinates.
+    pub fn batched_matmul(inout self: Self, left: UInt64, right: UInt64) -> Result[UInt64, GradientError] {
         if left >= self.nodes.length() || right >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
         let a = copy(self.nodes[left])
         let b = copy(self.nodes[right])
-        let rows = a.shape[0]
-        let inner = a.shape[1]
-        let right_rows = b.shape[0]
-        let columns = b.shape[1]
-        let shape = [rows, columns]
-        let count = element_count(shape) else {
+        let plan = matrix_product_plan(a.shape, b.shape) else {
             return .Err(.Shape)
         }
-        if inner != right_rows {
-            return .Err(.Shape)
-        }
+        let rows = plan.rows
+        let inner = plan.inner
+        let columns = plan.columns
         let start = self.values.length()
-        &self.reserve_node(count)?
-        for index in UInt64(0)..count {
+        &self.reserve_node(plan.count)?
+        for index in UInt64(0)..plan.count {
             let row = index / columns
+            let batch = row / rows
             let column = index % columns
             var total = T.cpu_zero()
             for k in UInt64(0)..inner {
                 let x = copy(self.values[a.start + row * inner + k])
-                let y = copy(self.values[b.start + k * columns + column])
+                let y = copy(self.values[b.start + (batch * inner + k) * columns + column])
                 total = total.cpu_add(x.cpu_multiply(y))
             }
             &self.values.push(total).unwrap()
         }
-        .Ok(&self.record(.{ shape, start, count, left, right, operation = .Matmul([inner, columns]) }))
+        .Ok(&self.record(plan.shape, start, plan.count, left, right, .Matmul([rows, inner, columns])))
+    }
+}
+
+impl[T: GradientFloat + Owned] GradientTape[T, 2] {
+    pub fn matmul(inout self: Self, left: UInt64, right: UInt64) -> Result[UInt64, GradientError] {
+        &self.batched_matmul(left, right)
+    }
+
+    /// Gather rows by index. The tape owns the indices needed by backward.
+    pub fn gather_rows(inout self: Self, input: UInt64, ids: mem.Slice[UInt32]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = row_gather_plan(source.shape, ids) else {
+            return .Err(.Shape)
+        }
+        let shape = plan.dimensions()
+        let count = plan.length()
+        let width = shape[1]
+        let rows = if count == 0 {
+            UInt64(0)
+        } else {
+            shape[0]
+        }
+        let start = self.values.length()
+        &self.reserve_node(count)?
+        let first_index = &self.record_row_indices(ids, rows)?
+        for row in UInt64(0)..rows {
+            let source_start = source.start + UInt64(ids[row]) * width
+            for column in UInt64(0)..width {
+                let value = copy(self.values[source_start + column])
+                &self.values.push(value).unwrap()
+            }
+        }
+        .Ok(&self.record(shape, start, count, input, right: 0, operation: .GatherRows([first_index, rows, width])))
+    }
+
+    /// Add each input row to its destination and differentiate every update separately.
+    pub fn scatter_add_rows(inout self: Self, input: UInt64, ids: mem.Slice[UInt32], rows: UInt64) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = row_scatter_plan(source.shape, ids, rows) else {
+            return .Err(.Shape)
+        }
+        let shape = plan.dimensions()
+        let count = plan.length()
+        let width = shape[1]
+        let updates = if source.count == 0 {
+            UInt64(0)
+        } else {
+            source.shape[0]
+        }
+        let start = self.values.length()
+        &self.reserve_node(count)?
+        let first_index = &self.record_row_indices(ids, updates)?
+        for _ in UInt64(0)..count {
+            &self.values.push(T.cpu_zero()).unwrap()
+        }
+        for row in UInt64(0)..updates {
+            let destination = start + UInt64(ids[row]) * width
+            let source_start = source.start + row * width
+            for column in UInt64(0)..width {
+                let target = destination + column
+                self.values[target] = self.values[target].cpu_add(self.values[source_start + column])
+            }
+        }
+        .Ok(&self.record(shape, start, count, input, right: 0, operation: .ScatterAddRows([first_index, updates, width])))
     }
 }
 
 impl[T: GradientFloat + Owned, let rank: UInt64] Release for GradientTape[T, rank] {
     fn release(sink self: Self) {
-        let GradientTape { nodes, values } = self
+        let GradientTape { nodes, values, row_indices, adjoint_count: _ } = self
         nodes.release()
         values.release()
+        row_indices.release()
     }
 }
 
@@ -446,7 +764,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] Gradients[T, rank] {
         if node >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
-        gradient_tensor(self.values.as_slice(), self.nodes[node])
+        gradient_tensor(self.values.as_slice(), self.nodes[node], self.nodes[node].adjoint_start)
     }
 }
 

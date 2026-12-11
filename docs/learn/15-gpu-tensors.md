@@ -382,10 +382,16 @@ element, `tape.backward(node)` starts with a gradient of one. For a tensor
 output, `tape.backward_seeded(node, seed)` takes the gradient of each
 output element from a tensor with the same dimensions.
 Use `gradients.value(input_node)` to recover an input's gradient.
+Use `&tape.reshape(node, shape)` to change a node's dimensions without copying
+its forward values. The shape must keep the tape's rank and the node's element
+count. In `&tape.permute_axes(node, axes)`, each entry names the input axis
+for that output position. For example, `[1, 2, 0]` changes shape `[2, 3, 4]`
+to `[3, 4, 2]`. Backward evaluation returns contributions to the original
+coordinates for both operations.
 Use `&tape.binary(left, right, .Divide)` to divide corresponding values.
-To divide by a row of values, first record `broadcast_to` for that row.
-During backward evaluation, its gradient sums the contributions from
-each row that used it.
+Use `&tape.binary_broadcast(left, right, .Divide)` to divide by a row of
+values. It records one node for the operation. During backward evaluation,
+the gradient of the divisor sums the contributions from each row that used it.
 
 ```linea
 import std.tensor
@@ -396,8 +402,7 @@ fn main() -> UInt8 {
     defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
     let left = &tape.input(input).unwrap()
     let right = &tape.input(divisor).unwrap()
-    let expanded = &tape.broadcast_to(right, [UInt64(2), 2]).unwrap()
-    let divided = &tape.binary(left, expanded, .Divide).unwrap()
+    let divided = &tape.binary_broadcast(left, right, .Divide).unwrap()
     let loss = &tape.sum(divided).unwrap()
     defer let gradients = tape.backward(loss).unwrap()
     defer let gradient = gradients.value(right).unwrap()
@@ -413,7 +418,22 @@ keeps that axis at extent one. For an input of shape `[2, 3, 2]`,
 summing axis one gives shape `[2, 1, 2]`. During backward evaluation,
 the gradient at each output coordinate is added to the gradients at all
 three contributing input coordinates. An empty line sums to zero and contributes no input
-gradients. An ordinary function recorded with `tape.map` can supply a
+gradients. `&tape.batched_matmul(left, right)` uses the last two axes for the
+matrix product. The leading axes must match. A seed applies independently to
+the product at each leading coordinate during backward evaluation.
+Use `&tape.gather_rows(table, ids)` for an embedding lookup on a rank-two
+node. The tape snapshots the `UInt32` indices it needs. When an index occurs
+more than once, its source row receives the sum of those gradient contributions
+in selection order.
+`&tape.scatter_add_rows(updates, ids, row_count)` adds updates into a fresh output
+in source order. Backward gives each update the gradient of its destination row,
+even when several updates share that destination.
+`&tape.exp(node)` records elementwise exponentiation. Backward multiplies
+each incoming gradient by the corresponding forward value.
+`&tape.softmax(logits, axis)` records stable normalization along one axis.
+Backward uses the recorded probabilities to compute a vector–Jacobian product
+on each line. The tape never constructs a full Jacobian matrix.
+An ordinary function recorded with `tape.map` can supply a
 forward value. Differentiating a result that depends on it reports
 `UnsupportedDerivative`.
 

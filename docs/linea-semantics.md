@@ -7702,11 +7702,38 @@ input elements, subject to device allocation limits.
 The tape owns snapshots of its inputs in the system allocator. Node numbers
 are local to the tape, and a position outside it reports `UnknownNode`.
 Prepend singleton dimensions to record a lower-rank input in the same tape.
-Binary operations require equal shapes. `broadcast_to` records expansion
-and accumulates each backward contribution into its source coordinate.
+`binary` requires equal shapes. `binary_broadcast` aligns compatible extents
+and records the result directly from the original operands. Backward visits
+output coordinates in row-major order and accumulates each contribution into
+the matching input coordinate. `broadcast_to` records expansion as a separate
+node and uses the same coordinate rule for backward contributions.
+`reshape` changes the dimensions at the recording's rank while preserving the
+element count and flat order. It shares the input's stored forward values
+and keeps a separate adjoint range. `permute_axes` maps each output axis to a
+distinct input axis, reorders the forward values, and sends each backward
+contribution to its original input coordinate.
 `sum` returns a one-element tensor. `sum_axis_keep_dims` sums one axis
 in coordinate order with that axis retained at extent one. An empty line
 sums to zero. Rank-two `matmul` records the ordinary matrix product.
+`batched_matmul` takes two nodes of rank at least two with equal leading
+extents and matching contraction extents. It multiplies and differentiates
+each pair of matrices independently, in leading-coordinate order. A zero
+contraction extent contributes zero to each output and has no input gradients.
+`gather_rows` takes a rank-two node and a slice of `UInt32` row indices. It
+validates the indices before recording and owns the indices needed by backward
+evaluation. Backward adds contributions from repeated indices in selection
+order and leaves untouched rows at zero.
+`scatter_add_rows` accumulates each input row at its `UInt32` destination in
+source order. The output starts at zero. Backward gives every input row the
+incoming gradient of its destination, including each row with a repeated index.
+`exp` applies the scalar exponential to each element in its original shape.
+Backward multiplies the incoming gradient by the recorded exponential at
+each coordinate, using the tape's floating-point type.
+`softmax` normalizes one axis without changing the shape. It subtracts each
+line's maximum before exponentiation and sums the weights in axis order.
+Backward multiplies each probability by its incoming gradient minus the
+probability-weighted sum of incoming gradients on that line. Empty lines
+produce no values or gradients. Non-finite arithmetic follows the scalar rules.
 
 `backward(output)` starts with gradient one for a one-element output.
 `backward_seeded(output, seed)` accepts a seed tensor of the output shape.
@@ -7716,8 +7743,10 @@ incoming gradient `g`, it adds `g / y` to the left gradient and subtracts
 `(g / y) * (x / y)` from the right gradient, using the rounded forward
 quotient. If this right contribution is zero or non-finite, the tape tries
 `(g * (x / y)) / y` when the incoming gradient, denominator and rounded
-quotient are finite and nonzero. It uses the alternative only when it is
-also finite and nonzero. An ordinary callable recorded with `map` has a
+quotient are finite and nonzero. If the quotient rounded to zero or
+infinity from finite nonzero operands and `g` is finite and nonzero, the
+tape instead tries `((g / y) * x) / y`. It uses an alternative only when it
+is finite and nonzero. An ordinary callable recorded with `map` has a
 forward value.
 If backward evaluation reaches that node, it reports
 `UnsupportedDerivative`. Unreached nodes have zero gradients, and
