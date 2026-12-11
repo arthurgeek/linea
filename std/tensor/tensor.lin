@@ -72,6 +72,48 @@ fn strided_index[let rank: UInt64](shape: [UInt64; rank], strides: [UInt64; rank
     result
 }
 
+pub trait SortStorage[T]: Storage[T] {
+    fn sort_lines(self: Self, plan: SortPlan, descending: Bool) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct SortPlan {
+    count: UInt64,
+    width: UInt64,
+    stride: UInt64,
+}
+
+impl SortPlan {
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn axis_width(self: Self) -> UInt64 {
+        self.width
+    }
+
+    pub fn axis_stride(self: Self) -> UInt64 {
+        self.stride
+    }
+}
+
+fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
+    if axis >= rank {
+        return .None
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    if count == 0 {
+        return .Some(.{ count, width = 0, stride = 1 })
+    }
+    var stride = UInt64(1)
+    for index in (axis + 1)..rank {
+        stride *= shape[index]
+    }
+    .Some(.{ count, width = shape[axis], stride })
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -1453,6 +1495,17 @@ test "tensor convolution reverses each window along both axes" {
     defer let empty = row.convolve(kernel, [UInt64(1), 1]).unwrap()
     testing.assert_eq(empty.dimensions(), [UInt64(0), 3], "oversized kernel changed the output shape")?
     testing.assert_eq(empty.values().length(), UInt64(0), "oversized kernel produced values")?
+}
+
+impl[T, let rank: UInt64, S: SortStorage[T]] Tensor[T, rank, S] {
+    /// Stably order each axis line, keeping the shape and element bits.
+    pub fn sort_axis(self: Self, axis: UInt64, descending: Bool = false) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = sort_plan(self.shape, axis) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.sort_lines(plan, descending)?
+        Tensor.from_storage(data, self.shape)
+    }
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
