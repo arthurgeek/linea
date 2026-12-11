@@ -1859,6 +1859,38 @@ static void gather_checks_rows_before_staging(void) {
     clean();
 }
 
+static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    reset();
+    state.selective_completion = 1;
+    const long d = device(), original = buffer(d), source = buffer(d), target = buffer(d);
+    const unsigned long input = (unsigned long)source, output = (unsigned long)target;
+    const uint32_t ids[] = {3, 0, 3, 1}, bad[] = {3, 0, 4, 1};
+    REQUIRE(linea_gpu_scatter_add_rows(0, input, output, (uintptr_t)bad, 4, 4, 4) == -EINVAL);
+    REQUIRE(linea_gpu_scatter_add_rows(0, input, output, (uintptr_t)ids, 3, 4, 4) == -EINVAL);
+    REQUIRE(state.queue_submits == 0);
+    const long prior = linea_gpu_map((unsigned long)original, input, (uintptr_t)&unary, 16);
+    REQUIRE(prior > 0);
+    const unsigned before = ID(((struct gpu_submission *)(uintptr_t)prior)->recording.fence);
+    inject("CreateBuffer", 1);
+    REQUIRE(linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
+    const long job = linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4);
+    REQUIRE(job > 0);
+    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+    lock_state();
+    REQUIRE(state.thread_calls == 1 && state.queue_submits == 2);
+    state.fence_allowed[before] = 1;
+    state.fence_allowed[after] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    owners(d, original, source, target);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4776,7 +4808,8 @@ int main(int argc, char **argv) {
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        broadcast_checks_geometry_before_dispatch(); gather_checks_rows_before_staging(); pending_and_aliases();
+        broadcast_checks_geometry_before_dispatch(); gather_checks_rows_before_staging();
+        scatter_stages_row_groups_and_accepts_pending_updates(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

@@ -117,15 +117,62 @@ impl RowGatherPlan {
     }
 }
 
+fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
+    for row in UInt64(0)..ids.length() {
+        if UInt64(ids[row]) >= rows {
+            return false
+        }
+    }
+    true
+}
+
 internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
     let input_count = element_count(input)?
     let output_count = element_count([ids.length(), input[1]])?
-    for row in UInt64(0)..ids.length() {
-        if UInt64(ids[row]) >= input[0] {
-            return .None
-        }
+    if !row_ids_in_bounds(ids, input[0]) {
+        return .None
     }
     .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
+}
+
+pub trait RowScatterStorage[T]: Storage[T] {
+    fn scatter_add_rows(self: Self, plan: RowScatterPlan) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct RowScatterPlan {
+    ids: mem.Slice[UInt32],
+    output: [UInt64; 2],
+    input_count: UInt64,
+    output_count: UInt64,
+}
+
+impl RowScatterPlan {
+    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
+        copy(self.ids)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        copy(self.output)
+    }
+}
+
+internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: UInt64) -> Option[RowScatterPlan] where carries(.Some: ids) {
+    if ids.length() != input[0] || !row_ids_in_bounds(ids, rows) {
+        return .None
+    }
+    let output = [rows, input[1]]
+    let output_count = element_count(output)?
+    let input_count = element_count(input)?
+    .Some(.{ ids = copy(ids), output, input_count, output_count })
 }
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
@@ -362,6 +409,16 @@ impl[T, S: RowGatherStorage[T]] Tensor[T, 2, S] {
             return .Err(S.shape_error())
         }
         let data = self.data.gather_rows(plan)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
+}
+
+impl[S: RowScatterStorage[Float32]] Tensor[Float32, 2, S] {
+    pub fn scatter_add_rows(self: Self, ids: mem.Slice[UInt32], rows: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = row_scatter_plan(self.shape, ids, rows) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.scatter_add_rows(plan)?
         Tensor.from_storage(data, plan.dimensions())
     }
 }

@@ -3497,6 +3497,73 @@ long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned l
     return result;
 }
 
+static const unsigned char scatter_add_rows_image[] __attribute__((aligned(4))) = {
+#include <gpu_scatter_add_rows.inc>
+};
+
+long linea_gpu_scatter_add_rows(unsigned long predecessor, unsigned long input, unsigned long output,
+                                unsigned long indices_at, unsigned long index_count, unsigned long rows,
+                                unsigned long columns) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source->device != target->device ||
+        source->bytes % 4 || target->bytes % 4 || (index_count && !indices_at)) return -EINVAL;
+    if (index_count > ULONG_MAX / sizeof(uint32_t) ||
+        (columns && (rows > ULONG_MAX / columns || index_count > ULONG_MAX / columns)) ||
+        source->bytes / 4 > UINT32_MAX || target->bytes / 4 > UINT32_MAX)
+        return -EOVERFLOW;
+    if (rows * columns != target->bytes / 4 || index_count * columns != source->bytes / 4)
+        return -EINVAL;
+
+    const unsigned long words = target->bytes / 4;
+    const unsigned long budget = source->device->properties.limits.maxStorageBufferRange / sizeof(uint32_t);
+    if (words && (rows >= budget || index_count > budget - rows - 1)) return -EOVERFLOW;
+    const uint32_t *indices = (const uint32_t *)(uintptr_t)indices_at;
+    for (unsigned long i = 0; i < index_count; ++i)
+        if (indices[i] >= rows) return -EINVAL;
+
+    const struct gpu_kernel_selection image = {
+        .image = scatter_add_rows_image, .bytes = sizeof(scatter_add_rows_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    const uint32_t push[4] = { (uint32_t)words, words ? (uint32_t)columns : 0, words ? (uint32_t)(rows + 1) : 0, 0 };
+    unsigned long metadata = input;
+    if (words) {
+        const unsigned long prefix = rows + 1;
+        const unsigned long metadata_count = prefix + index_count;
+        const unsigned long bytes = metadata_count * sizeof(uint32_t);
+        uint32_t *groups = calloc(metadata_count, sizeof(*groups));
+        if (!groups) return -ENOMEM;
+        for (unsigned long i = 0; i < index_count; ++i) ++groups[indices[i] + 1];
+        for (unsigned long row = 0; row < rows; ++row) groups[row + 1] += groups[row];
+        // Filling groups backwards preserves source order within each group.
+        // Once all indices are written, each decremented end is a group start.
+        for (unsigned long i = index_count; i > 0; --i)
+            groups[prefix + --groups[indices[i - 1] + 1]] = (uint32_t)(i - 1);
+        for (unsigned long row = 0; row < rows; ++row) groups[row] = groups[row + 1];
+        groups[rows] = (uint32_t)index_count;
+
+        const long handle = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
+        if (handle < 0) {
+            free(groups);
+            return handle;
+        }
+        metadata = (unsigned long)handle;
+        const long staged = linea_gpu_buffer_write(metadata, groups, bytes);
+        free(groups);
+        if (staged < 0) {
+            linea_gpu_buffer_drop(metadata);
+            return staged;
+        }
+    }
+    long result = gpu_dispatch(input, metadata, output, image, "linea_scatter_add_rows", push,
+                               sizeof(push), ceil_div(words, gpu_workgroup_width), 0, prior, NULL);
+    if (words) linea_gpu_buffer_drop(metadata);
+    if (result >= 0 && prior) submission_release(prior);
+    return result;
+}
+
 static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
 #include <gpu_broadcast.inc>
 };

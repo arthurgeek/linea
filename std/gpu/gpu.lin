@@ -363,6 +363,34 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.RowGatherStorage[T] for Reside
     }
 }
 
+fn scatter_output_bytes(plan: tensor.RowScatterPlan) -> Option[UInt64] {
+    if plan.length() > UInt64.max / 4 {
+        return .None
+    }
+    .Some(plan.length() * 4)
+}
+
+internal trait FloatScatterElement: Element {}
+
+impl FloatScatterElement for Float32 {}
+
+impl[B: mem.GpuResidentBuffer, T: FloatScatterElement] tensor.RowScatterStorage[T] for Resident[B, T] {
+    fn scatter_add_rows(self: Self, plan: tensor.RowScatterPlan) -> Result[Self, GpuError] where carries(.Ok: self) {
+        let bytes = scatter_output_bytes(plan) else {
+            return .Err(.Shape)
+        }
+        let source_bytes = self.buffer.resident_bytes()
+        if source_bytes % 4 != 0 || source_bytes / 4 != plan.source_length() {
+            return .Err(.Shape)
+        }
+        let output = plan.dimensions()
+        match mem.GpuJob.scatter_add_rows(self.buffer, plan.indices(), output[0], output[1], bytes) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Resident[B, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: tensor.BroadcastPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()

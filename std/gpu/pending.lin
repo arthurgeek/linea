@@ -124,6 +124,26 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
     }
 }
 
+impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
+    /// Queue a source-ordered scatter into a zero-initialized result.
+    pub fn then_scatter_add_rows(sink self: Self, indices: mem.Slice[UInt32], rows: UInt64) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        let plan = tensor.row_scatter_plan(shape, indices, rows) else {
+            job.release()
+            return .Err(.Shape)
+        }
+        let bytes = scatter_output_bytes(plan) else {
+            job.release()
+            return .Err(.Shape)
+        }
+        let output = plan.dimensions()
+        match job.then_scatter_add_rows(plan.indices(), output[0], output[1], bytes) {
+            Ok(next) => .Ok(.{ job = next, shape = output, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending[R, T, rank] {
     fn release(sink self: Self) {
         let Pending { job, shape: _, inputs: _ } = self

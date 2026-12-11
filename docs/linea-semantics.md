@@ -7673,6 +7673,17 @@ and returns a pending resident result. The caller can release the host
 slice after submission.
 See [ADR 0344](adr/0344-row-gathers-stage-checked-host-indices.md).
 
+`updates.scatter_add_rows(indices, rows)` takes rank-two Float32 updates.
+Each source row requires one host `UInt32` destination index smaller than
+`rows`. The owned result has shape `[rows, updates.dimensions()[1]]` in the
+updates' allocation domain. Shape and index errors are checked before output
+allocation. Every cell starts at positive zero, and duplicate indices add
+each contribution in ascending source-row order with ordinary Float32 addition.
+An empty source leaves every result cell at positive zero.
+`Pending.then_scatter_add_rows` queues the same operation after its pending
+updates. Its index metadata is copied before the call returns.
+See [ADR 0345](adr/0345-row-scatter-retains-source-order.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
