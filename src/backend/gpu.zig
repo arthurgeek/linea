@@ -324,9 +324,9 @@ const ElementwiseSignature = struct {
         return .{ .left = function.locals[0], .right = if (function.param_count == 2) function.locals[1] else .unit, .result = function.return_type };
     }
 
-    fn ofSelector(module: *const Module, selector: FunctionId) ElementwiseSignature {
+    fn ofSelector(module: *const Module, selector: FunctionId, position: usize) ElementwiseSignature {
         const signature = module.types.get(module.functionOf(selector).signature).callable;
-        const body = module.types.get(module.types.callableParams(signature)[0].ty).callable;
+        const body = module.types.get(module.types.callableParams(signature)[position].ty).callable;
         const params = module.types.callableParams(body);
         return .{ .left = params[0].ty, .right = if (params.len == 2) params[1].ty else .unit, .result = body.result };
     }
@@ -353,17 +353,19 @@ pub fn bindingTag(module: *const Module, image: Image) u64 {
     // Classified Float32 products use the four-byte default for every
     // binding, leaving the descriptor payload for the classifier bound.
     if (image.classifiedMatrix()) return 0;
-    const bindings = ElementwiseSignature.ofFunction(module.functionOf(image.function)).bindings(image.int64_storage);
+    var signature = ElementwiseSignature.ofFunction(module.functionOf(image.function));
+    if (image.kind == .map_chain_typed) signature.result = module.functionOf(image.other).return_type;
+    const bindings = signature.bindings(image.int64_storage);
     return 256 | (@as(u64, bindings.input.bytes()) << 32) |
         (@as(u64, bindings.right.bytes()) << 40) | (@as(u64, bindings.output.bytes()) << 48) |
         capability | (if (image.mixed_conversion) @as(u64, 512) else 0) |
         native_f64;
 }
 
-pub fn typedSelectorMatches(module: *const Module, selector: FunctionId, function: FunctionId) bool {
+pub fn typedSelectorMatches(module: *const Module, selector: FunctionId, function: FunctionId, position: usize) bool {
     const body = module.functionOf(function);
     return (body.param_count == 1 or body.param_count == 2) and
-        std.meta.eql(ElementwiseSignature.ofSelector(module, selector), ElementwiseSignature.ofFunction(body));
+        std.meta.eql(ElementwiseSignature.ofSelector(module, selector, position), ElementwiseSignature.ofFunction(body));
 }
 
 fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
@@ -374,8 +376,8 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
     for (0..module.functions.len) |i| {
         const id = FunctionId.at(@intCast(i));
         const kind = module.typedGpuSelector(id) orelse continue;
-        if (kind == .map_reduce_typed) continue;
-        const signature = ElementwiseSignature.ofSelector(module, id);
+        if (kind.isPair()) continue;
+        const signature = ElementwiseSignature.ofSelector(module, id, 0);
         if (kind == .matmul_map_typed) {
             if (signature.left == .f32 or signature.left == .f64) try epilogues.put(gpa, signature, {});
         } else try typed.put(gpa, signature, kind);
@@ -1412,7 +1414,7 @@ fn writeUsedNumericSpecializations(w: *std.Io.Writer, profile: Profile, usage: *
     }
 }
 
-fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
+fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
     const module = plan.module;
     const gpa = plan.gpa;
     const launch = if (projection) |view| view.launch_support else true;
@@ -1431,8 +1433,14 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
 
     const mapper = ElementwiseSignature.ofFunction(module.functionOf(root.function));
     const combine = ElementwiseSignature.ofFunction(module.functionOf(root.other));
-    const bindings = mapper.bindings(plan.needsInt64());
-    if (launch) try reduction.writeMappedGlobals(w, bindings);
+    const chain = root.kind == .map_chain_typed;
+    const first_bindings = mapper.bindings(plan.needsInt64());
+    const second_bindings = combine.bindings(plan.needsInt64());
+    var bindings = first_bindings;
+    if (chain) bindings.output = second_bindings.output;
+    if (launch) {
+        if (chain) try writeBoundGlobals(w, root.kind, bindings) else try reduction.writeMappedGlobals(w, bindings);
+    }
     var observation_arena = std.heap.ArenaAllocator.init(gpa);
     defer observation_arena.deinit();
     const observed: float_observations.Results = if (profile != .software)
@@ -1448,9 +1456,13 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
             if (f.tagOf(inst) == .static_addr) try usage.statics.put(gpa, f.staticOf(inst), {});
             if (f.tagOf(inst) == .div and f.typeOf(inst) == .f64) divides = true;
         };
-        try writeFunction(gpa, w, module, id, body, projection, usage, profile, .ordinary, observed.get(id) orelse &.{}, &.{});
     }
+    // SPIR-V serialization requires each static's ID before a body uses it.
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
+    for (plan.bodies.items) |id| {
+        if (projection) |view| if (!view.definitions[id.index()]) continue;
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed.get(id) orelse &.{}, &.{});
+    }
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
     if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, profile);
     try writeIntegerConversionSupport(w, plan, profile);
@@ -1464,7 +1476,9 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
             if (!view.definitions[id.index()] and usage.calls.contains(id)) try writeDeclaration(w, module, id, projection, plan.native_integers);
         }
     }
-    if (launch) {
+    if (launch and chain) {
+        try writeMapChain(plan, w, root, projection, mapper, combine, first_bindings, second_bindings, bindings);
+    } else if (launch) {
         var map_name: std.Io.Writer.Allocating = .init(gpa);
         defer map_name.deinit();
         var combine_name: std.Io.Writer.Allocating = .init(gpa);
@@ -1492,6 +1506,24 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
     }
     try w.writeAll("  }\n}\n");
     return true;
+}
+
+fn writeMapChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, first: ElementwiseSignature, second: ElementwiseSignature, first_bindings: Bindings, second_bindings: Bindings, bindings: Bindings) !void {
+    try writeNamedMixedEntry(w, root.function, projection, first, first_bindings, "@linea_chain_first");
+    try writeNamedMixedEntry(w, root.other, projection, second, second_bindings, "@linea_chain_second");
+    const input = bindings.input.ty();
+    const middle = first_bindings.output.ty();
+    const output = bindings.output.ty();
+    try w.print(
+        \\    func.func @linea_map_chain(%input: {s}) -> {s} {{
+        \\      %middle = func.call @linea_chain_first(%input) : ({s}) -> {s}
+        \\      %output = func.call @linea_chain_second(%middle) : ({s}) -> {s}
+        \\      return %output : {s}
+        \\    }}
+        \\
+    , .{ input, output, input, middle, middle, output, output });
+    try writeBoundEntry(plan.gpa, w, @embedFile("gpu/map.mlir"), "@linea_map_chain", "linea_map", bindings);
+    if (plan.strict_f64) try writeWideElementwiseModes(plan.gpa, w, "linea_map", plan.mixed_conversion);
 }
 
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
@@ -2139,10 +2171,13 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     const paired = try pairs.collect(gpa, module);
     defer gpa.free(paired);
     for (paired) |pair| {
-        const map = ElementwiseSignature.ofFunction(module.functionOf(pair.map));
-        const combine = ElementwiseSignature.ofFunction(module.functionOf(pair.combine));
-        if (map.right != .unit or combine.left != map.result or combine.right != map.result or combine.result != map.result) continue;
-        try all.append(gpa, .{ .function = pair.map, .kind = .map_reduce_typed, .other = pair.combine });
+        const first = ElementwiseSignature.ofFunction(module.functionOf(pair.first));
+        const second = ElementwiseSignature.ofFunction(module.functionOf(pair.second));
+        if (first.right != .unit or second.left != first.result) continue;
+        if (pair.kind == .map_chain_typed) {
+            if (second.right != .unit) continue;
+        } else if (second.right != first.result or second.result != first.result) continue;
+        try all.append(gpa, .{ .function = pair.first, .kind = pair.kind, .other = pair.second });
     }
     for ([_]Kind{ .matmul, .matmul_f64 }) |kind| {
         const function = module.gpuSelector(kind);
@@ -2176,7 +2211,7 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             var output = std.Io.Writer.Allocating.init(gpa);
             defer output.deinit();
             const emitted = if (root.other != .none)
-                try emitMappedReduction(&plan, &output.writer, root, projection, profile, &usage)
+                try emitPair(&plan, &output.writer, root, projection, profile, &usage)
             else
                 try emit(&plan, &output.writer, root.function, kind, projection, profile, &usage);
             if (!emitted) break;
@@ -2194,7 +2229,9 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
                 .int64_storage = plan.needsInt64(),
             });
             // Identity, integer-only and division-only bodies share one portable image.
-            if (projection != null or plan.strict_f64 or plan.native_integers) break;
+            // Keep the scalar word semantics at the boundary between the two
+            // maps, including the rounding and bits of an eager intermediate.
+            if (kind == .map_chain_typed or projection != null or plan.strict_f64 or plan.native_integers) break;
             if (!matrix and !plan.integer_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }

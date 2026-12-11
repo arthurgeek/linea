@@ -9833,6 +9833,8 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_matmul_function() -> UInt64", .after = "linea_gpu_matmul_function() -> UInt32" },
         .{ .before = "linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries())", .after = "linea_gpu_unary_typed[I, T](body: fn(value: T) -> I where carries())" },
         .{ .before = "linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries())", .after = "linea_gpu_binary_typed[L, R, T](body: fn(left: R, right: L) -> T where carries())" },
+        .{ .before = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries())", .after = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: I) -> T where carries())" },
+        .{ .before = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries())", .after = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: T) -> M where carries())" },
     };
     for (cases) |case| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -9873,6 +9875,10 @@ test "slow: GPU selector declarations have their certified signatures" {
                 const signature = held.typing.get(held.typing.declSignature(decl)).callable;
                 try testing.expect(held.typing.validTypedGpuSelectorSignature(signature, @intCast(arity), decl));
             }
+            const chain = raw.gpu_map_chain_typed;
+            try testing.expect(chain != .none);
+            const signature = held.typing.get(held.typing.declSignature(chain)).callable;
+            try testing.expect(held.typing.validTypedSelector(signature, .map_chain_typed, chain));
         } else |err| if (err != error.InvalidLibraryPrefix) return err;
         if (case.refusal) |code| {
             var refused = false;

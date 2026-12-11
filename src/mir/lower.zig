@@ -352,6 +352,7 @@ pub fn lower(
     var gpu_binary_typed_decl: DeclId = .none;
     var gpu_matmul_map_typed_decl: DeclId = .none;
     var gpu_map_reduce_typed_decl: DeclId = .none;
+    var gpu_map_chain_typed_decl: DeclId = .none;
     errdefer {
         for (names[0..named]) |name| gpa.free(name);
         gpa.free(names);
@@ -364,6 +365,7 @@ pub fn lower(
             .zip_typed => gpu_binary_typed_decl = declaration,
             .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
             .map_reduce_typed => gpu_map_reduce_typed_decl = declaration,
+            .map_chain_typed => gpu_map_chain_typed_decl = declaration,
             else => unreachable,
         };
         names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
@@ -508,11 +510,11 @@ pub fn lower(
         for (statics) |held| gpa.free(held.parts);
         gpa.free(statics);
     }
-    const gpu_map_reduce_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none)
+    const gpu_pair_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none and gpu_map_chain_typed_decl == .none)
         &.{}
     else
-        try gpuReductionWrappers(gpa, program);
-    errdefer gpa.free(gpu_map_reduce_wrappers);
+        try gpuPairWrappers(gpa, program);
+    errdefer gpa.free(gpu_pair_wrappers);
     const gpu_row_adapters = try gpa.alloc(Module.GpuRowAdapter, mono.gpu_adapters.count());
     errdefer gpa.free(gpu_row_adapters);
     for (gpu_row_adapters, mono.gpu_adapters.keys(), mono.gpu_adapter_base..) |*adapter, source, index| {
@@ -539,7 +541,8 @@ pub fn lower(
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
-        .gpu_map_reduce_wrappers = gpu_map_reduce_wrappers,
+        .gpu_map_chain_typed_decl = gpu_map_chain_typed_decl,
+        .gpu_pair_wrappers = gpu_pair_wrappers,
         .gpu_row_adapters = gpu_row_adapters,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
@@ -568,13 +571,13 @@ pub fn lower(
     };
 }
 
-/// The mem adapter is visited before the public reduction wrappers that
-/// call it. Pending and deferred plans both declare a then_reduce_map member.
-fn gpuReductionWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
+/// Visit the mem adapters before the GPU library wrappers that call them.
+fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
     var declarations: std.ArrayList(DeclId) = .empty;
     errdefer declarations.deinit(gpa);
-    if (program.libraryDeclIn("mem", "gpu_map_reduce_typed")) |declaration|
-        try declarations.append(gpa, declaration);
+    for ([_][]const u8{ "gpu_map_reduce_typed", "gpu_map_chain_typed" }) |name| {
+        if (program.libraryDeclIn("mem", name)) |declaration| try declarations.append(gpa, declaration);
+    }
     const source = program.source;
     for (source.modules) |module| {
         if (!module.library or !std.mem.eql(u8, module.name, "gpu")) continue;
@@ -583,7 +586,7 @@ fn gpuReductionWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram)
             const token = source.ast.declName(declaration);
             if (token == .none) continue;
             const name = source.ast.tokenText(token);
-            if (std.mem.eql(u8, name, "reduce_map") or std.mem.eql(u8, name, "then_reduce_map"))
+            if (std.mem.eql(u8, name, "reduce_map") or std.mem.eql(u8, name, "then_reduce_map") or std.mem.eql(u8, name, "compile_pointwise_chain"))
                 try declarations.append(gpa, declaration);
         }
         break;

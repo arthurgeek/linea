@@ -258,10 +258,7 @@ pub fn verify(
         }
         const kind = module.typedGpuSelector(id) orelse continue;
         const signature = module.types.get(function.signature).callable;
-        const valid = if (kind == .map_reduce_typed)
-            module.types.validMapReduceSelectorSignature(signature, null)
-        else
-            module.types.validTypedGpuSelectorSignature(signature, kind.arity().?, null);
+        const valid = module.types.validTypedSelector(signature, kind, null);
         if (!module.isExternal(id) or !valid) {
             try sink.add(.{
                 .severity = .err,

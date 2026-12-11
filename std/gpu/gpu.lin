@@ -587,6 +587,18 @@ pub fn compile_pointwise[I: Element, T: Element](
     .Ok(.{ kernel })
 }
 
+/// Compile two statically known device maps as one resident dispatch.
+pub fn compile_pointwise_chain[I: Element, M: Element, T: Element](
+    first: fn(value: I) -> M where carries(),
+    second: fn(value: M) -> T where carries(),
+) -> Result[CompiledPointwise[I, T], GpuError] {
+    let kernel = mem.gpu_map_chain_typed(first, second)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
 impl[I: Element, T: Element] CompiledPointwise[I, T] {
     /// Run the expression without materializing intermediate tensors.
     pub fn run[B: mem.GpuResidentBuffer, let rank: UInt64](
