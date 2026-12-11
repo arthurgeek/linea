@@ -420,6 +420,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
+  GPU   gpu.typed resident Boolean masks preserve logical values and device words
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
   ok    hash.boolean hashes distinguish values
   ok    hash.boolean queries match only the same value

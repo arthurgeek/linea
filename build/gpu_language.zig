@@ -168,6 +168,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.pending row gather stages host indices before a dependent map",
         "gpu.pending row scatter stages indices and accumulates in source order",
+        "gpu.typed resident Boolean masks preserve logical values and device words",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.resident batched matmul isolates batch offsets and initializes empty contractions",
         "gpu.resident batched matmul rejects mismatched storage and overflowing output bytes",
