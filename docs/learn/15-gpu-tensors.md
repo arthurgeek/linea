@@ -417,8 +417,11 @@ fn main() -> UInt8 {
 keeps that axis at extent one. For an input of shape `[2, 3, 2]`,
 summing axis one gives shape `[2, 1, 2]`. During backward evaluation,
 the gradient at each output coordinate is added to the gradients at all
-three contributing input coordinates. An empty line sums to zero and contributes no input
-gradients. `&tape.batched_matmul(left, right)` uses the last two axes for the
+three contributing input coordinates. Use `&tape.sum_axes_keep_dims(node, axes)`
+to sum over several axes at once. On the same input, selecting axes zero
+and two yields shape `[1, 3, 1]` and broadcasts each output gradient to the
+corresponding four input coordinates. An empty group sums to zero and has
+no input gradients. `&tape.batched_matmul(left, right)` uses the last two axes for the
 matrix product. The leading axes must match. A seed applies independently to
 the product at each leading coordinate during backward evaluation.
 Use `&tape.gather_rows(table, ids)` for an embedding lookup on a rank-two

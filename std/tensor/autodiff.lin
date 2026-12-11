@@ -366,29 +366,29 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
 
     /// Sum each line along an axis and keep that axis at extent one.
     pub fn sum_axis_keep_dims(inout self: Self, input: UInt64, axis: UInt64) -> Result[UInt64, GradientError] {
+        &self.sum_axes_keep_dims(input, [axis])
+    }
+
+    /// Sum over distinct axes and keep each selected extent at one.
+    pub fn sum_axes_keep_dims[let axes_count: UInt64](inout self: Self, input: UInt64, axes: [UInt64; axes_count]) -> Result[UInt64, GradientError] {
         if input >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
         let source = copy(self.nodes[input])
-        let line = axis_line_plan(source.shape, axis) else {
+        let plan = axis_reduction_plan(source.shape, axes) else {
             return .Err(.Shape)
         }
-        var shape = copy(source.shape)
-        shape[axis] = 1
-        let count = element_count(shape) else {
-            return .Err(.Shape)
-        }
+        let count = plan.length()
         let start = self.values.length()
         &self.reserve_node(count)?
-        for i in UInt64(0)..count {
-            let origin = line.line_origin(i)
-            var total = T.cpu_zero()
-            for coordinate in UInt64(0)..line.width {
-                total = total.cpu_add(self.values[source.start + origin + coordinate * line.stride])
-            }
-            &self.values.push(total).unwrap()
+        for _index in UInt64(0)..count {
+            &self.values.push(T.cpu_zero()).unwrap()
         }
-        .Ok(&self.record(shape, start, count, input, right: 0, operation: .SumAxis))
+        for index in UInt64(0)..source.count {
+            let target = start + plan.output_index(index)
+            self.values[target] = self.values[target].cpu_add(self.values[source.start + index])
+        }
+        .Ok(&self.record(plan.dimensions(), start, count, input, right: 0, operation: .SumAxis))
     }
 
     /// Normalize along one axis after centering each line at its maximum.

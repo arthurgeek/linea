@@ -7712,9 +7712,13 @@ element count and flat order. It shares the input's stored forward values
 and keeps a separate adjoint range. `permute_axes` maps each output axis to a
 distinct input axis, reorders the forward values, and sends each backward
 contribution to its original input coordinate.
-`sum` returns a one-element tensor. `sum_axis_keep_dims` sums one axis
-in coordinate order with that axis retained at extent one. An empty line
-sums to zero. Rank-two `matmul` records the ordinary matrix product.
+`sum` returns a one-element tensor. `sum_axes_keep_dims` sums over
+distinct axes, retains each selected dimension at extent one, and uses
+the same row-major accumulation order as the eager reduction.
+Each input coordinate receives the seed of its output group during
+backward evaluation. Duplicate and out-of-range axes report `Shape`.
+`sum_axis_keep_dims` is the one-axis form. An empty group sums to zero.
+Rank-two `matmul` records the ordinary matrix product.
 `batched_matmul` takes two nodes of rank at least two with equal leading
 extents and matching contraction extents. It multiplies and differentiates
 each pair of matrices independently, in leading-coordinate order. A zero

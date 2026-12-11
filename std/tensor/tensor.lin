@@ -635,6 +635,64 @@ internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: U
     .Some(.{ ids = copy(ids), output, input_count, output_count })
 }
 
+@opaque
+struct AxisReductionPlan[let rank: UInt64] {
+    input: [UInt64; rank],
+    output: [UInt64; rank],
+    strides: [UInt64; rank],
+    count: UInt64,
+}
+
+impl[let rank: UInt64] AxisReductionPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.output)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn output_index(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var output = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let extent = self.input[axis]
+            output += (remaining % extent) * self.strides[axis]
+            remaining /= extent
+        }
+        output
+    }
+}
+
+fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64; rank], axes: [UInt64; axes_count]) -> Option[AxisReductionPlan[rank]] {
+    var selected: [Bool; rank] = mem.filled(false)
+    var output = copy(input)
+    for index in UInt64(0)..axes_count {
+        let axis = axes[index]
+        if axis >= rank || selected[axis] {
+            return .None
+        }
+        selected[axis] = true
+        output[axis] = 1
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var strides: [UInt64; rank] = mem.filled(0)
+    if count != 0 {
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            if !selected[axis] {
+                strides[axis] = stride
+                stride *= output[axis]
+            }
+        }
+    }
+    .Some(.{ input = copy(input), output, strides, count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
