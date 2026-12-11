@@ -6,8 +6,9 @@ its admission, numerical, explicit-transfer and native-lifetime contracts.
 Extended by [0310](0310-device-admission-is-sealed-from-public-callables.md),
 [0322](0322-device-allocation-domains-retain-arena-observations.md),
 [0329](0329-device-tensors-preserve-their-element-type.md),
-[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md), and
-[0342](0342-batched-matrix-products-share-strict-contraction.md).
+[0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md),
+[0342](0342-batched-matrix-products-share-strict-contraction.md), and
+[0344](0344-row-gathers-stage-checked-host-indices.md).
 
 ## Context
 

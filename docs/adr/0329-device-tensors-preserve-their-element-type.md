@@ -3,8 +3,8 @@
 Status: Accepted. Extends [0309](0309-tensors-separate-storage-from-numerical-operations.md),
 [0310](0310-device-admission-is-sealed-from-public-callables.md) and
 [0322](0322-device-allocation-domains-retain-arena-observations.md).
-Extended by
-[0332](0332-deferred-device-pipelines-have-one-submission-boundary.md).
+Extended by [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md)
+and [0344](0344-row-gathers-stage-checked-host-indices.md).
 
 ## Context
 
