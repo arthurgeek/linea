@@ -236,10 +236,11 @@ fn main() -> UInt8 {
 [1.0, 5.0, 6.0, 9.0, 0.0, 0.0]
 ```
 
-For a Float32 CPU tensor, `argmax(axis)` returns the first maximal coordinate
+For a Float32 CPU or device tensor, `argmax(axis)` returns the first maximal coordinate
 in each line as UInt64. `argmax_keep_dims(axis)` keeps the selected axis at
 length one. When a line contains a NaN, its first NaN wins. A line of length
-zero has no coordinate and reports `Shape`.
+zero has no coordinate and reports `Shape`. Device results stay resident and
+can be downloaded as UInt64 values.
 
 ## Upload, compute and download
 
