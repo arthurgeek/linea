@@ -1,0 +1,2 @@
+Training: 80 bytes, 2 windows of 64 transitions. First pair: 102 -> 111.
+Validation: 71 bytes, 1 window of 64 transitions. First pair: 105 -> 110.

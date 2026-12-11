@@ -111,6 +111,7 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 
 - [benchmark_execution](benchmark_execution/main.lin): compares ordinary CPU arrays, SIMD, parallel tasks using the available processors, and GPU compute for one function.
 - [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and Vulkan modes, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
+- [mini-gpt](mini-gpt/main.lin) prepares reproducible next-byte training and validation batches.
 
 ## TCP servers
 
