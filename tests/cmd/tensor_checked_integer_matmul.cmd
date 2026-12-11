@@ -3,7 +3,6 @@ overflow. Both paths retain checked arithmetic under optimization.
 
   $ cat > multiply.lin <<'END'
   > import std.tensor
-  >
   > fn main() -> UInt8 {
   >     defer let left = tensor.from_slice_typed([UInt64.max, 0].as_slice(), [UInt64(1), 2]).unwrap()
   >     defer let right = tensor.from_slice_typed([UInt64(2), 1].as_slice(), [UInt64(2), 1]).unwrap()
