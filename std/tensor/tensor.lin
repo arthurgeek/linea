@@ -139,6 +139,14 @@ impl MapBody for fn(value: UInt64) -> UInt64 {
     }
 }
 
+impl MapBody for fn(value: Bool) -> Bool {
+    type Element = Bool
+
+    fn call(self: Self, value: Bool) -> Bool {
+        self(value)
+    }
+}
+
 pub trait BinaryBody: DeviceBinaryBody {
     type Element
 
@@ -189,6 +197,14 @@ impl BinaryBody for fn(left: UInt64, right: UInt64) -> UInt64 {
     type Element = UInt64
 
     fn call(self: Self, left: UInt64, right: UInt64) -> UInt64 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Bool, right: Bool) -> Bool {
+    type Element = Bool
+
+    fn call(self: Self, left: Bool, right: Bool) -> Bool {
         self(left, right)
     }
 }

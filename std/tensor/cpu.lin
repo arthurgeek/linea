@@ -127,6 +127,24 @@ impl CpuArithmetic for UInt64 {
     }
 }
 
+impl CpuArithmetic for Bool {
+    fn cpu_bytes() -> UInt64 {
+        1
+    }
+
+    fn cpu_zero() -> Self {
+        false
+    }
+
+    fn cpu_add(self: Self, right: Self) -> Self where carries() {
+        self || right
+    }
+
+    fn cpu_multiply(self: Self, right: Self) -> Self where carries() {
+        self && right
+    }
+}
+
 @opaque
 struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float32] {
     values: mem.Vec[T, A],
@@ -435,6 +453,25 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let store: Cpu[S.Alloc, U] = .{ values = converted }
         Tensor.from_storage(store, self.shape)
     }
+
+    /// Combine equal-shaped CPU tensors into a chosen element type using the left allocator.
+    pub fn zip_to[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R]](self: Self, right: Tensor[R, rank, RS], body: fn(left: T, right: R) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        if self.shape != right.shape {
+            return .Err(.Shape)
+        }
+        let left_values = self.data.cpu_values()
+        let right_values = right.data.cpu_values()
+        let count = left_values.length()
+        if count > UInt64.max / U.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
+        for index in UInt64(0)..count {
+            &converted.push(body(left_values[index], right_values[index])).unwrap()
+        }
+        let store: Cpu[S.Alloc, U] = .{ values = converted }
+        Tensor.from_storage(store, self.shape)
+    }
 }
 
 /// Copy a typed numeric slice into CPU storage with a checked tensor shape.
@@ -555,4 +592,34 @@ test "typed CPU integers retain exact bits through checked operations" {
     testing.assert_eq(widened.values(), expected.as_slice(), "signed integer widening changed its values")?
     defer let unsigned = from_slice_typed([UInt32(4294967295)].as_slice(), []).unwrap()
     testing.assert_eq(unsigned.values()[0], UInt32(4294967295), "UInt32 construction changed the input bits")?
+}
+
+fn cpu_wider_than(left: Float32, right: Float64) -> Bool {
+    Float64(left) > right
+}
+
+fn flip_cpu_flag(value: Bool) -> Bool {
+    !value
+}
+
+fn any_cpu_flag(left: Bool, right: Bool) -> Bool {
+    left || right
+}
+
+test "typed CPU mixed zip builds and computes Boolean masks" {
+    defer let arena = mem.Arena.open(mem.system(), 4096)
+    let left = from_slice_typed_in(arena.handle(), [Float32(4.0), -1.0, 3.0, 0.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let right = from_slice_typed([Float64(3.0), -2.0, 3.5, 0.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let mask = left.zip_to(right, cpu_wider_than).unwrap()
+    let expected = [true, true, false, false]
+    testing.assert_eq(mask.dimensions(), [UInt64(2), 2], "mixed zip changed dimensions")?
+    testing.assert_eq(mask.values(), expected.as_slice(), "mixed zip changed Boolean element values")?
+    let inverted = mask.map(flip_cpu_flag).unwrap()
+    let any = inverted.reduce(false, any_cpu_flag).unwrap()
+    testing.assert(any.values()[0], "Boolean reduction lost a true element")?
+    let product = mask.matmul(inverted).unwrap()
+    let any_path = [true, true, false, false]
+    testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
+    defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
+    testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
 }
