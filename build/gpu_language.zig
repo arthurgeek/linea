@@ -38,6 +38,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_control_flow.lin",
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
     "runtime/tests/gpu_runtime/numerical_composition.lin",
+    "runtime/tests/gpu_runtime/numerical_compiled_pointwise.lin",
     "runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin",
     "runtime/tests/gpu_runtime/numerical_map_reduce.lin",
     "runtime/tests/gpu_runtime/numerical_entry_ranges.lin",

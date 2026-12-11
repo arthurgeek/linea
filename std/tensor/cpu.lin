@@ -474,6 +474,28 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
     }
 }
 
+/// A reusable CPU expression that preserves the input's allocation domain.
+@(opaque, copyable)
+struct CompiledPointwise[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(value: I) -> T where carries(),
+}
+
+/// Prepare one CPU traversal of a scalar expression and its helper calls.
+pub fn compile_pointwise[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(value: I) -> T where carries(),
+) -> CompiledPointwise[I, T] {
+    .{ body = copy(body) }
+}
+
+impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledPointwise[I, T] {
+    pub fn run[let rank: UInt64, S: CpuValues[I]](
+        self: Self,
+        value: Tensor[I, rank, S],
+    ) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: value) {
+        value.map_to(self.body)
+    }
+}
+
 /// Copy a typed numeric slice into CPU storage with a checked tensor shape.
 pub fn from_slice_typed[T: CpuArithmetic + Owned, let rank: UInt64](values: mem.Slice[T], shape: [UInt64; rank]) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], CpuError] {
     from_slice_typed_in(mem.system(), values, shape)
