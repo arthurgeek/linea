@@ -68,6 +68,14 @@ fn gradient_finite[T: GradientFloat](value: T) -> Bool {
     value.gradient_subtract(value) == T.cpu_zero()
 }
 
+fn subtract_gradient[T: GradientFloat](left: T, right: T) -> T where carries() {
+    left.gradient_subtract(right)
+}
+
+fn add_gradient[T: GradientFloat](left: T, right: T) -> T where carries() {
+    left.cpu_add(right)
+}
+
 fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, numerator: T, denominator: T, quotient: T) -> T where carries() {
     let zero = T.cpu_zero()
     let term = numerator_term.cpu_multiply(quotient)
@@ -408,11 +416,14 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     }
                 }
                 var total = T.cpu_zero()
+                var correction = T.cpu_zero()
                 for coordinate in UInt64(0)..line.width {
                     let index = origin + coordinate * line.stride
                     let weight = self.values[source.start + index].gradient_subtract(maximum).gradient_exp()
                     self.values[start + index] = copy(weight)
-                    total = total.cpu_add(weight)
+                    let (next, lost) = compensated_add(total, correction, weight, add_gradient[T], subtract_gradient[T])
+                    total = next
+                    correction = lost
                 }
                 for coordinate in UInt64(0)..line.width {
                     let index = start + origin + coordinate * line.stride
@@ -607,10 +618,19 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     for group in UInt64(0)..(node.count / line.width) {
                         let origin = line.line_origin(group)
                         var dot = T.cpu_zero()
+                        var correction = T.cpu_zero()
                         for coordinate in UInt64(0)..line.width {
                             let index = origin + coordinate * line.stride
                             let weight = self.values[node.start + index].cpu_multiply(adjoints[node.adjoint_start + index])
-                            dot = dot.cpu_add(weight)
+                            let (next, lost) = compensated_add(dot, correction, weight, add_gradient[T], subtract_gradient[T])
+                            if gradient_finite(next) && gradient_finite(lost) {
+                                dot = next
+                                correction = lost
+                            } else {
+                                // Preserve ordinary scalar behavior for nonfinite sums.
+                                dot = dot.cpu_add(weight)
+                                correction = T.cpu_zero()
+                            }
                         }
                         for coordinate in UInt64(0)..line.width {
                             let index = origin + coordinate * line.stride
