@@ -98,22 +98,16 @@ jobs:
     # the library's and examples' own tests. Without the `slow:` tests the
     # Debug unit tests take about a quarter as long (12 minutes rather than 44
     # on a laptop), which is what a pull request now runs here.
-    # The outcome cache is keyed on the emitted IR and a stamp of every tool,
-    # so a change to the toolchain invocation re-records every case -- the
-    # whole corpus builds and runs from nothing, which fits under this bound
-    # and not under a bound sized to the warm run alone. It still fires on a
-    # stall, because a job that hangs and a job that is merely slow look
-    # identical until someone cancels one.
-    timeout-minutes: 180
+    # A cold toolchain stamp invalidates the recorded outcomes. In PR #227
+    # the checked corpus was still advancing after 5,624 cases when the
+    # old 180-minute job limit expired. Allow the rest of the corpus,
+    # generated properties, example tests, and outcome cache save to finish
+    # in the same job.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # An outcome is keyed on the emitted IR and on a stamp of every tool a
       # build runs -- and under Nix that stamp is portable: a store path is a
@@ -122,9 +116,9 @@ jobs:
       # answers therefore mean the same thing here as they did there, and a
       # changed program simply misses and rebuilds.
       #
-      # A cold hosted suite takes most of an hour. Persisting its recorded
-      # outcomes keeps later revisions from rebuilding every case from zero.
-      # Save each run separately so a retry can extend a partial snapshot.
+      # Persisting recorded outcomes lets later revisions reuse the cases
+      # whose inputs and tool stamps agree. Save each run separately so a
+      # retry can extend a partial snapshot.
       # Prefer snapshots of this revision before trying other revisions.
       - name: Restore program outcomes
         id: outcomes_restore
@@ -324,12 +318,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # An outcome is keyed on the emitted IR and on a stamp of every tool a
       # build runs -- and under Nix that stamp is portable: a store path is a
@@ -474,12 +463,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # The guide reads the checked-library entries its programs import,
       # under a key of this job's own, so no two jobs race to save one key.
@@ -593,12 +577,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # Its own key, because the IR an optimised compiler emits is the IR a
       # debug one emits and the outcomes are therefore shared -- but the tool
@@ -685,12 +664,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # The soundness run records its outcomes beside the corpus's, under a
       # key of this job's own, so no two jobs race to save one key.
@@ -781,12 +755,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       # Release, because the sizes the sweep uses were chosen against one: a
       # debug build takes long enough per shape to make the job slow without
@@ -827,12 +796,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       - uses: actions/download-artifact@v4
         with:
@@ -905,12 +869,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       - name: Restore the inputs earlier searches reached
         id: fuzz_restore
@@ -989,12 +948,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       - name: Fuzz the verifier over lowered programs
         run: |
@@ -1019,7 +973,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.fibers == 'run' && !github.event.pull_request.draft }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # A cold ARM64 runner builds the native and conformance tools before testing.
+    timeout-minutes: ${{ matrix.runner == 'ubuntu-24.04-arm' && 90 || 45 }}
     permissions:
       contents: read
     strategy:
@@ -1030,12 +985,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+      - uses: ./.github/actions/setup-nix
 
       - name: Contexts, parks, kernel completions and fault recovery
         run: nix develop --command zig build test-native-task test-native-fiber-scale test-native-net test-native-process test-native-clock test-fiber-completion-backend -Drelease
