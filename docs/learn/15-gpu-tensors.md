@@ -83,6 +83,11 @@ The two arrays give the added extents at the lower and upper ends of each
 axis. Original values keep their bits and every added cell receives `value`.
 The result is owned in the source allocation domain.
 
+`tensor.max_pool(window, strides)` selects the maximum of each complete
+Float32 window on CPU or device. The window and stride arrays give one
+positive value per axis. Call `pad` first when windows need added edge cells.
+An oversized window yields an empty result on that axis.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

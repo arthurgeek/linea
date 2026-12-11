@@ -384,11 +384,20 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.PadStorage[T] for Resident[B, 
     }
 }
 
-internal trait ArgmaxElement: Element {}
+internal trait MaximumElement: Element {}
 
-impl ArgmaxElement for Float32 {}
+impl MaximumElement for Float32 {}
 
-impl[B: mem.GpuResidentBuffer, T: ArgmaxElement] tensor.ArgmaxStorage[T] for Resident[B, T] {
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.MaxPoolStorage[T] for Resident[B, T] {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        match mem.GpuJob.max_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.ArgmaxStorage[T] for Resident[B, T] {
     type Indices = Resident[B, UInt64]
 
     fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: tensor.ArgmaxPlan[output_rank]) -> Result[Self.Indices, GpuError] where carries(.Ok: self) {

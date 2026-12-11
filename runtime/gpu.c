@@ -3514,8 +3514,8 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     return result;
 }
 
-static const unsigned char argmax_image[] __attribute__((aligned(4))) = {
-#include <gpu_argmax.inc>
+static const unsigned char maximum_image[] __attribute__((aligned(4))) = {
+#include <gpu_maximum.inc>
 };
 
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
@@ -3535,12 +3535,88 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
     }
     // The shader writes each coordinate as two 32-bit storage words.
     const struct gpu_kernel_selection image = {
-        .image = argmax_image, .bytes = sizeof(argmax_image),
+        .image = maximum_image, .bytes = sizeof(maximum_image),
         .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
     const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, 0 };
     return gpu_dispatch(input, input, output, image, "linea_argmax", push, sizeof(push),
                         ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
+}
+
+long linea_gpu_max_pool(unsigned long input, unsigned long output, unsigned long shape_at,
+                        unsigned long window_at, unsigned long strides_at, unsigned long rank) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source->device != target->device || source->bytes % 4 || target->bytes % 4)
+        return -EINVAL;
+    const unsigned long source_count = source->bytes / 4, count = target->bytes / 4;
+    if (source_count > UINT32_MAX || count > UINT32_MAX || rank > UINT32_MAX / 4) return -EOVERFLOW;
+    if (!rank) {
+        if (source_count != 1 || count != 1) return -EINVAL;
+        return linea_gpu_broadcast(input, output, 0, 0, 0, 4);
+    }
+    if (!shape_at || !window_at || !strides_at) return -EINVAL;
+    const uint64_t *shape = (const uint64_t *)(uintptr_t)shape_at;
+    const uint64_t *window = (const uint64_t *)(uintptr_t)window_at;
+    const uint64_t *steps = (const uint64_t *)(uintptr_t)strides_at;
+    unsigned long source_product = 1;
+    int empty_source = 0, empty_output = 0;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        if (!window[axis] || !steps[axis]) return -EINVAL;
+        empty_source |= shape[axis] == 0;
+        empty_output |= window[axis] > shape[axis];
+        if (source_count) {
+            if (!shape[axis] || shape[axis] > source_count / source_product) return -EINVAL;
+            source_product *= shape[axis];
+        }
+    }
+    if ((source_count ? source_product != source_count : !empty_source) || empty_output != !count)
+        return -EINVAL;
+    const struct gpu_kernel_selection image = {
+        .image = maximum_image, .bytes = sizeof(maximum_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    if (empty_output) {
+        const uint32_t empty_push[4] = {0};
+        return gpu_dispatch(input, input, output, image, "linea_max_pool", empty_push, sizeof(empty_push),
+                            0, 0, NULL, NULL);
+    }
+    unsigned long output_product = 1, taps = 1;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const uint64_t extent = (shape[axis] - window[axis]) / steps[axis] + 1;
+        if (extent > count / output_product) return -EINVAL;
+        output_product *= extent;
+        taps *= window[axis];
+    }
+    if (output_product != count) return -EINVAL;
+
+    const unsigned long words = 4 * rank, bytes = words * sizeof(uint32_t);
+    if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
+    uint32_t *metadata = calloc(words, sizeof(uint32_t));
+    if (!metadata) return -ENOMEM;
+    unsigned long source_stride = 1;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const unsigned long original = rank - 1 - axis;
+        const uint64_t extent = (shape[original] - window[original]) / steps[original] + 1;
+        metadata[4 * axis] = (uint32_t)extent;
+        metadata[4 * axis + 1] = (uint32_t)window[original];
+        /* A lone output uses origin zero even with an oversized logical step. */
+        metadata[4 * axis + 2] = extent == 1 ? 0 : (uint32_t)steps[original];
+        metadata[4 * axis + 3] = (uint32_t)source_stride;
+        source_stride *= shape[original];
+    }
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)rank, (uint32_t)taps, 0 };
+    const long buffer = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
+    long result = buffer;
+    if (buffer >= 0) {
+        result = linea_gpu_buffer_write((unsigned long)buffer, metadata, bytes);
+        if (result >= 0)
+            result = gpu_dispatch(input, (unsigned long)buffer, output, image, "linea_max_pool", push,
+                                  sizeof(push), ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+        linea_gpu_buffer_drop((unsigned long)buffer);
+    }
+    free(metadata);
+    return result;
 }
 
 static const unsigned char concat_image[] __attribute__((aligned(4))) = {

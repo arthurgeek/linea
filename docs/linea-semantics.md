@@ -7698,6 +7698,16 @@ empty. Rank zero has no edges, so padding copies its scalar. A resident result
 fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
 See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
 
+`tensor.max_pool(window, strides)` returns the maximum of each complete
+window in a Float32 tensor. Both arrays match the tensor rank and require
+positive entries. Each axis of extent `n` produces `1 + (n - w) / s` entries
+when its window `w` fits, and zero otherwise. The division by stride `s`
+rounds down. The first NaN in row-major window order wins. With numeric
+values, the first greatest value wins and signed zeros tie. The selected
+element retains its bits. Results use the source allocation domain and
+remain resident for device inputs. Rank-zero pooling copies the scalar.
+See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

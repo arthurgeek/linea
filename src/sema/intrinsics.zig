@@ -458,7 +458,7 @@ pub const RawAccesses = struct {
         "tls_client_config",   "tls_server_config",    "tls_client_open", "tls_receive",
         "tls_transmit",        "tls_decrypt",          "tls_encrypt",     "tls_alpn",
         "resolve_name",        "gpu_upload",           "gpu_copy_slice",  "gpu_copy_rows",
-        "submit_gpu_pipeline", "submit_gpu_broadcast", "submit_gpu_pad",
+        "submit_gpu_pipeline", "submit_gpu_broadcast", "submit_gpu_pad",  "submit_gpu_max_pool",
     };
 
     /// Identify private storage declarations before checking their generic signatures.

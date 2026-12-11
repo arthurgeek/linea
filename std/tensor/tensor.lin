@@ -31,6 +31,98 @@ pub trait PadStorage[T]: Storage[T] {
     fn pad_edges[let rank: UInt64](self: Self, plan: PadPlan[rank], value: T) -> Result[Self, Self.Error] where carries(.Ok: self, value)
 }
 
+pub trait MaxPoolStorage[T]: Storage[T] {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct WindowPlan[let rank: UInt64] {
+    input: [UInt64; rank],
+    output: [UInt64; rank],
+    window: [UInt64; rank],
+    steps: [UInt64; rank],
+    source_strides: [UInt64; rank],
+    source_count: UInt64,
+    count: UInt64,
+    taps: UInt64,
+}
+
+impl[let rank: UInt64] WindowPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.output)
+    }
+
+    pub fn input_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.input)
+    }
+
+    pub fn window_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.window)
+    }
+
+    pub fn stride_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.steps)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn source_origin(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var origin = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let coordinate = remaining % self.output[axis]
+            origin += coordinate * self.steps[axis] * self.source_strides[axis]
+            remaining /= self.output[axis]
+        }
+        origin
+    }
+
+    fn source_offset(self: Self, tap: UInt64) -> UInt64 {
+        var remaining = tap
+        var source = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            source += (remaining % self.window[axis]) * self.source_strides[axis]
+            remaining /= self.window[axis]
+        }
+        source
+    }
+}
+
+fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], steps: [UInt64; rank]) -> Option[WindowPlan[rank]] {
+    var output: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        if window[axis] == 0 || steps[axis] == 0 {
+            return .None
+        }
+        if input[axis] >= window[axis] {
+            output[axis] = (input[axis] - window[axis]) / steps[axis] + 1
+        }
+    }
+    let source_count = element_count(input) else {
+        return .None
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var source_strides: [UInt64; rank] = mem.filled(0)
+    var taps = UInt64(0)
+    if count != 0 {
+        // Every live window fits within the checked input on every axis.
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            source_strides[axis] = stride
+            stride *= input[axis]
+        }
+        taps = element_count(window).unwrap()
+    }
+    .Some(.{ input = copy(input), output, window = copy(window), steps = copy(steps), source_strides, source_count, count, taps })
+}
+
 @opaque
 struct PadPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -596,6 +688,17 @@ impl[T, let rank: UInt64, S: PadStorage[T]] Tensor[T, rank, S] {
             return .Err(S.shape_error())
         }
         let data = self.data.pad_edges(plan, value)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+impl[T, let rank: UInt64, S: MaxPoolStorage[T]] Tensor[T, rank, S] {
+    /// Take the maximum of each complete window, stepping along every axis.
+    pub fn max_pool(self: Self, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, window, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.max_pool_windows(plan)?
         Tensor.from_storage(data, plan.output)
     }
 }
