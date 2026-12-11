@@ -219,6 +219,24 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         if root.count != 1 {
             return .Err(.Shape)
         }
+        let seed = [T.gradient_one()]
+        self.reverse(output, root.start, seed.as_slice())
+    }
+
+    /// Backpropagate a caller-supplied gradient with the output's exact shape.
+    /// The seed is copied into the gradient storage before traversing the tape.
+    pub fn backward_seeded[S: CpuValues[T]](self: Self, output: UInt64, seed: Tensor[T, rank, S]) -> Result[Gradients[T, rank], GradientError] {
+        if output >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let root = copy(self.nodes[output])
+        if root.shape != seed.dimensions() {
+            return .Err(.Shape)
+        }
+        self.reverse(output, root.start, seed.values())
+    }
+
+    fn reverse(self: Self, output: UInt64, start: UInt64, seed: mem.Slice[T]) -> Result[Gradients[T, rank], GradientError] {
         defer var nodes: mem.Vec[GradientNode[rank]] = mem.Vec.new()
         &nodes.reserve(self.nodes.length()).map_err(gradient_oom)?
         defer var active: mem.Vec[Bool] = mem.Vec.new()
@@ -232,7 +250,9 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &adjoints.push(T.cpu_zero()).unwrap()
         }
         active[output] = true
-        adjoints[root.start] = T.gradient_one()
+        for index in UInt64(0)..seed.length() {
+            adjoints[start + index] = copy(seed[index])
+        }
         var next = output + 1
         while next != 0 {
             next -= 1

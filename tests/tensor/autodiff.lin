@@ -63,20 +63,38 @@ fn broadcast_gradient() -> Bool {
 }
 
 fn rectangular_gradient() -> Bool {
-    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
-    defer let left = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), [UInt64(2), 3]).unwrap()
-    defer let right = tensor.from_slice_typed([Float64(2.0), 1.0, 0.0, -1.0, 3.0, 2.0].as_slice(), [UInt64(3), 2]).unwrap()
-    defer let seed = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
-    let x = &tape.input(left).unwrap()
-    let y = &tape.input(right).unwrap()
-    let w = &tape.input(seed).unwrap()
-    let product = &tape.matmul(x, y).unwrap()
-    let weighted = &tape.binary(product, w, .Multiply).unwrap()
-    let output = &tape.sum(weighted).unwrap()
-    defer let result = tape.backward(output).unwrap()
+    let (scalar, from_seed, x, y, product) = {
+        defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+        defer let left = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0].as_slice(), [UInt64(2), 3]).unwrap()
+        defer let right = tensor.from_slice_typed([Float64(2.0), 1.0, 0.0, -1.0, 3.0, 2.0].as_slice(), [UInt64(3), 2]).unwrap()
+        defer let seed = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+        let x = &tape.input(left).unwrap()
+        let y = &tape.input(right).unwrap()
+        let w = &tape.input(seed).unwrap()
+        let product = &tape.matmul(x, y).unwrap()
+        let weighted = &tape.binary(product, w, .Multiply).unwrap()
+        let output = &tape.sum(weighted).unwrap()
+        defer let scalar = tape.backward(output).unwrap()
+        defer let from_seed = tape.backward_seeded(product, seed).unwrap()
+        defer let wrong_shape = tensor.from_slice_typed(seed.values(), [UInt64(1), 4]).unwrap()
+        match tape.backward_seeded(product, wrong_shape) {
+            Err(Shape) => (),
+            Err(_) => return false,
+            Ok(unexpected) => {
+                unexpected.release()
+                return false
+            },
+        }
+        (scalar, from_seed, x, y, product)
+    }
+    defer let result = scalar
+    defer let seeded = from_seed
     defer let dx = result.value(x).unwrap()
     defer let dy = result.value(y).unwrap()
-    dx.values() == [Float64(4.0), -2.0, 7.0, 10.0, -4.0, 17.0].as_slice() && dy.values() == [Float64(13.0), 18.0, 17.0, 24.0, 21.0, 30.0].as_slice()
+    defer let seeded_dx = seeded.value(x).unwrap()
+    defer let seeded_dy = seeded.value(y).unwrap()
+    defer let seeded_output = seeded.value(product).unwrap()
+    dx.values() == [Float64(4.0), -2.0, 7.0, 10.0, -4.0, 17.0].as_slice() && dy.values() == [Float64(13.0), 18.0, 17.0, 24.0, 21.0, 30.0].as_slice() && seeded_dx.values() == dx.values() && seeded_dy.values() == dy.values() && seeded_output.values() == [Float64(1.0), 2.0, 3.0, 4.0].as_slice()
 }
 
 fn main() -> UInt8 {
