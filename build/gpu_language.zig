@@ -87,6 +87,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
         "gpu.pending maps publish the final result after dependent dispatch",
+        "gpu.typed resident Boolean masks preserve logical values and device words",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.an arena opens without committing bytes and rejects a zero budget reservation",
         "gpu.an arena handle copies rows directly without changing their bits",

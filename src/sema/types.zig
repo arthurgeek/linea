@@ -8514,7 +8514,7 @@ pub const Typing = struct {
 
     pub fn gpuElementType(ty: TypeId) bool {
         return switch (ty) {
-            .f32, .f64, .i32, .u32, .i64, .u64 => true,
+            .bool_, .f32, .f64, .i32, .u32, .i64, .u64 => true,
             else => false,
         };
     }

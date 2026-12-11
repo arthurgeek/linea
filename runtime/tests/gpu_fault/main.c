@@ -1543,6 +1543,40 @@ static void transfers(void) {
     REQUIRE(*snapshot == 0x87654321); /* Download keeps no device owner alive. */
     linea_free((unsigned long)downloaded, sizeof(value), 8);
 }
+static void boolean_transfers(void) {
+    reset();
+    long d = device(), a = buffer(d);
+    unsigned long handle = (unsigned long)a;
+    unsigned char values[] = {1, 0, 1};
+    REQUIRE(linea_gpu_upload_bool(handle, (unsigned long)(uintptr_t)values, 3) == 0);
+    uint32_t words[3] = {0};
+    REQUIRE(linea_gpu_buffer_read(handle, words, sizeof(words)) == 0);
+    REQUIRE(words[0] == 1 && words[1] == 0 && words[2] == 1);
+
+    words[2] = UINT32_MAX;
+    REQUIRE(linea_gpu_buffer_write(handle, words, sizeof(words)) == 0);
+    long snapshot = linea_gpu_download_bool_owned(handle, 3);
+    REQUIRE(snapshot > 0);
+    REQUIRE(memcmp((const void *)(uintptr_t)snapshot, values, sizeof(values)) == 0);
+    linea_free((unsigned long)snapshot, sizeof(values), 8);
+
+    unsigned char destination[] = {0, 1, 0, 42};
+    unsigned long at = (unsigned long)(uintptr_t)destination;
+    inject("InvalidateMappedMemoryRanges", 1);
+    state.fail_result = VK_ERROR_MEMORY_MAP_FAILED;
+    REQUIRE(linea_gpu_download_bool_into(handle, at, 3) == -EIO);
+    REQUIRE(destination[0] == 0 && destination[1] == 1 && destination[2] == 0);
+    inject(NULL, 0);
+    REQUIRE(linea_gpu_download_bool_into(handle, at, 3) == 0);
+    REQUIRE(memcmp(destination, values, sizeof(values)) == 0 && destination[3] == 42);
+    REQUIRE(linea_gpu_download_bool_into(handle, at, 17) == -EINVAL);
+    REQUIRE(linea_gpu_download_bool_into(handle, at, ULONG_MAX) == -EOVERFLOW);
+    REQUIRE(linea_gpu_download_bool_owned(handle, ULONG_MAX) == -EOVERFLOW);
+    REQUIRE(linea_gpu_upload_bool(handle, at, ULONG_MAX) == -EOVERFLOW);
+    owners(d, a, 0, 0);
+    clean();
+}
+
 static void arena_geometry(void) {
     reset(); long d = device();
     long arena = linea_gpu_arena_new((unsigned long)d, 0); REQUIRE(arena > 0);
@@ -4752,7 +4786,8 @@ int main(int argc, char **argv) {
         pending_result_buffer();
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
-        transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
+        transfers();
+        boolean_transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
         broadcast_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }

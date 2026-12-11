@@ -59,6 +59,9 @@ long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned lo
 /* Allocate and fill the host snapshot before returning its owned address.
  * Zero logical bytes still reserve one byte for ordinary linea_free. */
 long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes);
+long linea_gpu_upload_bool(unsigned long buffer, unsigned long at, unsigned long count);
+long linea_gpu_download_bool_into(unsigned long buffer, unsigned long at, unsigned long count);
+long linea_gpu_download_bool_owned(unsigned long buffer, unsigned long count);
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count);
 /* Queue a map on the predecessor's result. Success consumes the predecessor
  * reference, while failure leaves it available for the caller to settle. */

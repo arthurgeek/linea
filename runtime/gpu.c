@@ -812,27 +812,50 @@ static long buffer_access_end(struct gpu_buffer *b, VkResult result) {
     return result == VK_SUCCESS ? 0 : gpu_error(result);
 }
 
-long linea_gpu_buffer_write(unsigned long buffer, const void *source, unsigned long bytes) {
+static long buffer_write(unsigned long buffer, const void *source, unsigned long bytes, int boolean_words) {
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)buffer;
     if (bytes > b->bytes) return -EINVAL;
     if (!bytes) return 0;
     if (!buffer_access_begin(b)) return -EBUSY;
     b->content_identity = 0;
-    memcpy(b->mapped, source, bytes);
+    if (boolean_words) {
+        const unsigned char *input = source;
+        for (unsigned long i = 0; i < bytes / sizeof(uint32_t); i++) {
+            uint32_t word = input[i] != 0;
+            memcpy((unsigned char *)b->mapped + i * sizeof(word), &word, sizeof(word));
+        }
+    } else memcpy(b->mapped, source, bytes);
     VkMappedMemoryRange range = cache_range(b, bytes);
     VkResult r = b->device->api.FlushMappedMemoryRanges(b->device->logical, 1, &range);
     return buffer_access_end(b, r);
 }
 
-long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned long bytes) {
+static long buffer_read(unsigned long buffer, void *destination, unsigned long bytes, int boolean_words) {
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)buffer;
     if (bytes > b->bytes) return -EINVAL;
     if (!bytes) return 0;
     if (!buffer_access_begin(b)) return -EBUSY;
     VkMappedMemoryRange range = cache_range(b, bytes);
     VkResult r = b->device->api.InvalidateMappedMemoryRanges(b->device->logical, 1, &range);
-    if (r == VK_SUCCESS) memcpy(destination, b->mapped, bytes);
+    if (r == VK_SUCCESS) {
+        if (boolean_words) {
+            unsigned char *output = destination;
+            for (unsigned long i = 0; i < bytes / sizeof(uint32_t); i++) {
+                uint32_t word;
+                memcpy(&word, (const unsigned char *)b->mapped + i * sizeof(word), sizeof(word));
+                output[i] = word != 0;
+            }
+        } else memcpy(destination, b->mapped, bytes);
+    }
     return buffer_access_end(b, r);
+}
+
+long linea_gpu_buffer_write(unsigned long buffer, const void *source, unsigned long bytes) {
+    return buffer_write(buffer, source, bytes, 0);
+}
+
+long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned long bytes) {
+    return buffer_read(buffer, destination, bytes, 0);
 }
 
 struct gpu_classified_resources {
@@ -2392,18 +2415,38 @@ long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned lo
     return linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes);
 }
 
-long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
+static long download_owned(unsigned long buffer, unsigned long bytes, int boolean_words) {
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)buffer;
     if (bytes > b->bytes) return -EINVAL;
-    unsigned long reserved = bytes ? bytes : 1;
+    unsigned long host_bytes = boolean_words ? bytes / sizeof(uint32_t) : bytes;
+    unsigned long reserved = host_bytes ? host_bytes : 1;
     unsigned long at = linea_alloc_for_overwrite(reserved);
     if (!at) return -ENOMEM;
-    long status = at <= LONG_MAX ? linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes) : -EOVERFLOW;
+    long status = at <= LONG_MAX ? buffer_read(buffer, (void *)(uintptr_t)at, bytes, boolean_words) : -EOVERFLOW;
     if (status < 0) {
         linea_free(at, reserved, 8);
         return status;
     }
     return (long)at;
+}
+
+long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
+    return download_owned(buffer, bytes, 0);
+}
+
+long linea_gpu_upload_bool(unsigned long buffer, unsigned long at, unsigned long count) {
+    if (count > ULONG_MAX / sizeof(uint32_t)) return -EOVERFLOW;
+    return buffer_write(buffer, (const void *)(uintptr_t)at, count * sizeof(uint32_t), 1);
+}
+
+long linea_gpu_download_bool_into(unsigned long buffer, unsigned long at, unsigned long count) {
+    if (count > ULONG_MAX / sizeof(uint32_t)) return -EOVERFLOW;
+    return buffer_read(buffer, (void *)(uintptr_t)at, count * sizeof(uint32_t), 1);
+}
+
+long linea_gpu_download_bool_owned(unsigned long buffer, unsigned long count) {
+    if (count > ULONG_MAX / sizeof(uint32_t)) return -EOVERFLOW;
+    return download_owned(buffer, count * sizeof(uint32_t), 1);
 }
 
 static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned allowed_kinds,

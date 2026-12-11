@@ -12,6 +12,7 @@ BEGIN {
     gpu["gpu.pending maps publish the final result after dependent dispatch"] = 1
     gpu["gpu.projected uploads hold device inputs through pending zip settlement"] = 1
     gpu["gpu.raw byte downloads preserve the complete device representation"] = 1
+    gpu["gpu.typed resident Boolean masks preserve logical values and device words"] = 1
     gpu["gpu.upload preserves raw bits and checks zero dimensions before overflow"] = 1
     for (name in gpu) named_gpu++
 }
