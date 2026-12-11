@@ -7788,6 +7788,14 @@ An empty source leaves every result cell at positive zero.
 updates. Its index metadata is copied before the call returns.
 See [ADR 0345](adr/0345-row-scatter-retains-source-order.md).
 
+For a Float32 CPU tensor, `argmax(axis)` returns an owned UInt64 tensor
+of coordinates within the selected axis. The output removes that axis.
+`argmax_keep_dims(axis)` keeps the axis at extent one. Each line chooses its
+first NaN if present, otherwise its first greatest value. Signed zeros compare
+equal. An out-of-range axis or a zero-width line with a required output
+reports a shape error. An empty set of lines produces an empty result. The
+result uses the input's allocator.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
