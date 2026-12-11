@@ -7722,6 +7722,13 @@ backward evaluation. Duplicate and out-of-range axes report `Shape`.
 by the group width. Backward divides each seed by that width before adding
 it to the matching input gradients. An empty group yields NaN and has no
 input gradients.
+`max_axes_keep_dims` returns each group's maximum with the selected extents
+at one. NaN propagates canonically, mixed signed zeros produce positive
+zero, and an empty group yields negative infinity. Backward sends the
+group's seed to its first greatest input in row-major order. Signed zeros
+tie for gradient routing. Empty groups contribute no gradient. Backward
+reports `UnsupportedDerivative` when a visited maximum node has a nonempty
+group whose maximum is NaN or infinite, including when its seed is zero.
 Rank-two `matmul` records the ordinary matrix product.
 `batched_matmul` takes two nodes of rank at least two with equal leading
 extents and matching contraction extents. It multiplies and differentiates

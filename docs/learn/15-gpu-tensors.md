@@ -424,6 +424,11 @@ corresponding four input coordinates. An empty group sums to zero and has
 no input gradients. Use `&tape.mean_axes_keep_dims(node, axes)` to average
 the same groups. Each input receives its group's output gradient divided
 by the number of input elements in the group.
+Use `&tape.max_axes_keep_dims(node, axes)` to keep each group's maximum.
+The seed goes to the first greatest input in each group. When a group's
+maximum is NaN or infinite, backward reports `UnsupportedDerivative` for
+nonempty groups even when their seed is zero. Empty groups have no input
+gradients.
 `&tape.batched_matmul(left, right)` uses the last two axes for the
 matrix product. The leading axes must match. A seed applies independently to
 the product at each leading coordinate during backward evaluation.
