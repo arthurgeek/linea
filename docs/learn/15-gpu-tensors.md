@@ -157,6 +157,8 @@ Use `gpu.elementwise(body)` to select a callable once for several pairs of
 inputs. Its `prepare_zip` and `prepare_outer` methods create independent
 plans. Each plan observes the inputs supplied to that call, through its own
 completion or discard.
+Call `operation.run_zip(left, right)` to complete a pair immediately or
+use `then_zip_compiled(right, operation)` in a pending or deferred chain.
 
 ## Upload and compute over columnar rows
 
@@ -332,6 +334,11 @@ first result for the same element. The intermediate stays inside the
 device invocation. Here the same compiled value accepts tensors of
 different ranks.
 
+On macOS with MoltenVK available, `nix develop --command zig build
+test-gpu-pointwise-fusion` checks the actual Vulkan calls for a compiled
+chain. It requires one compute dispatch and two device buffers and
+allocations, one each for the input and final output.
+
 <!-- guide: check requires an available GPU device -->
 ```linea
 import std.gpu
@@ -363,10 +370,13 @@ fn main() -> Result[UInt8, gpu.GpuError] {
 
 `gpu.compile_map_reduce[I, T](map, combine)` admits a map and reduction once.
 Call `compiled.run(tensor, seed)` to supply the resident input and its seed.
+Use `then_reduce_compiled(seed, compiled)` to reuse the same kernel in a
+pending chain or deferred plan.
 For a Float32 or Float64 matrix product followed by a pointwise operation,
 use `gpu.compile_matmul_map[I, T](body)` and call `compiled.run(left, right)`.
 The matrix epilogue sees the rounded product elements and can write a
-different admitted element type.
+different admitted element type. Use `then_matmul_compiled(right, compiled)`
+when the left matrix comes from a pending chain or deferred plan.
 
 Compilation selects a kernel without binding a device or allocating tensor
 storage. Running it validates the input shapes and allocates the result in

@@ -57,6 +57,21 @@ fn wide_seed(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(seed_result.length() == 1 && seed_result[0].to_bits() == seed.to_bits())
 }
 
+fn compiled_plan_allocation_failure(device: gpu.Device, compiled: gpu.CompiledMapReduce[Float32, Float32]) -> Result[Bool, gpu.GpuError] {
+    defer let memory = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let input = device.upload([Float32(2.0)].as_slice(), [UInt64(1)])?
+    let plan = gpu.prepare_pipeline_in(memory.handle(), input)
+    memory.fail_at(.Some(1))
+    match plan.then_reduce_compiled(0.0, compiled) {
+        Err(Allocation) => .Ok(memory.attempts() == 1 && memory.all_disposed()),
+        Err(error) => .Err(error),
+        Ok(unexpected) => {
+            unexpected.release()
+            .Ok(false)
+        },
+    }
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     let values = [Float32.from_bits(1), -0.0, 2.0, 3.0, 4.0]
@@ -85,11 +100,30 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if before.length() != 1 || after.length() != 1 || before[0].to_bits() != after[0].to_bits() || before[0].to_bits() != other[0].to_bits() {
         return .Ok(9)
     }
+    let compiled_plan = gpu.prepare_pipeline(input).then_reduce_compiled(1.0, compiled)?
+    defer let deferred_compiled = compiled_plan.submit()?.wait()?
+    defer let compiled_host = gpu.download(deferred_compiled)?
+    if compiled_host.length() != 1 || compiled_host[0].to_bits() != expected[0].to_bits() {
+        return .Ok(12)
+    }
+    if !compiled_plan_allocation_failure(device, reuse_add)? {
+        return .Ok(14)
+    }
+    let predecessor = gpu.submit_map(input, encode)?
+    defer let queued = predecessor.then_reduce_compiled(4.0, reuse_add)?.wait()?
+    defer let queued_host = gpu.download(queued)?
+    if queued_host.length() != 1 || queued_host[0] != -19.0 {
+        return .Ok(13)
+    }
     let empty: [Float32; 0] = []
     defer let empty_input = device.upload(empty.as_slice(), [UInt64(0)])?
-    defer let empty_result = compiled.run(empty_input, Float32.from_bits(2139095041))?
+    let empty_seed = Float32.from_bits(2139095041)
+    defer let empty_result = compiled.run(empty_input, empty_seed)?
     defer let empty_value = gpu.download(empty_result)?
-    if empty_value.length() != 1 || empty_value[0].to_bits() != 2139095041 {
+    let empty_plan = gpu.prepare_pipeline(empty_input).then_reduce_compiled(empty_seed, compiled)?
+    defer let empty_deferred = empty_plan.submit()?.wait()?
+    defer let empty_deferred_host = gpu.download(empty_deferred)?
+    if empty_value.length() != 1 || empty_value[0].to_bits() != empty_seed.to_bits() || empty_deferred_host.length() != 1 || empty_deferred_host[0].to_bits() != empty_seed.to_bits() {
         return .Ok(3)
     }
     let unresolved = gpu.reduce_map(input, 0.0, select_map(values[2]), add)
@@ -122,7 +156,11 @@ fn main() -> Result[UInt8, gpu.GpuError] {
 
     defer let word = gpu.reduce_map(input, UInt32(2), units, bounded_sum)?
     defer let word_value = gpu.download(word)?
-    if word_value.length() != 1 || word_value[0] != 17 {
+    let mixed = gpu.compile_map_reduce[Float32, UInt32](units, bounded_sum)?
+    let mixed_plan = gpu.prepare_pipeline(input).then_reduce_compiled(UInt32(2), mixed)?
+    defer let mixed_result = mixed_plan.submit()?.wait()?
+    defer let mixed_host = gpu.download(mixed_result)?
+    if word_value.length() != 1 || word_value[0] != 17 || mixed_host.length() != 1 || mixed_host[0] != 17 {
         return .Ok(5)
     }
 

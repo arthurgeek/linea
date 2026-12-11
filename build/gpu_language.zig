@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const pointwise_chain = "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin";
+
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
@@ -39,7 +41,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
     "runtime/tests/gpu_runtime/numerical_composition.lin",
     "runtime/tests/gpu_runtime/numerical_compiled_pointwise.lin",
-    "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin",
+    pointwise_chain,
     "runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin",
     "runtime/tests/gpu_runtime/numerical_map_reduce.lin",
     "runtime/tests/gpu_runtime/numerical_entry_ranges.lin",
@@ -72,7 +74,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
-    const wide_chain = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin");
+    const wide_chain = command(b, compiler, runtime, "run", pointwise_chain);
     wide_chain.addArgs(&.{ "--", "--wide" });
     checked_int64.dependOn(&wide_chain.step);
     for (programs) |path| {
@@ -119,7 +121,36 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "GPU arena pipeline preserves the result across reset epochs",
     });
     step.dependOn(&pipeline.step);
+    if (b.graph.host.result.os.tag == .macos) addPointwiseFusionTrace(b, compiler, runtime);
     return step;
+}
+
+fn addPointwiseFusionTrace(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) void {
+    const build = command(b, compiler, runtime, "build", pointwise_chain);
+    build.addArgs(&.{ "-O3", "-o" });
+    const binary = build.addOutputFileArg("pointwise-fusion");
+    const verify = b.addSystemCommand(&.{
+        "/bin/sh",          "-c",
+        \\trace=$("$1" --one-dispatch 2>&1) || {
+        \\    printf '%s\n' "$trace" >&2
+        \\    exit 1
+        \\}
+        \\printf '%s\n' "$trace" | awk '
+        \\    /^\[mvk-trace\] vkCmdDispatch(Indirect)?\(/ { dispatches++ }
+        \\    /^\[mvk-trace\] vkAllocateMemory\(/ { allocations++ }
+        \\    /^\[mvk-trace\] vkCreateBuffer\(/ { buffers++ }
+        \\    END {
+        \\        printf "MoltenVK pointwise fusion: %d dispatch, %d allocations, %d buffers\n", dispatches, allocations, buffers
+        \\        exit !(dispatches == 1 && allocations == 2 && buffers == 2)
+        \\    }'
+        ,
+        "pointwise-fusion",
+    });
+    verify.setEnvironmentVariable("MVK_CONFIG_TRACE_VULKAN_CALLS", "1");
+    verify.addFileArg(binary);
+    verify.has_side_effects = true;
+    const step = b.step("test-gpu-pointwise-fusion", "Require one compiled pointwise dispatch with only input and output allocations on MoltenVK");
+    step.dependOn(&verify.step);
 }
 
 /// Build the same programs, including admitted device functions and embedded

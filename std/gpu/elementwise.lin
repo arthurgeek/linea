@@ -26,6 +26,15 @@ impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
         .{ left = copy(left), right = copy(right), shape = copy(shape), layout, kernel = copy(self.kernel) }
     }
 
+    /// Run the admitted callable over a pair of equal-shaped resident tensors.
+    pub fn run_zip[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        left: tensor.Tensor[L, rank, Resident[B, L]],
+        right: tensor.Tensor[R, rank, Resident[B, R]],
+    ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
+        run_zip_kernel[B, L, R, T, rank](left, right, self.kernel)
+    }
+
     /// Bind a fresh pair of equal-shaped tensors for one completion.
     pub fn prepare_zip[B: mem.GpuResidentBuffer, let rank: UInt64](
         self: Self,

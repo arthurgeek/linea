@@ -7806,6 +7806,10 @@ tensor or device. Its `prepare_zip` and `prepare_outer` methods can bind the
 callable independently to successive or concurrent sets of inputs. Each
 binding retains only its own observations and follows the same preparation
 and completion rules.
+`run_zip(left, right)` completes an equal-shape pair directly.
+`then_zip_compiled(right, operation)` applies the same admitted callable
+to a pending result or appends it to a deferred plan. The operands follow
+the shape, device, placement, and observation rules of `then_zip`.
 
 `gpu.matmul_map(left, right, body)` checks the ordinary matrix shape rules
 for two Float32 or two Float64 inputs on the same device. A unary callable
@@ -7824,8 +7828,9 @@ Both ordinary callables must form a pair the compiler can establish at a
 reached direct call through `gpu.reduce_map`, `gpu.compile_map_reduce`, or
 `then_reduce_map`. Eager `gpu.reduce_map` and `gpu.compile_map_reduce`
 report `.UnsupportedFunction` when the pair has no admitted image.
-A deferred plan may run the map and reduction separately when both
-component kernels are available.
+Deferred `then_reduce_map` may run the map and reduction separately when
+both component kernels are available. `then_reduce_compiled` uses the
+admitted combined kernel.
 
 `tensor.compile_pointwise[I, T](body)` retains a typed CPU callable.
 Running it maps each input element to one output in row-major order,
@@ -7848,6 +7853,12 @@ uses the same ordered arithmetic, shape checks, output allocation and
 completion rules as the corresponding eager operation. Eager matrix
 products validate geometry before selecting the epilogue. A compiled
 matrix product validates geometry when its operands are supplied.
+`then_reduce_compiled(initial, compiled)` uses a compiled map and reduction
+as one stage of a pending chain or deferred plan. It applies the same seed,
+input order, and allocation domain rules as `then_reduce_map`.
+`then_matmul_compiled(right, compiled)` likewise appends a matrix product
+with its compiled epilogue. It checks the matrix extents at that step and
+retains the right operand's observation just as `then_matmul_map` does.
 
 `gpu.submit_map(input, body)` queues a map and returns a pending result with
 the input shape and the callable's result element type.

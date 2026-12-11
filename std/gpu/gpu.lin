@@ -551,11 +551,19 @@ pub fn zip_with[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, le
     right: tensor.Tensor[R, rank, Resident[B, R]],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
+    run_zip_kernel[B, L, R, T, rank](left, right, mem.gpu_binary_typed(body))
+}
+
+fn run_zip_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: tensor.Tensor[L, rank, Resident[B, L]],
+    right: tensor.Tensor[R, rank, Resident[B, R]],
+    kernel: mem.GpuKernel,
+) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
     let shape = left.dimensions()
     if shape != right.dimensions() {
         return .Err(.Shape)
     }
-    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem.gpu_binary_typed(body))
+    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, kernel)
 }
 
 /// Apply an ordinary binary function to each column and row pair.

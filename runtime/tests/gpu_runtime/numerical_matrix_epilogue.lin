@@ -4,6 +4,10 @@ fn finished(value: Float32) -> UInt32 {
     (-value).to_bits()
 }
 
+fn identity(value: Float32) -> Float32 {
+    value
+}
+
 fn negate(value: Float64) -> Float64 {
     -value
 }
@@ -120,6 +124,12 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             return .Ok(4)
         }
     }
+    let zero_plan = gpu.prepare_pipeline(no_columns).then_matmul_compiled(no_rows, compiled)?
+    defer let zero_deferred = zero_plan.submit()?.wait()?
+    defer let zero_deferred_values = gpu.download(zero_deferred)?
+    if zero_deferred.dimensions() != zero_inner.dimensions() || zero_deferred_values.as_slice() != zeros.as_slice() {
+        return .Ok(13)
+    }
     defer let empty_right = device.upload(multipliers.as_slice(), [UInt64(3), 2])?
     defer let empty = compiled.run(no_rows, empty_right)?
     if empty.dimensions() != [UInt64(0), 2] {
@@ -148,6 +158,18 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if deferred_values.as_slice() != replayed_values.as_slice() {
         return .Ok(11)
     }
+    let compiled_plan = gpu.prepare_pipeline(left).then_matmul_compiled(right, compiled)?
+    defer let compiled_deferred = compiled_plan.submit()?.wait()?
+    defer let compiled_values = gpu.download(compiled_deferred)?
+    if compiled_deferred.dimensions() != fused.dimensions() || compiled_values.as_slice() != actual.as_slice() {
+        return .Ok(14)
+    }
+    let predecessor = gpu.submit_map(left, identity)?
+    defer let queued = predecessor.then_matmul_compiled(right, compiled)?.wait()?
+    defer let queued_values = gpu.download(queued)?
+    if queued.dimensions() != fused.dimensions() || queued_values.as_slice() != actual.as_slice() {
+        return .Ok(15)
+    }
     match compiled.run(right, left) {
         Err(Shape) => (),
         Err(error) => return .Err(error),
@@ -162,6 +184,23 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         Ok(wrong) => {
             wrong.release()
             return .Ok(12)
+        },
+    }
+    match gpu.prepare_pipeline(right).then_matmul_compiled(left, compiled) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(wrong) => {
+            wrong.release()
+            return .Ok(16)
+        },
+    }
+    let invalid_predecessor = gpu.submit_map(right, identity)?
+    match invalid_predecessor.then_matmul_compiled(left, compiled) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(wrong) => {
+            wrong.release()
+            return .Ok(17)
         },
     }
     match gpu.matmul_map(right, left, finished) {
