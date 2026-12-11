@@ -1866,6 +1866,27 @@ static void argmax_checks_geometry_before_dispatch(void) {
     clean();
 }
 
+static void argmax_accepts_word_aligned_coordinates(void) {
+    reset();
+    state.descriptor_align = state.atom = 4;
+    state.requirement_round = 1;
+    const long d = device();
+    const long arena = linea_gpu_arena_new((unsigned long)d, 256);
+    REQUIRE(arena > 0);
+    const long input = linea_gpu_arena_buffer_new((unsigned long)arena, 4);
+    REQUIRE(input > 0);
+    const long output = linea_gpu_buffer_sized_like((unsigned long)input, 8);
+    REQUIRE(output > 0);
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->offset == 4);
+    const long job = linea_gpu_argmax((unsigned long)input, (unsigned long)output, 1, 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    REQUIRE(state.queue_submits == 1);
+    linea_gpu_submission_drop((unsigned long)job);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
 static void outer_dispatch_grid(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
         LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
@@ -4783,7 +4804,8 @@ int main(int argc, char **argv) {
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch(); pending_and_aliases();
+        broadcast_checks_geometry_before_dispatch(); argmax_checks_geometry_before_dispatch();
+        argmax_accepts_word_aligned_coordinates(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

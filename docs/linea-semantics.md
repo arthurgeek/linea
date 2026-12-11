@@ -7671,7 +7671,9 @@ equal. An out-of-range axis or a zero-width line with a required output
 reports a shape error. An empty set of lines produces an empty result. The
 result uses the input's allocation domain. Device execution compares Float32
 encodings to preserve subnormal ordering and stores each index in two 32-bit
-words. It requires no shader Int64 capability.
+words. It requires no shader Int64 capability. Device indexing supports at
+most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
+subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU

@@ -3533,9 +3533,10 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
         if (elements) return -EINVAL;
         width = stride = 0;
     }
+    // The shader writes each coordinate as two 32-bit storage words.
     const struct gpu_kernel_selection image = {
         .image = argmax_image, .bytes = sizeof(argmax_image),
-        .input_bytes = 4, .right_bytes = 4, .output_bytes = 8, .linear_grid = 1,
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
     const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, 0 };
     return gpu_dispatch(input, input, output, image, "linea_argmax", push, sizeof(push),
