@@ -1934,6 +1934,10 @@ static void pad_checks_geometry_before_dispatch(void) {
     state.fail_cpu = state.cpu_calls + 1;
     REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, 2, 4, 0) == -ENOMEM);
     state.fail_cpu = 0;
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, 2, 4, 0) == -ENOMEM);
+    state.fail_name = NULL;
+    REQUIRE(state.queue_submits == 0);
     const long job = linea_gpu_pad((unsigned long)input, (unsigned long)output, a, b, c, 2, 4, 0);
     REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);

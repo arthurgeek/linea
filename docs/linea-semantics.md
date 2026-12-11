@@ -7681,7 +7681,8 @@ and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left
 block followed by the right block. Elements retain their exact bits, and the
 owned result uses the left allocation domain. Resident operands must use the
-same device, and the result stays resident there.
+same device, and the result stays resident there. A resident result fits
+at most 4,294,967,295 32-bit words, subject to device allocation limits.
 Invalid axes, incompatible dimensions, and overflowing shape or byte extents
 are refused before allocating output storage. A zero extent may produce an
 empty result.
@@ -7692,9 +7693,9 @@ axis. The source starts at the `low` coordinate and its values retain their
 bits. Every other cell has the exact fill value. Shape and byte extent errors
 are reported before result allocation. The result uses the source allocation
 domain and retains any dependencies of the fill. Padding can expand an empty
-tensor into a tensor of fill values. If
-an output extent is zero, the result is empty. A rank-zero tensor has no edges
-and padding copies its scalar.
+tensor into a tensor of fill values. A zero output extent makes the result
+empty. Rank zero has no edges, so padding copies its scalar. A resident result
+fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
 See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
