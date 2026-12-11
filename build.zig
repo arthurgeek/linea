@@ -421,6 +421,7 @@ fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const first = files.addCopyFile(embeddedGpuShader(b, "gpu_broadcast", b.path("runtime/gpu_broadcast.mlir")), "gpu_broadcast.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_argmax", b.path("runtime/gpu_argmax.mlir")), "gpu_argmax.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_concat", b.path("runtime/gpu_concat.mlir")), "gpu_concat.inc");
+    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_pad", b.path("runtime/gpu_pad.mlir")), "gpu_pad.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_gather_rows", b.path("runtime/gpu_gather_rows.mlir")), "gpu_gather_rows.inc");
     const scatter = std.mem.trimEnd(u8, @embedFile("runtime/gpu_scatter_add_rows.mlir"), "\r\n \t");
     const software = @embedFile("src/backend/gpu/float32.mlir");
