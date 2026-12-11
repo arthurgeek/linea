@@ -1,0 +1,8 @@
+name: Set up Nix
+description: Install Nix for Linea's pinned development environment.
+runs:
+  using: composite
+  steps:
+    # Use Nix's configured substituters for store paths. A GitHub archive of
+    # the live SQLite store can change schema between restore and job-end save.
+    - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
