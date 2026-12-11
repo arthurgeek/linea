@@ -161,6 +161,16 @@ impl CpuPromote[Float64] for Float32 {
     }
 }
 
+impl CpuPromote[Float32] for Float64 {
+    fn cpu_promote(self: Self) -> Option[Float32] where carries() {
+        let narrowed = Float32(self)
+        if Float64(narrowed).to_bits() != self.to_bits() {
+            return .None
+        }
+        .Some(narrowed)
+    }
+}
+
 impl CpuPromote[Int64] for Int32 {
     fn cpu_promote(self: Self) -> Option[Int64] where carries() {
         .Some(Int64(self))
@@ -176,6 +186,26 @@ impl CpuPromote[Int64] for UInt32 {
 impl CpuPromote[UInt64] for UInt32 {
     fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
         .Some(UInt64(self))
+    }
+}
+
+impl CpuPromote[Int32] for Int64 {
+    fn cpu_promote(self: Self) -> Option[Int32] {
+        if self < Int64(Int32.min) || self > Int64(Int32.max) {
+            .None
+        } else {
+            .Some(Int32(self))
+        }
+    }
+}
+
+impl CpuPromote[UInt32] for UInt64 {
+    fn cpu_promote(self: Self) -> Option[UInt32] {
+        if self > UInt64(UInt32.max) {
+            .None
+        } else {
+            .Some(UInt32(self))
+        }
     }
 }
 
@@ -802,6 +832,66 @@ test "typed CPU promotion checks integer and floating representability" {
         },
     }
 
+    let narrow_signed = [Int64(Int32.min), Int64(Int32.max)]
+    defer let signed_source = from_slice_typed(narrow_signed.as_slice(), [UInt64(2)]).unwrap()
+    defer let signed_output = signed_source.cast_exact[Int32]().unwrap()
+    let signed_expected = [Int32.min, Int32.max]
+    testing.assert_eq(signed_output.values(), signed_expected.as_slice(), "narrowing changed an exact signed value")?
+    let narrow_unsigned = [UInt64(UInt32.max), UInt64(UInt32.max) + 1]
+    defer let unsigned_source = from_slice_typed(narrow_unsigned.as_slice(), [UInt64(2)]).unwrap()
+    match unsigned_source.cast_exact[UInt32]() {
+        Err(Inexact(index)) => {
+            testing.assert_eq(index, UInt64(1), "narrowing did not identify the first out-of-range value")?
+        },
+        Err(_) => return testing.assert(false, "integer narrowing returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "out-of-range integer narrowing was accepted")
+        },
+    }
+
+    let exact_floats = [Float64(-0.0), Float64(Float32.from_bits(1)), Float64.from_bits(9218868437227405312), Float64.from_bits(9221120237041090560)]
+    defer let float_source = from_slice_typed(exact_floats.as_slice(), [UInt64(4)]).unwrap()
+    defer let float_output = float_source.cast_exact[Float32]().unwrap()
+    testing.assert_eq(float_output.values()[0].to_bits(), UInt32(2147483648), "exact narrowing lost negative zero")?
+    testing.assert_eq(float_output.values()[1].to_bits(), UInt32(1), "exact narrowing lost a subnormal")?
+    testing.assert_eq(float_output.values()[2].to_bits(), UInt32(2139095040), "exact narrowing lost infinity")?
+    testing.assert_eq(float_output.values()[3].to_bits(), UInt32(2143289344), "exact narrowing lost a canonical NaN")?
+    defer let nan_source = from_slice_typed([Float64.from_bits(9221120237041090561)].as_slice(), [UInt64(1)]).unwrap()
+    match nan_source.cast_exact[Float32]() {
+        Err(Inexact(index)) => testing.assert_eq(index, UInt64(0), "inexact NaN narrowing reported a different index")?,
+        Err(_) => return testing.assert(false, "inexact NaN narrowing returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "narrowing silently changed a NaN payload")
+        },
+    }
+    let rounded_floats = [Float64(1.0), Float64.from_bits(4607182418800017409)]
+    defer let rounded_source = from_slice_typed(rounded_floats.as_slice(), [UInt64(2)]).unwrap()
+    match rounded_source.cast_exact[Float32]() {
+        Err(Inexact(index)) => {
+            testing.assert_eq(index, UInt64(1), "floating narrowing did not report the rounded value")?
+        },
+        Err(_) => return testing.assert(false, "floating narrowing returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "floating narrowing accepted a rounded value")
+        },
+    }
+
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let tracked = from_slice_typed_in(allocator.handle(), [Float64(2.0), 3.0].as_slice(), [UInt64(2)]).unwrap()
+    match tracked.zip_promoted[UInt64, Float64, Float64, Cpu[mem.SystemAllocator, UInt64]](left, add_wide_cpu_value) {
+        Err(Inexact(index)) => testing.assert_eq(index, UInt64(1), "right-hand conversion reported a different index")?,
+        Err(_) => return testing.assert(false, "right-hand conversion returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "inexact right-hand conversion was accepted")
+        },
+    }
+    testing.assert_eq(allocator.acquired(), UInt64(2), "zip output did not use the left allocator")?
+    testing.assert_eq(allocator.outstanding(), UInt64(1), "failed zip retained the partial output")?
+    testing.assert_eq(tracked.values(), [Float64(2.0), 3.0].as_slice(), "failed zip changed the tracked input")?
     defer let signed_limits = from_slice_typed([Int64.min, Int64.max].as_slice(), [UInt64(2)]).unwrap()
     match signed_limits.zip_promoted[Float64, Float64, Float64, Cpu[mem.SystemAllocator, Float64]](right, add_wide_cpu_value) {
         Err(Inexact(index)) => {

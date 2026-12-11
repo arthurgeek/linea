@@ -70,7 +70,12 @@ Use `cast_exact[U]()` to convert a tensor to a supported destination type
 with the same dimensions. Float32 widens to Float64 with the scalar conversion
 rules. Int32 and UInt32 both widen to Int64. Int64 and UInt64 values can convert
 to Float64 when the result represents the integer exactly. Conversion between
-Int64 and UInt64 checks the destination range.
+Int64 and UInt64 checks the destination range. Narrowing Int64 to Int32 or
+UInt64 to UInt32 also checks that range. Float64 narrows to Float32 only
+when widening the result back reproduces the original Float64 bits, including
+the sign of zero. Float-width conversions canonicalize NaNs. Widening
+uses that scalar rule, and the bit check during narrowing rejects a Float64
+NaN with a noncanonical representation.
 
 Use `zip_promoted` with a common callback input type to apply these conversions
 to corresponding elements before arithmetic. Both operations visit elements
