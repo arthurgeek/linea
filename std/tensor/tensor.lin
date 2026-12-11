@@ -24,6 +24,43 @@ pub trait BroadcastStorage[T]: Storage[T] {
 }
 
 @opaque
+struct ArgmaxPlan[let output_rank: UInt64] {
+    shape: [UInt64; output_rank],
+    count: UInt64,
+    width: UInt64,
+    stride: UInt64,
+}
+
+fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
+    if axis >= rank || (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
+        return .None
+    }
+    var shape: [UInt64; output_rank] = mem.filled(1)
+    for index in UInt64(0)..output_rank {
+        if index < axis || (keep_dims && index > axis) {
+            shape[index] = input[index]
+        } else if !keep_dims {
+            shape[index] = input[index + 1]
+        }
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    let width = input[axis]
+    if count != 0 && width == 0 {
+        return .None
+    }
+    var stride = UInt64(1)
+    if count != 0 {
+        // The suffix product is bounded by the checked, nonzero output count.
+        for index in (axis + 1)..rank {
+            stride *= input[index]
+        }
+    }
+    .Some(.{ shape, count, width, stride })
+}
+
+@opaque
 struct BroadcastPlan[let rank: UInt64] {
     shape: [UInt64; rank],
     strides: [UInt64; rank],

@@ -434,6 +434,45 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
+impl[let rank: UInt64, S: CpuValues[Float32]] Tensor[Float32, rank, S] {
+    /// Return the first maximal coordinate of each line along axis.
+    pub fn argmax[let output_rank: UInt64](self: Self, axis: UInt64) -> Result[Tensor[UInt64, output_rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
+        self.argmax_lines[output_rank](axis, false)
+    }
+
+    /// Return the same coordinates with the reduced axis at extent one.
+    pub fn argmax_keep_dims(self: Self, axis: UInt64) -> Result[Tensor[UInt64, rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
+        self.argmax_lines[rank](axis, true)
+    }
+
+    fn argmax_lines[let output_rank: UInt64](self: Self, axis: UInt64, keep_dims: Bool) -> Result[Tensor[UInt64, output_rank, Cpu[S.Alloc, UInt64]], CpuError] where carries(.Ok: self) {
+        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims)
+        let plan = selected else {
+            return .Err(.Shape)
+        }
+        if plan.count > UInt64.max / 8 {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        var output: mem.Vec[UInt64, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.count)?
+        for line in UInt64(0)..plan.count {
+            let start = (line / plan.stride) * plan.width * plan.stride + line % plan.stride
+            var best = source[start]
+            var coordinate = UInt64(0)
+            for index in UInt64(1)..plan.width {
+                let candidate = source[start + index * plan.stride]
+                if !best.is_nan() && (candidate.is_nan() || candidate > best) {
+                    best = candidate
+                    coordinate = index
+                }
+            }
+            &output.push(coordinate).unwrap()
+        }
+        let store: Cpu[S.Alloc, UInt64] = .{ values = output }
+        Tensor.from_storage(store, plan.shape)
+    }
+}
+
 impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     pub fn values(self: Self) -> mem.Slice[T] where borrows(self) {
         self.data.cpu_values()
