@@ -273,4 +273,54 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
   }
   spirv.EntryPoint "GLCompute" @linea_window_pool, @global, @groups
   spirv.ExecutionMode @linea_window_pool "LocalSize", 64, 1, 1
+
+  spirv.func @linea_reversed_windows() "None" {
+    %zero = spirv.Constant 0 : i32
+    %one = spirv.Constant 1 : i32
+    %two = spirv.Constant 2 : i32
+    %local_width = spirv.Constant 64 : i32
+    %is_origin = spirv.Constant true
+    %is_tap = spirv.Constant false
+    %ids_ptr = spirv.mlir.addressof @global : !spirv.ptr<vector<3xi32>, Input>
+    %ids = spirv.Load "Input" %ids_ptr : vector<3xi32>
+    %x = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
+    %y = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
+    %groups_ptr = spirv.mlir.addressof @groups : !spirv.ptr<vector<3xi32>, Input>
+    %grid = spirv.Load "Input" %groups_ptr : vector<3xi32>
+    %groups_x = spirv.CompositeExtract %grid[0 : i32] : vector<3xi32>
+    %row_width = spirv.IMul %groups_x, %local_width : i32
+    %row_start = spirv.IMul %y, %row_width : i32
+    %index = spirv.IAdd %x, %row_start : i32
+    %pc = spirv.mlir.addressof @parameters : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>
+    %count_ptr = spirv.AccessChain %pc[%zero] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+    %count = spirv.Load "PushConstant" %count_ptr : i32
+    %inside = spirv.ULessThan %index, %count : i32
+    spirv.mlir.selection {
+      spirv.BranchConditional %inside, ^copy, ^merge
+    ^copy:
+      %rank_ptr = spirv.AccessChain %pc[%one] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+      %taps_ptr = spirv.AccessChain %pc[%two] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
+      %rank = spirv.Load "PushConstant" %rank_ptr : i32
+      %taps = spirv.Load "PushConstant" %taps_ptr : i32
+      %window = spirv.UDiv %index, %taps : i32
+      %tap = spirv.UMod %index, %taps : i32
+      %last = spirv.ISub %taps, %one : i32
+      %reversed = spirv.ISub %last, %tap : i32
+      %origin = spirv.FunctionCall @pool_offset(%window, %rank, %is_origin) : (i32, i32, i1) -> i32
+      %delta = spirv.FunctionCall @pool_offset(%reversed, %rank, %is_tap) : (i32, i32, i1) -> i32
+      %offset = spirv.IAdd %origin, %delta : i32
+      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+      %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+      %from = spirv.AccessChain %in[%zero, %offset] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+      %to = spirv.AccessChain %out[%zero, %index] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+      %bits = spirv.Load "StorageBuffer" %from : i32
+      spirv.Store "StorageBuffer" %to, %bits : i32
+      spirv.Branch ^merge
+    ^merge:
+      spirv.mlir.merge
+    }
+    spirv.Return
+  }
+  spirv.EntryPoint "GLCompute" @linea_reversed_windows, @global, @groups
+  spirv.ExecutionMode @linea_reversed_windows "LocalSize", 64, 1, 1
 }

@@ -39,6 +39,10 @@ pub trait MeanPoolStorage[T]: Storage[T] {
     fn mean_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait ConvolutionStorage[T]: Storage[T] {
+    fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -66,6 +70,11 @@ impl[let rank: UInt64] WindowPlan[rank] {
 
     pub fn stride_dimensions(self: Self) -> [UInt64; rank] {
         copy(self.steps)
+    }
+
+    /// Number of taps per complete window, or zero for an empty output.
+    pub fn taps_per_window(self: Self) -> UInt64 {
+        self.taps
     }
 
     pub fn length(self: Self) -> UInt64 {
@@ -714,6 +723,17 @@ impl[T, let rank: UInt64, S: MeanPoolStorage[T]] Tensor[T, rank, S] {
             return .Err(S.shape_error())
         }
         let data = self.data.mean_pool_windows(plan)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
+    /// Walk kernel taps in order and read the opposite coordinate in each input window.
+    pub fn convolve(self: Self, kernel: Self, strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, kernel.shape, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.convolve_windows(kernel.data, plan)?
         Tensor.from_storage(data, plan.output)
     }
 }

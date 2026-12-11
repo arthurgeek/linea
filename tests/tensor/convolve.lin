@@ -1,0 +1,52 @@
+import std.tensor
+
+fn shape_error[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let samples = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let weights = [Float32(1.0), 2.0, 3.0, 4.0]
+    defer let source = tensor.from_slice(samples.as_slice(), [UInt64(3), 4]).unwrap()
+    defer let kernel = tensor.from_slice(weights.as_slice(), [UInt64(2), 2]).unwrap()
+    if !shape_error(source.convolve(kernel, [UInt64(0), 1])) {
+        return 1
+    }
+    defer let convolved = source.convolve(kernel, [UInt64(1), 2]).unwrap()
+    let expected = [Float32(26.0), 46.0, 66.0, 86.0]
+    if convolved.dimensions() != [UInt64(2), 2] || convolved.values() != expected.as_slice() {
+        return 2
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty_kernel = tensor.from_slice(no_values.as_slice(), [UInt64(0), 2]).unwrap()
+    if !shape_error(source.convolve(empty_kernel, [UInt64(1), 1])) {
+        return 3
+    }
+
+    let above_one = Float32.from_bits(1065353217)
+    let below_one = Float32.from_bits(1065353214)
+    let precision_input = [above_one, Float32(-1.0)]
+    let precision_weights = [Float32(1.0), below_one]
+    defer let precision_source = tensor.from_slice(precision_input.as_slice(), [UInt64(2)]).unwrap()
+    defer let precision_kernel = tensor.from_slice(precision_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let strict = precision_source.convolve(precision_kernel, [UInt64(1)]).unwrap()
+    if strict.values()[0].to_bits() != 0 {
+        return 4
+    }
+    let order_input = [Float32(16777216.0), 1.0, -16777216.0, 4.0]
+    let order_weights = [Float32(1.0), 1.0, 1.0, 1.0]
+    defer let order_source = tensor.from_slice(order_input.as_slice(), [UInt64(4)]).unwrap()
+    defer let order_kernel = tensor.from_slice(order_weights.as_slice(), [UInt64(4)]).unwrap()
+    defer let order = order_source.convolve(order_kernel, [UInt64(1)]).unwrap()
+    if order.values()[0] != 5.0 {
+        return 9
+    }
+    0
+}

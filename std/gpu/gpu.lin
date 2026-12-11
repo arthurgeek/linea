@@ -400,6 +400,35 @@ impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.MeanPoolStorage[T] for 
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: MaximumElement] tensor.ConvolutionStorage[T] for Resident[B, T] {
+    fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        let contract = mem.gpu_matrix[T]()
+        if !contract.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let count = plan.length()
+        let kernel_count = kernel.buffer.resident_bytes() / 4
+        if count == 0 {
+            match mem.GpuJob.matmul(self.buffer, kernel.buffer, contract, 0, kernel_count, 1, 4) {
+                Ok(job) => completed(job),
+                Err(code) => .Err(runtime_error(code)),
+            }
+        } else {
+            if kernel_count != plan.taps_per_window() {
+                return .Err(.Shape)
+            }
+            let pending = match mem.GpuJob.reversed_windows(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), count, kernel_count) {
+                Ok(job) => job,
+                Err(code) => return .Err(runtime_error(code)),
+            }
+            match pending.then_matmul(kernel.buffer, contract, count, kernel_count, 1, 4) {
+                Ok(job) => completed(job),
+                Err(code) => .Err(runtime_error(code)),
+            }
+        }
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: MaximumElement] Resident[B, T] {
     fn pool_windows[let output_rank: UInt64](self: Self, plan: tensor.WindowPlan[output_rank], mean: Bool) -> Result[Self, GpuError] where carries(.Ok: self) {
         match mem.GpuJob.window_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length(), mean) {

@@ -3543,12 +3543,12 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
                         ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
 }
 
-long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned long shape_at,
+long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
                            unsigned long window_at, unsigned long strides_at, unsigned long rank,
-                           unsigned long mean) {
+                           unsigned long operation) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
-    if (!source || !target || source->device != target->device || source->bytes % 4 || target->bytes % 4 || mean > 1)
+    if (!source || !target || source->device != target->device || source->bytes % 4 || target->bytes % 4 || operation > 2)
         return -EINVAL;
     const unsigned long source_count = source->bytes / 4, count = target->bytes / 4;
     if (source_count > UINT32_MAX || count > UINT32_MAX || rank > UINT32_MAX / 4) return -EOVERFLOW;
@@ -3556,10 +3556,11 @@ long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned l
         .image = maximum_image, .bytes = sizeof(maximum_image),
         .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
+    const char *entry = operation == 2 ? "linea_reversed_windows" : "linea_window_pool";
     if (!rank) {
         if (source_count != 1 || count != 1) return -EINVAL;
-        const uint32_t scalar_push[4] = {1, 0, 1, (uint32_t)mean};
-        return gpu_dispatch(input, input, output, image, "linea_window_pool", scalar_push, sizeof(scalar_push),
+        const uint32_t scalar_push[4] = {1, 0, 1, (uint32_t)(operation == 1)};
+        return gpu_dispatch(input, input, output, image, entry, scalar_push, sizeof(scalar_push),
                             1, 0, NULL, NULL);
     }
     if (!shape_at || !window_at || !strides_at) return -EINVAL;
@@ -3581,7 +3582,7 @@ long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned l
         return -EINVAL;
     if (empty_output) {
         const uint32_t empty_push[4] = {0};
-        return gpu_dispatch(input, input, output, image, "linea_window_pool", empty_push, sizeof(empty_push),
+        return gpu_dispatch(input, input, output, image, entry, empty_push, sizeof(empty_push),
                             0, 0, NULL, NULL);
     }
     unsigned long output_product = 1, taps = 1;
@@ -3591,7 +3592,11 @@ long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned l
         output_product *= extent;
         taps *= window[axis];
     }
-    if (output_product != count) return -EINVAL;
+    if (operation == 2) {
+        if (count % taps || count / taps != output_product) return -EINVAL;
+    } else if (output_product != count) {
+        return -EINVAL;
+    }
 
     const unsigned long words = 4 * rank, bytes = words * sizeof(uint32_t);
     if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
@@ -3608,13 +3613,13 @@ long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned l
         metadata[4 * axis + 3] = (uint32_t)source_stride;
         source_stride *= shape[original];
     }
-    const uint32_t push[4] = { (uint32_t)count, (uint32_t)rank, (uint32_t)taps, (uint32_t)mean };
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)rank, (uint32_t)taps, (uint32_t)(operation == 1) };
     const long buffer = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
     long result = buffer;
     if (buffer >= 0) {
         result = linea_gpu_buffer_write((unsigned long)buffer, metadata, bytes);
         if (result >= 0)
-            result = gpu_dispatch(input, (unsigned long)buffer, output, image, "linea_window_pool", push,
+            result = gpu_dispatch(input, (unsigned long)buffer, output, image, entry, push,
                                   sizeof(push), ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
         linea_gpu_buffer_drop((unsigned long)buffer);
     }

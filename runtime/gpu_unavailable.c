@@ -233,16 +233,16 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
     return -ENODEV;
 }
 
-long linea_gpu_window_pool(unsigned long input, unsigned long output, unsigned long shape_at,
+long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
                            unsigned long window_at, unsigned long strides_at, unsigned long rank,
-                           unsigned long mean) {
+                           unsigned long operation) {
     (void)input;
     (void)output;
     (void)shape_at;
     (void)window_at;
     (void)strides_at;
     (void)rank;
-    (void)mean;
+    (void)operation;
     return -ENODEV;
 }
 
