@@ -352,6 +352,13 @@ Call `factor.solve(b, transposed: true)` to solve `Aᵀ X = B` with the
 same factor. For a rank-one right-hand side, use
 `factor.solve_vector(b, transposed: true)`.
 
+For a finite, symmetric positive-definite CPU matrix, `a.cholesky()`
+returns a lower-triangular matrix whose product with its transpose
+reconstructs the input up to rounding. It supports Float32 and Float64
+and allocates in the input's domain. The two triangles must agree.
+A nonpositive rounded diagonal update reports its zero-based index.
+At or near singularity, roundoff can change the sign of a diagonal update.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

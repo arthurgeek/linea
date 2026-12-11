@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2162 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2164 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1843,6 +1843,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
+  ok    tensor.cholesky factors reproduce a symmetric positive-definite matrix
+  ok    tensor.cholesky reports asymmetric and nonpositive inputs
   ok    tensor.compiled CPU map reduction takes a fresh seed on every run
   ok    tensor.compiled CPU matrix products apply the epilogue once per output
   ok    tensor.compiled CPU pointwise chains round at the intermediate type
@@ -2167,4 +2169,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2128 passed, 0 failed
+  non-GPU: 2130 passed, 0 failed

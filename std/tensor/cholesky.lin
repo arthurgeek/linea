@@ -1,0 +1,114 @@
+import std.mem
+import std.testing
+
+internal trait CholeskyFloat: LuFloat {
+    fn cholesky_root(self: Self) -> Self where carries()
+}
+
+impl CholeskyFloat for Float32 {
+    fn cholesky_root(self: Self) -> Self where carries() {
+        Float32(Float64(self).sqrt())
+    }
+}
+
+impl CholeskyFloat for Float64 {
+    fn cholesky_root(self: Self) -> Self where carries() {
+        self.sqrt()
+    }
+}
+
+impl[T: CholeskyFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
+    /// Factor a finite symmetric positive-definite matrix as L times its transpose.
+    /// The result is lower triangular and uses the input allocator.
+    pub fn cholesky(self: Self) -> Result[Matrix[T, Cpu[S.Alloc, T]], LinearError] where carries(.Ok: self) {
+        let shape = self.dimensions()
+        let size = shape[0]
+        if size != shape[1] {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        for index in UInt64(0)..source.length() {
+            if !source[index].lu_finite() {
+                return .Err(.NonFiniteInput)
+            }
+        }
+        for row in UInt64(0)..size {
+            for col in UInt64(0)..row {
+                if source[row * size + col] != source[col * size + row] {
+                    return .Err(.NotSymmetric)
+                }
+            }
+        }
+        defer var factors: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), source.length()).map_err(linear_error)?
+        for _ in UInt64(0)..source.length() {
+            &factors.push(T.cpu_zero()).unwrap()
+        }
+        for row in UInt64(0)..size {
+            let start = row * size
+            for col in UInt64(0)..(row + 1) {
+                let other = col * size
+                var updated = copy(source[start + col])
+                for index in UInt64(0)..col {
+                    updated = updated.lu_subtract(factors[start + index].cpu_multiply(factors[other + index]))
+                }
+                if !updated.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                if row == col && updated <= T.cpu_zero() {
+                    return .Err(.NotPositiveDefinite(row))
+                }
+                let value = if row == col {
+                    updated.cholesky_root()
+                } else {
+                    updated.lu_divide(factors[other + col])
+                }
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                factors[start + col] = value
+            }
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values = factors }
+        Tensor.from_storage(storage, shape).map_err(linear_error)
+    }
+}
+
+test "cholesky factors reproduce a symmetric positive-definite matrix" {
+    let values = [Float64(4.0), 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
+    defer let source = from_slice_typed(values.as_slice(), [UInt64(3), 3]).unwrap()
+    defer let lower = source.cholesky().unwrap()
+    let reference = [Float64(2.0), 0.0, 0.0, 6.0, 1.0, 0.0, -8.0, 5.0, 3.0]
+    testing.assert_eq(lower.values(), reference.as_slice(), "Cholesky factor differs")?
+    for row in UInt64(0)..3 {
+        for col in UInt64(0)..3 {
+            var reconstructed = Float64(0.0)
+            for inner in UInt64(0)..3 {
+                reconstructed += lower.values()[row * 3 + inner] * lower.values()[col * 3 + inner]
+            }
+            testing.assert_eq(reconstructed, values[row * 3 + col], "Cholesky reconstruction differs")?
+        }
+    }
+    .Ok(())
+}
+
+test "cholesky reports asymmetric and nonpositive inputs" {
+    defer let asymmetric = from_slice_typed([Float32(4.0), 1.0, 2.0, 5.0].as_slice(), [UInt64(2), 2]).unwrap()
+    match asymmetric.cholesky() {
+        Err(NotSymmetric) => (),
+        Err(_) => return testing.assert(false, "asymmetric input returned the wrong error"),
+        Ok(factor) => {
+            factor.release()
+            return testing.assert(false, "asymmetric input produced a factor")
+        },
+    }
+    defer let singular = from_slice_typed([Float32(1.0), 1.0, 1.0, 1.0].as_slice(), [UInt64(2), 2]).unwrap()
+    match singular.cholesky() {
+        Err(NotPositiveDefinite(index)) => testing.assert_eq(index, UInt64(1), "wrong nonpositive pivot")?,
+        Err(_) => return testing.assert(false, "singular input returned the wrong error"),
+        Ok(factor) => {
+            factor.release()
+            return testing.assert(false, "singular input produced a factor")
+        },
+    }
+    .Ok(())
+}
