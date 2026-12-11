@@ -375,12 +375,38 @@ numerical functions use the same operations on every backend.
 ## Differentiate a CPU tensor calculation
 
 A `tensor.GradientTape[Float32, rank]` or `GradientTape[Float64, rank]`
-records inputs and numerical operations and returns node numbers.
+records inputs and numerical operations and returns node numbers. Prepend
+singleton dimensions to include a lower-rank input in the same tape.
 `tape.value(node)` recovers a forward value. For an output with one
 element, `tape.backward(node)` starts with a gradient of one. For a tensor
 output, `tape.backward_seeded(node, seed)` takes the gradient of each
 output element from a tensor with the same dimensions.
 Use `gradients.value(input_node)` to recover an input's gradient.
+Use `&tape.binary(left, right, .Divide)` to divide corresponding values.
+To divide by a row of values, first record `broadcast_to` for that row.
+During backward evaluation, its gradient sums the contributions from
+each row that used it.
+
+```linea
+import std.tensor
+
+fn main() -> UInt8 {
+    defer let input = tensor.matrix([[Float32(6.0), 4.0], [10.0, 8.0]]).unwrap()
+    defer let divisor = tensor.matrix([[Float32(2.0), 4.0]]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let left = &tape.input(input).unwrap()
+    let right = &tape.input(divisor).unwrap()
+    let expanded = &tape.broadcast_to(right, [UInt64(2), 2]).unwrap()
+    let divided = &tape.binary(left, expanded, .Divide).unwrap()
+    let loss = &tape.sum(divided).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let gradient = gradients.value(right).unwrap()
+    if gradient.values() != [Float32(-4.0), -0.75].as_slice() {
+        return 1
+    }
+    0
+}
+```
 
 `&tape.sum_axis_keep_dims(node, axis)` sums each line on one axis and
 keeps that axis at extent one. For an input of shape `[2, 3, 2]`,

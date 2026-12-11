@@ -7698,6 +7698,31 @@ allocation domain, and Float32 device selection keeps both results resident.
 The resident sort and selection paths admit up to 1,073,741,823 Float32
 input elements, subject to device allocation limits.
 
+`GradientTape[T, rank]` records CPU Float32 or Float64 tensor operations.
+The tape owns snapshots of its inputs in the system allocator. Node numbers
+are local to the tape, and a position outside it reports `UnknownNode`.
+Prepend singleton dimensions to record a lower-rank input in the same tape.
+Binary operations require equal shapes. `broadcast_to` records expansion
+and accumulates each backward contribution into its source coordinate.
+`sum` returns a one-element tensor. `sum_axis_keep_dims` sums one axis
+in coordinate order with that axis retained at extent one. An empty line
+sums to zero. Rank-two `matmul` records the ordinary matrix product.
+
+`backward(output)` starts with gradient one for a one-element output.
+`backward_seeded(output, seed)` accepts a seed tensor of the output shape.
+Backward evaluation visits active nodes in reverse recording order and
+accumulates contributions at shared parents. For a division `x / y` with
+incoming gradient `g`, it adds `g / y` to the left gradient and subtracts
+`(g / y) * (x / y)` from the right gradient, using the rounded forward
+quotient. If this right contribution is zero or non-finite, the tape tries
+`(g * (x / y)) / y` when the incoming gradient, denominator and rounded
+quotient are finite and nonzero. It uses the alternative only when it is
+also finite and nonzero. An ordinary callable recorded with `map` has a
+forward value.
+If backward evaluation reaches that node, it reports
+`UnsupportedDerivative`. Unreached nodes have zero gradients, and
+`Gradients.value` returns an independently owned tensor.
+
 On CPU Float32 and Float64 tensors, `real.fft(imaginary, axis)` and
 `real.ifft(imaginary, axis)` transform the equal-shaped real and imaginary
 components of each line along the selected axis. Both results retain the
