@@ -1576,3 +1576,35 @@ test "SIMD GPU Float32 operations and helper calls preserve raw component bits" 
     testing.assert_eq(actual.length(), UInt64(1), "filled array result length changed")?
     testing.assert_eq(actual[0].to_bits(), Float32(14.0).to_bits(), "filled array component changed")?
 }
+
+test "compiled maps preserve composition reduction and product order" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = [Float32(4.0), 8.0]
+    defer let row = device.upload(values.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let col = device.upload(values.as_slice(), [UInt64(2), 1]).unwrap()
+    let first = compile_pointwise[Float32, Float32](half).unwrap()
+    defer let once = first.run(row).unwrap()
+    defer let twice = map(once, half).unwrap()
+    let chain = compile_pointwise_chain[Float32, Float32, Float32](half, half).unwrap()
+    defer let fused = chain.run(row).unwrap()
+    defer let eager = download(twice).unwrap()
+    defer let actual = download(fused).unwrap()
+    for i in UInt64(0)..2 {
+        testing.assert_eq(actual[i], values[i] * 0.25, "chain discarded a stage")?
+        testing.assert_eq(actual[i], eager[i], "eager and fused results differ")?
+    }
+    let reduction = compile_map_reduce[Float32, Float32](half, zip_difference).unwrap()
+    defer let scalar = reduction.run(row, Float32(11.0)).unwrap()
+    defer let reduced = download(scalar).unwrap()
+    testing.assert_eq(reduced[0], Float32(13.0), "reduction lost its seed or mapped input")?
+    let product = compile_matmul_map[Float32, Float32](half).unwrap()
+    defer let matrix = product.run(row, col).unwrap()
+    defer let result = download(matrix).unwrap()
+    testing.assert_eq(result[0], Float32(40.0), "wrong mapped dot product")
+}

@@ -1411,6 +1411,64 @@ fn any_cpu_flag(left: Bool, right: Bool) -> Bool {
     left || right
 }
 
+test "compiled CPU pointwise chains round at the intermediate type" {
+    let narrow = compile_pointwise[Float64, Float32](narrow_cpu_float)
+    let round_trip = compile_pointwise_chain[Float64, Float32, Float64](narrow_cpu_float, widen_cpu_float)
+    defer let input = from_slice_typed([Float64(16777217.0), -0.5].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let rounded = narrow.run(input).unwrap()
+    testing.assert_eq(rounded.values()[0], Float32(16777216.0), "pointwise conversion rounded incorrectly")?
+    defer let output = round_trip.run(input).unwrap()
+    let expected = [Float64(16777216.0), -0.5]
+    testing.assert_eq(output.dimensions(), [UInt64(2), 1], "pointwise chain changed shape")?
+    testing.assert_eq(output.values(), expected.as_slice(), "chain skipped intermediate rounding")?
+    testing.assert_eq(input.values()[0], Float64(16777217.0), "chain changed the input")?
+}
+
+test "compiled CPU map reduction takes a fresh seed on every run" {
+    let plan = compile_map_reduce[UInt64, UInt64](increment_wide_integer, add_wide_integer)
+    defer let input = from_slice_typed([UInt64(2), 5, 8].as_slice(), [UInt64(3)]).unwrap()
+    defer let first = plan.run(input, 7).unwrap()
+    defer let second = plan.run(input, 0).unwrap()
+    testing.assert_eq(first.values()[0], UInt64(25), "reduction must map every element and add the seed once")?
+    testing.assert_eq(second.values()[0], UInt64(18), "reduction reused an earlier seed")?
+    let empty: [UInt64; 0] = []
+    defer let none = from_slice_typed(empty.as_slice(), [UInt64(0)]).unwrap()
+    defer let seeded = plan.run(none, 11).unwrap()
+    testing.assert_eq(seeded.values()[0], UInt64(11), "empty reduction mapped the seed")?
+}
+
+test "compiled CPU matrix products apply the epilogue once per output" {
+    let plan = compile_matmul_map[UInt64, UInt64](increment_wide_integer)
+    defer let left = from_slice_typed([UInt64(2), 3].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = from_slice_typed([UInt64(4), 5].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let output = plan.run(left, right).unwrap()
+    testing.assert_eq(output.values()[0], UInt64(24), "epilogue must follow the complete dot product")?
+    testing.assert(broadcast_failed_with(plan.run(left, left), .Shape), "compiled product accepted incompatible inner dimensions")?
+    let empty: [UInt64; 0] = []
+    defer let rows = from_slice_typed(empty.as_slice(), [UInt64(2), 1, 0]).unwrap()
+    defer let columns = from_slice_typed(empty.as_slice(), [UInt64(2), 0, 2]).unwrap()
+    defer let batches = plan.run_batched(rows, columns).unwrap()
+    let expected = [UInt64(1), 1, 1, 1]
+    testing.assert_eq(batches.dimensions(), [UInt64(2), 1, 2], "compiled product lost a batch axis")?
+    testing.assert_eq(batches.values(), expected.as_slice(), "empty dot products skipped the epilogue")?
+}
+
+test "compiled CPU zip and map preserve operand order and require equal shapes" {
+    let compare = elementwise[Float32, Float64, Bool](cpu_wider_than)
+    let invert = compile_zip_map[Float32, Float64, Bool, Bool](cpu_wider_than, flip_cpu_flag)
+    defer let left = from_slice_typed([Float32(3.0), -2.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let right = from_slice_typed([Float64(2.0), -2.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let mask = compare.run_zip(left, right).unwrap()
+    defer let inverse = invert.run(left, right).unwrap()
+    let expected = [true, false]
+    let flipped = [false, true]
+    testing.assert_eq(mask.values(), expected.as_slice(), "zip reversed the comparison")?
+    testing.assert_eq(inverse.values(), flipped.as_slice(), "zip skipped the Boolean epilogue")?
+    defer let row = from_slice_typed([Float64(2.0), -2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    testing.assert(broadcast_failed_with(compare.run_zip(left, row), .Shape), "compiled zip broadcast mismatched shapes")?
+    testing.assert(broadcast_failed_with(invert.run(left, row), .Shape), "compiled zip map broadcast mismatched shapes")?
+}
+
 test "typed CPU mixed zip builds and computes Boolean masks" {
     defer let arena = mem.Arena.open(mem.system(), 4096)
     let left = from_slice_typed_in(arena.handle(), [Float32(4.0), -1.0, 3.0, 0.0].as_slice(), [UInt64(2), 2]).unwrap()

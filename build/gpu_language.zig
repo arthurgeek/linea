@@ -148,6 +148,18 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     // separately requires specific authored GPU tests to pass, not merely a
     // successful process or an empty filter with no skipped tests.
     const library_tests = hardwareTests(b, compiler, runtime, "std", "gpu.", &.{
+        "gpu.compiled maps preserve composition reduction and product order",
+        "gpu.compiled zip maps the ordered difference and refuses unequal shapes",
+        "gpu.deferred compiled matrix epilogue runs after the complete dot product",
+        "gpu.deferred compiled matrix join applies its epilogue to both mapped inputs",
+        "gpu.deferred compiled reduction applies the seed to mapped values",
+        "gpu.deferred compiled zip joins both mapped branches in operand order",
+        "gpu.deferred compiled zip maps the difference after its predecessor",
+        "gpu.pending compiled matrix epilogue runs after the complete dot product",
+        "gpu.pending compiled matrix join applies its epilogue to both mapped inputs",
+        "gpu.pending compiled reduction applies the seed to mapped values",
+        "gpu.pending compiled zip joins both mapped branches in operand order",
+        "gpu.pending compiled zip maps the difference after its predecessor",
         "gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies",
         "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
