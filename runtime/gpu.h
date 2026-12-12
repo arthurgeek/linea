@@ -162,6 +162,11 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
 long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
                          unsigned long strides_at, unsigned long rank, unsigned long element_bytes);
 long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride);
+long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long output,
+                      unsigned long left_words, unsigned long right_words);
+long linea_gpu_pad(unsigned long input, unsigned long output, unsigned long input_at,
+                   unsigned long output_at, unsigned long low_at, unsigned long rank,
+                   unsigned long element_bytes, unsigned long fill_bits);
 /* Successful admission consumes both independently owned pending handles. */
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,

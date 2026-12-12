@@ -7676,6 +7676,28 @@ most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
 See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
 
+`tensor.concat(right, axis)` joins two tensors of the same rank, element type,
+and storage type. Axes other than the selected axis must agree. The selected
+extent is the checked sum of both inputs. Each output block holds the left
+block followed by the right block. Elements retain their exact bits, and the
+owned result uses the left allocation domain. Resident operands must use the
+same device, and the result stays resident there. A resident result fits
+at most 4,294,967,295 32-bit words, subject to device allocation limits.
+Invalid axes, incompatible dimensions, and overflowing shape or byte extents
+are refused before allocating output storage. A zero extent may produce an
+empty result.
+See [ADR 0347](adr/0347-concat-preserves-blocks-and-placement.md).
+
+`tensor.pad(low, high, value)` adds lower and upper extents to each source
+axis. The source starts at the `low` coordinate and its values retain their
+bits. Every other cell has the exact fill value. Shape and byte extent errors
+are reported before result allocation. The result uses the source allocation
+domain and retains any dependencies of the fill. Padding can expand an empty
+tensor into a tensor of fill values. A zero output extent makes the result
+empty. Rank zero has no edges, so padding copies its scalar. A resident result
+fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
+See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

@@ -3543,6 +3543,116 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
                         ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
 }
 
+static const unsigned char concat_image[] __attribute__((aligned(4))) = {
+#include <gpu_concat.inc>
+};
+
+long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long output,
+                      unsigned long left_words, unsigned long right_words) {
+    const struct gpu_buffer *a = (const struct gpu_buffer *)(uintptr_t)left;
+    const struct gpu_buffer *b = (const struct gpu_buffer *)(uintptr_t)right;
+    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
+    if (!a || !b || !target || a->device != b->device || a->device != target->device ||
+        a->bytes % 4 || b->bytes % 4 || target->bytes % 4) return -EINVAL;
+    const unsigned long count = target->bytes / 4;
+    if (count > UINT32_MAX) return -EOVERFLOW;
+    if (left_words > count || right_words > count - left_words) return -EINVAL;
+    const unsigned long width = left_words + right_words;
+    if (count && (!width || count % width)) return -EINVAL;
+    const unsigned long blocks = count ? count / width : 0;
+    if (a->bytes / 4 != blocks * left_words || b->bytes / 4 != blocks * right_words) return -EINVAL;
+
+    const struct gpu_kernel_selection image = {
+        .image = concat_image, .bytes = sizeof(concat_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)left_words, (uint32_t)right_words, 0 };
+    return gpu_dispatch(left, right, output, image, "linea_concat", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
+}
+
+static const unsigned char pad_image[] __attribute__((aligned(4))) = {
+#include <gpu_pad.inc>
+};
+
+long linea_gpu_pad(unsigned long input, unsigned long output, unsigned long input_at,
+                   unsigned long output_at, unsigned long low_at, unsigned long rank,
+                   unsigned long element_bytes, unsigned long fill_bits) {
+    struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || source->device != target->device ||
+        (element_bytes != 4 && element_bytes != 8) ||
+        source->bytes % element_bytes || target->bytes % element_bytes) return -EINVAL;
+    const unsigned long source_count = source->bytes / element_bytes;
+    const unsigned long target_count = target->bytes / element_bytes;
+    const unsigned long output_words = target->bytes / 4;
+    if (source->bytes / 4 > UINT32_MAX || output_words > UINT32_MAX || rank > (UINT32_MAX - 2) / 4)
+        return -EOVERFLOW;
+    if (!rank) {
+        if (source_count != 1 || target_count != 1) return -EINVAL;
+        return linea_gpu_broadcast(input, output, 0, 0, 0, element_bytes);
+    }
+
+    const struct gpu_kernel_selection image = {
+        .image = pad_image, .bytes = sizeof(pad_image),
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
+    };
+    const uint32_t push[4] = { (uint32_t)output_words, (uint32_t)rank,
+                               (uint32_t)(element_bytes / 4), source_count != 0 };
+    if (!output_words) {
+        if (source_count) return -EINVAL;
+        return gpu_dispatch(input, input, output, image, "linea_pad", push, sizeof(push), 0, 0, NULL, NULL);
+    }
+    if (!input_at || !output_at || !low_at) return -EINVAL;
+    const uint64_t *input_shape = (const uint64_t *)(uintptr_t)input_at;
+    const uint64_t *output_shape = (const uint64_t *)(uintptr_t)output_at;
+    const uint64_t *low = (const uint64_t *)(uintptr_t)low_at;
+    unsigned long input_product = 1, output_product = 1;
+    int input_empty = 0;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const uint64_t inner = input_shape[axis], outer = output_shape[axis];
+        if (!outer || outer > target_count / output_product || inner > outer || low[axis] > outer - inner)
+            return -EINVAL;
+        output_product *= outer;
+        input_empty |= inner == 0;
+        if (source_count) {
+            if (!inner || inner > source_count / input_product) return -EINVAL;
+            input_product *= inner;
+        }
+    }
+    if (output_product != target_count || (source_count ? input_product != source_count : !input_empty))
+        return -EINVAL;
+
+    const unsigned long count = 2 + 4 * rank;
+    const unsigned long bytes = count * sizeof(uint32_t);
+    if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
+    uint32_t *metadata = calloc(count, sizeof(uint32_t));
+    if (!metadata) return -ENOMEM;
+    metadata[0] = (uint32_t)fill_bits;
+    metadata[1] = (uint32_t)((uint64_t)fill_bits >> 32);
+    unsigned long stride = source_count ? 1 : 0;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const unsigned long original = rank - 1 - axis;
+        const unsigned long offset = 2 + 4 * axis;
+        metadata[offset] = (uint32_t)output_shape[original];
+        metadata[offset + 1] = (uint32_t)input_shape[original];
+        metadata[offset + 2] = (uint32_t)low[original];
+        metadata[offset + 3] = (uint32_t)stride;
+        stride *= input_shape[original];
+    }
+    const long buffer = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
+    long result = buffer;
+    if (buffer >= 0) {
+        result = linea_gpu_buffer_write((unsigned long)buffer, metadata, bytes);
+        if (result >= 0)
+            result = gpu_dispatch(input, (unsigned long)buffer, output, image, "linea_pad", push, sizeof(push),
+                                  ceil_div(output_words, gpu_workgroup_width), 0, NULL, NULL);
+        linea_gpu_buffer_drop((unsigned long)buffer);
+    }
+    free(metadata);
+    return result;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {
