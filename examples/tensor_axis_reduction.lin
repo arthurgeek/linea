@@ -14,10 +14,6 @@ enum CenterError {
     Output(IoError),
 }
 
-fn add(left: Float32, right: Float32) -> Float32 {
-    left + right
-}
-
 fn subtract(left: Float32, right: Float32) -> Float32 {
     left - right
 }
@@ -32,7 +28,7 @@ fn encode(left: Float32, right: Float32) -> Float32 {
 
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
     let count = Float32(input.dimensions()[1])
-    defer let sums = input.reduce_axes_keep_dims([UInt64(1)], 0.0, add)?
+    defer let sums = input.sum_keep_dims([UInt64(1)])?
     defer let averages = sums.map(tensor.uniform(divide, count))?
     defer let rows = averages.broadcast_to(input.dimensions())?
     input.zip_with(rows, subtract)
@@ -103,5 +99,70 @@ test "resident axis reductions preserve group order and exact empty seeds" {
         let centered_values = [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0]
         testing.assert_eq(arena_values.as_slice(), centered_values.as_slice(), "resident row centering returned the wrong values")?
         &arena.reset().unwrap()
+    }
+}
+
+test "resident named reductions preserve strict sum order and maximum value bits" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let negative_zero = Float32.from_bits(2147483648)
+    let nan = Float32.from_bits(4290772993)
+    defer let input = device.matrix([[Float32(100000000.0), 1.0, -100000000.0], [negative_zero, 0.0, negative_zero], [2.0, nan, 5.0]]).unwrap()
+    defer let sums = input.sum_keep_dims([UInt64(1)]).unwrap()
+    let maxima: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.max([UInt64(1)])
+    defer let maximum = maxima.unwrap()
+    defer let actual_sums = gpu.download(sums).unwrap()
+    defer let actual_maxima = gpu.download(maximum).unwrap()
+    testing.assert_eq(sums.dimensions(), [UInt64(3), 1], "resident sum did not keep its axis")?
+    testing.assert_eq(maximum.dimensions(), [UInt64(3)], "resident max did not drop its axis")?
+    testing.assert_eq(actual_sums[0].to_bits(), UInt32(0), "resident sum changed the rounding order")?
+    testing.assert_eq(actual_sums[2].to_bits(), UInt32(2143289344), "resident sum lost the canonical NaN")?
+    testing.assert_eq(actual_maxima[0], Float32(100000000.0), "resident max lost the largest value")?
+    testing.assert_eq(actual_maxima[1].to_bits(), UInt32(0), "resident max did not prefer positive zero")?
+    testing.assert_eq(actual_maxima[2].to_bits(), UInt32(2143289344), "resident max lost the canonical NaN")?
+}
+
+test "resident named reductions fold nonadjacent axes and seed empty groups" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let negative_zero = Float32.from_bits(2147483648)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let nan = Float32.from_bits(4290772993)
+    let values = [Float32(100000000.0), 1.0, negative_zero, negative_zero, nan, 4.0, -100000000.0, 2.0, negative_zero, negative_zero, 5.0, negative_infinity]
+    let input = device.upload(values.as_slice(), [UInt64(2), 3, 2]).unwrap()
+    let axes = [UInt64(2), 0]
+    let dropped: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.sum(axes)
+    defer let sums = dropped.unwrap()
+    defer let maxima = input.max_keep_dims(axes).unwrap()
+    input.release()
+    defer let actual_sums = gpu.download(sums).unwrap()
+    defer let actual_maxima = gpu.download(maxima).unwrap()
+    testing.assert_eq(sums.dimensions(), [UInt64(3)], "resident sum did not drop both axes")?
+    testing.assert_eq(maxima.dimensions(), [UInt64(1), 3, 1], "resident max did not keep both axes")?
+    let sum_bits = [Float32(2.0).to_bits(), UInt32(0), 2143289344]
+    let maximum_bits = [Float32(100000000.0).to_bits(), negative_zero.to_bits(), UInt32(2143289344)]
+    for i in UInt64(0)..3 {
+        testing.assert_eq(actual_sums[i].to_bits(), sum_bits[i], "resident sum changed group membership or order")?
+        testing.assert_eq(actual_maxima[i].to_bits(), maximum_bits[i], "resident max changed group membership or bits")?
+    }
+
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0), 2, 3]).unwrap()
+    let empty_sum: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = empty.sum(axes)
+    defer let seeded_sums = empty_sum.unwrap()
+    defer let seeded_maxima = empty.max_keep_dims(axes).unwrap()
+    defer let zeroes = gpu.download(seeded_sums).unwrap()
+    defer let infinities = gpu.download(seeded_maxima).unwrap()
+    testing.assert_eq(seeded_sums.dimensions(), [UInt64(2)], "resident sum lost empty groups")?
+    testing.assert_eq(seeded_maxima.dimensions(), [UInt64(1), 2, 1], "resident max lost empty groups")?
+    for i in UInt64(0)..2 {
+        testing.assert_eq(zeroes[i].to_bits(), UInt32(0), "empty sum changed positive zero")?
+        testing.assert_eq(infinities[i].to_bits(), negative_infinity.to_bits(), "empty max changed negative infinity")?
     }
 }

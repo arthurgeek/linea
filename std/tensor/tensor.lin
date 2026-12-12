@@ -539,3 +539,75 @@ test "element count handles scalar empty and overflowing dimensions" {
     testing.assert_eq(element_count([UInt64.max, 2, 0]), .Some(UInt64(0)), "zero dimensions were checked too late")?
     testing.assert_eq(element_count([UInt64.max, 2]), .None, "shape overflow was accepted")?
 }
+
+fn max_elements(left: Float32, right: Float32) -> Float32 {
+    if left.is_nan() || right.is_nan() {
+        return Float32.from_bits(2143289344)
+    }
+    if left == 0.0 && right == 0.0 {
+        return left + right
+    }
+    if left < right {
+        right
+    } else {
+        left
+    }
+}
+
+impl[let rank: UInt64, S: AxisReductionStorage[Float32]] Tensor[Float32, rank, S] {
+    pub fn sum[let output_rank: UInt64, let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
+        self.reduce_axes(axes, 0.0, add_elements)
+    }
+
+    pub fn sum_keep_dims[let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        self.reduce_axes_keep_dims(axes, 0.0, add_elements)
+    }
+
+    pub fn max[let output_rank: UInt64, let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Tensor[Float32, output_rank, S], S.Error] where carries(.Ok: self) {
+        self.reduce_axes(axes, Float32.from_bits(4286578688), max_elements)
+    }
+
+    pub fn max_keep_dims[let axes_count: UInt64](self: Self, axes: [UInt64; axes_count]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        self.reduce_axes_keep_dims(axes, Float32.from_bits(4286578688), max_elements)
+    }
+}
+
+test "named sum reduces selected axes in row-major order" {
+    defer let input = matrix([[Float32(100000000.0), 1.0, -100000000.0], [2.0, 3.0, 4.0]]).unwrap()
+    let sum: Result[Vector[Float32, Cpu], CpuError] = input.sum([UInt64(1)])
+    defer let output = sum.unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(2)], "sum did not drop its axis")?
+    testing.assert_eq(output.values()[0], Float32(0.0), "sum changed the rounding order")?
+    testing.assert_eq(output.values()[1], Float32(9.0), "sum did not reduce the second row")?
+}
+
+test "named kept sum preserves the axis and seeds empty groups with positive zero" {
+    let empty: [Float32; 0] = []
+    defer let input = from_slice(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let output = input.sum_keep_dims([UInt64(1)]).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(2), 1], "sum lost the retained axis")?
+    testing.assert_eq(output.values()[0].to_bits(), UInt32(0), "sum changed the empty group identity")?
+    testing.assert_eq(output.values()[1].to_bits(), UInt32(0), "sum lost the second empty group")?
+}
+
+test "named maximum reduces rows with negative and infinite values" {
+    let negative_infinity = Float32.from_bits(4286578688)
+    defer let input = matrix([[Float32(-5.0), -2.0], [negative_infinity, negative_infinity]]).unwrap()
+    let max: Result[Vector[Float32, Cpu], CpuError] = input.max([UInt64(1)])
+    defer let output = max.unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(2)], "max did not drop its axis")?
+    testing.assert_eq(output.values()[0], Float32(-2.0), "max misplaced the negative row maximum")?
+    testing.assert_eq(output.values()[1], negative_infinity, "max changed negative infinity")?
+}
+
+test "named kept maximum canonicalizes NaN and selects positive zero on a zero tie" {
+    let negative_zero = Float32.from_bits(2147483648)
+    let nan = Float32.from_bits(4290772993)
+    defer let input = matrix([[negative_zero, 0.0], [negative_zero, negative_zero], [nan, 3.0], [3.0, nan]]).unwrap()
+    defer let output = input.max_keep_dims([UInt64(1)]).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(4), 1], "max lost the retained axis")?
+    testing.assert_eq(output.values()[0].to_bits(), UInt32(0), "max did not prefer positive zero")?
+    testing.assert_eq(output.values()[1].to_bits(), negative_zero.to_bits(), "max lost an unopposed negative zero")?
+    testing.assert_eq(output.values()[2].to_bits(), UInt32(2143289344), "max lost an earlier NaN")?
+    testing.assert_eq(output.values()[3].to_bits(), UInt32(2143289344), "max lost a later NaN")?
+}
