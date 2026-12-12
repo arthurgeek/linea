@@ -1,0 +1,87 @@
+import std.gpu
+import std.tensor
+import std.testing
+
+use tensor.AllocationDomain
+use tensor.BroadcastStorage
+
+@(linear, derive(Release))
+struct MismatchedBroadcastStorage {
+    backing: gpu.Storage,
+}
+
+impl tensor.Storage[Float32] for MismatchedBroadcastStorage {
+    type Error = gpu.GpuError
+
+    fn shape_error() -> Self.Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        let _ = borrow self
+        3
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = initial
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = (rows, inner, columns)
+        .Err(.Shape)
+    }
+}
+
+impl tensor.BroadcastStorage[Float32] for MismatchedBroadcastStorage {
+    fn broadcast[let rank: UInt64](self: Self, plan: tensor.BroadcastPlan[rank]) -> Result[Self, Self.Error] {
+        match apply(self.backing, plan) {
+            Err(error) => .Err(error),
+            Ok(unexpected) => {
+                unexpected.release()
+                .Err(.Runtime(0))
+            },
+        }
+    }
+}
+
+fn apply[S: tensor.BroadcastStorage[Float32], let rank: UInt64](storage: S, plan: tensor.BroadcastPlan[rank]) -> Result[S, S.Error] where carries(.Ok: storage) {
+    storage.broadcast(plan)
+}
+
+test "resident broadcasting refuses a forwarded plan for a larger buffer" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let backing = device.copy_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice()).unwrap()
+    let created: Result[tensor.Tensor[Float32, 1, MismatchedBroadcastStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedBroadcastStorage { backing }, [UInt64(3)])
+    defer let input = created.unwrap()
+    let rejected = match input.broadcast_to([UInt64(2), 3]) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    testing.assert(rejected, "resident broadcast did not return Shape for the mismatched source length")?
+}

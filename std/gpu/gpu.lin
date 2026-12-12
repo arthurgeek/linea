@@ -360,6 +360,9 @@ impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
 
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Resident[B, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: tensor.BroadcastPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        if plan.source_length() != self.element_count() {
+            return .Err(.Shape)
+        }
         self.copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
     }
 }

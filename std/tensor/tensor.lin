@@ -27,6 +27,7 @@ pub trait BroadcastStorage[T]: Storage[T] {
 struct BroadcastPlan[let rank: UInt64] {
     shape: [UInt64; rank],
     strides: [UInt64; rank],
+    source_count: UInt64,
     count: UInt64,
 }
 
@@ -37,6 +38,10 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
 
     pub fn source_strides(self: Self) -> [UInt64; rank] {
         copy(self.strides)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.source_count
     }
 
     pub fn length(self: Self) -> UInt64 {
@@ -99,6 +104,9 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     let count = element_count(output) else {
         return .None
     }
+    let source_count = element_count(input) else {
+        return .None
+    }
     var strides: [UInt64; output_rank] = mem.filled(0)
     var stride = UInt64(1)
     for offset in UInt64(0)..input_rank {
@@ -107,8 +115,7 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
         if broadcast_extent(input_extent, output[axis]) != .Some(output[axis]) {
             return .None
         }
-        // Empty output has no source addresses to compute. For live output,
-        // tensor adoption already checked the product of all input extents.
+        // Empty output has no source addresses to compute.
         if count != 0 {
             if input_extent != 1 {
                 strides[axis] = stride
@@ -116,7 +123,7 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
             stride *= input_extent
         }
     }
-    .Some(.{ shape = copy(output), strides, count })
+    .Some(.{ shape = copy(output), strides, source_count, count })
 }
 
 pub trait PermutationStorage[T]: Storage[T] {
@@ -146,6 +153,7 @@ test "permutation plan maps output coordinates to input strides" {
     let plan = permutation_plan([UInt64(2), 3, 4], [UInt64(2), 0, 1]).unwrap()
     testing.assert_eq(plan.dimensions(), [UInt64(4), 2, 3], "incorrect output dimensions")?
     testing.assert_eq(plan.source_strides(), [UInt64(1), 12, 4], "incorrect source strides")?
+    testing.assert_eq(plan.indexing.source_length(), UInt64(24), "permutation lost its source length")?
     testing.assert_eq(plan.length(), UInt64(24), "permutation changed the element count")?
 }
 
@@ -176,7 +184,7 @@ fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank
             strides[axis] = input_strides[axes[axis]]
         }
     }
-    .Some(.{ indexing = .{ shape, strides, count } })
+    .Some(.{ indexing = .{ shape, strides, source_count = count, count } })
 }
 
 pub trait AxisReductionStorage[T]: Storage[T] {

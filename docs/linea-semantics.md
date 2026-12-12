@@ -7658,6 +7658,9 @@ allocating output storage. The result is owned, preserves element bits, and
 uses the input's allocation domain. Device broadcasting copies one or two
 32-bit words per element on the device and needs no 64-bit arithmetic profile.
 An incompatible or overflowing shape reports the storage's shape error.
+`BroadcastPlan.source_length()` reports the checked input element count.
+Built-in CPU and resident storage reject a forwarded plan if its source
+count differs from the buffer length, before allocating output storage.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
 `left.zip_broadcast(right, combine)` aligns the input axes from the trailing

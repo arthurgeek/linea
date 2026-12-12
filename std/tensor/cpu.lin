@@ -27,7 +27,7 @@ impl[A: Allocator] Cpu[A] {
     }
 
     fn copy_indexed[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        if plan.length() > UInt64.max / 4 {
+        if plan.source_length() != self.values.length() || plan.length() > UInt64.max / 4 {
             return .Err(.Shape)
         }
         var values = self.allocate(plan.length())?
@@ -46,9 +46,6 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
 
 impl[A: Allocator] PermutationStorage[Float32] for Cpu[A] {
     fn permute[let rank: UInt64](self: Self, plan: PermutationPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        if plan.length() != self.values.length() {
-            return .Err(.Shape)
-        }
         self.copy_indexed(plan.indexing)
     }
 }

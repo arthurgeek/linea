@@ -75,6 +75,18 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     axis_reduction.dependOn(&axis_shape.step);
     step.dependOn(&axis_tests.step);
     step.dependOn(&axis_shape.step);
+    const broadcast_zip = b.step("test-gpu-broadcast-zip", "Require resident tensor broadcast zip on a real GPU");
+    const broadcast_tests = hardwareTests(b, compiler, runtime, "std", "gpu.resident broadcast zip", &.{
+        "gpu.resident broadcast zip aligns trailing axes and preserves operand order",
+    });
+    const broadcast_shape = hardwareTests(b, compiler, runtime, "runtime/tests/gpu_runtime/broadcast_plan_shape.lin", "resident broadcasting", &.{
+        "resident broadcasting refuses a forwarded plan for a larger buffer",
+    });
+    broadcast_tests.addArg("-O3");
+    broadcast_shape.addArg("-O3");
+    broadcast_zip.dependOn(&broadcast_tests.step);
+    broadcast_zip.dependOn(&broadcast_shape.step);
+    step.dependOn(&broadcast_shape.step);
     const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
