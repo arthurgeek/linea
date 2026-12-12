@@ -407,6 +407,12 @@ fn main() -> Result[UInt8, gpu.GpuError] {
 }
 ```
 
+`gpu.compile_zip_map[L, R, M, T](zip, map)` compiles a binary operation
+followed by a scalar map. Call `run_zip(left, right)` on equal-shaped inputs
+or `prepare_zip(left, right)` to defer submission. For nonempty inputs, both
+stages run in one dispatch and allocate only the final tensor in the left
+input's domain.
+
 `gpu.compile_map_reduce[I, T](map, combine)` admits a map and reduction once.
 Call `compiled.run(tensor, seed)` to supply the resident input and its seed.
 Use `then_reduce_compiled(seed, compiled)` to reuse the same kernel in a

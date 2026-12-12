@@ -78,6 +78,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const wide_chain = command(b, compiler, runtime, "run", pointwise_chain);
     wide_chain.addArgs(&.{ "--", "--wide" });
     checked_int64.dependOn(&wide_chain.step);
+    const wide_zip_map = command(b, compiler, runtime, "run", compiled_pointwise);
+    wide_zip_map.addArgs(&.{ "--", "--zip-wide" });
+    checked_int64.dependOn(&wide_zip_map.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -125,38 +128,43 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     if (b.graph.host.result.os.tag == .macos) {
         const fusion = b.step("test-gpu-pointwise-fusion", "Require one compiled pointwise dispatch with only input and output allocations on MoltenVK");
         for ([_][]const u8{ compiled_pointwise, pointwise_chain }) |path| {
-            const trace = pointwiseFusionTrace(b, compiler, runtime, path);
+            const build = command(b, compiler, runtime, "build", path);
+            build.addArgs(&.{ "-O3", "-o" });
+            const name = std.fs.path.stem(path);
+            const binary = build.addOutputFileArg(name);
+            const trace = pointwiseFusionTrace(b, binary, name, "--one-dispatch", "2");
             fusion.dependOn(&trace.step);
+            if (std.mem.eql(u8, path, compiled_pointwise)) {
+                const zip_trace = pointwiseFusionTrace(b, binary, name, "--zip-one-dispatch", "3");
+                fusion.dependOn(&zip_trace.step);
+            }
         }
     }
     return step;
 }
 
-fn pointwiseFusionTrace(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath, path: []const u8) *std.Build.Step.Run {
-    const build = command(b, compiler, runtime, "build", path);
-    build.addArgs(&.{ "-O3", "-o" });
-    const name = std.fs.path.stem(path);
-    const binary = build.addOutputFileArg(name);
+fn pointwiseFusionTrace(b: *std.Build, binary: std.Build.LazyPath, name: []const u8, mode: []const u8, buffer_count: []const u8) *std.Build.Step.Run {
     const verify = b.addSystemCommand(&.{
         "/bin/sh", "-c",
-        \\trace=$("$1" --one-dispatch 2>&1) || {
+        \\trace=$("$1" "$2" 2>&1) || {
         \\    printf '%s\n' "$trace" >&2
         \\    exit 1
         \\}
-        \\printf '%s\n' "$trace" | awk -v name="$0" '
+        \\printf '%s\n' "$trace" | awk -v name="$0 $2" -v expected="$3" '
         \\    /^\[mvk-trace\] vkCmdDispatch(Indirect)?\(/ { dispatches++ }
         \\    /^\[mvk-trace\] vkQueueSubmit\(/ { submissions++ }
         \\    /^\[mvk-trace\] vkAllocateMemory\(/ { allocations++ }
         \\    /^\[mvk-trace\] vkCreateBuffer\(/ { buffers++ }
         \\    END {
         \\        printf "%s: %d dispatch, %d submission, %d allocations, %d buffers\n", name, dispatches, submissions, allocations, buffers
-        \\        exit !(dispatches == 1 && submissions == 1 && allocations == 2 && buffers == 2)
+        \\        exit !(dispatches == 1 && submissions == 1 && allocations == expected && buffers == expected)
         \\    }'
         ,
         name,
     });
     verify.setEnvironmentVariable("MVK_CONFIG_TRACE_VULKAN_CALLS", "1");
     verify.addFileArg(binary);
+    verify.addArgs(&.{ mode, buffer_count });
     verify.has_side_effects = true;
     return verify;
 }

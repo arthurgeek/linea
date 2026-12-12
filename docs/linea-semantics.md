@@ -7881,6 +7881,14 @@ uses one dispatch. Unsupported functions or pairs report
 `.UnsupportedFunction` during compilation. A compiled device pointwise
 operation can also be submitted through the pending and deferred map APIs.
 
+`gpu.compile_zip_map[L, R, M, T](zip, map)` selects a reusable binary
+plan from two statically established callables. The first combines one
+element from each input. Its `M` result passes directly to the second
+callable within the invocation. There is no intermediate tensor. The
+plan uses the same shape, placement, and deferred binding rules as
+`gpu.elementwise`. Either callable being unsupported makes compilation
+report `.UnsupportedFunction`.
+
 `gpu.compile_map_reduce[I, T](map, combine)` and
 `gpu.compile_matmul_map[I, T](body)` select kernels without binding a
 tensor, seed, shape or device. Compilation reports unsupported callables

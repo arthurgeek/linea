@@ -354,7 +354,7 @@ pub fn bindingTag(module: *const Module, image: Image) u64 {
     // binding, leaving the descriptor payload for the classifier bound.
     if (image.classifiedMatrix()) return 0;
     var signature = ElementwiseSignature.ofFunction(module.functionOf(image.function));
-    if (image.kind == .map_chain_typed) signature.result = module.functionOf(image.other).return_type;
+    if (image.kind.isPointwiseChain()) signature.result = module.functionOf(image.other).return_type;
     const bindings = signature.bindings(image.int64_storage);
     return 256 | (@as(u64, bindings.input.bytes()) << 32) |
         (@as(u64, bindings.right.bytes()) << 40) | (@as(u64, bindings.output.bytes()) << 48) |
@@ -1433,7 +1433,7 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
 
     const mapper = ElementwiseSignature.ofFunction(module.functionOf(root.function));
     const combine = ElementwiseSignature.ofFunction(module.functionOf(root.other));
-    const chain = root.kind == .map_chain_typed;
+    const chain = root.kind.isPointwiseChain();
     const first_bindings = mapper.bindings(plan.needsInt64());
     const second_bindings = combine.bindings(plan.needsInt64());
     var bindings = first_bindings;
@@ -1477,7 +1477,7 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
         }
     }
     if (launch and chain) {
-        try writeMapChain(plan, w, root, projection, mapper, combine, first_bindings, second_bindings, bindings);
+        try writePointwiseChain(plan, w, root, projection, mapper, combine, first_bindings, second_bindings, bindings);
     } else if (launch) {
         var map_name: std.Io.Writer.Allocating = .init(gpa);
         defer map_name.deinit();
@@ -1508,22 +1508,44 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
     return true;
 }
 
-fn writeMapChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, first: ElementwiseSignature, second: ElementwiseSignature, first_bindings: Bindings, second_bindings: Bindings, bindings: Bindings) !void {
+fn writePointwiseChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, first: ElementwiseSignature, second: ElementwiseSignature, first_bindings: Bindings, second_bindings: Bindings, bindings: Bindings) !void {
     try writeNamedMixedEntry(w, root.function, projection, first, first_bindings, "@linea_chain_first");
     try writeNamedMixedEntry(w, root.other, projection, second, second_bindings, "@linea_chain_second");
     const input = bindings.input.ty();
     const middle = first_bindings.output.ty();
     const output = bindings.output.ty();
+    const binary = root.kind == .zip_map_typed;
+    if (binary) {
+        const right = bindings.right.ty();
+        try w.print(
+            \\    func.func @linea_pointwise_chain(%input: {s}, %right: {s}) -> {s} {{
+            \\      %middle = func.call @linea_chain_first(%input, %right) : ({s}, {s}) -> {s}
+            \\
+        , .{ input, right, output, input, right, middle });
+    } else {
+        try w.print(
+            \\    func.func @linea_pointwise_chain(%input: {s}) -> {s} {{
+            \\      %middle = func.call @linea_chain_first(%input) : ({s}) -> {s}
+            \\
+        , .{ input, output, input, middle });
+    }
     try w.print(
-        \\    func.func @linea_map_chain(%input: {s}) -> {s} {{
-        \\      %middle = func.call @linea_chain_first(%input) : ({s}) -> {s}
         \\      %output = func.call @linea_chain_second(%middle) : ({s}) -> {s}
         \\      return %output : {s}
         \\    }}
         \\
-    , .{ input, output, input, middle, middle, output, output });
-    try writeBoundEntry(plan.gpa, w, @embedFile("gpu/map.mlir"), "@linea_map_chain", "linea_map", bindings);
-    if (plan.strict_f64) try writeWideElementwiseModes(plan.gpa, w, "linea_map", plan.mixed_conversion);
+    , .{ middle, output, output });
+    const entry = "@linea_pointwise_chain";
+    if (binary) {
+        try writeBinaryEntries(plan.gpa, w, entry, bindings);
+        if (plan.strict_f64) {
+            for ([_][]const u8{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
+                try writeWideElementwiseModes(plan.gpa, w, symbol, plan.mixed_conversion);
+        }
+    } else {
+        try writeBoundEntry(plan.gpa, w, @embedFile("gpu/map.mlir"), entry, "linea_map", bindings);
+        if (plan.strict_f64) try writeWideElementwiseModes(plan.gpa, w, "linea_map", plan.mixed_conversion);
+    }
 }
 
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
@@ -2173,8 +2195,8 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     for (paired) |pair| {
         const first = ElementwiseSignature.ofFunction(module.functionOf(pair.first));
         const second = ElementwiseSignature.ofFunction(module.functionOf(pair.second));
-        if (first.right != .unit or second.left != first.result) continue;
-        if (pair.kind == .map_chain_typed) {
+        if ((first.right != .unit) != (pair.kind == .zip_map_typed) or second.left != first.result) continue;
+        if (pair.kind.isPointwiseChain()) {
             if (second.right != .unit) continue;
         } else if (second.right != first.result or second.result != first.result) continue;
         try all.append(gpa, .{ .function = pair.first, .kind = pair.kind, .other = pair.second });
@@ -2231,7 +2253,7 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             // Identity, integer-only and division-only bodies share one portable image.
             // Keep the scalar word semantics at the boundary between the two
             // maps, including the rounding and bits of an eager intermediate.
-            if (kind == .map_chain_typed or projection != null or plan.strict_f64 or plan.native_integers) break;
+            if (kind.isPointwiseChain() or projection != null or plan.strict_f64 or plan.native_integers) break;
             if (!matrix and !plan.integer_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }

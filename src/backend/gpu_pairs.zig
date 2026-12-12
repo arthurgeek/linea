@@ -89,8 +89,7 @@ fn forward(gpa: std.mem.Allocator, module: *const mir.Module, forwards: Map, f: 
 /// comes from one call, so multiple candidates never introduce a Cartesian
 /// product of unrelated mappers and combiners.
 pub fn collect(gpa: std.mem.Allocator, module: *const mir.Module) ![]Pair {
-    if (module.gpu_pair_wrappers.len == 0 and module.gpu_map_reduce_typed_decl == .none and
-        module.gpu_map_chain_typed_decl == .none) return &.{};
+    if (module.gpu_pair_wrappers.len == 0 and !module.hasGpuPairSelectors()) return &.{};
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();

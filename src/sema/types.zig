@@ -108,17 +108,26 @@ pub const GpuSelectorKind = enum(u64) {
     matmul_map_typed,
     map_reduce_typed,
     map_chain_typed,
+    zip_map_typed,
 
     pub fn isTyped(self: GpuSelectorKind) bool {
-        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self == .map_reduce_typed or self == .map_chain_typed;
+        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self.isPair();
     }
 
     pub fn isPair(self: GpuSelectorKind) bool {
-        return self == .map_reduce_typed or self == .map_chain_typed;
+        return self == .map_reduce_typed or self.isPointwiseChain();
+    }
+
+    pub fn isPointwiseChain(self: GpuSelectorKind) bool {
+        return self == .map_chain_typed or self == .zip_map_typed;
     }
 
     pub fn typedParameterCount(self: GpuSelectorKind) u32 {
-        return if (self == .map_reduce_typed) 2 else self.arity().? + 1;
+        return switch (self) {
+            .map_reduce_typed => 2,
+            .zip_map_typed => 4,
+            else => self.arity().? + 1,
+        };
     }
 
     pub fn imageSuffix(self: GpuSelectorKind) []const u8 {
@@ -128,6 +137,7 @@ pub const GpuSelectorKind = enum(u64) {
             .matmul_map_typed => "_matmul_map",
             .map_reduce_typed => "_map_reduce",
             .map_chain_typed => "_map_chain",
+            .zip_map_typed => "_zip_map",
             else => "",
         };
     }
@@ -145,7 +155,7 @@ pub const GpuSelectorKind = enum(u64) {
             .map_f64, .map_typed, .map_chain_typed => .map,
             .reduce_f64, .map_reduce_typed => .reduce,
             .matmul_f64, .matmul_map_typed => .matmul,
-            .zip_typed => .zip_words,
+            .zip_typed, .zip_map_typed => .zip_words,
             else => self,
         };
     }
@@ -157,7 +167,7 @@ pub const GpuSelectorKind = enum(u64) {
     pub fn arity(self: GpuSelectorKind) ?u32 {
         return switch (self) {
             .map, .map_f64, .map_typed, .matmul_map_typed => 1,
-            .reduce, .zip_words, .reduce_f64, .zip_typed, .map_reduce_typed, .map_chain_typed => 2,
+            .reduce, .zip_words, .reduce_f64, .zip_typed, .map_reduce_typed, .map_chain_typed, .zip_map_typed => 2,
             .matmul, .matmul_f64 => null,
         };
     }
@@ -8566,6 +8576,7 @@ pub const Typing = struct {
         const parameters = self.callableParams(signature);
         if (parameters.len != 2) return false;
         const reduce = kind == .map_reduce_typed;
+        const first_inputs: u32 = if (kind == .zip_map_typed) 2 else 1;
         var intermediate: TypeId = .unit;
         for (parameters, 0..) |callable, position| {
             if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
@@ -8573,15 +8584,16 @@ pub const Typing = struct {
                 .callable => |body| body,
                 else => return false,
             };
-            const input_count: usize = if (reduce and position == 1) 2 else 1;
-            const output_parameter: u32 = if (reduce or position == 0) 1 else 2;
+            const input_count = if (position == 0) first_inputs else if (reduce) @as(u32, 2) else 1;
+            const output_parameter = if (reduce or position == 0) first_inputs else first_inputs + 1;
             if (body.invocation != .read or body.contracts.len != 0 or body.param_count != input_count or
                 !self.gpuTypedParameter(body.result, output_parameter, declaration)) return false;
             if (position == 0) intermediate = body.result;
             if (reduce and intermediate != body.result) return false;
-            for (self.callableParams(body)) |input| {
+            for (self.callableParams(body), 0..) |input, i| {
+                const input_parameter = if (position == 0) @as(u32, @intCast(i)) else first_inputs;
                 if (input.convention != .read or input.stable_address or input.default != .absent or
-                    !self.gpuTypedParameter(input.ty, @intCast(position), declaration)) return false;
+                    !self.gpuTypedParameter(input.ty, input_parameter, declaration)) return false;
                 if (position == 1 and input.ty != intermediate) return false;
             }
         }

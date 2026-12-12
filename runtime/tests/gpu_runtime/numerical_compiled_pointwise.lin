@@ -34,12 +34,43 @@ fn raw_bits(value: Float32) -> UInt32 {
     value.to_bits()
 }
 
-fn zip_expression(value: Float32, scale: UInt32) -> UInt32 {
-    raw_bits(scale_pair(value, scale))
+fn scaled_bits(value: Float32, scale: UInt32) -> UInt32 {
+    scale_pair(value, scale).to_bits()
+}
+
+fn add_bits(value: Float32, word: UInt32) -> UInt32 {
+    value.to_bits() + word
+}
+
+fn wide_bits(value: Float32) -> UInt64 {
+    UInt64(1099511627776) + UInt64(value.to_bits())
+}
+
+fn check_wide_zip(device: gpu.Device) -> Result[UInt8, gpu.GpuError] {
+    let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt64](scale_pair, wide_bits)?
+    let values = [Float32(-0.0), 4.0]
+    let scales = [UInt32(1056964608), 1065353216]
+    defer let left = device.upload(values.as_slice(), [UInt64(2)])?
+    defer let right = device.upload(scales.as_slice(), [UInt64(2)])?
+    defer let zipped = plan.run_zip(left, right)?
+    defer let zipped_host = gpu.download(zipped)?
+    if zipped_host.as_slice() != [UInt64(1101659111424), 1100593758208].as_slice() {
+        return .Ok(14)
+    }
+    let deferred = plan.prepare_outer(left, right)?
+    defer let outer = deferred.complete()?
+    defer let outer_host = gpu.download(outer)?
+    .Ok(
+        if outer.dimensions() == [UInt64(2), 2] && outer_host.as_slice() == [UInt64(1101659111424), 1100585369600, 1101659111424, 1100593758208].as_slice() {
+            0
+        } else {
+            15
+        },
+    )
 }
 
 fn check_zip_expression(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gpu.GpuError] {
-    let plan = gpu.elementwise[Float32, UInt32, UInt32](zip_expression)?
+    let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt32](scale_pair, raw_bits)?
     let values = [Float32(4.0), -0.0, Float32.from_bits(2143289345), Float32.from_bits(1)]
     let scales = [UInt32(1056964608), 1065353216, 1065353216, 1065353216]
     let shape = [UInt64(2), 2]
@@ -55,6 +86,26 @@ fn check_zip_expression(device: gpu.Device, trace_only: Bool) -> Result[UInt8, g
     // and the result.
     if trace_only {
         return .Ok(0)
+    }
+    match gpu.compile_zip_map[Float32, UInt32, UInt32, UInt32](scaled_bits, checked_increment) {
+        Err(UnsupportedFunction) => (),
+        Err(error) => return .Err(error),
+        Ok(_) => return .Ok(13),
+    }
+    match gpu.compile_zip_map[Float32, UInt32, UInt32, UInt32](add_bits, replace_zero) {
+        Err(UnsupportedFunction) => (),
+        Err(error) => return .Err(error),
+        Ok(_) => return .Ok(16),
+    }
+    let no_values: [Float32; 0] = []
+    let no_scales: [UInt32; 0] = []
+    let empty_shape = [UInt64(0), 2]
+    defer let empty_left = device.upload(no_values.as_slice(), empty_shape)?
+    defer let empty_right = device.upload(no_scales.as_slice(), empty_shape)?
+    defer let empty = plan.run_zip(empty_left, empty_right)?
+    defer let empty_host = gpu.download(empty)?
+    if empty.dimensions() != empty_shape || empty_host.length() != 0 {
+        return .Ok(17)
     }
     defer let temporary = gpu.zip_with(left, right, scale_pair)?
     defer let eager = gpu.map(temporary, raw_bits)?
@@ -109,6 +160,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     if env.args().at(1) == .Some("--zip-one-dispatch") {
         return check_zip_expression(device, true)
+    }
+    if env.args().at(1) == .Some("--zip-wide") {
+        return check_wide_zip(device)
     }
     let values = [-0.0, 4.0, Float32.from_bits(3), Float32.from_bits(2143289345), -2.0, Float32.from_bits(2139095040)]
     defer let input = device.upload(values.as_slice(), [UInt64(2), 3])?
