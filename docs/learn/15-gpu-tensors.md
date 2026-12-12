@@ -120,6 +120,9 @@ complete result with independently calculated values.
 Run `zig build test-gpu-axis-reductions` in the Nix shell to require the
 resident checks at `-O3`, including rejection of a forwarded plan whose
 input shape has a different element count from its backing storage.
+Run `zig build test-gpu-named-reductions` to require the Float32 `sum` and
+`max` tests on a device. They check row-major rounding, signed zero, NaN,
+nonadjacent axes, and empty groups.
 
 ## Upload, compute and download
 
