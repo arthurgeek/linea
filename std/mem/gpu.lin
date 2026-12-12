@@ -45,6 +45,8 @@ extern fn linea_gpu_broadcast(input: UInt64, output: UInt64, shape_at: UInt64, s
 
 extern fn linea_gpu_reduce_axes(input: UInt64, output: UInt64, kernel: UInt64, input_shape_at: UInt64, kept_shape_at: UInt64, rank: UInt64, initial_bits: UInt64) -> Int64
 
+extern fn linea_gpu_scan_axis(input: UInt64, output: UInt64, kernel: UInt64, width: UInt64, stride: UInt64, initial_bits: UInt64, exclusive: UInt64) -> Int64
+
 extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_zip_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -515,6 +517,24 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn reduce_axes[let rank: UInt64](input: B, kernel: GpuKernel, input_shape: [UInt64; rank], kept_shape: [UInt64; rank], bytes: UInt64, initial_bits: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
         let output = input.sized_like(bytes)?
         let handle = submit_gpu_axis_reduce(input, output, kernel, input_shape, kept_shape, initial_bits)
+        gpu_job(output, handle)
+    }
+
+    internal fn scan_axis(input: B, kernel: GpuKernel, width: UInt64, stride: UInt64, initial_bits: UInt64, exclusive: Bool) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(input.resident_bytes())?
+        let handle = linea_gpu_scan_axis(
+            gpu_identity(input),
+            gpu_identity(output),
+            kernel.handle,
+            width,
+            stride,
+            initial_bits,
+            if exclusive {
+                1
+            } else {
+                0
+            },
+        )
         gpu_job(output, handle)
     }
 

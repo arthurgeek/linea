@@ -61,18 +61,29 @@ its values in row-major order from the supplied seed.
 <!-- guide: excerpt examples/tensor_axis_reduction.lin -->
 ```linea
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
-    let count = Float32(input.dimensions()[1])
-    defer let sums = input.sum_keep_dims([UInt64(1)])?
-    defer let averages = sums.map(tensor.uniform(divide, count))?
+    defer let averages = input.mean_keep_dims([UInt64(1)])?
     defer let rows = averages.broadcast_to(input.dimensions())?
     input.zip_with(rows, subtract)
 }
 ```
 
 The [row-centering example](../../examples/tensor_axis_reduction.lin) reduces
-each row, divides by its width, and then broadcasts and subtracts its mean.
+each row with `mean_keep_dims`, which divides the row-major Float32 sum by
+the group width converted to Float32. Empty groups yield canonical NaN. The example then
+broadcasts and subtracts each row mean.
 Its device test uses the same function over a device arena and compares the
 complete result with independently calculated values.
+
+### Scan along an axis
+
+A scan keeps the input shape and produces an inclusive prefix at each
+position by default. For example, `cumulative_sum(1)` on the rows `[[1.0, 2.0, 3.0],
+[4.0, 7.0, 10.0]]` gives `[[1.0, 3.0, 6.0], [4.0, 11.0, 21.0]]`.
+Pass `exclusive: true` to omit the current element and get
+`[[0.0, 1.0, 3.0], [0.0, 4.0, 11.0]]`.
+Each row starts a new prefix. `cumulative_max` computes running maxima,
+and `scan_axis` accepts an explicit seed and combiner. CPU and GPU
+storage fold each line in increasing axis order.
 
 ## Upload, compute and download
 

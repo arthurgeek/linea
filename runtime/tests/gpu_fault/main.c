@@ -1857,6 +1857,28 @@ static void axis_reduce_checks_geometry_before_dispatch(void) {
     const long folded = linea_gpu_reduce_axes((unsigned long)input, (unsigned long)output, handle, from, kept, 2, 0);
     REQUIRE(folded > 0 && linea_gpu_wait((unsigned long)folded) == 0);
     linea_gpu_submission_drop((unsigned long)folded);
+    const long scan_output = buffer(d);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)output, handle, 4, 4, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 0, 4, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 4, 0, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 3, 4, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 4, ULONG_MAX, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)input, handle, 4, 4, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 4, 4, 0, 2) == -EINVAL);
+    const long scanned = linea_gpu_scan_axis((unsigned long)input, (unsigned long)scan_output, handle, 4, 4, 0, 1);
+    REQUIRE(scanned > 0 && linea_gpu_wait((unsigned long)scanned) == 0);
+    linea_gpu_submission_drop((unsigned long)scanned);
+    linea_gpu_buffer_drop((unsigned long)scan_output);
+    const unsigned submits = state.queue_submits;
+    const long empty_input = linea_gpu_buffer_new((unsigned long)d, 0);
+    const long empty_output = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(empty_input > 0 && empty_output > 0);
+    const long empty_scan = linea_gpu_scan_axis((unsigned long)empty_input, (unsigned long)empty_output, handle, ULONG_MAX, 1, 0, 0);
+    REQUIRE(empty_scan > 0 && linea_gpu_wait((unsigned long)empty_scan) == 0);
+    REQUIRE(state.queue_submits == submits);
+    linea_gpu_submission_drop((unsigned long)empty_scan);
+    linea_gpu_buffer_drop((unsigned long)empty_input);
+    linea_gpu_buffer_drop((unsigned long)empty_output);
     owners(d, input, output, 0);
     clean();
 }

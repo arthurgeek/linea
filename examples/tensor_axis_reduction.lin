@@ -18,18 +18,12 @@ fn subtract(left: Float32, right: Float32) -> Float32 {
     left - right
 }
 
-fn divide(value: Float32, by: Float32) -> Float32 {
-    value / by
-}
-
 fn encode(left: Float32, right: Float32) -> Float32 {
     left * 10.0 + right
 }
 
 fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
-    let count = Float32(input.dimensions()[1])
-    defer let sums = input.sum_keep_dims([UInt64(1)])?
-    defer let averages = sums.map(tensor.uniform(divide, count))?
+    defer let averages = input.mean_keep_dims([UInt64(1)])?
     defer let rows = averages.broadcast_to(input.dimensions())?
     input.zip_with(rows, subtract)
 }
@@ -100,6 +94,74 @@ test "resident axis reductions preserve group order and exact empty seeds" {
         testing.assert_eq(arena_values.as_slice(), centered_values.as_slice(), "resident row centering returned the wrong values")?
         &arena.reset().unwrap()
     }
+}
+
+test "resident axis mean preserves shapes and canonicalizes empty groups" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let input = device.matrix([[Float32(1.0), 2.0, 6.0], [4.0, 8.0, 12.0]]).unwrap()
+    let result: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.mean([UInt64(1)])
+    defer let rows = result.unwrap()
+    defer let host = gpu.download(rows).unwrap()
+    testing.assert_eq(rows.dimensions(), [UInt64(2)], "resident mean preserved a dropped axis")?
+    testing.assert_eq(host[0], Float32(3.0), "first resident row mean is incorrect")?
+    testing.assert_eq(host[1], Float32(8.0), "second resident row mean is incorrect")?
+
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let empty_groups = empty.mean_keep_dims([UInt64(1)]).unwrap()
+    defer let values = gpu.download(empty_groups).unwrap()
+    testing.assert_eq(empty_groups.dimensions(), [UInt64(2), 1], "resident mean lost empty groups")?
+    for i in UInt64(0)..2 {
+        testing.assert_eq(values[i].to_bits(), UInt32(2143289344), "resident empty mean is not canonical NaN")?
+    }
+}
+
+test "resident scans preserve strided prefixes across workgroups" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    var distinct: [Float32; 130] = mem.filled(0.0)
+    for i in UInt64(0)..65 {
+        distinct[i] = Float32(i + 1)
+        distinct[i + 65] = Float32(2 * i + 3)
+    }
+    defer let input = device.upload(distinct.as_slice(), [UInt64(2), 65]).unwrap()
+    defer let scanned = input.cumulative_sum(0).unwrap()
+    defer let host = gpu.download(scanned).unwrap()
+    testing.assert_eq(scanned.dimensions(), [UInt64(2), 65], "resident scan changed its input shape")?
+    for i in UInt64(0)..65 {
+        testing.assert_eq(host[i], Float32(i + 1), "first prefix mixed independent lines")?
+        testing.assert_eq(host[i + 65], Float32(3 * i + 4), "second prefix lost its first element")?
+    }
+
+    defer let digits = device.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let encoded = digits.scan_axis(0, 2.0, encode).unwrap()
+    defer let encoded_host = gpu.download(encoded).unwrap()
+    let expected = [Float32(21.0), 22.0, 23.0, 214.0, 225.0, 236.0]
+    testing.assert_eq(encoded_host.as_slice(), expected.as_slice(), "resident prefixes changed the seed or fold order")?
+
+    let negative_zero = Float32.from_bits(2147483648)
+    let nan = Float32.from_bits(4290772993)
+    let values = [negative_zero, 0.0, nan, 5.0]
+    defer let arena = gpu.Arena.open(device, byte_limit: 1048576).unwrap()
+    let owned = tensor.from_slice_in(arena.handle(), values.as_slice(), [UInt64(4)]).unwrap()
+    let maximum = owned.cumulative_max(0).unwrap()
+    defer let max_host = gpu.download(maximum).unwrap()
+    let expected_bits = [UInt32(2147483648), 0, 2143289344, 2143289344]
+    for i in UInt64(0)..4 {
+        testing.assert_eq(max_host[i].to_bits(), expected_bits[i], "resident scan changed maximum bits")?
+    }
+
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0), 7]).unwrap()
+    defer let empty_scan = empty.cumulative_sum(1).unwrap()
+    testing.assert_eq(empty_scan.dimensions(), [UInt64(0), 7], "resident empty scan changed extents")?
 }
 
 test "resident named reductions preserve strict sum order and maximum value bits" {
