@@ -4,6 +4,13 @@ fn encode(previous: Float32, digit: Float32) -> Float32 {
     previous * 10.0 + digit
 }
 
+fn encode_without_terminal(previous: Float32, digit: Float32) -> Float32 {
+    if digit == 9.0 {
+        panic("exclusive scan folded its terminal input")
+    }
+    encode(previous, digit)
+}
+
 fn main() -> UInt8 {
     defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
     defer let columns = input.scan_axis(0, 2.0, encode, exclusive: true).unwrap()
@@ -17,6 +24,11 @@ fn main() -> UInt8 {
     let identity = Float32.from_bits(4286578688)
     if maxima.values() != [identity, 1.0, 2.0, identity, 4.0, 5.0].as_slice() {
         return 2
+    }
+    defer let terminal = tensor.matrix([[Float32(1.0), 2.0, 9.0], [4.0, 5.0, 9.0]]).unwrap()
+    defer let guarded = terminal.scan_axis(1, 2.0, encode_without_terminal, exclusive: true).unwrap()
+    if guarded.values() != expected_rows.as_slice() {
+        return 3
     }
     0
 }
