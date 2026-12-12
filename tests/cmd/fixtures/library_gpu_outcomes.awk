@@ -9,6 +9,7 @@ BEGIN {
     gpu["gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies"] = 1
     gpu["gpu.matrix dimensions follow nested array lengths"] = 1
     gpu["gpu.opening a device reports unavailable capability or owns a device"] = 1
+    gpu["gpu.pending batched products preserve batch order and reject oversized results"] = 1
     gpu["gpu.pending maps publish the final result after dependent dispatch"] = 1
     gpu["gpu.projected uploads hold device inputs through pending zip settlement"] = 1
     gpu["gpu.raw byte downloads preserve the complete device representation"] = 1

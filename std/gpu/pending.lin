@@ -187,6 +187,9 @@ pub fn batched_matmul_pending[B: mem.GpuResidentBuffer, T: Element, let rank: UI
     let product = tensor.batched_product(first.shape, second.shape) else {
         return .Err(.Shape)
     }
+    if element_count[T, rank](product.shape).is_none() {
+        return .Err(.Shape)
+    }
     let kernel = mem.gpu_matrix[T]()
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
@@ -197,6 +200,32 @@ pub fn batched_matmul_pending[B: mem.GpuResidentBuffer, T: Element, let rank: UI
         Ok(next) => .Ok(.{ job = next, shape = copy(product.shape), inputs }),
         Err(code) => .Err(runtime_error(code)),
     }
+}
+
+test "pending batched products preserve batch order and reject oversized results" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let values = [Float32(2.0), 3.0, 4.0, 5.0]
+    defer let rows = device.upload(values.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let columns = device.upload(values.as_slice(), [UInt64(2), 2, 1]).unwrap()
+    let left = submit_map(rows, double).unwrap()
+    let right = submit_map(columns, increment).unwrap()
+    let product = batched_matmul_pending(left, right).unwrap()
+    defer let result = product.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(result.dimensions(), [UInt64(2), 1, 1], "pending product changed its shape")?
+    testing.assert_eq(actual[0], Float32(36.0), "first product lost a producer")?
+    testing.assert_eq(actual[1], Float32(100.0), "second product mixed batches")?
+
+    let empty: [Float32; 0] = []
+    defer let tall = device.upload(empty.as_slice(), [UInt64(1), UInt64.max, 0]).unwrap()
+    defer let narrow = device.upload(empty.as_slice(), [UInt64(1), 0, 1]).unwrap()
+    let a = submit_map(tall, double).unwrap()
+    let b = submit_map(narrow, increment).unwrap()
+    testing.assert(batched_shape_error(batched_matmul_pending(a, b)), "pending output byte overflow did not return Shape")?
 }
 
 /// Submit an ordinary numerical map and keep its result on the device.
