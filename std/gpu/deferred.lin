@@ -287,17 +287,33 @@ pub fn zip_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element
     sink right: Deferred[B, R, rank, C, (), Right],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    zip_deferred_kernel[B, L, R, T, rank, A, C, Left, Right](left, right, mem.gpu_binary_typed(body))
+}
+
+/// Join two deferred plans with a reusable admitted elementwise kernel.
+pub fn zip_deferred_compiled[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    plan: Elementwise[L, R, T],
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    zip_deferred_kernel[B, L, R, T, rank, A, C, Left, Right](left, right, plan.kernel)
+}
+
+fn zip_deferred_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    kernel: mem.GpuKernel,
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
     defer let first = left
     defer let second = right
     if first.shape != second.shape {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
     let shape = copy(first.shape)
-    join_deferred[B, L, R, T, rank, rank, A, C, Left, Right](first, second, shape, kernel, .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
+    join_deferred[B, L, R, T, rank, rank, A, C, Left, Right](first, second, shape, copy(kernel), .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
 }
 
 /// Queue neither input until submission, then form the product and map each rounded result.

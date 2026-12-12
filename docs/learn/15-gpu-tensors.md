@@ -715,8 +715,10 @@ and `prepare_map_in` forms take a host allocator for the descriptions.
 It can be reclaimed after `submit()` returns.
 
 `gpu.zip_deferred(left, right, body)` joins two nonempty deferred plans of
-the same shape. Use `gpu.matmul_deferred(left, right, body)` for a product of
-two deferred matrices. Its callable receives each rounded dot product.
+the same shape. `gpu.zip_deferred_compiled(left, right, plan)` reuses an admitted
+elementwise plan at the join. Use `gpu.matmul_deferred(left, right, body)`
+for a product of two deferred matrices. Its callable receives each rounded
+dot product.
 `gpu.matmul_deferred_compiled(left, right, plan)` joins the same descriptions
 with a reusable compiled epilogue.
 `gpu.outer_deferred(columns, rows, body)` forms a row-major matrix from two

@@ -7956,6 +7956,8 @@ failure and submits no device work. Each stage can start a plan. A plan with
 no operations can be released or extended and has no `submit` operation.
 `gpu.zip_deferred(left, right, body)` consumes two nonempty descriptions
 of matching shapes and makes a deferred binary map of their results.
+`gpu.zip_deferred_compiled(left, right, plan)` uses the same shape,
+allocation and submission rules with a reusable admitted elementwise plan.
 `gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
 of matrices with compatible dimensions and applies the callable to each
 rounded dot product. `gpu.matmul_deferred_compiled(left, right, plan)` uses
