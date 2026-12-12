@@ -51,6 +51,28 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+## Permute tensor axes
+
+The axis list names the input axis for each output axis. For a matrix, `[1, 0]`
+exchanges columns and rows. The result is owned and stays on the input's
+allocator or device. Its element values keep their exact bits.
+
+<!-- guide: excerpt examples/tensor_axis_permutation.lin -->
+```linea
+fn transpose[T, S: tensor.PermutationStorage[T]](values: tensor.Matrix[T, S]) -> Result[tensor.Matrix[T, S], S.Error] where carries(.Ok: values) {
+    values.permute_axes([UInt64(1), 0])
+}
+```
+
+The [transpose example](../../examples/tensor_axis_permutation.lin) checks that
+a matrix with rows `[1, 2, 3]` and `[4, 5, 6]` produces rows
+`[1, 4]`, `[2, 5]`, and `[3, 6]`. The same function runs on device buffers and
+arena-backed buffers in the example's device test.
+Run `zig build test-gpu-tensor-permutation` in the Nix shell to require
+the device tests. They check wide integer bits across arena resets and
+the Float32 layout change from `[batch, sequence, heads, width]` to
+`[batch, heads, sequence, width]`.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

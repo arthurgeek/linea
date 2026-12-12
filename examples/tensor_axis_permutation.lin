@@ -1,0 +1,75 @@
+// Transpose the same nonsquare tensor on host or resident device storage.
+import std.gpu
+import std.io
+import std.tensor
+import std.testing
+
+use io.IoError
+use io.println
+
+@derive(Display, Release, From[tensor.CpuError], From[IoError])
+enum TransposeError {
+    Cpu(tensor.CpuError),
+    Output(IoError),
+}
+
+fn transpose[T, S: tensor.PermutationStorage[T]](values: tensor.Matrix[T, S]) -> Result[tensor.Matrix[T, S], S.Error] where carries(.Ok: values) {
+    values.permute_axes([UInt64(1), 0])
+}
+
+fn main() -> Result[UInt8, TransposeError] {
+    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 5.0, 6.0]])?
+    defer let output = transpose(input)?
+    let expected = [Float32(1.0), 4.0, 2.0, 5.0, 3.0, 6.0]
+    let values = output.values()
+    if output.dimensions() != [UInt64(3), 2] || values != expected.as_slice() {
+        return .Ok(1)
+    }
+    println("[{values[0]}, {values[1]}], [{values[2]}, {values[3]}], [{values[4]}, {values[5]}]")?
+    .Ok(0)
+}
+
+test "device tensor permutation copies wide integer bits and keeps arena row order" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let high_bit = UInt64(9223372036854775807) + 1
+    let values = [UInt64.max, high_bit, 0, 7, 11, 13]
+    let expected = [UInt64.max, UInt64(7), high_bit, 11, 0, 13]
+    let input = device.upload(values.as_slice(), [UInt64(2), 3]).unwrap()
+    let moved = transpose(input)
+    input.release()
+    defer let output = moved.unwrap()
+    defer let actual = gpu.download(output).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(3), 2], "resident transpose returned the wrong shape")?
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "resident transpose changed a wide value")?
+
+    defer var arena = gpu.Arena.open(device, byte_limit: 1048576).unwrap()
+    for _epoch in UInt64(0)..2 {
+        let arena_input = arena.handle().upload(values.as_slice(), [UInt64(2), 3]).unwrap()
+        let arena_output = transpose(arena_input).unwrap()
+        defer let arena_values = gpu.download(arena_output).unwrap()
+        testing.assert_eq(arena_values.as_slice(), expected.as_slice(), "arena transpose returned the wrong values")?
+        &arena.reset().unwrap()
+    }
+}
+
+test "device tensor permutation exchanges sequence and head axes bit for bit" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let values = [Float32.from_bits(2147483648), Float32.from_bits(2143294004), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    // [batch, sequence, heads, width] becomes [batch, heads, sequence, width].
+    let order = [UInt64(0), 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11]
+    defer let input = device.upload(values.as_slice(), [UInt64(1), 3, 2, 2]).unwrap()
+    defer let output = input.permute_axes([UInt64(0), 2, 1, 3]).unwrap()
+    defer let actual = gpu.download(output).unwrap()
+    testing.assert_eq(output.dimensions(), [UInt64(1), 2, 3, 2], "device permutation returned the wrong attention shape")?
+    for i in UInt64(0)..order.length() {
+        testing.assert_eq(actual[i].to_bits(), values[order[i]].to_bits(), "device permutation changed an attention element")?
+    }
+}

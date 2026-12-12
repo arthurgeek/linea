@@ -2,6 +2,7 @@
 
 Status: Accepted, 2026-12-10. Extends [0309](0309-tensors-separate-storage-from-numerical-operations.md)
 and [0322](0322-device-allocation-domains-retain-arena-observations.md).
+Extended by [0338](0338-tensor-axis-permutation-copies-within-its-storage-domain.md).
 
 ## Context
 

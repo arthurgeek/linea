@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/tensor/arena_permutation_blocks_reset.lin:9:5
+   |
+9  |     &arena.reset().unwrap()
+   |     ^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+10 |     defer let observed = gpu.download(output).unwrap()
+   |                                       ------ the observation is still used here

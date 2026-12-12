@@ -7660,6 +7660,18 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
+`tensor.permute_axes(axes)` is available to storage implementing
+`PermutationStorage[T]`. The fixed-length list maps each output axis to an input
+axis. Every input axis must appear once. A repeated or out-of-range axis reports
+the storage's shape error before allocation. A scalar takes the empty axis list.
+An empty input preserves the rearranged extents without accessing any elements.
+
+The operation observes the input and produces a row-major owned result in the
+same allocation domain, including for the identity permutation. It preserves
+element bits. Device permutation copies resident elements and retains the
+allocation domain's dependencies through completion.
+See [ADR 0338](adr/0338-tensor-axis-permutation-copies-within-its-storage-domain.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

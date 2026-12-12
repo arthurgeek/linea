@@ -83,6 +83,66 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     .Some(.{ shape = copy(output), strides, count })
 }
 
+pub trait PermutationStorage[T]: Storage[T] {
+    fn permute[let rank: UInt64](self: Self, plan: PermutationPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct PermutationPlan[let rank: UInt64] {
+    indexing: BroadcastPlan[rank],
+}
+
+impl[let rank: UInt64] PermutationPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        self.indexing.dimensions()
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        self.indexing.source_strides()
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.indexing.length()
+    }
+}
+
+test "permutation plan maps output coordinates to input strides" {
+    let plan = permutation_plan([UInt64(2), 3, 4], [UInt64(2), 0, 1]).unwrap()
+    testing.assert_eq(plan.dimensions(), [UInt64(4), 2, 3], "incorrect output dimensions")?
+    testing.assert_eq(plan.source_strides(), [UInt64(1), 12, 4], "incorrect source strides")?
+    testing.assert_eq(plan.length(), UInt64(24), "permutation changed the element count")?
+}
+
+fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank]) -> Option[PermutationPlan[rank]] {
+    var used: [Bool; rank] = mem.filled(false)
+    var shape: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        let source = axes[axis]
+        if source >= rank || used[source] {
+            return .None
+        }
+        used[source] = true
+        shape[axis] = input[source]
+    }
+    let count = element_count(input) else {
+        return .None
+    }
+    var strides: [UInt64; rank] = mem.filled(0)
+    if count != 0 {
+        var input_strides: [UInt64; rank] = mem.filled(0)
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            input_strides[axis] = stride
+            stride *= input[axis]
+        }
+        for axis in UInt64(0)..rank {
+            strides[axis] = input_strides[axes[axis]]
+        }
+    }
+    .Some(.{ indexing = .{ shape, strides, count } })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -308,6 +368,27 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: PermutationStorage[T]] Tensor[T, rank, S] {
+    pub fn permute_axes(self: Self, axes: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = permutation_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.permute(plan)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
+}
+
+test "tensor permutation owns the transposed values after release" {
+    let input = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let output = input.permute_axes([UInt64(1), 0]).unwrap()
+    input.release()
+    testing.assert_eq(output.dimensions(), [UInt64(3), 2], "incorrect transposed shape")?
+    let expected = [Float32(1.0), 4.0, 2.0, 5.0, 3.0, 6.0]
+    for index in UInt64(0)..6 {
+        testing.assert_eq(output.values()[index], expected[index], "incorrect transposed value")?
     }
 }
 
