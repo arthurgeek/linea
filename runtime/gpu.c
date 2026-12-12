@@ -3501,15 +3501,8 @@ long linea_gpu_gather_rows(unsigned long input, unsigned long output, unsigned l
     if (!words)
         return gpu_dispatch(input, input, output, image, "linea_gather_rows", push,
                             sizeof(push), 0, 0, NULL, NULL);
-    long metadata = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, index_bytes);
-    if (metadata < 0) return metadata;
-    const unsigned long buffer = (unsigned long)metadata;
-    long result = linea_gpu_buffer_write(buffer, indices, index_bytes);
-    if (result >= 0)
-        result = gpu_dispatch(input, buffer, output, image, "linea_gather_rows", push,
-                              sizeof(push), ceil_div(words, gpu_workgroup_width), 0, NULL, NULL);
-    linea_gpu_buffer_drop(buffer);
-    return result;
+    return dispatch_with_geometry(input, output, image, "linea_gather_rows", push,
+                                  ceil_div(words, gpu_workgroup_width), indices, index_bytes);
 }
 
 static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
