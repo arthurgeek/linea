@@ -75,8 +75,24 @@ fn main() -> UInt8 {
         return 8
     }
     defer let retried = input.cholesky().unwrap()
-    if (retried.values()[3] - expected[3]).abs() > 0.0000002 {
-        return 9
+    for index in UInt64(0)..4 {
+        if !((retried.values()[index] - expected[index]).abs() <= 0.0000002) {
+            return 9
+        }
+    }
+
+    defer let rectangle = tensor.from_slice_typed_in(allocator.handle(), values.as_slice(), [UInt64(1), 4]).unwrap()
+    let attempts = allocator.attempts()
+    match rectangle.cholesky() {
+        Err(Shape) => (),
+        Err(_) => return 14,
+        Ok(result) => {
+            result.release()
+            return 15
+        },
+    }
+    if allocator.attempts() != attempts {
+        return 16
     }
     0
 }
