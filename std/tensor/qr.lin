@@ -34,6 +34,19 @@ fn qr_column_scale[T: FactorFloat + Owned](values: mem.Slice[T], width: UInt64, 
     scale
 }
 
+// Scaling bounds each term, but a long column can still lose every small
+// contribution. Neumaier summation also handles cancellation in a dot product.
+fn qr_accumulate[T: FactorFloat + Owned](inout total: T, inout residual: T, term: T) {
+    let next = total.cpu_add(term)
+    let lost = if total.lu_magnitude() >= term.lu_magnitude() {
+        total.lu_subtract(next).cpu_add(term)
+    } else {
+        term.lu_subtract(next).cpu_add(total)
+    }
+    residual = residual.cpu_add(lost)
+    total = next
+}
+
 fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
     inout values: mem.Vec[T, A],
     reflector: mem.Slice[T],
@@ -48,11 +61,12 @@ fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
         return .Ok(())
     }
     var dot = T.cpu_zero()
+    var residual = T.cpu_zero()
     for row in pivot..rows {
         let normalized = values[row * width + col].lu_divide(scale)
-        dot = dot.cpu_add(reflector[row].cpu_multiply(normalized))
+        qr_accumulate(&dot, &residual, reflector[row].cpu_multiply(normalized))
     }
-    let correction = dot.cpu_multiply(tau)
+    let correction = dot.cpu_add(residual).cpu_multiply(tau)
     for row in pivot..rows {
         let index = row * width + col
         let normalized_delta = reflector[row].cpu_multiply(correction)
@@ -109,12 +123,13 @@ impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
                 continue
             }
             var squares = T.cpu_zero()
+            var residual = T.cpu_zero()
             for row in pivot..rows {
                 let normalized = work[row * columns + pivot].lu_divide(scale)
                 reflector[row] = copy(normalized)
-                squares = squares.cpu_add(normalized.cpu_multiply(normalized))
+                qr_accumulate(&squares, &residual, normalized.cpu_multiply(normalized))
             }
-            let norm = squares.factor_root()
+            let norm = squares.cpu_add(residual).factor_root()
             let leading = copy(reflector[pivot])
             // Opposite signs avoid cancellation in the reflector denominator.
             // Scaling a tiny negative pivot can round it to negative zero.

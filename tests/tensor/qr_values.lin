@@ -123,7 +123,35 @@ fn own_results_and_refuse_allocations() -> Bool {
     retried.q.dimensions() == [UInt64(3), 2] && retried.r.dimensions() == [UInt64(2), 2] && allocator.attempts() == before + 5 && allocator.outstanding() == 3 && empty.q.dimensions() == [UInt64.max, 0] && empty.r.dimensions() == [UInt64(0), 0]
 }
 
+fn tall_float32_columns() -> Bool {
+    // Each trailing square is half an ulp at one. Together they contribute 2^-12.
+    let small = Float32(0.000244140625)
+    var values: [Float32; 8194] = mem.filled(small)
+    values[0] = 1.0
+    values[1] = 1.0
+    for row in UInt64(1)..4097 {
+        values[row * 2 + 1] = -small
+    }
+    defer let input = tensor.from_slice_typed(values.as_slice(), [UInt64(4097), 2]).unwrap()
+    defer let factors = input.qr().unwrap()
+    let q = factors.q.values()
+    let r = factors.r.values()
+    var norm = Float64(0.0)
+    for row in UInt64(0)..4097 {
+        let entry = Float64(q[row * 2])
+        norm += entry * entry
+    }
+    // R transpose times R must reproduce the input column products.
+    let diagonal = Float64(r[0])
+    let squared_length_ok = (diagonal * diagonal - 1.000244140625).abs() <= 0.000001
+    let cross_product_ok = (diagonal * Float64(r[1]) - 0.999755859375).abs() <= 0.000001
+    (norm - 1.0).abs() <= 0.000001 && squared_length_ok && cross_product_ok
+}
+
 fn main() -> UInt8 {
+    if !tall_float32_columns() {
+        return 6
+    }
     if !checks_qr([Float64(2.0), -3.0, 4.0, 5.0, 1.0, -2.0].as_slice(), 3, 2, 2) {
         return 1
     }
