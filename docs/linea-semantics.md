@@ -7918,6 +7918,11 @@ pending tensor and applies the callable to each completed dot product.
 Each operation retains its own queue-acceptance boundary.
 `gpu.zip_pending(left, right, body)` consumes two pending tensors of
 matching shape and queues a binary map on their results.
+`gpu.zip_pending_compiled(left, right, plan)` uses the same join with an
+admitted binary plan, including a fused zip and map. Both inputs have to
+settle if the join rejects their shapes. A successful join carries both
+dependencies until settlement and places the result in the left allocation
+domain.
 `gpu.matmul_pending(left, right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
 product. Both operations require the inputs to use the same device.

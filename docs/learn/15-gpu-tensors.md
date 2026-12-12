@@ -674,6 +674,9 @@ through subsequent stages.
 shape and device. It queues the binary operation on both results and
 retains their observations until completion. Its result uses the left
 allocation domain.
+Use `gpu.zip_pending_compiled(left, right, plan)` to reuse a compiled
+elementwise plan at the join. A plan from `gpu.compile_zip_map` applies
+both callables in that dispatch.
 For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
 If both matrices are pending, use `gpu.matmul_pending(left, right, body)`

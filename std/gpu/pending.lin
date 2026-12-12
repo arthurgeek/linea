@@ -188,12 +188,28 @@ pub fn zip_pending[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
     sink right: Pending[B, R, rank],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    zip_pending_kernel[B, L, R, T, rank](left, right, mem.gpu_binary_typed(body))
+}
+
+/// Queue an admitted binary plan after both pending inputs.
+pub fn zip_pending_compiled[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    sink left: Pending[B, L, rank],
+    sink right: Pending[B, R, rank],
+    operation: Elementwise[L, R, T],
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    zip_pending_kernel[B, L, R, T, rank](left, right, operation.kernel)
+}
+
+fn zip_pending_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    sink left: Pending[B, L, rank],
+    sink right: Pending[B, R, rank],
+    kernel: mem.GpuKernel,
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
     if first.shape != second.shape {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
