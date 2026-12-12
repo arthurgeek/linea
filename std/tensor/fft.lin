@@ -201,76 +201,114 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
     }
 }
 
+struct FourierBuffers[A: Allocator] {
+    roots: mem.Vec[FftPair, A],
+    line: mem.Vec[FftPair, A],
+    chirp: mem.Vec[FftPair, A],
+    kernel: mem.Vec[FftPair, A],
+}
+
+impl[A: Allocator] Release for FourierBuffers[A] {
+    fn release(sink self: Self) {
+        let FourierBuffers { roots, line, chirp, kernel } = self
+        roots.release()
+        line.release()
+        chirp.release()
+        kernel.release()
+    }
+}
+
+impl[A: Allocator] FourierBuffers[A] {
+    fn new(allocator: A, width: UInt64, work: UInt64) -> Result[Self, CpuError] where carries(.Ok: allocator) {
+        let bluestein = width != work
+        defer var roots = fft_buffer(allocator, work / 2)?
+        defer let line = fft_buffer(allocator, work)?
+        let chirp_width = if bluestein {
+            width
+        } else {
+            UInt64(0)
+        }
+        let kernel_width = if bluestein {
+            work
+        } else {
+            UInt64(0)
+        }
+        defer var chirp = fft_buffer(allocator, chirp_width)?
+        var kernel = fft_buffer(allocator, kernel_width)?
+        let scale = -6.283185307179586 / Float64(work)
+        for index in UInt64(0)..roots.length() {
+            let phase = scale * Float64(index)
+            roots[index] = (phase.cos(), phase.sin())
+        }
+        if bluestein {
+            prepare_chirp(&chirp, &kernel, roots.as_slice())
+        }
+        .Ok(.{ roots, line, chirp, kernel })
+    }
+
+    fn load(inout self: Self, coordinate: UInt64, re: Float64, im: Float64, inverse: Bool) {
+        let value = if inverse {
+            (re, -im)
+        } else {
+            (re, im)
+        }
+        self.line[coordinate] = if self.chirp.length() != 0 {
+            complex_product(value, self.chirp[coordinate])
+        } else {
+            value
+        }
+    }
+
+    fn transform(inout self: Self, width: UInt64) {
+        let work = self.line.length()
+        for index in width..work {
+            self.line[index] = (0.0, 0.0)
+        }
+        radix_two_fft(&self.line, self.roots.as_slice(), false)
+        if self.chirp.length() != 0 {
+            for index in UInt64(0)..work {
+                self.line[index] = complex_product(self.line[index], self.kernel[index])
+            }
+            radix_two_fft(&self.line, self.roots.as_slice(), true)
+        }
+    }
+
+    fn sample(self: Self, coordinate: UInt64, width: UInt64, inverse: Bool) -> FftPair {
+        let value = if self.chirp.length() != 0 {
+            complex_product(self.line[coordinate], self.chirp[coordinate])
+        } else {
+            copy(self.line[coordinate])
+        }
+        if inverse {
+            let divisor = Float64(width)
+            (value.0 / divisor, -value.1 / divisor)
+        } else {
+            value
+        }
+    }
+}
+
+fn fourier_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
+    line / stride * width * stride + line % stride
+}
+
 fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
     let count = real.length()
-    let work = plan.work
     let stride = plan.stride
-    let bluestein = work != width
-    defer var roots = fft_buffer(allocator, work / 2)?
-    defer var line = fft_buffer(allocator, work)?
-    let chirp_width = if bluestein {
-        width
-    } else {
-        0
-    }
-    let kernel_width = if bluestein {
-        work
-    } else {
-        0
-    }
-    defer var chirp = fft_buffer(allocator, chirp_width)?
-    defer var kernel = fft_buffer(allocator, kernel_width)?
-    let scale = -6.283185307179586 / Float64(work)
-    for index in UInt64(0)..roots.length() {
-        let phase = scale * Float64(index)
-        roots[index] = (phase.cos(), phase.sin())
-    }
-    if bluestein {
-        prepare_chirp(&chirp, &kernel, roots.as_slice())
-    }
+    defer var buffers: FourierBuffers[A] = FourierBuffers.new(allocator, width, plan.work)?
     for axis_line in UInt64(0)..(count / width) {
         // Read the entire line before writing its transform to the same cells.
-        let start = axis_line / stride * width * stride + axis_line % stride
+        let start = fourier_line_origin(axis_line, width, stride)
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
-            let re = real[at].fft_widen()
-            let im = imaginary[at].fft_widen()
-            let sample = if inverse {
-                (re, -im)
-            } else {
-                (re, im)
-            }
-            line[coordinate] = if bluestein {
-                complex_product(sample, chirp[coordinate])
-            } else {
-                sample
-            }
+            &buffers.load(coordinate, real[at].fft_widen(), imaginary[at].fft_widen(), inverse)
         }
-        for at in width..work {
-            line[at] = (0.0, 0.0)
-        }
-        radix_two_fft(&line, roots.as_slice(), false)
-        if bluestein {
-            for at in UInt64(0)..work {
-                line[at] = complex_product(line[at], kernel[at])
-            }
-            radix_two_fft(&line, roots.as_slice(), true)
-        }
+        &buffers.transform(width)
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
-            let sample = if bluestein {
-                complex_product(line[coordinate], chirp[coordinate])
-            } else {
-                copy(line[coordinate])
-            }
-            if inverse {
-                let divisor = Float64(width)
-                real[at] = T.fft_narrow(sample.0 / divisor)
-                imaginary[at] = T.fft_narrow(-sample.1 / divisor)
-            } else {
-                real[at] = T.fft_narrow(sample.0)
-                imaginary[at] = T.fft_narrow(sample.1)
-            }
+            let sample = buffers.sample(coordinate, width, inverse)
+            real[at] = T.fft_narrow(sample.0)
+            imaginary[at] = T.fft_narrow(sample.1)
         }
     }
     .Ok(())
