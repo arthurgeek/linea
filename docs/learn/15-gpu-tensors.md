@@ -68,6 +68,10 @@ The [transpose example](../../examples/tensor_axis_permutation.lin) checks that
 a matrix with rows `[1, 2, 3]` and `[4, 5, 6]` produces rows
 `[1, 4]`, `[2, 5]`, and `[3, 6]`. The same function runs on device buffers and
 arena-backed buffers in the example's device test.
+Run `zig build test-gpu-tensor-permutation` in the Nix shell to require
+the device tests. They check wide integer bits across arena resets and
+the Float32 layout change from `[batch, sequence, heads, width]` to
+`[batch, heads, sequence, width]`.
 
 ## Upload, compute and download
 
