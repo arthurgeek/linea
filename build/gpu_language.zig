@@ -3,6 +3,8 @@ const std = @import("std");
 const compiled_pointwise = "runtime/tests/gpu_runtime/numerical_compiled_pointwise.lin";
 const pointwise_chain = "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin";
 
+const cast_program = "runtime/tests/gpu_runtime/numerical_cast.lin";
+
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
@@ -28,6 +30,7 @@ const required_device_programs = [_][]const u8{
 
 const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/resident_exclusive_scan.lin",
+    cast_program,
     "runtime/tests/gpu_runtime/numerical_map.lin",
     "runtime/tests/gpu_runtime/numerical_bits.lin",
     "runtime/tests/gpu_runtime/numerical_words.lin",
@@ -122,9 +125,15 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const mixed_run = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
     mixed_run.addArgs(&.{ "--", "--require-mixed" });
     mixed.dependOn(&mixed_run.step);
+    const wide_float_cast = command(b, compiler, runtime, "run", cast_program);
+    wide_float_cast.addArgs(&.{ "--", "--float64" });
+    mixed.dependOn(&wide_float_cast.step);
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
+    const wide_integer_cast = command(b, compiler, runtime, "run", cast_program);
+    wide_integer_cast.addArgs(&.{ "--", "--int64" });
+    checked_int64.dependOn(&wide_integer_cast.step);
     for (required_device_programs) |path| {
         const run = command(b, compiler, runtime, "run", path);
         run.addArgs(&.{ "--", "--require-device" });
