@@ -104,6 +104,14 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     }
     const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_execution", "GPU", &.{"GPU uses the same computation"});
     step.dependOn(&benchmark.step);
+    const mean_reference = "resident axis mean preserves shapes and canonicalizes empty groups";
+    const mean = hardwareTests(b, compiler, runtime, "examples/tensor_axis_reduction.lin", mean_reference, &.{mean_reference});
+    mean.addArg("-O3");
+    step.dependOn(&mean.step);
+    const scan_reference = "resident scans preserve strided prefixes across workgroups";
+    const scan = hardwareTests(b, compiler, runtime, "examples/tensor_axis_reduction.lin", scan_reference, &.{scan_reference});
+    scan.addArg("-O3");
+    step.dependOn(&scan.step);
     const mandelbrot = hardwareTests(b, compiler, runtime, "examples/mandelbrot", "GPU", &.{
         "Mandelbrot GPU matches the CPU frame bit for bit",
         "Mandelbrot GPU overlap returns a complete frame",

@@ -96,29 +96,6 @@ test "resident axis reductions preserve group order and exact empty seeds" {
     }
 }
 
-test "resident named reductions preserve strict sum order and maximum value bits" {
-    defer let device = match gpu.Device.open() {
-        Ok(value) => value,
-        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
-        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
-    }
-    let negative_zero = Float32.from_bits(2147483648)
-    let nan = Float32.from_bits(4290772993)
-    defer let input = device.matrix([[Float32(100000000.0), 1.0, -100000000.0], [negative_zero, 0.0, negative_zero], [2.0, nan, 5.0]]).unwrap()
-    defer let sums = input.sum_keep_dims([UInt64(1)]).unwrap()
-    let maxima: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.max([UInt64(1)])
-    defer let maximum = maxima.unwrap()
-    defer let actual_sums = gpu.download(sums).unwrap()
-    defer let actual_maxima = gpu.download(maximum).unwrap()
-    testing.assert_eq(sums.dimensions(), [UInt64(3), 1], "resident sum did not keep its axis")?
-    testing.assert_eq(maximum.dimensions(), [UInt64(3)], "resident max did not drop its axis")?
-    testing.assert_eq(actual_sums[0].to_bits(), UInt32(0), "resident sum changed the rounding order")?
-    testing.assert_eq(actual_sums[2].to_bits(), UInt32(2143289344), "resident sum lost the canonical NaN")?
-    testing.assert_eq(actual_maxima[0], Float32(100000000.0), "resident max lost the largest value")?
-    testing.assert_eq(actual_maxima[1].to_bits(), UInt32(0), "resident max did not prefer positive zero")?
-    testing.assert_eq(actual_maxima[2].to_bits(), UInt32(2143289344), "resident max lost the canonical NaN")?
-}
-
 test "resident axis mean preserves shapes and canonicalizes empty groups" {
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
@@ -185,4 +162,27 @@ test "resident scans preserve strided prefixes across workgroups" {
     defer let empty = device.upload(none.as_slice(), [UInt64(0), 7]).unwrap()
     defer let empty_scan = empty.cumulative_sum(1).unwrap()
     testing.assert_eq(empty_scan.dimensions(), [UInt64(0), 7], "resident empty scan changed extents")?
+}
+
+test "resident named reductions preserve strict sum order and maximum value bits" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let negative_zero = Float32.from_bits(2147483648)
+    let nan = Float32.from_bits(4290772993)
+    defer let input = device.matrix([[Float32(100000000.0), 1.0, -100000000.0], [negative_zero, 0.0, negative_zero], [2.0, nan, 5.0]]).unwrap()
+    defer let sums = input.sum_keep_dims([UInt64(1)]).unwrap()
+    let maxima: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.max([UInt64(1)])
+    defer let maximum = maxima.unwrap()
+    defer let actual_sums = gpu.download(sums).unwrap()
+    defer let actual_maxima = gpu.download(maximum).unwrap()
+    testing.assert_eq(sums.dimensions(), [UInt64(3), 1], "resident sum did not keep its axis")?
+    testing.assert_eq(maximum.dimensions(), [UInt64(3)], "resident max did not drop its axis")?
+    testing.assert_eq(actual_sums[0].to_bits(), UInt32(0), "resident sum changed the rounding order")?
+    testing.assert_eq(actual_sums[2].to_bits(), UInt32(2143289344), "resident sum lost the canonical NaN")?
+    testing.assert_eq(actual_maxima[0], Float32(100000000.0), "resident max lost the largest value")?
+    testing.assert_eq(actual_maxima[1].to_bits(), UInt32(0), "resident max did not prefer positive zero")?
+    testing.assert_eq(actual_maxima[2].to_bits(), UInt32(2143289344), "resident max lost the canonical NaN")?
 }
