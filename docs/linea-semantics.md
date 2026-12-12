@@ -7720,6 +7720,16 @@ row-major order. Empty blocks contribute no gradient values.
 input and constant fill bits. Backward routes the seeds from the original
 input window to their source coordinates. Padding coordinates have no
 input gradient, and the constant fill is outside the tape.
+`mean_pool(input, window, strides)` uses the eager complete-window geometry.
+Backward divides each output seed by the tap count in the element type and
+adds it to each input coordinate in that window. Overlapping contributions
+add in row-major output order.
+`convolve(input, kernel, strides)` uses the eager convolution's reversed
+window taps. Backward visits outputs in row-major order and then kernel taps
+in row-major order. For each tap it adds the seed times the kernel value to
+the input gradient and the seed times the input value to the kernel gradient,
+in that order. If both operands are the same node, both contributions go to
+its adjoint. Empty pooling and convolution outputs contribute no gradients.
 `sum` returns a one-element tensor. `sum_axes_keep_dims` sums over
 distinct axes, retains each selected dimension at extent one, and uses
 the same row-major accumulation order as the eager reduction.
@@ -7861,11 +7871,12 @@ element retains its bits. Results use the source allocation domain and
 remain resident for device inputs. Rank-zero pooling copies the scalar.
 See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
 
-`tensor.mean_pool(window, strides)` uses the same complete Float32 windows.
-It adds each window's elements in row-major order starting at positive zero,
-converts the tap count to Float32, and divides the sum by that count. The normal
-Float32 rules for rounding, NaNs and overflow apply at each step. Empty outputs
-contain no means, and a rank-zero input is a window of one element.
+`tensor.mean_pool(window, strides)` uses the same complete windows. It admits
+Float32 and Float64 on CPU and Float32 on device. It adds each window's
+elements in row-major order starting at positive zero, converts the tap count
+to the element type, and divides the sum by that count. The element type's
+ordinary floating-point rules apply at each step. Empty outputs contain no
+means, and a rank-zero input is a window of one element.
 See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md).
 
 `tensor.convolve(kernel, strides)` contracts complete windows whose sizes

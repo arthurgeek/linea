@@ -186,6 +186,10 @@ impl[let rank: UInt64] WindowPlan[rank] {
         }
         source
     }
+
+    fn convolution_offset(self: Self, tap: UInt64) -> UInt64 {
+        self.source_offset(self.taps - 1 - tap)
+    }
 }
 
 fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], steps: [UInt64; rank]) -> Option[WindowPlan[rank]] {
