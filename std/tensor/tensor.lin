@@ -103,7 +103,7 @@ impl SortPlan {
     }
 
     fn line_origin(self: Self, index: UInt64) -> UInt64 {
-        (index / self.stride) * self.width * self.stride + index % self.stride
+        axis_line_origin(index, self.width, self.stride)
     }
 }
 
@@ -124,6 +124,12 @@ fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Opti
         stride *= shape[index]
     }
     .Some(.{ count, width = shape[axis], stride })
+}
+
+// Map a line number into checked row-major storage. A changed axis extent
+// may use a different width while keeping the same suffix stride.
+fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
+    line / stride * width * stride + line % stride
 }
 
 @opaque
