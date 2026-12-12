@@ -7836,8 +7836,9 @@ its four words in order. Each output takes the upper 24 bits of one word
 and scales them by 2⁻²⁴ to produce a value in
 `[0, 1)`. Equal keys produce equal row-major prefixes regardless of shape.
 `random_uniform_in(domain, key, shape)` stores the result in the requested
-domain. CPU and resident device results have the same bits. Empty shapes
-have no samples, and an unsupported extent reports the domain's shape error.
+domain. CPU and resident device results have the same bits. A zero extent
+gives no samples. Rank zero gives one. An unsupported extent reports the
+domain's shape error.
 Resident generation admits up to 4,294,967,295 values, subject to device
 allocation limits.
 See the [Random123 known-answer vectors](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors).
