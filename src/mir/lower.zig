@@ -353,6 +353,7 @@ pub fn lower(
     var gpu_matmul_map_typed_decl: DeclId = .none;
     var gpu_map_reduce_typed_decl: DeclId = .none;
     var gpu_map_chain_typed_decl: DeclId = .none;
+    var gpu_zip_map_typed_decl: DeclId = .none;
     errdefer {
         for (names[0..named]) |name| gpa.free(name);
         gpa.free(names);
@@ -366,6 +367,7 @@ pub fn lower(
             .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
             .map_reduce_typed => gpu_map_reduce_typed_decl = declaration,
             .map_chain_typed => gpu_map_chain_typed_decl = declaration,
+            .zip_map_typed => gpu_zip_map_typed_decl = declaration,
             else => unreachable,
         };
         names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
@@ -510,7 +512,7 @@ pub fn lower(
         for (statics) |held| gpa.free(held.parts);
         gpa.free(statics);
     }
-    const gpu_pair_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none and gpu_map_chain_typed_decl == .none)
+    const gpu_pair_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none and gpu_map_chain_typed_decl == .none and gpu_zip_map_typed_decl == .none)
         &.{}
     else
         try gpuPairWrappers(gpa, program);
@@ -542,6 +544,7 @@ pub fn lower(
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
         .gpu_map_chain_typed_decl = gpu_map_chain_typed_decl,
+        .gpu_zip_map_typed_decl = gpu_zip_map_typed_decl,
         .gpu_pair_wrappers = gpu_pair_wrappers,
         .gpu_row_adapters = gpu_row_adapters,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
@@ -575,7 +578,7 @@ pub fn lower(
 fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
     var declarations: std.ArrayList(DeclId) = .empty;
     errdefer declarations.deinit(gpa);
-    for ([_][]const u8{ "gpu_map_reduce_typed", "gpu_map_chain_typed" }) |name| {
+    for ([_][]const u8{ "gpu_map_reduce_typed", "gpu_map_chain_typed", "gpu_zip_map_typed" }) |name| {
         if (program.libraryDeclIn("mem", name)) |declaration| try declarations.append(gpa, declaration);
     }
     const source = program.source;
@@ -589,7 +592,8 @@ fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]c
             if (std.mem.eql(u8, name, "compile_map_reduce") or
                 std.mem.eql(u8, name, "reduce_map") or
                 std.mem.eql(u8, name, "then_reduce_map") or
-                std.mem.eql(u8, name, "compile_pointwise_chain"))
+                std.mem.eql(u8, name, "compile_pointwise_chain") or
+                std.mem.eql(u8, name, "compile_zip_map"))
                 try declarations.append(gpa, declaration);
         }
         break;

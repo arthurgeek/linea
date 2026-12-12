@@ -9835,6 +9835,8 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries())", .after = "linea_gpu_binary_typed[L, R, T](body: fn(left: R, right: L) -> T where carries())" },
         .{ .before = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries())", .after = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: I) -> T where carries())" },
         .{ .before = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries())", .after = "linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: T) -> M where carries())" },
+        .{ .before = "linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: L, right: R) -> M where carries(), map: fn(value: M) -> T where carries())", .after = "linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: R, right: L) -> M where carries(), map: fn(value: M) -> T where carries())" },
+        .{ .before = "linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: L, right: R) -> M where carries(), map: fn(value: M) -> T where carries())", .after = "linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: L, right: R) -> M where carries(), map: fn(value: R) -> T where carries())" },
     };
     for (cases) |case| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -9879,6 +9881,10 @@ test "slow: GPU selector declarations have their certified signatures" {
             try testing.expect(chain != .none);
             const signature = held.typing.get(held.typing.declSignature(chain)).callable;
             try testing.expect(held.typing.validTypedSelector(signature, .map_chain_typed, chain));
+            const zip_map = raw.gpu_zip_map_typed;
+            try testing.expect(zip_map != .none);
+            const zip_signature = held.typing.get(held.typing.declSignature(zip_map)).callable;
+            try testing.expect(held.typing.validTypedSelector(zip_signature, .zip_map_typed, zip_map));
         } else |err| if (err != error.InvalidLibraryPrefix) return err;
         if (case.refusal) |code| {
             var refused = false;

@@ -15,6 +15,18 @@ pub fn elementwise[L: Element, R: Element, T: Element](body: fn(left: L, right: 
     .Ok(.{ kernel })
 }
 
+/// Compile a binary operation and scalar epilogue into one device kernel.
+pub fn compile_zip_map[L: Element, R: Element, M: Element, T: Element](
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+) -> Result[Elementwise[L, R, T], GpuError] {
+    let kernel = mem.gpu_zip_map_typed(zip, map)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
 impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
     fn bind[B: mem.GpuResidentBuffer, let rank: UInt64](
         self: Self,
