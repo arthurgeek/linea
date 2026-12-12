@@ -28,6 +28,12 @@ impl FftFloat for Float64 {
 
 alias FftPair = (Float64, Float64)
 
+@copyable
+struct FourierAxis {
+    stride: UInt64,
+    work: UInt64,
+}
+
 fn complex_product(a: FftPair, b: FftPair) -> FftPair {
     (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
 }
@@ -137,45 +143,69 @@ fn prepare_chirp[A: Allocator](inout chirp: mem.Vec[FftPair, A], inout kernel: m
 impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     /// Transform equal-shaped real and imaginary components along one axis.
     pub fn fft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
-        self.transform_fourier(imaginary, axis, false)
+        self.fft_axes(imaginary, [axis])
     }
 
     /// Apply the inverse transform, dividing each line by its length.
     pub fn ifft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
-        self.transform_fourier(imaginary, axis, true)
+        self.ifft_axes(imaginary, [axis])
     }
 
-    fn transform_fourier[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64, inverse: Bool) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+    /// Apply forward transforms along distinct axes in the given order.
+    pub fn fft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.transform_fourier(imaginary, axes, false)
+    }
+
+    /// Apply inverse transforms along distinct axes in the given order.
+    pub fn ifft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.transform_fourier(imaginary, axes, true)
+    }
+
+    fn transform_fourier[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count], inverse: Bool) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
         let shape = self.dimensions()
-        if shape != imaginary.dimensions() {
+        if shape != imaginary.dimensions() || axes_count > rank {
             return .Err(.Shape)
         }
-        let plan = axis_line_plan(shape, axis) else {
-            return .Err(.Shape)
+        var plans: [Option[FourierAxis]; rank] = mem.filled(.None)
+        for index in UInt64(0)..axes_count {
+            let axis = axes[index]
+            let line = axis_line_plan(shape, axis) else {
+                return .Err(.Shape)
+            }
+            if plans[axis].is_some() {
+                return .Err(.Shape)
+            }
+            let work = if line.length() == 0 {
+                UInt64(0)
+            } else {
+                let work_length = fft_work_length(line.axis_width()) else {
+                    return .Err(.Shape)
+                }
+                work_length
+            }
+            plans[axis] = .Some(.{ stride = line.axis_stride(), work })
         }
-        let (real_data, imag_data) = fourier_lines(self.data.cpu_allocator(), self.data.cpu_values(), imaginary.data.cpu_values(), plan, inverse)?
-        defer let pending_imag = imag_data
+        let allocator = self.data.cpu_allocator()
+        defer var real_data = copy_cpu_slice(allocator, self.data.cpu_values())?
+        defer var imag_data = copy_cpu_slice(allocator, imaginary.data.cpu_values())?
+        for index in UInt64(0)..axes_count {
+            let axis = axes[index]
+            let plan = copy(plans[axis]).unwrap()
+            if plan.work > 1 {
+                fourier_lines(allocator, &real_data.values, &imag_data.values, shape[axis], plan, inverse)?
+            }
+        }
         defer let real_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(real_data, shape)?
-        let imag_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(pending_imag, shape)?
+        let imag_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(imag_data, shape)?
         .Ok((real_result, imag_result))
     }
 }
 
-fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, real: mem.Slice[T], imaginary: mem.Slice[T], plan: SortPlan, inverse: Bool) -> Result[(Cpu[A, T], Cpu[A, T]), CpuError] where carries(.Ok: allocator) {
-    let count = plan.length()
-    let width = plan.axis_width()
-    if count == 0 || width <= 1 {
-        defer let real_copy = copy_cpu_slice(allocator, real)?
-        let imaginary_copy = copy_cpu_slice(allocator, imaginary)?
-        return .Ok((real_copy, imaginary_copy))
-    }
-    let work = fft_work_length(width) else {
-        return .Err(.Shape)
-    }
-    let stride = plan.axis_stride()
+fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
+    let count = real.length()
+    let work = plan.work
+    let stride = plan.stride
     let bluestein = work != width
-    defer var output_real: mem.Vec[T, A] = allocate_in(allocator, count)?
-    defer var output_imag: mem.Vec[T, A] = allocate_in(allocator, count)?
     defer var roots = fft_buffer(allocator, work / 2)?
     defer var line = fft_buffer(allocator, work)?
     let chirp_width = if bluestein {
@@ -198,11 +228,8 @@ fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, real: mem.Slic
     if bluestein {
         prepare_chirp(&chirp, &kernel, roots.as_slice())
     }
-    for _ in UInt64(0)..count {
-        &output_real.push(T.cpu_zero()).unwrap()
-        &output_imag.push(T.cpu_zero()).unwrap()
-    }
     for axis_line in UInt64(0)..(count / width) {
+        // Read the entire line before writing its transform to the same cells.
         let start = axis_line / stride * width * stride + axis_line % stride
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
@@ -238,15 +265,13 @@ fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, real: mem.Slic
             }
             if inverse {
                 let divisor = Float64(width)
-                output_real[at] = T.fft_narrow(sample.0 / divisor)
-                output_imag[at] = T.fft_narrow(-sample.1 / divisor)
+                real[at] = T.fft_narrow(sample.0 / divisor)
+                imaginary[at] = T.fft_narrow(-sample.1 / divisor)
             } else {
-                output_real[at] = T.fft_narrow(sample.0)
-                output_imag[at] = T.fft_narrow(sample.1)
+                real[at] = T.fft_narrow(sample.0)
+                imaginary[at] = T.fft_narrow(sample.1)
             }
         }
     }
-    let real_data: Cpu[A, T] = .{ values = output_real }
-    let imag_data: Cpu[A, T] = .{ values = output_imag }
-    .Ok((real_data, imag_data))
+    .Ok(())
 }

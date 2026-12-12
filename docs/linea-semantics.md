@@ -7708,6 +7708,12 @@ input dtype when storing results. The implementation uses radix two for
 powers of two and Bluestein's algorithm for other lengths. Empty lines
 produce empty results, and singleton lines preserve their bits. A shape
 mismatch, invalid axis, or unrepresentable workspace reports `CpuError.Shape`.
+The `fft_axes(imaginary, axes)` and `ifft_axes(imaginary, axes)` forms
+transform distinct axes in the supplied order. They round to the input
+dtype after each axis, as a sequence of the one-axis forms does. Duplicate
+or out-of-range axes and unrepresentable workspace are refused before
+allocation. The two owned component buffers are reused between axes.
+An empty axis list returns owned copies in the real input's domain.
 See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,

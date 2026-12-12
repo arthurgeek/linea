@@ -88,6 +88,9 @@ for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
 spectral components with the same shape. Call `spectrum_real.ifft(spectrum_imaginary, axis)`
 to return to the original domain. For a real signal, supply an imaginary
 tensor of zeros with the same shape. Prime and composite lengths are supported.
+Use `real.fft_axes(imaginary, [UInt64(0), 1])` for a two-dimensional
+transform. The same two result buffers hold the intermediate values
+between axes. `ifft_axes` applies the inverse along the selected axes.
 
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
