@@ -3830,15 +3830,8 @@ long linea_gpu_window(unsigned long input, unsigned long output, unsigned long s
         source_stride *= shape[original];
     }
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)rank, (uint32_t)taps, (uint32_t)(operation == 1) };
-    const long buffer = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
-    long result = buffer;
-    if (buffer >= 0) {
-        result = linea_gpu_buffer_write((unsigned long)buffer, metadata, bytes);
-        if (result >= 0)
-            result = gpu_dispatch(input, (unsigned long)buffer, output, image, entry, push,
-                                  sizeof(push), ceil_div(count, gpu_workgroup_width), 0, NULL, NULL);
-        linea_gpu_buffer_drop((unsigned long)buffer);
-    }
+    const unsigned long groups = ceil_div(count, gpu_workgroup_width);
+    const long result = dispatch_with_geometry(input, output, image, entry, push, groups, metadata, bytes);
     free(metadata);
     return result;
 }
