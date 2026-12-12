@@ -7737,6 +7737,13 @@ group's seed to its first greatest input in row-major order. Signed zeros
 tie for gradient routing. Empty groups contribute no gradient. Backward
 reports `UnsupportedDerivative` when a visited maximum node has a nonempty
 group whose maximum is NaN or infinite, including when its seed is zero.
+`cumulative_sum(input, axis, exclusive: false)` records a prefix sum
+from zero along each independent line, keeping the input shape. An
+exclusive prefix omits its current input. Backward adds each line's seeds
+in descending coordinate order, including the current seed for an
+inclusive prefix and excluding it for an exclusive prefix. Empty scans
+and exclusive scans of singleton lines have no input contributions.
+`cumulative_sum` reports `Shape` for an axis outside the recording rank.
 Rank-two `matmul` records the ordinary matrix product.
 `batched_matmul` takes two nodes of rank at least two with equal leading
 extents and matching contraction extents. It multiplies and differentiates
