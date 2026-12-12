@@ -59,6 +59,12 @@ fn extreme_scales() -> Bool {
         return false
     }
     let large = Float64.from_bits(9218868437227405311)
+    // The reflector update overflows at full scale, but the result is finite.
+    defer let wide = tensor.from_slice_typed([large, large].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let wide_factors = wide.qr().unwrap()
+    if wide_factors.q.values() != [Float64(-1.0)].as_slice() || wide_factors.r.values() != [-large, -large].as_slice() {
+        return false
+    }
     defer let too_large = tensor.from_slice_typed([large, large].as_slice(), [UInt64(2), 1]).unwrap()
     match too_large.qr() {
         Err(NonFiniteResult) => (),
