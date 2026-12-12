@@ -1,4 +1,5 @@
 import std.mem
+import std.testing
 
 fn half_spectrum_width(width: UInt64) -> UInt64 {
     if width == 0 {
@@ -28,6 +29,23 @@ fn real_fourier_zeroes[A: Allocator, T: FftFloat + Owned](allocator: A, count: U
 
 fn real_frequency_bin(coordinate: UInt64, width: UInt64) -> Bool {
     coordinate == 0 || (width % 2 == 0 && coordinate == width / 2)
+}
+
+test "Fourier real transforms retain the last imaginary bin for odd lengths" {
+    let values = [Float64(0.0), 1.0, -1.0]
+    defer let input = from_slice_typed(values.as_slice(), [UInt64(3)]).unwrap()
+    let (first, second) = input.rfft(0).unwrap()
+    defer let re = first
+    defer let im = second
+    testing.assert_eq(re.dimensions(), [UInt64(2)], "wrong compact spectrum width")?
+    testing.assert_eq(im.values()[0].to_bits(), UInt64(0), "DC imaginary part must be positive zero")?
+    testing.assert((im.values()[1] + Float64(3.0).sqrt()).abs() < 1e-14, "removed an odd frequency as Nyquist")?
+    defer let restored = re.irfft(im, 0, 3).unwrap()
+    testing.assert_eq(restored.dimensions(), input.dimensions(), "odd inverse lost a sample")?
+    for i in UInt64(0)..3 {
+        testing.assert((restored.values()[i] - values[i]).abs() < 1e-14, "wrong conjugate reflection")?
+    }
+    .Ok(())
 }
 
 impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {

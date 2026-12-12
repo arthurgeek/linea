@@ -1,4 +1,5 @@
 import std.mem
+import std.testing
 
 internal trait FftFloat: CpuArithmetic {
     fn fft_widen(self: Self) -> Float64
@@ -63,6 +64,16 @@ fn fft_work_length(width: UInt64) -> Option[UInt64] {
         work *= 2
     }
     .Some(work)
+}
+
+test "Fourier workspace bounds include Bluestein padding" {
+    // A pair occupies 16 bytes. The largest representable power-of-two
+    // workspace holds 2^59 pairs, or a Bluestein line just below 2^58.
+    let limit = UInt64.max / 32 + 1
+    testing.assert_eq(fft_work_length(limit), .Some(limit), "largest radix-two workspace refused")?
+    testing.assert_eq(fft_work_length(limit / 2 - 1), .Some(limit), "wrong padded convolution length")?
+    testing.assert_eq(fft_work_length(limit / 2 + 1), .None, "padded byte count overflowed")?
+    testing.assert_eq(fft_work_length(UInt64.max), .None, "accepted an overflowing chirp interval")?
 }
 
 fn fft_buffer[A: Allocator](allocator: A, count: UInt64) -> Result[mem.Vec[FftPair, A], CpuError] where carries(.Ok: allocator) {
@@ -199,6 +210,42 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
         let imag_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(imag_data, shape)?
         .Ok((real_result, imag_result))
     }
+}
+
+test "Fourier complex tone selects the positive frequency and inverts at unit amplitude" {
+    let shape = [UInt64(4)]
+    defer let real = from_slice_typed([Float64(1.0), 0.0, -1.0, 0.0].as_slice(), shape).unwrap()
+    defer let imag = from_slice_typed([Float64(0.0), 1.0, 0.0, -1.0].as_slice(), shape).unwrap()
+    let (first, second) = real.fft(imag, 0).unwrap()
+    defer let re = first
+    defer let im = second
+    let expected = [Float64(0.0), 4.0, 0.0, 0.0]
+    let (third, fourth) = re.ifft(im, 0).unwrap()
+    defer let restored_real = third
+    defer let restored_imag = fourth
+    for i in UInt64(0)..4 {
+        testing.assert((re.values()[i] - expected[i]).abs() < 1e-14, "tone reached the wrong bin")?
+        testing.assert(im.values()[i].abs() < 1e-14, "unexpected imaginary amplitude")?
+        testing.assert((restored_real.values()[i] - real.values()[i]).abs() < 1e-14, "wrong inverse cosine")?
+        testing.assert((restored_imag.values()[i] - imag.values()[i]).abs() < 1e-14, "wrong inverse sine")?
+    }
+    .Ok(())
+}
+
+test "Fourier transforms normalize both axes independently" {
+    let shape = [UInt64(2), 2]
+    defer let real = from_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), shape).unwrap()
+    defer let imag = from_slice([Float32(0.0), 0.0, 0.0, 0.0].as_slice(), shape).unwrap()
+    let (first, second) = real.fft_axes(imag, [UInt64(1), 0]).unwrap()
+    defer let re = first
+    defer let im = second
+    testing.assert_eq(re.values(), [Float32(10.0), -2.0, -4.0, 0.0].as_slice(), "wrong two-dimensional spectrum")?
+    testing.assert_eq(im.values(), imag.values(), "real two-point transforms introduced imaginary terms")?
+    let (third, fourth) = re.ifft_axes(im, [UInt64(0), 1]).unwrap()
+    defer let restored_real = third
+    defer let restored_imag = fourth
+    testing.assert_eq(restored_real.values(), real.values(), "inverse lost an axis scale")?
+    testing.assert_eq(restored_imag.values(), imag.values(), "inverse introduced imaginary terms")
 }
 
 struct FourierBuffers[A: Allocator] {

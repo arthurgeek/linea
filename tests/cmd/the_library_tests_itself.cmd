@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2121 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2125 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1813,6 +1813,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.CPU pad refuses a plan for a different storage length
   ok    tensor.CPU windows reject mismatched sources and kernels before allocation
+  ok    tensor.Fourier complex tone selects the positive frequency and inverts at unit amplitude
+  ok    tensor.Fourier real transforms retain the last imaginary bin for odd lengths
+  ok    tensor.Fourier transforms normalize both axes independently
+  ok    tensor.Fourier workspace bounds include Bluestein padding
   ok    tensor.argmax plan counts strided lines across an interior axis
   ok    tensor.axis reduction plan counts groups even when the selected axis is empty
   ok    tensor.axis scan plan preserves line geometry across an interior axis
@@ -2126,4 +2130,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2101 passed, 0 failed
+  non-GPU: 2105 passed, 0 failed
