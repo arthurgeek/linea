@@ -1,0 +1,94 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn widen_and_shift(value: Float32) -> Float64 {
+    Float64(value) + 0.5
+}
+
+fn nonzero(value: Float32) -> Bool {
+    value != 0.0
+}
+
+fn shape_error[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let compiled = tensor.compile_matmul_map[Float32, Float64](widen_and_shift)
+    let left_input = [Float32(16777216.0), 1.0, -16777216.0, 1.0, 2.0, 3.0]
+    let right_input = [Float32(1.0), 1.0, 1.0, 2.0, 1.0, 1.0]
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let left = tensor.from_slice_typed_in(allocator.handle(), left_input.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let eager_right = tensor.from_slice(right_input.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let right = tensor.from_slice_typed_in(right_allocator.handle(), right_input.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let wrong = tensor.matrix([[Float32(1.0), 2.0]]).unwrap()
+    let before = allocator.attempts()
+    let right_before = right_allocator.attempts()
+    if !shape_error(compiled.run(left, wrong)) || allocator.attempts() != before {
+        return 1
+    }
+    defer let fused = compiled.run(left, right).unwrap()
+    let expected = [Float64(0.5), 2.5, 6.5, 8.5]
+    if fused.dimensions() != [UInt64(2), 2] || fused.values() != expected.as_slice() || allocator.attempts() != before + 1 || right_allocator.attempts() != right_before {
+        return 2
+    }
+
+    allocator.fail_at(.Some(before + 2))
+    match compiled.run(left, right) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return 3,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 4
+        },
+    }
+    if left.values() != left_input.as_slice() || right.values() != right_input.as_slice() {
+        return 5
+    }
+    defer let eager_left = tensor.from_slice(left_input.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let product = eager_left.matmul(eager_right).unwrap()
+    defer let eager = product.map_to(widen_and_shift).unwrap()
+    if eager.values() != fused.values() {
+        return 6
+    }
+
+    let none: [Float32; 0] = []
+    defer let empty_left = tensor.from_slice(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let empty_right = tensor.from_slice(none.as_slice(), [UInt64(0), 3]).unwrap()
+    defer let zeros = compiled.run(empty_left, empty_right).unwrap()
+    if zeros.dimensions() != [UInt64(2), 3] || zeros.values() != [Float64(0.5), 0.5, 0.5, 0.5, 0.5, 0.5].as_slice() {
+        return 7
+    }
+    let attempts = allocator.attempts()
+    defer let wide_empty = tensor.from_slice_typed_in(allocator.handle(), none.as_slice(), [UInt64.max, 0]).unwrap()
+    defer let no_columns = tensor.from_slice(none.as_slice(), [UInt64(0), 0]).unwrap()
+    defer let empty = compiled.run(wide_empty, no_columns).unwrap()
+    if empty.dimensions() != [UInt64.max, 0] || empty.values().length() != 0 || allocator.attempts() != attempts {
+        return 8
+    }
+    defer let too_wide_input_product = tensor.from_slice_typed_in(allocator.handle(), none.as_slice(), [UInt64.max / 4 + 1, 0]).unwrap()
+    defer let too_wide_output_product = tensor.from_slice_typed_in(allocator.handle(), none.as_slice(), [UInt64.max / 8 + 1, 0]).unwrap()
+    defer let one_column = tensor.from_slice(none.as_slice(), [UInt64(0), 1]).unwrap()
+    let mask = tensor.compile_matmul_map[Float32, Bool](nonzero)
+    if !shape_error(mask.run(too_wide_input_product, one_column)) || !shape_error(compiled.run(too_wide_output_product, one_column)) || allocator.attempts() != attempts {
+        return 9
+    }
+    defer let independent = {
+        defer let rhs_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+        defer let rhs = tensor.from_slice_typed_in(rhs_allocator.handle(), right_input.as_slice(), [UInt64(3), 2]).unwrap()
+        compiled.run(eager_left, rhs).unwrap()
+    }
+    if independent.values() != expected.as_slice() {
+        return 10
+    }
+    0
+}
