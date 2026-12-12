@@ -36,6 +36,8 @@ int main(void) {
     assert(linea_gpu_argmax(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_concat(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_pad(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_axis_sort(0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_top_k(0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_batched_matmul(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
