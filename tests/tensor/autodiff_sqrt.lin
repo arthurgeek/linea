@@ -1,0 +1,139 @@
+import std.tensor
+
+fn weighted_root(values: [Float64; 3]) -> Float64 {
+    values[0].sqrt() + 2.0 * values[1].sqrt() - 4.0 * values[2].sqrt()
+}
+
+fn finite_differences() -> Bool {
+    let values = [Float64(0.25), 4.0, 16.0]
+    let shape = [UInt64(3)]
+    defer let input = tensor.from_slice_typed(values.as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(1.0), 2.0, -4.0].as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 1] = tensor.GradientTape.new()
+    match &tape.sqrt(0) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let source = &tape.input(input).unwrap()
+    let root = &tape.sqrt(source).unwrap()
+    defer let output = tape.value(root).unwrap()
+    defer let gradients = tape.backward_seeded(root, seed).unwrap()
+    defer let gradient = gradients.value(source).unwrap()
+    if output.dimensions() != shape || output.values() != [Float64(0.5), 2.0, 4.0].as_slice() || gradient.values() != [Float64(1.0), 0.5, -0.5].as_slice() {
+        return false
+    }
+    let step = Float64(0.00001)
+    for i in UInt64(0)..3 {
+        var plus = copy(values)
+        var minus = copy(values)
+        plus[i] += step
+        minus[i] -= step
+        let estimated = (weighted_root(plus) - weighted_root(minus)) / (2.0 * step)
+        if (estimated - gradient.values()[i]).abs() >= 0.00000001 {
+            return false
+        }
+    }
+    true
+}
+
+fn subnormal_and_empty() -> Bool {
+    defer let input = tensor.from_slice_typed([Float32.from_bits(2)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let seed = tensor.from_slice_typed([Float32.from_bits(1)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let source = &tape.input(input).unwrap()
+    let root = &tape.sqrt(source).unwrap()
+    defer let output = tape.value(root).unwrap()
+    defer let gradients = tape.backward_seeded(root, seed).unwrap()
+    defer let gradient = gradients.value(source).unwrap()
+    // sqrt(2^-148) = 2^-74. A seed of 2^-149 produces a gradient of 2^-76.
+    if output.values()[0].to_bits() != 444596224 || gradient.values()[0].to_bits() != 427819008 {
+        return false
+    }
+    let none: [Float32; 0] = []
+    let empty_shape = [UInt64(0), 3]
+    defer let empty = tensor.from_slice_typed(none.as_slice(), empty_shape).unwrap()
+    let empty_input = &tape.input(empty).unwrap()
+    let empty_root = &tape.sqrt(empty_input).unwrap()
+    defer let empty_output = tape.value(empty_root).unwrap()
+    defer let empty_gradients = tape.backward_seeded(empty_root, empty).unwrap()
+    defer let empty_gradient = empty_gradients.value(empty_input).unwrap()
+    empty_output.dimensions() == empty_shape && empty_output.values().length() == 0 && empty_gradient.dimensions() == empty_shape && empty_gradient.values().length() == 0
+}
+
+fn exceptional_values() -> Bool {
+    let infinity = Float64.from_bits(9218868437227405312)
+    let nan = Float64.from_bits(9221120237041090560)
+    let values = [Float64(0.0), -0.0, -1.0, infinity, -infinity, nan]
+    let expected = [Float64(0.0), -0.0, nan, infinity, nan, nan]
+    defer let zero = tensor.from_slice_typed([Float64(0.0)].as_slice(), [UInt64(1)]).unwrap()
+    for i in UInt64(0)..values.length() {
+        defer let input = tensor.from_slice_typed([values[i]].as_slice(), [UInt64(1)]).unwrap()
+        defer var tape: tensor.GradientTape[Float64, 1] = tensor.GradientTape.new()
+        let source = &tape.input(input).unwrap()
+        let root = &tape.sqrt(source).unwrap()
+        defer let output = tape.value(root).unwrap()
+        let actual = output.values()[0]
+        if i == 2 || i == 4 || i == 5 {
+            if !actual.is_nan() {
+                return false
+            }
+        } else if actual.to_bits() != expected[i].to_bits() {
+            return false
+        }
+        match tape.backward_seeded(root, zero) {
+            Err(UnsupportedDerivative) => (),
+            Err(_) => return false,
+            Ok(gradients) => {
+                gradients.release()
+                return false
+            },
+        }
+    }
+    true
+}
+
+fn normalized_loss(left: Float64, right: Float64) -> Float64 {
+    let half_difference = (left - right) / 2.0
+    half_difference / (half_difference * half_difference + 0.25).sqrt()
+}
+
+fn layer_normalization() -> Bool {
+    let shape = [UInt64(1), 2]
+    defer let input = tensor.from_slice_typed([Float64(3.0), 1.0].as_slice(), shape).unwrap()
+    defer let shift = tensor.from_slice_typed([Float64(0.25)].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(2.0), 1.0].as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    let x = &tape.input(input).unwrap()
+    let epsilon = &tape.input(shift).unwrap()
+    let mean = &tape.mean_axes_keep_dims(x, [UInt64(1)]).unwrap()
+    let centered = &tape.binary_broadcast(x, mean, .Subtract).unwrap()
+    let squared = &tape.binary(centered, centered, .Multiply).unwrap()
+    let variance = &tape.mean_axes_keep_dims(squared, [UInt64(1)]).unwrap()
+    let shifted = &tape.binary(variance, epsilon, .Add).unwrap()
+    let deviation = &tape.sqrt(shifted).unwrap()
+    let normalized = &tape.binary_broadcast(centered, deviation, .Divide).unwrap()
+    defer let output = tape.value(normalized).unwrap()
+    defer let gradients = tape.backward_seeded(normalized, seed).unwrap()
+    defer let actual = gradients.value(x).unwrap()
+    let expected = normalized_loss(3.0, 1.0)
+    let step = Float64(0.00001)
+    let left = (normalized_loss(3.0 + step, 1.0) - normalized_loss(3.0 - step, 1.0)) / (2.0 * step)
+    let right = (normalized_loss(3.0, 1.0 + step) - normalized_loss(3.0, 1.0 - step)) / (2.0 * step)
+    (output.values()[0] - expected).abs() < 0.000000000001 && (output.values()[1] + expected).abs() < 0.000000000001 && (actual.values()[0] - left).abs() < 0.00000001 && (actual.values()[1] - right).abs() < 0.00000001
+}
+
+fn main() -> UInt8 {
+    if !finite_differences() {
+        return 1
+    }
+    if !subnormal_and_empty() {
+        return 2
+    }
+    if !exceptional_values() {
+        return 3
+    }
+    if !layer_normalization() {
+        return 4
+    }
+    0
+}
