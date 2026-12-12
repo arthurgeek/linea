@@ -131,8 +131,9 @@ position by default. For example, `cumulative_sum(1)` on the rows `[[1.0, 2.0, 3
 [4.0, 7.0, 10.0]]` gives `[[1.0, 3.0, 6.0], [4.0, 11.0, 21.0]]`.
 Pass `exclusive: true` to omit the current element and get
 `[[0.0, 1.0, 3.0], [0.0, 4.0, 11.0]]`.
-Each row starts a new prefix. `cumulative_max` computes running maxima,
-and `scan_axis` accepts an explicit seed and combiner. CPU and GPU
+Each row starts a new prefix. `cumulative_max` computes running maxima.
+Both named scans use Float32. For other CPU element types, use
+`scan_axis` with a seed and combiner of the element type. CPU and GPU
 storage fold each line in increasing axis order.
 
 ## Typed CPU elements
