@@ -561,6 +561,27 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
+fn forward_argmax[S: ArgmaxStorage[Float32]](storage: S, plan: ArgmaxPlan[1]) -> Result[S.Indices, S.Error] where carries(.Ok: storage) {
+    storage.argmax_coordinates(plan)
+}
+
+test "CPU argmax refuses a plan for a different storage length" {
+    defer let input = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    let empty = argmax_plan[2, 1]([UInt64(0), 1], 1, false).unwrap()
+    let larger = argmax_plan[2, 1]([UInt64(2), 1], 1, false).unwrap()
+    for plan in [empty, larger] {
+        let rejected = match forward_argmax(input, plan) {
+            Err(Shape) => true,
+            Err(_) => false,
+            Ok(output) => {
+                output.release()
+                false
+            },
+        }
+        testing.assert(rejected, "mismatched argmax storage was accepted")?
+    }
+}
+
 test "CPU axis reduction refuses a plan for a different storage length" {
     defer let input = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
     let empty = axis_reduction_plan([UInt64(0)], [UInt64(0)]).unwrap()

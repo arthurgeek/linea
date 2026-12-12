@@ -67,10 +67,15 @@ test "argmax plan counts strided lines across an interior axis" {
     testing.assert_eq(plan.length(), UInt64(8), "incorrect line count")?
     testing.assert_eq(plan.axis_width(), UInt64(3), "incorrect line width")?
     testing.assert_eq(plan.axis_stride(), UInt64(4), "incorrect stride between candidates")?
+    testing.assert(argmax_plan[2, 1]([UInt64.max, 2], 1, false).is_none(), "overflowing input length was accepted")?
+    testing.assert(argmax_plan[3, 2]([UInt64.max, 0, 2], 1, false).is_none(), "overflowing output length was accepted")?
 }
 
 fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
-    if axis >= rank || (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
+    let lines = axis_line_plan(input, axis) else {
+        return .None
+    }
+    if (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
         return .None
     }
     var shape: [UInt64; output_rank] = mem.filled(1)
@@ -84,18 +89,10 @@ fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank],
     let count = element_count(shape) else {
         return .None
     }
-    let width = input[axis]
-    if count != 0 && (width == 0 || width > UInt64.max / count) {
+    if count != 0 && lines.width() == 0 {
         return .None
     }
-    var stride = UInt64(1)
-    if count != 0 {
-        // The suffix product is bounded by the checked, nonzero output count.
-        for index in (axis + 1)..rank {
-            stride *= input[index]
-        }
-    }
-    .Some(.{ shape, input_count = count * width, count, width, stride })
+    .Some(.{ shape, input_count = lines.length(), count, width = lines.width(), stride = lines.stride() })
 }
 
 @opaque
@@ -559,13 +556,13 @@ impl AxisScanPlan {
 }
 
 test "axis scan plan preserves line geometry across an interior axis" {
-    let plan = axis_scan_plan([UInt64(2), 3, 5], 1).unwrap()
+    let plan = axis_line_plan([UInt64(2), 3, 5], 1).unwrap()
     testing.assert_eq(plan.length(), UInt64(30), "scan lost input elements")?
     testing.assert_eq(plan.width(), UInt64(3), "scan used the wrong axis width")?
     testing.assert_eq(plan.stride(), UInt64(5), "scan lost the stride between line elements")?
 }
 
-fn axis_scan_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
+fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
     if axis >= rank {
         return .None
     }
@@ -1311,7 +1308,7 @@ test "element count handles scalar empty and overflowing dimensions" {
 impl[T, let rank: UInt64, S: AxisScanStorage[T]] Tensor[T, rank, S] {
     /// Keep the shape and replace each element by the seeded prefix fold along its axis.
     pub fn scan_axis[B: BinaryBody](self: Self, axis: UInt64, initial: T, body: B, exclusive: Bool = false) -> Result[Self, S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
-        let plan = axis_scan_plan(self.shape, axis) else {
+        let plan = axis_line_plan(self.shape, axis) else {
             return .Err(S.shape_error())
         }
         let result = self.data.scan_axis(plan, initial, body, exclusive)?
