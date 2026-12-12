@@ -339,6 +339,11 @@ Each call pairs equally shaped tensors and allocates the output in the
 left input's domain. The same plan accepts a different shape or rank on
 another call.
 
+Use `tensor.compile_zip_map[L, R, M, T](zip, map)` to compose a CPU binary
+expression with a scalar map. `run(left, right)` calls the map with each
+result of the zip and allocates only the final tensor in the left input's
+domain.
+
 Use `tensor.compile_map_reduce[I, T](map, combine)` to map and reduce a
 CPU tensor. Call `compiled.run(input, seed)` to obtain a scalar in the
 input's allocation domain. The reducer maps values as it visits them and
@@ -353,6 +358,11 @@ allocated by the left operand.
 Use `gpu.compile_pointwise(body)` when a single scalar function composes
 several admitted helpers. Values passed between those helpers stay inside
 each device invocation.
+
+For two resident inputs, pass a scalar function that calls both helpers to
+`gpu.elementwise`. A nonempty `run_zip(left, right)` allocates only the
+output and submits one dispatch. You can also bind the same inputs with
+`prepare_zip(left, right)` and run the prepared operation with `complete()`.
 
 Compile two pointwise functions together when the second only needs the
 first result for the same element. The intermediate stays inside the

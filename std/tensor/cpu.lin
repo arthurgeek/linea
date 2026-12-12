@@ -493,6 +493,10 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
 
     /// Combine equal-shaped CPU tensors into a chosen element type using the left allocator.
     pub fn zip_to[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R]](self: Self, right: Tensor[R, rank, RS], body: fn(left: T, right: R) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        self.zip_cpu_expression(right, body)
+    }
+
+    fn zip_cpu_expression[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R], F: fn(left: T, right: R) -> U where carries()](self: Self, right: Tensor[R, rank, RS], body: F) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
         if self.shape != right.shape {
             return .Err(.Shape)
         }
@@ -652,6 +656,39 @@ impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owne
         right: Tensor[R, rank, RS],
     ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
         left.zip_to(right, self.body)
+    }
+}
+
+/// A reusable CPU zip followed by a scalar conversion of each paired result.
+@(opaque, copyable)
+struct CompiledZipMap[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+}
+
+/// Prepare a binary expression and an epilogue for one traversal.
+pub fn compile_zip_map[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+) -> CompiledZipMap[L, R, M, T] {
+    .{ zip = copy(zip), map = copy(map) }
+}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledZipMap[L, R, M, T] {
+    /// Apply both operations per pair and allocate only the final result.
+    pub fn run[let rank: UInt64, LS: CpuValues[L], RS: CpuValues[R]](
+        self: Self,
+        left: Tensor[L, rank, LS],
+        right: Tensor[R, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        let zip = copy(self.zip)
+        let map = copy(self.map)
+        left.zip_cpu_expression(
+            right,
+            [zip, map] |left_value: L, right_value: R| -> T where carries() {
+                map(zip(left_value, right_value))
+            },
+        )
     }
 }
 

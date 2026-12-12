@@ -7852,6 +7852,12 @@ consumes it, interleaving the mapper and combiner calls before combining lane
 results. The seed is combined once with the tree result. For an empty input
 the seed is returned directly. The scalar result is allocated in the input's
 domain after the fold.
+`tensor.compile_zip_map[L, R, M, T](zip, map)` requires identical input
+shapes. It visits pairs in row-major order, passing each intermediate `M`
+from `zip` directly to `map` before visiting the next pair. Only the final
+`T` tensor is allocated, in the left input's domain. An empty shape invokes
+neither callable.
+
 `tensor.compile_matmul_map[I, T](body)` retains a CPU epilogue for a
 matrix product. The plan checks the input extents and the byte extent
 of both the logical product and the output, then allocates the output
