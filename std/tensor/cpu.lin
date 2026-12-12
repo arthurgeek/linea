@@ -792,7 +792,7 @@ impl[A: Allocator, T: CpuMaximum + Owned] ArgmaxStorage[T] for Cpu[A, T] {
         }
         var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
         for line in UInt64(0)..plan.count {
-            let start = (line / plan.stride) * plan.width * plan.stride + line % plan.stride
+            let start = axis_line_origin(line, plan.width, plan.stride)
             var best = copy(source[start])
             var coordinate = UInt64(0)
             for index in UInt64(1)..plan.width {
@@ -910,9 +910,7 @@ impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
                 &indices.push(UInt64(0)).unwrap()
             }
             for line in UInt64(0)..(plan.length() / k) {
-                let outer = line / stride
-                let inner = line % stride
-                let start = outer * width * stride + inner
+                let start = axis_line_origin(line, width, stride)
                 for coordinate in UInt64(0)..k {
                     &heap.push((copy(self.values[start + coordinate * stride]), coordinate)).unwrap()
                 }
@@ -929,7 +927,7 @@ impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
                     }
                 }
                 &heap.sort_by(|left, right| top_k_precedes(left, right))
-                let output = outer * k * stride + inner
+                let output = axis_line_origin(line, k, stride)
                 for coordinate in UInt64(0)..k {
                     let at = output + coordinate * stride
                     values[at] = copy(heap[coordinate].0)
@@ -944,6 +942,22 @@ impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
     }
 }
 
+fn forward_sort[S: SortStorage[Float32]](input: S, plan: SortPlan) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.sort_lines(plan, false)
+}
+
+fn forward_selection[S: TopKStorage[Float32]](input: S, plan: TopKPlan) -> Result[(S, S.Indices), S.Error] where carries(.Ok: input) {
+    input.top_k_lines(plan)
+}
+
+test "ordering rejects mismatched storage even for zero selections" {
+    defer let input = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    let plan = sort_plan([UInt64(2)], 0).unwrap()
+    testing.assert(rejected_shape(forward_sort(input, plan)), "sort accepted a short source")?
+    let empty = TopKPlan { input = plan, selected = 0, output_count = 0 }
+    testing.assert(rejected_shape(forward_selection(input, empty)), "top-k accepted a short source")?
+}
+
 fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left: T, read right: T) -> Bool](allocator: A, source: mem.Slice[T], plan: SortPlan, inout less: F) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let count = source.length()
     if count != plan.count {
@@ -956,10 +970,9 @@ fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left:
     }
     if count != 0 && width > 1 {
         let stride = plan.stride
-        let block = width * stride
         defer var line: mem.Vec[T, A] = allocate_in(allocator, width)?
         for line_index in UInt64(0)..(count / width) {
-            let start = (line_index / stride) * block + line_index % stride
+            let start = axis_line_origin(line_index, width, stride)
             for coordinate in UInt64(0)..width {
                 &line.push(copy(source[start + coordinate * stride])).unwrap()
             }
@@ -1014,6 +1027,17 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let store: Cpu[S.Alloc, U] = .{ values = converted }
         Tensor.from_storage(store, self.shape)
     }
+}
+
+fn smaller_magnitude(left: Float32, right: Float32) -> Bool {
+    left.abs() < right.abs()
+}
+
+test "ordering by magnitude keeps equal keys in source order" {
+    let values = [Float32(-3.0), 1.0, -1.0, 3.0]
+    defer let input = from_slice(values.as_slice(), [UInt64(4)]).unwrap()
+    defer let sorted = input.sort_axis_by(0, smaller_magnitude).unwrap()
+    testing.assert_eq(sorted.values(), [Float32(1.0), -1.0, -3.0, 3.0].as_slice(), "unstable comparator order")
 }
 
 /// Copy a typed numeric slice into CPU storage with a checked tensor shape.
@@ -1188,15 +1212,4 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
     testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
     defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
     testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
-}
-
-fn smaller_magnitude(left: Float32, right: Float32) -> Bool {
-    left.abs() < right.abs()
-}
-
-test "ordering by magnitude keeps equal keys in source order" {
-    let values = [Float32(-3.0), 1.0, -1.0, 3.0]
-    defer let input = from_slice(values.as_slice(), [UInt64(4)]).unwrap()
-    defer let sorted = input.sort_axis_by(0, smaller_magnitude).unwrap()
-    testing.assert_eq(sorted.values(), [Float32(1.0), -1.0, -3.0, 3.0].as_slice(), "unstable comparator order")
 }

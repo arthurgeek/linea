@@ -133,22 +133,28 @@ impl SortPlan {
 }
 
 fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
-    if axis >= rank {
+    let lines = axis_line_plan(shape, axis) else {
         return .None
     }
-    let count = element_count(shape) else {
-        return .None
-    }
-    if count == 0 {
-        // Empty shapes can have an unrepresentable suffix product. There
-        // are no live lines to address, but the axis still has its extent.
-        return .Some(.{ count, width = shape[axis], stride = 1 })
-    }
-    var stride = UInt64(1)
-    for index in (axis + 1)..rank {
-        stride *= shape[index]
-    }
-    .Some(.{ count, width = shape[axis], stride })
+    .Some(.{ count = lines.length(), width = lines.width(), stride = lines.stride() })
+}
+
+test "ordering plans preserve the interior stride and distinguish output length" {
+    let input = sort_plan([UInt64(2), 3, 5], 1).unwrap()
+    testing.assert_eq(input.length(), UInt64(30), "input count")?
+    testing.assert_eq(input.axis_width(), UInt64(3), "axis width")?
+    testing.assert_eq(input.axis_stride(), UInt64(5), "axis stride")?
+    let plan = TopKPlan { input, selected = 2, output_count = 20 }
+    testing.assert_eq(plan.input_length(), UInt64(30), "top-k input count")?
+    testing.assert_eq(plan.axis_width(), UInt64(3), "top-k width")?
+    testing.assert_eq(plan.axis_stride(), UInt64(5), "top-k stride")?
+    testing.assert_eq(plan.selection_size(), UInt64(2), "selected per line")?
+    testing.assert_eq(plan.length(), UInt64(20), "output count")?
+    let empty = sort_plan([UInt64(0), UInt64.max, 2], 1).unwrap()
+    testing.assert_eq(empty.length(), UInt64(0), "empty input")?
+    testing.assert_eq(empty.axis_width(), UInt64.max, "empty input lost its width")?
+    testing.assert_eq(empty.axis_stride(), UInt64(1), "empty input used a live stride")?
+    testing.assert(sort_plan([UInt64.max, 2], 1).is_none(), "overflowing input was accepted")?
 }
 
 @opaque
@@ -931,6 +937,11 @@ fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Opti
     .Some(.{ count, axis_width = shape[axis], axis_stride = stride })
 }
 
+// The first element of a live line, in row-major order with the axis removed.
+fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
+    line / stride * width * stride + line % stride
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -1551,7 +1562,7 @@ impl[T, let rank: UInt64, S: TopKStorage[T]] Tensor[T, rank, S] where S.Indices.
         let input = sort_plan(self.shape, axis) else {
             return .Err(S.shape_error())
         }
-        if count > self.shape[axis] {
+        if count > input.width {
             return .Err(S.shape_error())
         }
         var shape = copy(self.shape)
@@ -1569,6 +1580,19 @@ impl[T, let rank: UInt64, S: TopKStorage[T]] Tensor[T, rank, S] where S.Indices.
         let indices: Tensor[UInt64, rank, S.Indices] = Tensor.from_storage(pending_coordinates, shape)?
         .Ok((selected, indices))
     }
+}
+
+test "ordering strided lines keeps earlier coordinates on ties" {
+    let input = [Int32(5), 0, 2, 4, 5, 7]
+    defer let source = from_slice_typed(input.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let sorted = source.sort_axis(0).unwrap()
+    testing.assert_eq(sorted.values(), [Int32(2), 0, 5, 4, 5, 7].as_slice(), "ascending columns")?
+    let (selected, positions) = source.top_k(0, 2).unwrap()
+    defer let values = selected
+    defer let indices = positions
+    testing.assert_eq(values.values(), [Int32(5), 7, 5, 4].as_slice(), "largest values")?
+    testing.assert_eq(indices.values(), [UInt64(0), 2, 2, 1].as_slice(), "source coordinates")?
+    testing.assert_eq(source.values(), input.as_slice(), "ordering mutated its source")
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
@@ -2038,30 +2062,4 @@ test "named scans handle exceptional values and empty shapes" {
             return testing.assert(false, "an out-of-range scan axis was accepted")
         },
     }
-}
-
-test "ordering plans preserve the interior stride and distinguish output length" {
-    let input = sort_plan([UInt64(2), 3, 5], 1).unwrap()
-    testing.assert_eq(input.length(), UInt64(30), "input count")?
-    testing.assert_eq(input.axis_width(), UInt64(3), "axis width")?
-    testing.assert_eq(input.axis_stride(), UInt64(5), "axis stride")?
-    let plan = TopKPlan { input, selected = 2, output_count = 20 }
-    testing.assert_eq(plan.input_length(), UInt64(30), "top-k input count")?
-    testing.assert_eq(plan.axis_width(), UInt64(3), "top-k width")?
-    testing.assert_eq(plan.axis_stride(), UInt64(5), "top-k stride")?
-    testing.assert_eq(plan.selection_size(), UInt64(2), "selected per line")?
-    testing.assert_eq(plan.length(), UInt64(20), "output count")
-}
-
-test "ordering strided lines keeps earlier coordinates on ties" {
-    let input = [Int32(5), 0, 2, 4, 5, 7]
-    defer let source = from_slice_typed(input.as_slice(), [UInt64(3), 2]).unwrap()
-    defer let sorted = source.sort_axis(0).unwrap()
-    testing.assert_eq(sorted.values(), [Int32(2), 0, 5, 4, 5, 7].as_slice(), "ascending columns")?
-    let (selected, positions) = source.top_k(0, 2).unwrap()
-    defer let values = selected
-    defer let indices = positions
-    testing.assert_eq(values.values(), [Int32(5), 7, 5, 4].as_slice(), "largest values")?
-    testing.assert_eq(indices.values(), [UInt64(0), 2, 2, 1].as_slice(), "source coordinates")?
-    testing.assert_eq(source.values(), input.as_slice(), "ordering mutated its source")
 }
