@@ -7919,13 +7919,11 @@ coordinates retain zero adjoints. Empty results have no input contributions.
 and saves its indices. Backward sends each update the adjoint of its
 destination. Updates with the same destination each receive that adjoint.
 With no updates, the result is constant and backward does not visit the input.
-`gather_rows` takes a rank-two node and a slice of `UInt32` row indices. It
-validates the indices before recording and owns the indices needed by backward
-evaluation. Backward adds contributions from repeated indices in selection
-order and leaves untouched rows at zero.
-`scatter_add_rows` accumulates each input row at its `UInt32` destination in
-source order. The output starts at zero. Backward gives every input row the
-incoming gradient of its destination, including each row with a repeated index.
+`gather_rows(input, ids)` and `scatter_add_rows(input, ids, rows)` are the
+rank-two forms of `gather_axis(input, 0, ids)` and
+`scatter_add_axis(input, 0, ids, rows)`. Both validate the `UInt32` row
+indices even when rows have zero width. Repeated rows contribute in
+selection order for gather gradients and in source order for scatter sums.
 `exp` applies the scalar exponential to each element in its original shape.
 Backward multiplies the incoming gradient by the recorded exponential at
 each coordinate, using the tape's floating-point type.

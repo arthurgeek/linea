@@ -130,10 +130,6 @@ impl SortPlan {
     pub fn axis_stride(self: Self) -> UInt64 {
         self.stride
     }
-
-    fn line_origin(self: Self, index: UInt64) -> UInt64 {
-        axis_line_origin(index, self.width, self.stride)
-    }
 }
 
 fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
@@ -513,9 +509,10 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
         strided_index(self.shape, self.strides, index)
     }
 
-    fn input_index(self: Self, index: UInt64, input_length: UInt64) -> UInt64 {
-        // Valid broadcasting with the same element count keeps the flat order.
-        if input_length == self.count {
+    // Broadcast-only shortcut. Permutations also carry a BroadcastPlan but
+    // change the order while preserving the number of elements.
+    fn broadcast_index(self: Self, index: UInt64) -> UInt64 {
+        if self.source_count == self.count {
             index
         } else {
             self.source_index(index)
@@ -929,6 +926,10 @@ impl AxisScanPlan {
     pub fn stride(self: Self) -> UInt64 {
         self.axis_stride
     }
+
+    fn line_origin(self: Self, index: UInt64) -> UInt64 {
+        axis_line_origin(index, self.width(), self.stride())
+    }
 }
 
 test "axis scan plan preserves line geometry across an interior axis" {
@@ -959,36 +960,6 @@ fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
     line / stride * width * stride + line % stride
 }
 
-@opaque
-struct RowGatherPlan {
-    ids: mem.Slice[UInt32],
-    input: [UInt64; 2],
-    input_count: UInt64,
-    output_count: UInt64,
-}
-
-impl RowGatherPlan {
-    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
-        copy(self.ids)
-    }
-
-    pub fn source_dimensions(self: Self) -> [UInt64; 2] {
-        copy(self.input)
-    }
-
-    pub fn source_length(self: Self) -> UInt64 {
-        self.input_count
-    }
-
-    pub fn length(self: Self) -> UInt64 {
-        self.output_count
-    }
-
-    pub fn dimensions(self: Self) -> [UInt64; 2] {
-        [self.ids.length(), self.input[1]]
-    }
-}
-
 fn axis_ids_in_bounds(ids: mem.Slice[UInt32], extent: UInt64) -> Bool {
     for index in UInt64(0)..ids.length() {
         if UInt64(ids[index]) >= extent {
@@ -996,15 +967,6 @@ fn axis_ids_in_bounds(ids: mem.Slice[UInt32], extent: UInt64) -> Bool {
         }
     }
     true
-}
-
-internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
-    let input_count = element_count(input)?
-    let output_count = element_count([ids.length(), input[1]])?
-    if !axis_ids_in_bounds(ids, input[0]) {
-        return .None
-    }
-    .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
 }
 
 struct GatherAxisPlan[let rank: UInt64] {
@@ -1027,13 +989,13 @@ impl[let rank: UInt64] GatherAxisPlan[rank] {
 
 fn gather_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32]) -> Option[GatherAxisPlan[rank]] {
     let source = axis_line_plan(input, axis)?
-    if !axis_ids_in_bounds(ids, source.width) {
+    if !axis_ids_in_bounds(ids, source.width()) {
         return .None
     }
     var output = copy(input)
     output[axis] = ids.length()
     let count = element_count(output)?
-    .Some(.{ output, source_count = source.count, source_width = source.width, output_width = ids.length(), stride = source.stride, count })
+    .Some(.{ output, source_count = source.length(), source_width = source.width(), output_width = ids.length(), stride = source.stride(), count })
 }
 
 fn scatter_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Option[([UInt64; rank], GatherAxisPlan[rank])] {
@@ -1046,40 +1008,33 @@ fn scatter_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids:
     .Some((output, plan))
 }
 
-@opaque
-struct RowScatterPlan {
-    ids: mem.Slice[UInt32],
-    output: [UInt64; 2],
-    input_count: UInt64,
-    output_count: UInt64,
-}
-
-impl RowScatterPlan {
-    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
-        copy(self.ids)
+test "gradient plans preserve both source and output geometry" {
+    let shape = [UInt64(2), 3]
+    let permutation = permutation_plan(shape, [UInt64(1), 0]).unwrap()
+    testing.assert_eq(permutation.dimensions(), [UInt64(3), 2], "transposed shape")?
+    testing.assert_eq(permutation.source_strides(), [UInt64(1), 3], "transposed strides")?
+    testing.assert_eq(permutation.length(), UInt64(6), "transposed length")?
+    let ids = [UInt32(1), 0, 1]
+    let gather = gather_axis_plan(shape, 0, ids.as_slice()).unwrap()
+    testing.assert_eq(gather.source_width, shape[0], "gather source rows")?
+    testing.assert_eq(gather.stride, shape[1], "gather row width")?
+    testing.assert_eq(gather.source_count, UInt64(6), "gather source count")?
+    testing.assert_eq(gather.output, [UInt64(3), 3], "gather result shape")?
+    testing.assert_eq(gather.count, UInt64(9), "gather output count")?
+    let (restored, scatter) = scatter_axis_plan(gather.output, 0, ids.as_slice(), 2).unwrap()
+    testing.assert_eq(scatter.count, UInt64(9), "scatter source count")?
+    testing.assert_eq(restored, shape, "scatter result shape")?
+    testing.assert_eq(scatter.source_count, UInt64(6), "scatter output count")?
+    let expected = [UInt64(3), 4, 5, 0, 1, 2, 3, 4, 5]
+    for index in UInt64(0)..9 {
+        testing.assert_eq(gather.source_index(ids.as_slice(), index), expected[index], "gather index order")?
+        testing.assert_eq(scatter.source_index(ids.as_slice(), index), expected[index], "scatter index order")?
     }
-
-    pub fn source_length(self: Self) -> UInt64 {
-        self.input_count
-    }
-
-    pub fn length(self: Self) -> UInt64 {
-        self.output_count
-    }
-
-    pub fn dimensions(self: Self) -> [UInt64; 2] {
-        copy(self.output)
-    }
-}
-
-internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: UInt64) -> Option[RowScatterPlan] where carries(.Some: ids) {
-    if ids.length() != input[0] || !axis_ids_in_bounds(ids, rows) {
-        return .None
-    }
-    let output = [rows, input[1]]
-    let output_count = element_count(output)?
-    let input_count = element_count(input)?
-    .Some(.{ ids = copy(ids), output, input_count, output_count })
+    testing.assert(gather_axis_plan([UInt64(1), 0], 0, ids.as_slice()).is_none(), "empty gather accepted an invalid row")?
+    testing.assert(scatter_axis_plan([UInt64(3), 0], 0, ids.as_slice(), 1).is_none(), "empty scatter accepted an invalid row")?
+    let reduction = axis_reduction_plan(shape, [UInt64(1)]).unwrap()
+    testing.assert_eq(reduction.dimensions(), [UInt64(2), 1], "reduced shape")?
+    testing.assert_eq(reduction.length(), UInt64(2), "reduced length")
 }
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
@@ -2224,27 +2179,4 @@ test "named scans handle exceptional values and empty shapes" {
             return testing.assert(false, "an out-of-range scan axis was accepted")
         },
     }
-}
-
-test "gradient plans preserve both source and output geometry" {
-    let shape = [UInt64(2), 3]
-    let permutation = permutation_plan(shape, [UInt64(1), 0]).unwrap()
-    testing.assert_eq(permutation.dimensions(), [UInt64(3), 2], "transposed shape")?
-    testing.assert_eq(permutation.source_strides(), [UInt64(1), 3], "transposed strides")?
-    testing.assert_eq(permutation.length(), UInt64(6), "transposed length")?
-    let ids = [UInt32(1), 0, 1]
-    let gather = row_gather_plan(shape, ids.as_slice()).unwrap()
-    testing.assert_eq(gather.indices(), ids.as_slice(), "gather index order")?
-    testing.assert_eq(gather.source_dimensions(), shape, "gather source shape")?
-    testing.assert_eq(gather.source_length(), UInt64(6), "gather source count")?
-    testing.assert_eq(gather.dimensions(), [UInt64(3), 3], "gather result shape")?
-    testing.assert_eq(gather.length(), UInt64(9), "gather output count")?
-    let scatter = row_scatter_plan(gather.dimensions(), ids.as_slice(), 2).unwrap()
-    testing.assert_eq(scatter.indices(), ids.as_slice(), "scatter index order")?
-    testing.assert_eq(scatter.source_length(), UInt64(9), "scatter source count")?
-    testing.assert_eq(scatter.dimensions(), shape, "scatter result shape")?
-    testing.assert_eq(scatter.length(), UInt64(6), "scatter output count")?
-    let reduction = axis_reduction_plan(shape, [UInt64(1)]).unwrap()
-    testing.assert_eq(reduction.dimensions(), [UInt64(2), 1], "reduced shape")?
-    testing.assert_eq(reduction.length(), UInt64(2), "reduced length")
 }
