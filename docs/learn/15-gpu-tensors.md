@@ -51,12 +51,27 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
-Use `matrix.zip_broadcast(bias, add)` when the operation should determine
-the common shape. An expected result type supplies the result rank, which
-must be the larger of the two input ranks. Trailing extents must match or
-one must be `1`. An extent of `1` paired with `0` produces an extent of
-`0`. The operation keeps both inputs in their original storage domains and
-places the result in the left input's domain.
+To let `zip_broadcast` determine the common shape, replace the four lines
+from `let bias` through `defer let answer` together. The original `reshape`
+consumes `bias`. Here `zip_broadcast` borrows it, so `defer` releases it.
+
+<!-- guide: edit 14-17 let bias = tensor.from_slice(offsets.as_slice(), [UInt64(3)]).unwrap() … defer let answer = matrix.zip_with(expanded, add).unwrap() -->
+```linea
+    defer let bias = tensor.from_slice(offsets.as_slice(), [UInt64(3)]).unwrap()
+    let combined: Result[tensor.Matrix[Float32, tensor.Cpu], tensor.CpuError] = matrix.zip_broadcast(bias, add)
+    defer let answer = combined.unwrap()
+```
+
+```text
+[11.0, 22.0, 33.0]
+[14.0, 25.0, 36.0]
+```
+
+The expected `tensor.Matrix[Float32, tensor.Cpu]` supplies rank two, the
+larger of the matrix and vector ranks. The bias shape `[3]` aligns with the
+last axis of `[2, 3]`, so both rows receive the same three offsets. Aligned
+extents must match or one must be `1`. Pairing `1` with `0` gives `0`.
+The result uses the left input's storage domain.
 
 ## Permute tensor axes
 
