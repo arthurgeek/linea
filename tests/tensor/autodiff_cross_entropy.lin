@@ -94,6 +94,10 @@ fn large_and_masked_logits() -> Bool {
     (losses.values()[0] - 0.69314718).abs() <= 0.000001 && losses.values()[1] == 2000.0 && losses.values()[2].to_bits() == 0 && gradient.values().subspan(0, 4).unwrap() == [Float32(-0.5), 0.5, 1.0, -1.0].as_slice() && gradient.values()[4].to_bits() == 0 && gradient.values()[5].to_bits() == 0
 }
 
+fn opaque_offset(value: Float32) -> Float32 {
+    value + 1.0
+}
+
 fn empty_layouts() -> Bool {
     let none: [Float32; 0] = []
     let targets: [UInt32; 0] = []
@@ -106,7 +110,8 @@ fn empty_layouts() -> Bool {
         Err(Shape) => (),
         _ => return false,
     }
-    let node = &tape.cross_entropy(empty_leaf, 1, targets.as_slice()).unwrap()
+    let mapped = &tape.map(empty_leaf, opaque_offset).unwrap()
+    let node = &tape.cross_entropy(mapped, 1, targets.as_slice()).unwrap()
     let sum = &tape.sum(node).unwrap()
     defer let losses = tape.value(node).unwrap()
     defer let gradients = tape.backward(sum).unwrap()

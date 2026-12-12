@@ -91,13 +91,18 @@ fn special_values() -> Bool {
     probabilities.values()[0].to_bits() == 0 && probabilities.values()[1] == 1.0 && gradient.values()[0].to_bits() == 0 && gradient.values()[1].to_bits() == 0
 }
 
+fn opaque_offset(value: Float32) -> Float32 {
+    value + 1.0
+}
+
 fn empty_axis() -> Bool {
     let empty: [Float32; 0] = []
     let shape = [UInt64.max, 0]
     defer let input = tensor.from_slice_typed(empty.as_slice(), shape).unwrap()
     defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
     let leaf = &tape.input(input).unwrap()
-    let normalized = &tape.softmax(leaf, 1).unwrap()
+    let mapped = &tape.map(leaf, opaque_offset).unwrap()
+    let normalized = &tape.softmax(mapped, 1).unwrap()
     let sum = &tape.sum(normalized).unwrap()
     defer let probabilities = tape.value(normalized).unwrap()
     defer let gradients = tape.backward(sum).unwrap()

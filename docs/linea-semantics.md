@@ -7701,6 +7701,8 @@ input elements, subject to device allocation limits.
 `GradientTape[T, rank]` records CPU Float32 or Float64 tensor operations.
 The tape owns snapshots of its inputs in the system allocator. Node numbers
 are local to the tape, and a position outside it reports `UnknownNode`.
+Backward skips nodes with no output elements, even if they were recorded with
+an operation whose nonempty form needs an explicit derivative.
 Prepend singleton dimensions to record a lower-rank input in the same tape.
 `binary` requires equal shapes. `binary_broadcast` aligns compatible extents
 and records the result directly from the original operands. Backward visits
@@ -7877,7 +7879,8 @@ elements in row-major order starting at positive zero, converts the tap count
 to the element type, and divides the sum by that count. The element type's
 ordinary floating-point rules apply at each step. Empty outputs contain no
 means, and a rank-zero input is a window of one element.
-See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md).
+See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md) and
+[ADR 0356](adr/0356-cpu-mean-pooling-uses-the-element-type.md).
 
 `tensor.convolve(kernel, strides)` contracts complete windows whose sizes
 are the kernel's dimensions. The kernel must have the same rank, element

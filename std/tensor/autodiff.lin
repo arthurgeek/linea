@@ -840,7 +840,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         var next = output + 1
         while next != 0 {
             next -= 1
-            if !active[next] {
+            if !active[next] || nodes[next].count == 0 {
                 continue
             }
             let node = copy(nodes[next])
@@ -990,9 +990,6 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     }
                 },
                 MeanPool(geometry) => {
-                    if node.count == 0 {
-                        continue
-                    }
                     active[node.left] = true
                     let source = copy(nodes[node.left])
                     let (window, strides) = geometry
@@ -1007,9 +1004,6 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     }
                 },
                 Convolve(strides) => {
-                    if node.count == 0 {
-                        continue
-                    }
                     active[node.left] = true
                     active[node.right] = true
                     let source = copy(nodes[node.left])
@@ -1068,9 +1062,6 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     }
                 },
                 CumulativeSum(scan) => {
-                    if node.count == 0 {
-                        continue
-                    }
                     let line = axis_line_plan(node.shape, scan.axis).unwrap()
                     if scan.exclusive && line.width == 1 {
                         continue
@@ -1127,9 +1118,6 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                 },
                 NormalizeAxis(normalization) => {
                     active[node.left] = true
-                    if node.count == 0 {
-                        continue
-                    }
                     let source = nodes[node.left].adjoint_start
                     let line = axis_line_plan(node.shape, normalization.axis).unwrap()
                     for group in UInt64(0)..(node.count / line.width) {
@@ -1192,12 +1180,15 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     }
                 },
                 Matmul(dimensions) => {
+                    let inner = dimensions[1]
+                    if inner == 0 {
+                        continue
+                    }
                     active[node.left] = true
                     active[node.right] = true
                     let left = copy(nodes[node.left])
                     let right = copy(nodes[node.right])
                     let rows = dimensions[0]
-                    let inner = dimensions[1]
                     let columns = dimensions[2]
                     for index in UInt64(0)..node.count {
                         let row = index / columns
