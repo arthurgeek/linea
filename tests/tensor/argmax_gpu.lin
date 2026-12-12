@@ -1,0 +1,84 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn arena_indexing(device: gpu.Device) -> Bool {
+    let values = [Float32(2.0), 8.0, 9.0, 3.0, 5.0, 1.0, 0.0, 7.0]
+    let expected = [UInt64(1), 0, 0, 1]
+    defer var arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    for _epoch in UInt64(0)..2 {
+        let input = arena.handle().upload(values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+        let coordinates = input.argmax_keep_dims(1).unwrap()
+        defer let host = gpu.download(coordinates).unwrap()
+        if coordinates.dimensions() != [UInt64(2), 1, 2] || host.as_slice() != expected.as_slice() {
+            return false
+        }
+        &arena.reset().unwrap()
+    }
+
+    true
+}
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let smallest = Float32.from_bits(1)
+    let negative_smallest = Float32.from_bits(2147483649)
+    let nan = Float32.from_bits(2143289345)
+    let negative_nan = Float32.from_bits(4290772994)
+    let positive_infinity = Float32.from_bits(2139095040)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let ordered = [negative_smallest, -0.0, 0.0, smallest, negative_infinity, negative_smallest]
+    var values: [Float32; 420] = mem.filled(0.0)
+    for i in UInt64(0)..420 {
+        values[i] = ordered[i % 6]
+    }
+    values[8] = negative_nan
+    values[10] = nan
+    values[12] = positive_infinity
+    values[13] = positive_infinity
+    values[18] = -0.0
+    values[19] = 0.0
+    values[20] = negative_smallest
+    values[21] = negative_infinity
+    values[418] = positive_infinity
+
+    let shape = [UInt64(70), 6]
+    defer let cpu = tensor.from_slice(values.as_slice(), shape).unwrap()
+    let resident = device.upload(values.as_slice(), shape).unwrap()
+    defer let columns = resident.argmax_keep_dims(0).unwrap()
+    defer let rows = resident.argmax[1](1).unwrap()
+    resident.release()
+    defer let cpu_columns = cpu.argmax_keep_dims(0).unwrap()
+    defer let cpu_rows = cpu.argmax[1](1).unwrap()
+    defer let row_indices = gpu.download(rows).unwrap()
+    defer let column_indices = gpu.download(columns).unwrap()
+    if rows.dimensions() != [UInt64(70)] || row_indices.as_slice() != cpu_rows.values() {
+        return 2
+    }
+    if columns.dimensions() != [UInt64(1), 6] || column_indices.as_slice() != cpu_columns.values() {
+        return 3
+    }
+    if row_indices[0] != 3 || row_indices[1] != 2 || row_indices[2] != 0 || row_indices[3] != 0 || row_indices[69] != 4 {
+        return 4
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty = device.upload(no_values.as_slice(), [UInt64(0), 6]).unwrap()
+    defer let no_lines = empty.argmax[1](1).unwrap()
+    if no_lines.dimensions() != [UInt64(0)] {
+        return 5
+    }
+    if !arena_indexing(device) {
+        return 7
+    }
+    0
+}

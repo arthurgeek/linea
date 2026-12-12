@@ -66,6 +66,12 @@ shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
 
+For a Float32 CPU or device tensor, `argmax(axis)` returns the first maximal coordinate
+in each line as UInt64. `argmax_keep_dims(axis)` keeps the selected axis at
+length one. When a line contains a NaN, its first NaN wins. A line of length
+zero has no coordinate and reports `Shape`. Device results stay resident and
+can be downloaded as UInt64 values.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

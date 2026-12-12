@@ -225,6 +225,14 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
+    (void)input;
+    (void)output;
+    (void)width;
+    (void)stride;
+    return -ENODEV;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

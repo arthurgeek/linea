@@ -23,6 +23,63 @@ pub trait BroadcastStorage[T]: Storage[T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait ArgmaxStorage[T]: Storage[T] {
+    type Indices: Storage[UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct ArgmaxPlan[let output_rank: UInt64] {
+    shape: [UInt64; output_rank],
+    count: UInt64,
+    width: UInt64,
+    stride: UInt64,
+}
+
+impl[let output_rank: UInt64] ArgmaxPlan[output_rank] {
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn axis_width(self: Self) -> UInt64 {
+        self.width
+    }
+
+    pub fn axis_stride(self: Self) -> UInt64 {
+        self.stride
+    }
+}
+
+fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
+    if axis >= rank || (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
+        return .None
+    }
+    var shape: [UInt64; output_rank] = mem.filled(1)
+    for index in UInt64(0)..output_rank {
+        if index < axis || (keep_dims && index > axis) {
+            shape[index] = input[index]
+        } else if !keep_dims {
+            shape[index] = input[index + 1]
+        }
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    let width = input[axis]
+    if count != 0 && width == 0 {
+        return .None
+    }
+    var stride = UInt64(1)
+    if count != 0 {
+        // The suffix product is bounded by the checked, nonzero output count.
+        for index in (axis + 1)..rank {
+            stride *= input[index]
+        }
+    }
+    .Some(.{ shape, count, width, stride })
+}
+
 @opaque
 struct BroadcastPlan[let rank: UInt64] {
     shape: [UInt64; rank],
@@ -388,6 +445,27 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
+    /// Return the first maximal coordinate of each line along axis.
+    pub fn argmax[let output_rank: UInt64](self: Self, axis: UInt64) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
+        self.argmax_lines[output_rank](axis, false)
+    }
+
+    /// Return the same coordinates with the reduced axis at extent one.
+    pub fn argmax_keep_dims(self: Self, axis: UInt64) -> Result[Tensor[UInt64, rank, S.Indices], S.Error] where carries(.Ok: self) {
+        self.argmax_lines[rank](axis, true)
+    }
+
+    fn argmax_lines[let output_rank: UInt64](self: Self, axis: UInt64, keep_dims: Bool) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
+        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims)
+        let plan = selected else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.argmax_coordinates(plan)?
+        Tensor.from_storage(data, plan.shape)
     }
 }
 

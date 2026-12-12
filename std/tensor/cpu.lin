@@ -434,6 +434,49 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
+internal trait CpuArgmaxOrder: CpuArithmetic {
+    fn replaces_argmax(self: Self, best: Self) -> Bool where carries()
+}
+
+impl CpuArgmaxOrder for Float32 {
+    fn replaces_argmax(self: Self, best: Self) -> Bool where carries() {
+        !best.is_nan() && (self.is_nan() || self > best)
+    }
+}
+
+impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
+    type Indices = Cpu[A, UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, CpuError] where carries(.Ok: self) {
+        if plan.count > UInt64.max / 8 {
+            return .Err(.Shape)
+        }
+        let source = self.values.as_slice()
+        if plan.count == 0 {
+            if source.length() != 0 {
+                return .Err(.Shape)
+            }
+        } else if source.length() % plan.count != 0 || source.length() / plan.count != plan.width {
+            return .Err(.Shape)
+        }
+        var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
+        for line in UInt64(0)..plan.count {
+            let start = (line / plan.stride) * plan.width * plan.stride + line % plan.stride
+            var best = copy(source[start])
+            var coordinate = UInt64(0)
+            for index in UInt64(1)..plan.width {
+                let candidate = copy(source[start + index * plan.stride])
+                if candidate.replaces_argmax(best) {
+                    best = candidate
+                    coordinate = index
+                }
+            }
+            &output.push(coordinate).unwrap()
+        }
+        .Ok(.{ values = output })
+    }
+}
+
 impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     pub fn values(self: Self) -> mem.Slice[T] where borrows(self) {
         self.data.cpu_values()
