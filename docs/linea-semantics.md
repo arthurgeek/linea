@@ -7835,10 +7835,23 @@ admitted combined kernel.
 `tensor.compile_pointwise[I, T](body)` retains a typed CPU callable.
 Running it maps each input element to one output in row-major order,
 preserving the input shape and using its CPU allocator.
+`tensor.compile_pointwise_chain[I, M, T](first, second)` applies both
+callables to each element in that traversal. The first callable's result
+of type `M` passes directly to the second. Both calls complete before
+the next element. The evaluation and allocation behavior match `map_to`
+with one callable that composes the two functions. The plan can be
+reused across shapes and ranks.
 `tensor.elementwise[L, R, T](body)` retains a binary CPU callable.
 The plan's `run_zip(left, right)` accepts equally shaped inputs, combines
 corresponding elements in row-major order, and allocates the result in
 the left input's domain. It can be reused across shapes and ranks.
+`tensor.compile_map_reduce[I, T](map, combine)` retains two CPU callables.
+`run(input, seed)` uses the same 64 strided lanes and descending tree
+as `reduce`. It visits lanes in order and maps each element when that lane
+consumes it, interleaving the mapper and combiner calls before combining lane
+results. The seed is combined once with the tree result. For an empty input
+the seed is returned directly. The scalar result is allocated in the input's
+domain after the fold.
 `gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
 `gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
 statically established callables with the same intermediate type `M`.

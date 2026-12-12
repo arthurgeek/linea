@@ -329,11 +329,21 @@ numerical functions use the same operations on every backend.
 
 ## Reuse a compiled tensor operation
 
+Use `tensor.compile_pointwise_chain[I, M, T](first, second)` for two CPU conversions.
+Call the plan's `run(input)` to apply both functions per element and store
+only the final values, using the input's shape and allocator.
+
 For a reusable binary CPU expression, select the callable with
 `tensor.elementwise(body)` and apply the plan with `run_zip(left, right)`.
 Each call pairs equally shaped tensors and allocates the output in the
 left input's domain. The same plan accepts a different shape or rank on
 another call.
+
+Use `tensor.compile_map_reduce[I, T](map, combine)` to map and reduce a
+CPU tensor. Call `compiled.run(input, seed)` to obtain a scalar in the
+input's allocation domain. The reducer maps values as it visits them and
+allocates only that scalar. Reuse the same plan with another shape, rank,
+or seed.
 
 Use `gpu.compile_pointwise(body)` when a single scalar function composes
 several admitted helpers. Values passed between those helpers stay inside

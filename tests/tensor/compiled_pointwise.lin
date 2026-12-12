@@ -20,6 +20,61 @@ fn half_above(left: Float32, right: Float64) -> Bool {
     Float64(scale(left)) > right
 }
 
+fn widen_scaled(value: Float32) -> Float64 {
+    Float64(value) * 0.5
+}
+
+fn narrow_bits(value: Float64) -> UInt32 {
+    Float32(value).to_bits()
+}
+
+fn widen_then_narrow_bits(value: Float32) -> UInt32 {
+    narrow_bits(widen_scaled(value))
+}
+
+fn verify_cpu_chain() -> Bool {
+    let chain = tensor.compile_pointwise_chain[Float32, Float64, UInt32](widen_scaled, narrow_bits)
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let source = [Float32(4.0), -0.0, Float32.from_bits(3)]
+    defer let input = tensor.from_slice_typed_in(allocator.handle(), source.as_slice(), [UInt64(1), 3]).unwrap()
+    defer let eager = input.map_to(widen_then_narrow_bits).unwrap()
+    let before = allocator.attempts()
+    defer let result = chain.run(input).unwrap()
+    let expected = [UInt32(1073741824), 2147483648, 2]
+    if result.dimensions() != input.dimensions() || result.values() != expected.as_slice() || result.values() != eager.values() || allocator.attempts() != before + 1 {
+        return false
+    }
+
+    allocator.fail_at(.Some(before + 2))
+    match chain.run(input) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return false,
+        Ok(unexpected) => {
+            unexpected.release()
+            return false
+        },
+    }
+    allocator.fail_at(.Some(allocator.attempts() + 1))
+    match input.map_to(widen_then_narrow_bits) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return false,
+        Ok(unexpected) => {
+            unexpected.release()
+            return false
+        },
+    }
+    if input.values()[1].to_bits() != source[1].to_bits() || result.values() != expected.as_slice() {
+        return false
+    }
+    let no_elements: [Float32; 0] = []
+    let attempts = allocator.attempts()
+    defer let empty = tensor.from_slice_typed_in(allocator.handle(), no_elements.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_result = chain.run(empty).unwrap()
+    defer let scalar = tensor.from_slice_typed([Float32(8.0)].as_slice(), []).unwrap()
+    defer let scalar_result = chain.run(scalar).unwrap()
+    empty_result.dimensions() == [UInt64(0)] && empty_result.values().length() == 0 && allocator.attempts() == attempts && scalar_result.dimensions() == [] && scalar_result.values() == [UInt32(1082130432)].as_slice()
+}
+
 fn verify_binary_plan() -> Bool {
     let compiled = tensor.elementwise[Float32, Float64, Bool](half_above)
     defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
@@ -98,9 +153,11 @@ fn main() -> UInt8 {
             return 5
         },
     }
-    if verify_binary_plan() {
-        0
-    } else {
-        6
+    if !verify_binary_plan() {
+        return 6
     }
+    if !verify_cpu_chain() {
+        return 7
+    }
+    0
 }

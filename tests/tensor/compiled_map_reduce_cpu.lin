@@ -1,0 +1,54 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn widen_shift(value: UInt32) -> Float64 {
+    Float64(value) - 1.0
+}
+
+fn difference(left: Float64, right: Float64) -> Float64 {
+    left - right
+}
+
+fn main() -> UInt8 {
+    let compiled = tensor.compile_map_reduce[UInt32, Float64](widen_shift, difference)
+    var input: [UInt32; 130] = mem.filled(0)
+    for index in UInt64(0)..130 {
+        input[index] = UInt32((3 * index * index + 7 * index + 11) % 97)
+    }
+    let shape = [UInt64(2), 65]
+    let scalar_shape: [UInt64; 0] = []
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let source = tensor.from_slice_typed_in(allocator.handle(), input.as_slice(), shape).unwrap()
+    defer let mapped = source.map_to(widen_shift).unwrap()
+    defer let eager = mapped.reduce(500.0, difference).unwrap()
+    let before = allocator.attempts()
+    defer let result = compiled.run(source, 500.0).unwrap()
+    if result.dimensions() != scalar_shape || result.values() != eager.values() || result.values()[0] != 498.0 || allocator.attempts() != before + 1 {
+        return 1
+    }
+    allocator.fail_at(.Some(before + 2))
+    match compiled.run(source, 500.0) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return 2,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 3
+        },
+    }
+    if source.values() != input.as_slice() {
+        return 4
+    }
+    let empty: [UInt32; 0] = []
+    defer let none = tensor.from_slice_typed(empty.as_slice(), [UInt64(0)]).unwrap()
+    defer let negative_zero = compiled.run(none, Float64.from_bits(9223372036854775808)).unwrap()
+    if negative_zero.dimensions() != scalar_shape || negative_zero.values()[0].to_bits() != 9223372036854775808 {
+        return 5
+    }
+    defer let singleton = tensor.from_slice_typed([UInt32(10)].as_slice(), []).unwrap()
+    defer let repeated = compiled.run(singleton, 100.0).unwrap()
+    if repeated.dimensions() != scalar_shape || repeated.values()[0] != 91.0 {
+        return 6
+    }
+    0
+}
