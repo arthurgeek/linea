@@ -281,5 +281,13 @@ fn check_forwarded_plans(device: gpu.Device) -> UInt8 {
     if !shape_error(input.pad([UInt64(1), 0], [UInt64(0), 1], 0.0)) {
         failures += 64
     }
+    // The kernel does not fit along axis zero, but its backing must still
+    // contain all four values promised by its shape.
+    let row = device.copy_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice()).unwrap()
+    let thin: Result[tensor.Tensor[Float32, 2, MismatchedStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedStorage { backing = row }, [UInt64(1), 4])
+    defer let source = thin.unwrap()
+    if !shape_error(source.convolve(input, [UInt64(1), 1])) {
+        failures += 128
+    }
     failures
 }

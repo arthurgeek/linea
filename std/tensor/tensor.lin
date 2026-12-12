@@ -87,7 +87,13 @@ impl[let rank: UInt64] WindowPlan[rank] {
     }
 
     internal fn matches_kernel(self: Self, length: UInt64) -> Bool {
-        self.count == 0 || self.taps == length
+        // Empty output skips the tap calculation, but a convolution still
+        // supplies a kernel with the full window shape.
+        if self.count == 0 {
+            element_count(self.window) == .Some(length)
+        } else {
+            self.taps == length
+        }
     }
 
     pub fn length(self: Self) -> UInt64 {
@@ -126,8 +132,11 @@ test "window plan counts only complete windows at the requested strides" {
     testing.assert_eq(plan.dimensions(), [UInt64(2), 6], "plan included an incomplete window")?
     testing.assert_eq(plan.taps_per_window(), UInt64(6), "wrong tap count")?
     testing.assert_eq(plan.length(), UInt64(12), "wrong window count")?
-    let empty = window_plan([UInt64(1)], [UInt64(2)], [UInt64(1)]).unwrap()
+    let empty = window_plan([UInt64(1), 4], [UInt64(2), 2], [UInt64(1), 1]).unwrap()
     testing.assert_eq(empty.taps_per_window(), UInt64(0), "empty output needs no taps")?
+    testing.assert(empty.matches_kernel(4), "empty output refused a full kernel")?
+    testing.assert(!empty.matches_kernel(2), "empty output accepted a short kernel")?
+    testing.assert(!empty.matches_kernel(0), "tap count replaced the kernel length")?
 }
 
 fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], steps: [UInt64; rank]) -> Option[WindowPlan[rank]] {
@@ -1450,6 +1459,10 @@ test "tensor convolution reverses each window along both axes" {
     let expected = [Float32(23.0), 33.0]
     testing.assert_eq(result.dimensions(), [UInt64(1), 2], "wrong convolution shape")?
     testing.assert_eq(result.values(), expected.as_slice(), "kernel orientation changed")?
+    defer let row = matrix([[Float32(1.0), 2.0, 3.0, 4.0]]).unwrap()
+    defer let empty = row.convolve(kernel, [UInt64(1), 1]).unwrap()
+    testing.assert_eq(empty.dimensions(), [UInt64(0), 3], "oversized kernel changed the output shape")?
+    testing.assert_eq(empty.values().length(), UInt64(0), "oversized kernel produced values")?
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
