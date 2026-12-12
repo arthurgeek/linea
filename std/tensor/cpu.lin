@@ -655,6 +655,8 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
     let expected = [true, true, false, false]
     testing.assert_eq(mask.dimensions(), [UInt64(2), 2], "mixed zip changed dimensions")?
     testing.assert_eq(mask.values(), expected.as_slice(), "mixed zip changed Boolean element values")?
+    let transposed = mask.permute_axes([UInt64(1), 0]).unwrap()
+    testing.assert_eq(transposed.values(), [true, false, true, false].as_slice(), "permutation mixed Boolean mask axes")?
     let inverted = mask.map(flip_cpu_flag).unwrap()
     let any = inverted.reduce(false, any_cpu_flag).unwrap()
     testing.assert(any.values()[0], "Boolean reduction lost a true element")?

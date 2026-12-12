@@ -127,8 +127,9 @@ nonadjacent axes, and empty groups.
 ## Typed CPU elements
 
 `tensor.from_slice_typed` infers the element type from a Float32, Float64,
-Int32, UInt32, Int64, UInt64, or Bool slice. A typed CPU tensor uses the same shape, broadcast, map, and matrix
-operations as the default Float32 tensor. Float64 tensors offer
+Int32, UInt32, Int64, UInt64, or Bool slice. A typed CPU tensor supports the
+same shape, broadcast, permutation, map, and matrix operations as the
+default Float32 tensor. Float64 tensors offer
 `to_float32` and Float32 tensors offer `to_float64`. For integer or mixed
 conversions, `map_to` accepts a function returning the supported destination
 element type. These operations allocate the result in the
