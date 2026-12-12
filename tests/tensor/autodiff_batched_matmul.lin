@@ -62,6 +62,10 @@ fn seeded_batches() -> Bool {
     true
 }
 
+fn opaque_offset(value: Float32) -> Float32 {
+    value + 1.0
+}
+
 fn empty_products() -> Bool {
     let empty: [Float32; 0] = []
     defer let left = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 1, 0]).unwrap()
@@ -69,7 +73,9 @@ fn empty_products() -> Bool {
     defer var tape: tensor.GradientTape[Float32, 3] = tensor.GradientTape.new()
     let x = &tape.input(left).unwrap()
     let y = &tape.input(right).unwrap()
-    let product = &tape.batched_matmul(x, y).unwrap()
+    let mapped_x = &tape.map(x, opaque_offset).unwrap()
+    let mapped_y = &tape.map(y, opaque_offset).unwrap()
+    let product = &tape.batched_matmul(mapped_x, mapped_y).unwrap()
     let sum = &tape.sum(product).unwrap()
     defer let value = tape.value(product).unwrap()
     defer let gradient = tape.backward(sum).unwrap()
@@ -86,6 +92,21 @@ fn empty_products() -> Bool {
     let none = &many.batched_matmul(a, b).unwrap()
     defer let absent = many.value(none).unwrap()
     absent.dimensions() == [UInt64.max, 2, 0, 0] && absent.values().length() == 0
+}
+
+fn empty_output_with_nonempty_input() -> Bool {
+    let empty: [Float32; 0] = []
+    defer let left = tensor.from_slice_typed([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let x = &tape.input(left).unwrap()
+    let y = &tape.input(right).unwrap()
+    let opaque_left = &tape.map(x, opaque_offset).unwrap()
+    let product = &tape.matmul(opaque_left, y).unwrap()
+    let sum = &tape.sum(product).unwrap()
+    defer let gradient = tape.backward(sum).unwrap()
+    defer let dx = gradient.value(x).unwrap()
+    dx.dimensions() == [UInt64(1), 2] && dx.values() == [Float32(0.0), 0.0].as_slice()
 }
 
 fn matrix_rank_validation() -> Bool {
@@ -107,6 +128,9 @@ fn main() -> UInt8 {
     }
     if !matrix_rank_validation() {
         return 3
+    }
+    if !empty_output_with_nonempty_input() {
+        return 4
     }
     0
 }
