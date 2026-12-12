@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2060 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2061 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1687,6 +1687,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    result.unwrap_or returns ok or the eager fallback
   ok    result.unwrap_or_else calls only for err
   ok    result.unwrap_or_else takes a fallback that changes a lent count
+  ok    scalar.Float32 exponential preserves special values and endpoint rounding
   ok    scalar.a float32 absolute value drops the sign and keeps everything else
   ok    scalar.a float32 nan is equal to nothing including itself
   ok    scalar.a logarithm has defined limits
@@ -2065,4 +2066,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2047 passed, 0 failed
+  non-GPU: 2048 passed, 0 failed
