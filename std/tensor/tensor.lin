@@ -2283,3 +2283,26 @@ test "named scans handle exceptional values and empty shapes" {
         },
     }
 }
+
+test "gradient plans preserve both source and output geometry" {
+    let shape = [UInt64(2), 3]
+    let permutation = permutation_plan(shape, [UInt64(1), 0]).unwrap()
+    testing.assert_eq(permutation.dimensions(), [UInt64(3), 2], "transposed shape")?
+    testing.assert_eq(permutation.source_strides(), [UInt64(1), 3], "transposed strides")?
+    testing.assert_eq(permutation.length(), UInt64(6), "transposed length")?
+    let ids = [UInt32(1), 0, 1]
+    let gather = row_gather_plan(shape, ids.as_slice()).unwrap()
+    testing.assert_eq(gather.indices(), ids.as_slice(), "gather index order")?
+    testing.assert_eq(gather.source_dimensions(), shape, "gather source shape")?
+    testing.assert_eq(gather.source_length(), UInt64(6), "gather source count")?
+    testing.assert_eq(gather.dimensions(), [UInt64(3), 3], "gather result shape")?
+    testing.assert_eq(gather.length(), UInt64(9), "gather output count")?
+    let scatter = row_scatter_plan(gather.dimensions(), ids.as_slice(), 2).unwrap()
+    testing.assert_eq(scatter.indices(), ids.as_slice(), "scatter index order")?
+    testing.assert_eq(scatter.source_length(), UInt64(9), "scatter source count")?
+    testing.assert_eq(scatter.dimensions(), shape, "scatter result shape")?
+    testing.assert_eq(scatter.length(), UInt64(6), "scatter output count")?
+    let reduction = axis_reduction_plan(shape, [UInt64(1)]).unwrap()
+    testing.assert_eq(reduction.dimensions(), [UInt64(2), 1], "reduced shape")?
+    testing.assert_eq(reduction.length(), UInt64(2), "reduced length")
+}
