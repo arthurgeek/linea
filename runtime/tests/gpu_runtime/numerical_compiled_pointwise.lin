@@ -26,6 +26,61 @@ fn checked_increment(value: UInt32) -> UInt32 {
     value + 1
 }
 
+fn scale_pair(value: Float32, scale: UInt32) -> Float32 {
+    value * Float32.from_bits(scale)
+}
+
+fn raw_bits(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn zip_expression(value: Float32, scale: UInt32) -> UInt32 {
+    raw_bits(scale_pair(value, scale))
+}
+
+fn check_zip_expression(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gpu.GpuError] {
+    let plan = gpu.elementwise[Float32, UInt32, UInt32](zip_expression)?
+    let values = [Float32(4.0), -0.0, Float32.from_bits(2143289345), Float32.from_bits(1)]
+    let scales = [UInt32(1056964608), 1065353216, 1065353216, 1065353216]
+    let shape = [UInt64(2), 2]
+    defer let left = device.upload(values.as_slice(), shape)?
+    defer let right = device.upload(scales.as_slice(), shape)?
+    defer let result = plan.run_zip(left, right)?
+    defer let actual = gpu.download(result)?
+    let expected = [UInt32(1073741824), 2147483648, 2143289344, 1]
+    if result.dimensions() != shape || actual.as_slice() != expected.as_slice() {
+        return .Ok(9)
+    }
+    // Trace one dispatch, one submission and the allocations for two inputs
+    // and the result.
+    if trace_only {
+        return .Ok(0)
+    }
+    defer let temporary = gpu.zip_with(left, right, scale_pair)?
+    defer let eager = gpu.map(temporary, raw_bits)?
+    defer let eager_host = gpu.download(eager)?
+    let deferred = plan.prepare_zip(left, right)?
+    defer let queued = deferred.complete()?
+    defer let queued_host = gpu.download(queued)?
+    if actual.as_slice() != eager_host.as_slice() || actual.as_slice() != queued_host.as_slice() {
+        return .Ok(10)
+    }
+    defer let wrong = device.upload(scales.as_slice(), [UInt64(1), 4])?
+    match plan.run_zip(left, wrong) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(value) => {
+            value.release()
+            return .Ok(11)
+        },
+    }
+    match plan.prepare_zip(left, wrong) {
+        Err(Shape) => .Ok(0),
+        Err(error) => .Err(error),
+        Ok(_) => .Ok(12),
+    }
+}
+
 fn refuses_output_allocation(device: gpu.Device, compiled: gpu.CompiledPointwise[Float32, UInt32]) -> Result[Bool, gpu.GpuError] {
     defer var arena = gpu.Arena.open(device, 65536)?
     // Leave room for device alignment while fitting only one tensor.
@@ -52,6 +107,9 @@ fn refuses_output_allocation(device: gpu.Device, compiled: gpu.CompiledPointwise
 fn main() -> Result[UInt8, gpu.GpuError] {
     let compiled = gpu.compile_pointwise[Float32, UInt32](expression)?
     defer let device = gpu.Device.open()?
+    if env.args().at(1) == .Some("--zip-one-dispatch") {
+        return check_zip_expression(device, true)
+    }
     let values = [-0.0, 4.0, Float32.from_bits(3), Float32.from_bits(2143289345), -2.0, Float32.from_bits(2139095040)]
     defer let input = device.upload(values.as_slice(), [UInt64(2), 3])?
     defer let result = compiled.run(input)?
@@ -114,5 +172,5 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if !refuses_output_allocation(device, compiled)? {
         return .Ok(8)
     }
-    .Ok(0)
+    check_zip_expression(device, false)
 }

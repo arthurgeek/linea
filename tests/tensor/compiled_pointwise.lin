@@ -32,6 +32,64 @@ fn widen_then_narrow_bits(value: Float32) -> UInt32 {
     narrow_bits(widen_scaled(value))
 }
 
+fn difference(left: Float32, right: Float64) -> Float64 {
+    Float64(left) - right
+}
+
+fn verify_zip_map() -> Bool {
+    let compiled = tensor.compile_zip_map[Float32, Float64, Float64, UInt32](difference, narrow_bits)
+    defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let left_values = [Float32(4.0), -0.0, Float32.from_bits(2143289345), Float32.from_bits(1)]
+    let right_values = [Float64(1.0), 0.0, 7.0, 0.0]
+    let shape = [UInt64(2), 2]
+    defer let left = tensor.from_slice_typed_in(left_allocator.handle(), left_values.as_slice(), shape).unwrap()
+    defer let right = tensor.from_slice_typed_in(right_allocator.handle(), right_values.as_slice(), shape).unwrap()
+    defer let wrong = tensor.from_slice_typed_in(right_allocator.handle(), right_values.as_slice(), [UInt64(1), 4]).unwrap()
+    defer let intermediate = left.zip_to(right, difference).unwrap()
+    defer let eager = intermediate.map_to(narrow_bits).unwrap()
+    let left_before = left_allocator.attempts()
+    let right_before = right_allocator.attempts()
+    match compiled.run(left, wrong) {
+        Err(Shape) => (),
+        Err(_) => return false,
+        Ok(value) => {
+            value.release()
+            return false
+        },
+    }
+    if left_allocator.attempts() != left_before || right_allocator.attempts() != right_before {
+        return false
+    }
+    defer let actual = compiled.run(left, right).unwrap()
+    let expected = [UInt32(1077936128), 2147483648, 2143289344, 1]
+    if actual.dimensions() != shape || actual.values() != eager.values() || actual.values() != expected.as_slice() {
+        return false
+    }
+    if left_allocator.attempts() != left_before + 1 || right_allocator.attempts() != right_before {
+        return false
+    }
+    left_allocator.fail_at(.Some(left_before + 2))
+    match compiled.run(left, right) {
+        Err(Allocation(Exhausted)) => (),
+        Err(_) => return false,
+        Ok(value) => {
+            value.release()
+            return false
+        },
+    }
+    if left.values()[2].to_bits() != left_values[2].to_bits() || right.values() != right_values.as_slice() {
+        return false
+    }
+    let empty_left: [Float32; 0] = []
+    let empty_right: [Float64; 0] = []
+    let attempts = left_allocator.attempts()
+    defer let empty_a = tensor.from_slice_typed_in(left_allocator.handle(), empty_left.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_b = tensor.from_slice_typed_in(right_allocator.handle(), empty_right.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_result = compiled.run(empty_a, empty_b).unwrap()
+    empty_result.dimensions() == [UInt64(0)] && empty_result.values().length() == 0 && left_allocator.attempts() == attempts && right_allocator.attempts() == right_before
+}
+
 fn verify_cpu_chain() -> Bool {
     let chain = tensor.compile_pointwise_chain[Float32, Float64, UInt32](widen_scaled, narrow_bits)
     defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
@@ -158,6 +216,9 @@ fn main() -> UInt8 {
     }
     if !verify_cpu_chain() {
         return 7
+    }
+    if !verify_zip_map() {
+        return 8
     }
     0
 }
