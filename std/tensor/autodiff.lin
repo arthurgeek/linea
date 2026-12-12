@@ -137,16 +137,18 @@ fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, n
     if gradient_finite(term) && term != zero {
         return term
     }
-    if incoming == zero || denominator == zero || !gradient_finite(incoming) || !gradient_finite(denominator) {
+    if denominator == zero || !gradient_finite(incoming) || !gradient_finite(denominator) || !gradient_finite(numerator) {
         return term
+    }
+    // Either division can overflow before multiplication by an exact zero.
+    if incoming == zero || numerator == zero {
+        return zero
     }
     let alternate = if quotient != zero && gradient_finite(quotient) {
         incoming.cpu_multiply(quotient).gradient_divide(denominator)
-    } else if numerator != zero && gradient_finite(numerator) {
+    } else {
         // If the forward quotient lost range, apply the seed before completing division.
         numerator_term.cpu_multiply(numerator).gradient_divide(denominator)
-    } else {
-        return term
     }
     if gradient_finite(alternate) && alternate != zero {
         return alternate
@@ -313,6 +315,21 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             return .Err(.Shape)
         }
         &self.record_binary(left, right, shape, operation)
+    }
+
+    test "gradient tape preserves zero divisor gradients across overflow" {
+        defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+        let smallest = Float64.from_bits(1)
+        let shape = [UInt64(2)]
+        defer let numerators = from_slice_typed([Float64(0.0), 1.0].as_slice(), shape).unwrap()
+        defer let denominators = from_slice_typed([smallest, smallest].as_slice(), shape).unwrap()
+        defer let seed = from_slice_typed([Float64(1.0), 0.0].as_slice(), shape).unwrap()
+        let x = &tape.input(numerators).unwrap()
+        let y = &tape.input(denominators).unwrap()
+        let quotient = &tape.binary(x, y, .Divide).unwrap()
+        defer let gradients = tape.backward_seeded(quotient, seed).unwrap()
+        defer let dy = gradients.value(y).unwrap()
+        testing.assert_eq(dy.values(), [Float64(0.0), 0.0].as_slice(), "zero numerator or seed")
     }
 
     /// Record one binary operation over compatible shapes without expanding either input.

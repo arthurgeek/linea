@@ -7974,7 +7974,9 @@ Backward evaluation visits active nodes in reverse recording order and
 accumulates contributions at shared parents. For a division `x / y` with
 incoming gradient `g`, it adds `g / y` to the left gradient and subtracts
 `(g / y) * (x / y)` from the right gradient, using the rounded forward
-quotient. If this right contribution is zero or non-finite, the tape tries
+quotient. For finite `g`, `x` and `y` with `y` nonzero, a zero `g` or `x`
+makes the right contribution zero even when one division overflows.
+Otherwise, if the right contribution is zero or non-finite, the tape tries
 `(g * (x / y)) / y` when the incoming gradient, denominator and rounded
 quotient are finite and nonzero. If the quotient rounded to zero or
 infinity from finite nonzero operands and `g` is finite and nonzero, the
