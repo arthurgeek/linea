@@ -15,6 +15,7 @@ BEGIN {
     gpu["gpu.upload preserves raw bits and checks zero dimensions before overflow"] = 1
     gpu["gpu.resident Float32 logarithm matches CPU bits and a decimal oracle"] = 1
     gpu["gpu.resident batched matmul isolates batch offsets and initializes empty contractions"] = 1
+    gpu["gpu.resident batched matmul rejects mismatched storage and overflowing output bytes"] = 1
     gpu["gpu.resident broadcast zip aligns trailing axes and preserves operand order"] = 1
     for (name in gpu) named_gpu++
 }

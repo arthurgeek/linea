@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2083 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2084 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -401,6 +401,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.resident Float32 logarithm matches CPU bits and a decimal oracle
   GPU   gpu.resident batched matmul isolates batch offsets and initializes empty contractions
+  GPU   gpu.resident batched matmul rejects mismatched storage and overflowing output bytes
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis

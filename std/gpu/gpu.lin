@@ -566,11 +566,21 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
 
 impl[R: mem.GpuResidentBuffer, T: Element] tensor.BatchedMatmulStorage[T] for Resident[R, T] {
     fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, GpuError] where carries(.Ok: self, right) {
+        let left_count = element_count[T, 3]([batches, rows, inner]) else {
+            return .Err(.Shape)
+        }
+        let right_count = element_count[T, 3]([batches, inner, columns]) else {
+            return .Err(.Shape)
+        }
+        let size = mem.gpu_size[T]()
+        if left_count * size != self.buffer.resident_bytes() || right_count * size != right.buffer.resident_bytes() || element_count[T, 3]([batches, rows, columns]).is_none() {
+            return .Err(.Shape)
+        }
         let kernel = mem.gpu_matrix[T]()
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, batches, rows, inner, columns, mem.gpu_size[T]()) {
+        match mem.GpuJob.batched_matmul(self.buffer, right.buffer, kernel, batches, rows, inner, columns, size) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -621,6 +631,41 @@ test "resident batched matmul isolates batch offsets and initializes empty contr
     for i in UInt64(0)..70 {
         testing.assert_eq(many_values[i], many_a[i] * many_b[i], "resident product lost its batch at a workgroup boundary")?
     }
+}
+
+fn batched_shape_error[T: Release](sink result: Result[T, GpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+}
+
+fn rejects_batch_length[S: tensor.BatchedMatmulStorage[Float32]](left: S, right: S, batches: UInt64) -> Bool where S.Error == GpuError {
+    batched_shape_error(left.batched_matmul(right, batches, 1, 1, 1))
+}
+
+test "resident batched matmul rejects mismatched storage and overflowing output bytes" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    defer let one = device.copy_slice([Float32(1.0)].as_slice()).unwrap()
+    defer let two = device.copy_slice([Float32(2.0), 3.0].as_slice()).unwrap()
+    testing.assert(rejects_batch_length(two, one, 1), "accepted a prefix of the left buffer")?
+    testing.assert(rejects_batch_length(one, two, 1), "accepted a prefix of the right buffer")?
+    testing.assert(rejects_batch_length(one, two, 2), "accepted a short left buffer")?
+    testing.assert(rejects_batch_length(two, one, 2), "accepted a short right buffer")?
+
+    // The output element count fits UInt64, but the Float32 byte extent does not.
+    let empty: [Float32; 0] = []
+    defer let left = device.upload(empty.as_slice(), [UInt64(1), UInt64.max, 0]).unwrap()
+    defer let right = device.upload(empty.as_slice(), [UInt64(1), 0, 1]).unwrap()
+    testing.assert(batched_shape_error(left.batched_matmul(right)), "output byte overflow did not return Shape")?
 }
 
 @copyable

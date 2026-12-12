@@ -26,11 +26,23 @@ fn main() -> UInt8 {
 
     defer let incompatible = tensor.from_slice(b.as_slice(), [UInt64(1), 3, 4]).unwrap()
     match left.batched_matmul(incompatible) {
-        Err(Shape) => 0,
-        Err(_) => 3,
+        Err(Shape) => {},
+        Err(_) => return 3,
         Ok(value) => {
             value.release()
-            4
+            return 4
+        },
+    }
+
+    // Two products on either side still require matching individual batch axes.
+    defer let by_batch = tensor.from_slice(a.as_slice(), [UInt64(2), 1, 2, 3]).unwrap()
+    defer let by_head = tensor.from_slice(b.as_slice(), [UInt64(1), 2, 3, 2]).unwrap()
+    match by_batch.batched_matmul(by_head) {
+        Err(Shape) => 0,
+        Err(_) => 5,
+        Ok(value) => {
+            value.release()
+            6
         },
     }
 }

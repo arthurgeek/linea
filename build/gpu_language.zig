@@ -120,6 +120,8 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.opening a device reports unavailable capability or owns a device",
         "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
+        "gpu.resident batched matmul isolates batch offsets and initializes empty contractions",
+        "gpu.resident batched matmul rejects mismatched storage and overflowing output bytes",
         "gpu.resident broadcast zip aligns trailing axes and preserves operand order",
         "gpu.an arena opens without committing bytes and rejects a zero budget reservation",
         "gpu.an arena handle copies rows directly without changing their bits",
