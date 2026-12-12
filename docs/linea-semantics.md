@@ -7684,8 +7684,11 @@ Even a matrix with zero columns needs a representable row permutation.
 
 `a.cholesky()` requires a finite, square, symmetric CPU Float32 or Float64
 matrix and returns a lower triangular factor `L` with `A = L Lᵀ` up to
-rounding. A nonpositive rounded pivot reports `NotPositiveDefinite` with
-its zero-based index. `a.factor_cholesky()` retains the same factor for
+rounding. Before allocating, it reports `Shape` for a nonsquare input,
+`NonFiniteInput` for a nonfinite entry, or `NotSymmetric` if any pair of
+reflected entries compare unequal. A nonpositive rounded pivot reports
+`NotPositiveDefinite` with its zero-based index. Nonfinite intermediate
+results report `NonFiniteResult`. `a.factor_cholesky()` retains the same factor for
 repeated solves. `factor.solve(b)` solves each column and
 `factor.solve_vector(b)` solves a single rank-one right-hand side.
 Both operations perform forward substitution against `L` and backward
