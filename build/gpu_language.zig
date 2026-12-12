@@ -98,6 +98,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.an arena opens without committing bytes and rejects a zero budget reservation",
         "gpu.an arena handle copies rows directly without changing their bits",
         "gpu.reset permits another epoch after the last observation",
+        "gpu.resident Float32 logarithm matches CPU bits and a decimal oracle",
     });
     step.dependOn(&library_tests.step);
     for ([_][]const u8{ "examples/gpu_readings.lin", "examples/gpu_matrix.lin", "examples/numerical_gpu.lin" }) |path| {
