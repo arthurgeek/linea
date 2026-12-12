@@ -441,6 +441,9 @@ in source order. Backward gives each update the gradient of its destination row,
 even when several updates share that destination.
 `&tape.exp(node)` records elementwise exponentiation. Backward multiplies
 each incoming gradient by the corresponding forward value.
+`&tape.ln(node)` records the natural logarithm. Backward divides each
+incoming gradient by the original input and requires that input to be finite
+and positive.
 `&tape.softmax(logits, axis)` records stable normalization along one axis.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization

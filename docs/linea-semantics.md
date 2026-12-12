@@ -7744,6 +7744,12 @@ incoming gradient of its destination, including each row with a repeated index.
 `exp` applies the scalar exponential to each element in its original shape.
 Backward multiplies the incoming gradient by the recorded exponential at
 each coordinate, using the tape's floating-point type.
+`ln` applies the scalar natural logarithm in the original shape. The
+Float32 tape widens the input to Float64 for the logarithm and rounds
+the result to Float32. For a finite positive input, backward divides the
+incoming gradient by that input in the tape's floating-point type. An
+active logarithm with a nonpositive or nonfinite input reports
+`UnsupportedDerivative`, including for a zero seed.
 `softmax` normalizes one axis without changing the shape. It subtracts each
 line's maximum before exponentiation and uses a compensated sum of the
 weights in axis order.
