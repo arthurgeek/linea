@@ -1051,9 +1051,6 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let plan = gather_axis_plan(self.shape, axis, ids) else {
             return .Err(.Shape)
         }
-        if plan.count > UInt64.max / T.cpu_bytes() {
-            return .Err(.Shape)
-        }
         let source = self.data.cpu_values()
         var values: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.count)?
         for index in UInt64(0)..plan.count {
@@ -1066,9 +1063,6 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
     /// Add updates into a zero-filled result in row-major input order.
     pub fn scatter_add_axis(self: Self, axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
         let (shape, plan) = scatter_axis_plan(self.shape, axis, ids, extent) else {
-            return .Err(.Shape)
-        }
-        if plan.source_count > UInt64.max / T.cpu_bytes() {
             return .Err(.Shape)
         }
         let source = self.data.cpu_values()
@@ -1128,6 +1122,17 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let store: Cpu[S.Alloc, U] = .{ values = converted }
         Tensor.from_storage(store, self.shape)
     }
+}
+
+test "gather and additive scatter preserve column order and zero untouched coordinates" {
+    let input = [Int32(1), 2, 3, 4, 5, 6]
+    defer let source = from_slice_typed(input.as_slice(), [UInt64(2), 3]).unwrap()
+    let ids = [UInt32(2), 0, 2]
+    defer let picked = source.gather_axis(1, ids.as_slice()).unwrap()
+    testing.assert_eq(picked.values(), [Int32(3), 1, 3, 6, 4, 6].as_slice(), "gather columns")?
+    defer let restored = picked.scatter_add_axis(1, ids.as_slice(), 4).unwrap()
+    testing.assert_eq(restored.dimensions(), [UInt64(2), 4], "scatter extent")?
+    testing.assert_eq(restored.values(), [Int32(1), 0, 6, 0, 4, 0, 12, 0].as_slice(), "scatter duplicates")
 }
 
 fn smaller_magnitude(left: Float32, right: Float32) -> Bool {
