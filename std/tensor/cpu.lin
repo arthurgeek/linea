@@ -611,7 +611,7 @@ impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
 
     fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, CpuError] where carries(.Ok: self) {
         let source = self.values.as_slice()
-        if source.length() != plan.input_length() || plan.count > UInt64.max / 8 {
+        if source.length() != plan.input_length() {
             return .Err(.Shape)
         }
         var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
