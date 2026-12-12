@@ -67,15 +67,14 @@ can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
 
 Use `cast_exact[U]()` to convert a tensor to a supported destination type
-with the same dimensions. Float32 widens to Float64 with the scalar conversion
-rules. Int32 and UInt32 both widen to Int64. Int64 and UInt64 values can convert
-to Float64 when the result represents the integer exactly. Conversion between
-Int64 and UInt64 checks the destination range. Narrowing Int64 to Int32 or
-UInt64 to UInt32 also checks that range. Float64 narrows to Float32 only
-when widening the result back reproduces the original Float64 bits, including
-the sign of zero. Float-width conversions canonicalize NaNs. Widening
-uses that scalar rule, and the bit check during narrowing rejects a Float64
-NaN with a noncanonical representation.
+with the same dimensions. Int32, UInt32, Int64, and UInt64 can convert to one
+another when the value fits the destination range. They can convert to
+Float32 or Float64 when the result represents the integer exactly. Float32
+widens to Float64 with the scalar conversion rules. Float64 narrows to Float32
+only when widening the result back reproduces the original Float64 bits,
+including the sign of zero. Float-width conversions canonicalize NaNs.
+Widening uses that scalar rule, and the bit check during narrowing rejects
+a Float64 NaN with a noncanonical representation.
 
 Float32 and Float64 can also convert exactly to Int32, UInt32, Int64, or
 UInt64. The value must be finite, integral, and within the destination's

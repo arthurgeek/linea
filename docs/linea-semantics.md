@@ -7717,7 +7717,9 @@ operands before invoking the callback for each pair. Both report the first
 inexact conversion by its flat index and release any partial output. Float32
 and Float64 convert to Int32, UInt32, Int64, and UInt64 only for finite,
 integral values in the destination range. Both floating-point zeros produce
-integer zero.
+integer zero. These four integer types convert to one another when the
+destination can hold the value. Conversion from an integer to Float32 or
+Float64 succeeds when that floating-point type represents the integer exactly.
 
 CPU `zip_to(right, body)` requires equal shapes. Its operands and result
 can have different supported CPU element types. The result uses the left

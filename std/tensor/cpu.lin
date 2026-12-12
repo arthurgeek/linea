@@ -247,6 +247,30 @@ impl CpuPromote[Int64] for Int32 {
     }
 }
 
+impl CpuPromote[UInt32] for Int32 {
+    fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
+        if self < 0 {
+            return .None
+        }
+        .Some(UInt32(self))
+    }
+}
+
+impl CpuPromote[UInt64] for Int32 {
+    fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
+        Int64(self).cpu_promote()
+    }
+}
+
+impl CpuPromote[Int32] for UInt32 {
+    fn cpu_promote(self: Self) -> Option[Int32] where carries() {
+        if self > UInt32(Int32.max) {
+            return .None
+        }
+        .Some(Int32(self))
+    }
+}
+
 impl CpuPromote[Int64] for UInt32 {
     fn cpu_promote(self: Self) -> Option[Int64] where carries() {
         .Some(Int64(self))
@@ -276,6 +300,58 @@ impl CpuPromote[UInt32] for UInt64 {
         } else {
             .Some(UInt32(self))
         }
+    }
+}
+
+impl CpuPromote[UInt32] for Int64 {
+    fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
+        let wide: Option[UInt64] = self.cpu_promote()
+        let value = wide else {
+            return .None
+        }
+        value.cpu_promote()
+    }
+}
+
+impl CpuPromote[Int32] for UInt64 {
+    fn cpu_promote(self: Self) -> Option[Int32] where carries() {
+        let wide: Option[Int64] = self.cpu_promote()
+        let value = wide else {
+            return .None
+        }
+        value.cpu_promote()
+    }
+}
+
+fn exact_float32_from_widening(sink wide: Option[Float64]) -> Option[Float32] where carries() {
+    // Any integer exactly representable by Float32 is also exact in Float64.
+    let value = wide else {
+        return .None
+    }
+    value.cpu_promote()
+}
+
+impl CpuPromote[Float32] for Int32 {
+    fn cpu_promote(self: Self) -> Option[Float32] where carries() {
+        exact_float32_from_widening(self.cpu_promote())
+    }
+}
+
+impl CpuPromote[Float32] for UInt32 {
+    fn cpu_promote(self: Self) -> Option[Float32] where carries() {
+        exact_float32_from_widening(self.cpu_promote())
+    }
+}
+
+impl CpuPromote[Float32] for Int64 {
+    fn cpu_promote(self: Self) -> Option[Float32] where carries() {
+        exact_float32_from_widening(self.cpu_promote())
+    }
+}
+
+impl CpuPromote[Float32] for UInt64 {
+    fn cpu_promote(self: Self) -> Option[Float32] where carries() {
+        exact_float32_from_widening(self.cpu_promote())
     }
 }
 
@@ -927,6 +1003,52 @@ test "typed CPU exact integer casts check floating boundaries" {
     expect_inexact_integer_cast(subnormal.cast_exact[Int32]())?
     testing.assert_eq(allocator.outstanding(), UInt64(1), "failed floating cast retained its partial result")?
     testing.assert_eq(subnormal.values()[1].to_bits(), UInt32(1), "failed floating cast changed its input")?
+}
+
+test "typed CPU exact integer casts check signedness and Float32 precision" {
+    defer let signed32 = from_slice_typed([Int32(0), Int32.max].as_slice(), [UInt64(2)]).unwrap()
+    defer let signed_to_unsigned32 = signed32.cast_exact[UInt32]().unwrap()
+    defer let signed_to_unsigned64 = signed32.cast_exact[UInt64]().unwrap()
+    testing.assert_eq(signed_to_unsigned32.values(), [UInt32(0), 2147483647].as_slice(), "Int32 to UInt32 lost an exact value")?
+    testing.assert_eq(signed_to_unsigned64.values(), [UInt64(0), 2147483647].as_slice(), "Int32 to UInt64 lost an exact value")?
+    defer let unsigned_to_signed32 = signed_to_unsigned32.cast_exact[Int32]().unwrap()
+    defer let wide_unsigned_to_signed32 = signed_to_unsigned64.cast_exact[Int32]().unwrap()
+    testing.assert_eq(unsigned_to_signed32.values(), signed32.values(), "UInt32 to Int32 lost an exact value")?
+    testing.assert_eq(wide_unsigned_to_signed32.values(), signed32.values(), "UInt64 to Int32 lost an exact value")?
+    defer let signed64 = from_slice_typed([Int64(0), 4294967295].as_slice(), [UInt64(2)]).unwrap()
+    defer let wide_signed_to_unsigned32 = signed64.cast_exact[UInt32]().unwrap()
+    testing.assert_eq(wide_signed_to_unsigned32.values(), [UInt32(0), UInt32.max].as_slice(), "Int64 to UInt32 lost the upper bound")?
+
+    defer let negative32 = from_slice_typed([Int32(0), -1].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(negative32.cast_exact[UInt32]())?
+    expect_inexact_integer_cast(negative32.cast_exact[UInt64]())?
+    defer let upper32 = from_slice_typed([UInt32(0), UInt32.max].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(upper32.cast_exact[Int32]())?
+    defer let upper64 = from_slice_typed([UInt64(0), UInt64.max].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(upper64.cast_exact[Int32]())?
+    defer let too_wide = from_slice_typed([Int64(0), 4294967296].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(too_wide.cast_exact[UInt32]())?
+
+    defer let small_signed = from_slice_typed([Int32(0), -16777216].as_slice(), [UInt64(2)]).unwrap()
+    defer let small_signed_float = small_signed.cast_exact[Float32]().unwrap()
+    testing.assert_eq(small_signed_float.values(), [Float32(0.0), -16777216.0].as_slice(), "Int32 to Float32 lost an exact value")?
+    defer let small_unsigned = from_slice_typed([UInt32(0), 16777216].as_slice(), [UInt64(2)]).unwrap()
+    defer let small_unsigned_float = small_unsigned.cast_exact[Float32]().unwrap()
+    testing.assert_eq(small_unsigned_float.values(), [Float32(0.0), 16777216.0].as_slice(), "UInt32 to Float32 lost an exact value")?
+    defer let large_signed = from_slice_typed([Int64(0), Int64.min].as_slice(), [UInt64(2)]).unwrap()
+    defer let large_signed_float = large_signed.cast_exact[Float32]().unwrap()
+    testing.assert_eq(large_signed_float.values(), [Float32(0.0), -9223372036854775808.0].as_slice(), "Int64 to Float32 lost an exact large value")?
+    defer let large_unsigned = from_slice_typed([UInt64(0), 9223372036854775808].as_slice(), [UInt64(2)]).unwrap()
+    defer let large_unsigned_float = large_unsigned.cast_exact[Float32]().unwrap()
+    testing.assert_eq(large_unsigned_float.values(), [Float32(0.0), 9223372036854775808.0].as_slice(), "UInt64 to Float32 lost an exact large value")?
+
+    defer let inexact_signed = from_slice_typed([Int32(0), -16777217].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(inexact_signed.cast_exact[Float32]())?
+    defer let inexact_unsigned = from_slice_typed([UInt32(0), 16777217].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(inexact_unsigned.cast_exact[Float32]())?
+    defer let inexact_wide = from_slice_typed([Int64(0), -9007199254740993].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(inexact_wide.cast_exact[Float32]())?
+    expect_inexact_integer_cast(upper64.cast_exact[Float32]())?
 }
 
 test "typed CPU promotion checks integer and floating representability" {
