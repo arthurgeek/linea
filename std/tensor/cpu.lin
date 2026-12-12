@@ -485,6 +485,20 @@ impl CpuMean for Float32 {
     }
 }
 
+impl CpuMean for Float64 {
+    fn divide_by_count(self: Self, count: UInt64) -> Self where carries() {
+        self / Float64(count)
+    }
+}
+
+fn mean_pool_value[T: CpuMean + Owned, let rank: UInt64](values: mem.Slice[T], plan: WindowPlan[rank], origin: UInt64) -> T {
+    var sum = T.cpu_zero()
+    for tap in UInt64(0)..plan.taps {
+        sum = sum.cpu_add(values[origin + plan.source_offset(tap)])
+    }
+    sum.divide_by_count(plan.taps)
+}
+
 impl CpuMaximum for Float32 {
     fn replaces_maximum(self: Self, best: Self) -> Bool where carries() {
         !best.is_nan() && (self.is_nan() || self > best)
@@ -520,11 +534,7 @@ impl[A: Allocator, T: CpuMean + Owned] MeanPoolStorage[T] for Cpu[A, T] {
         var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
         for i in UInt64(0)..plan.count {
             let origin = plan.source_origin(i)
-            var sum = T.cpu_zero()
-            for tap in UInt64(0)..plan.taps {
-                sum = sum.cpu_add(self.values[origin + plan.source_offset(tap)])
-            }
-            &output.push(sum.divide_by_count(plan.taps)).unwrap()
+            &output.push(mean_pool_value(self.values.as_slice(), plan, origin)).unwrap()
         }
         .Ok(.{ values = output })
     }

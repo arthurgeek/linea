@@ -8,7 +8,7 @@ pub enum GradientError {
     Allocation(mem.Oom),
 }
 
-internal trait GradientFloat: CpuArithmetic + Equatable {
+internal trait GradientFloat: CpuMean + Equatable {
     fn gradient_one() -> Self
 
     fn gradient_count(value: UInt64) -> Self
@@ -189,6 +189,7 @@ enum GradientOp[let rank: UInt64] {
     Permute([UInt64; rank]),
     Concat(UInt64),
     Pad([UInt64; rank]),
+    MeanPool(([UInt64; rank], [UInt64; rank])),
     GatherRows([UInt64; 3]),
     ScatterAddRows([UInt64; 3]),
     Exp,
@@ -443,6 +444,26 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &self.values.push(value).unwrap()
         }
         .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .Pad(copy(low))))
+    }
+
+    /// Average each complete window. Backward adds the divided upstream seed
+    /// to every input in its window, including inputs shared by other windows.
+    pub fn mean_pool(inout self: Self, input: UInt64, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = window_plan(source.shape, window, strides) else {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(plan.count)?
+        for i in UInt64(0)..plan.count {
+            let origin = source.start + plan.source_origin(i)
+            let value = mean_pool_value(self.values.as_slice(), plan, origin)
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .MeanPool((copy(window), copy(strides)))))
     }
 
     /// Record a CPU map without a derivative rule. Backward reports
@@ -942,6 +963,23 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                                 adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + i])
                             },
                             None => (),
+                        }
+                    }
+                },
+                MeanPool(geometry) => {
+                    if node.count == 0 {
+                        continue
+                    }
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    let (window, strides) = geometry
+                    let plan = window_plan(source.shape, window, strides).unwrap()
+                    for i in UInt64(0)..node.count {
+                        let origin = source.adjoint_start + plan.source_origin(i)
+                        let contribution = adjoints[node.adjoint_start + i].divide_by_count(plan.taps)
+                        for tap in UInt64(0)..plan.taps {
+                            let target = origin + plan.source_offset(tap)
+                            adjoints[target] = adjoints[target].cpu_add(contribution)
                         }
                     }
                 },
