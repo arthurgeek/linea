@@ -3,6 +3,40 @@ import std.gpu
 import std.mem
 import std.tensor
 
+fn across_arenas(device: gpu.Device) -> Bool {
+    defer var left_arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    defer var right_arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    let left_words = [UInt64.max, UInt64(2), 3, 4]
+    let right_words = [UInt64(10), 11, 12, UInt64.max - 1]
+    let left = left_arena.handle().upload(left_words.as_slice(), [UInt64(2), 2]).unwrap()
+    let right = right_arena.handle().upload(right_words.as_slice(), [UInt64(2), 2]).unwrap()
+    let combined = left.concat(right, 1).unwrap()
+    &right_arena.reset().unwrap()
+    let reused = right_arena.handle().upload([UInt64(7), 7, 7, 7].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let replacement = gpu.download(reused).unwrap()
+    defer let saved = gpu.download(combined).unwrap()
+    let expected = [UInt64.max, UInt64(2), 10, 11, 3, 4, 12, UInt64.max - 1]
+    if combined.dimensions() != [UInt64(2), 4] || saved.as_slice() != expected.as_slice() || replacement[0] != 7 {
+        return false
+    }
+    &left_arena.reset().unwrap()
+
+    // Leave room for allocation rounding while making the logical result
+    // itself larger than the left arena's entire budget.
+    defer var limited = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    defer var roomy = gpu.Arena.open(device, byte_limit: 1048576).unwrap()
+    defer let wide_words = mem.Vec.filled(UInt64(16384), UInt64(7)).unwrap()
+    let narrow = limited.handle().upload(left_words.as_slice(), [UInt64(2), 2]).unwrap()
+    let wide = roomy.handle().upload(wide_words.as_slice(), [UInt64(2), 8192]).unwrap()
+    match narrow.concat(wide, 1) {
+        Err(Allocation) => (),
+        _ => return false,
+    }
+    defer let unchanged = gpu.download(narrow).unwrap()
+    &limited.reset().unwrap()
+    unchanged.as_slice() == left_words.as_slice()
+}
+
 fn main() -> UInt8 {
     let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
@@ -48,6 +82,9 @@ fn main() -> UInt8 {
     }
     if no_result.dimensions() != [UInt64(17), 0, 2] {
         return 4
+    }
+    if !across_arenas(device) {
+        return 5
     }
     0
 }
