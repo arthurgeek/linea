@@ -8189,6 +8189,15 @@ canonicalization. Float64 to Float32 succeeds when widening the converted
 value produces the original Float64 bits. This preserves the sign of zero
 and accepts a Float64 NaN only when its bits are already canonical.
 
+`zip_promoted_broadcast_to(right, shape, body)` applies the same rules to
+each pair in the requested broadcast shape. Both operands must satisfy the
+trailing-axis rules for `broadcast_to`. The operation checks shapes and
+output byte extent, allocates the result in the left domain, then visits
+the requested coordinates in row-major order, promoting the left operand
+before the right for each pair. `Inexact` identifies that pair's flat index
+in the output shape. Empty results evaluate neither conversions nor the
+callback.
+
 `gpu.cast(input)` converts resident elements in their original shape and
 allocates its result in the input's device or arena. The expected result
 type can select the destination element type. It supports Float32 to Float64

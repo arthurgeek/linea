@@ -183,6 +183,13 @@ in row-major order and report the first failed conversion as
 `CpuPromotionError.Inexact` with its flat index. A zip callback may have run
 for earlier pairs. The output uses the input allocator for a cast and the
 left allocator for a zip. The inputs remain available after either call.
+Use `zip_promoted_broadcast_to(right, shape, body)` to apply the same exact
+conversions to broadcast pairs from tensors of possibly different ranks.
+The requested shape follows the trailing-axis rules of `broadcast_to`.
+Only the result is allocated. An inexact conversion reports its flat
+index in the result shape.
+Bind the callback to a typed `fn` value to let the call infer the common
+promotion type and result type from its signature.
 
 ## Copy a tensor window
 

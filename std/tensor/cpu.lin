@@ -1394,26 +1394,50 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         if self.shape != right.shape {
             return .Err(.Storage(.Shape))
         }
+        self.zip_promoted_broadcast_to(right, self.shape, body)
+    }
+
+    /// Broadcast to an explicit shape and promote each pair without copying either input.
+    pub fn zip_promoted_broadcast_to[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, V: CpuArithmetic + Owned, RS: CpuValues[R], let right_rank: UInt64, let output_rank: UInt64](self: Self, right: Tensor[R, right_rank, RS], shape: [UInt64; output_rank], body: fn(left: U, right: U) -> V where carries()) -> Result[Tensor[V, output_rank, Cpu[S.Alloc, V]], CpuPromotionError] where T: CpuPromote[U], R: CpuPromote[U], carries(.Ok: self) {
+        let left_plan = broadcast_plan(self.shape, shape) else {
+            return .Err(.Storage(.Shape))
+        }
+        let right_plan = broadcast_plan(right.shape, shape) else {
+            return .Err(.Storage(.Shape))
+        }
         let left_values = self.data.cpu_values()
         let right_values = right.data.cpu_values()
-        let count = left_values.length()
+        let count = left_plan.length()
         if count > UInt64.max / V.cpu_bytes() {
             return .Err(.Storage(.Shape))
         }
+        // A broadcast that keeps the element count keeps flat indexing.
+        let expand_left = left_values.length() != count
+        let expand_right = right_values.length() != count
         defer var converted: mem.Vec[V, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
         for index in UInt64(0)..count {
-            let promoted_left: Option[U] = left_values[index].cpu_promote()
+            let left_index = if expand_left {
+                left_plan.source_index(index)
+            } else {
+                index
+            }
+            let promoted_left: Option[U] = left_values[left_index].cpu_promote()
             let left = promoted_left else {
                 return .Err(.Inexact(index))
             }
-            let promoted_right: Option[U] = right_values[index].cpu_promote()
+            let right_index = if expand_right {
+                right_plan.source_index(index)
+            } else {
+                index
+            }
+            let promoted_right: Option[U] = right_values[right_index].cpu_promote()
             let right = promoted_right else {
                 return .Err(.Inexact(index))
             }
             &converted.push(body(left, right)).unwrap()
         }
         let store: Cpu[S.Alloc, V] = .{ values = converted }
-        let answer: Tensor[V, rank, Cpu[S.Alloc, V]] = Tensor.from_storage(store, self.shape)?
+        let answer: Tensor[V, output_rank, Cpu[S.Alloc, V]] = Tensor.from_storage(store, shape)?
         .Ok(answer)
     }
 
