@@ -7682,6 +7682,35 @@ step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
 results have distinct errors. Empty shapes preserve their checked dimensions.
 Even a matrix with zero columns needs a representable row permutation.
 
+`a.cholesky()` requires a finite, square, symmetric CPU Float32 or Float64
+matrix and returns a lower triangular factor `L` with `A = L Lᵀ` up to
+rounding. Before allocating, it reports `Shape` for a nonsquare input,
+`NonFiniteInput` for a nonfinite entry, or `NotSymmetric` if any pair of
+reflected entries compare unequal. A nonpositive rounded pivot reports
+`NotPositiveDefinite` with its zero-based index. Nonfinite intermediate
+results report `NonFiniteResult`. `a.factor_cholesky()` retains the same factor for
+repeated solves. `factor.solve(b)` solves each column and
+`factor.solve_vector(b)` solves a single rank-one right-hand side.
+Both operations perform forward substitution against `L` and backward
+substitution against its transpose. Each visits contributing terms in
+ascending index order and rounds in the factor's element type. The result
+retains the right-hand shape and uses the factor's allocator. Right-hand
+shape mismatches and nonfinite inputs are refused before allocation.
+Nonfinite substitution results report `NonFiniteResult`. Empty right-hand
+sides retain their checked dimensions.
+
+CPU Float32 and Float64 matrices also support economy Householder QR.
+`a.qr()` returns `q` and `r` in the input's allocation domain. For an
+`m × n` input and `k = min(m, n)`, the shapes are `m × k` and `k × n`
+respectively. Within rounding error, the columns of `q` are orthonormal
+and `q r` reconstructs the input. Entries below the diagonal of `r` are
+positive zero. Reflectors use scaled column norms and choose the opposite
+sign to the leading component, treating zero as nonnegative. An exactly
+zero trailing column uses an identity reflector. Rank deficiency may leave
+small rounded diagonal entries. The operation does not estimate rank.
+Nonfinite inputs are refused before allocation, and nonfinite factor
+results report `NonFiniteResult`. Empty inputs retain their checked shapes.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

@@ -1,0 +1,203 @@
+import std.mem
+import std.testing
+
+internal trait FactorFloat: LuFloat {
+    fn factor_root(self: Self) -> Self where carries()
+}
+
+impl FactorFloat for Float32 {
+    fn factor_root(self: Self) -> Self where carries() {
+        Float32(Float64(self).sqrt())
+    }
+}
+
+impl FactorFloat for Float64 {
+    fn factor_root(self: Self) -> Self where carries() {
+        self.sqrt()
+    }
+}
+
+/// An owned lower factor for repeated positive-definite solves.
+@opaque
+struct Cholesky[T: FactorFloat + Owned, A: Allocator = mem.SystemAllocator] {
+    lower: Matrix[T, Cpu[A, T]],
+}
+
+impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
+    /// Factor a finite symmetric positive-definite matrix as L times its transpose.
+    /// The result is lower triangular and uses the input allocator.
+    pub fn cholesky(self: Self) -> Result[Matrix[T, Cpu[S.Alloc, T]], LinearError] where carries(.Ok: self) {
+        let shape = self.dimensions()
+        let size = shape[0]
+        if size != shape[1] {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        for index in UInt64(0)..source.length() {
+            if !source[index].lu_finite() {
+                return .Err(.NonFiniteInput)
+            }
+        }
+        for row in UInt64(0)..size {
+            for col in UInt64(0)..row {
+                if source[row * size + col] != source[col * size + row] {
+                    return .Err(.NotSymmetric)
+                }
+            }
+        }
+        defer var factors: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), source.length()).map_err(linear_error)?
+        for _ in UInt64(0)..source.length() {
+            &factors.push(T.cpu_zero()).unwrap()
+        }
+        for row in UInt64(0)..size {
+            let start = row * size
+            for col in UInt64(0)..(row + 1) {
+                let other = col * size
+                var updated = copy(source[start + col])
+                for index in UInt64(0)..col {
+                    updated = updated.lu_subtract(factors[start + index].cpu_multiply(factors[other + index]))
+                }
+                if !updated.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                if row == col && updated <= T.cpu_zero() {
+                    return .Err(.NotPositiveDefinite(row))
+                }
+                let value = if row == col {
+                    updated.factor_root()
+                } else {
+                    updated.lu_divide(factors[other + col])
+                }
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                factors[start + col] = value
+            }
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values = factors }
+        Tensor.from_storage(storage, shape).map_err(linear_error)
+    }
+
+    /// Retain the Cholesky factor for solves with different right-hand sides.
+    pub fn factor_cholesky(self: Self) -> Result[Cholesky[T, S.Alloc], LinearError] where carries(.Ok: self) {
+        .Ok(.{ lower = self.cholesky()? })
+    }
+}
+
+impl[T: FactorFloat + Owned, A: Allocator] Release for Cholesky[T, A] {
+    fn release(sink self: Self) {
+        let Cholesky { lower } = self
+        lower.release()
+    }
+}
+
+impl[T: FactorFloat + Owned, A: Allocator] Cholesky[T, A] {
+    /// Solve A X = B. Each column is a separate right-hand side.
+    pub fn solve[R: CpuValues[T]](self: Self, right: Matrix[T, R]) -> Result[Matrix[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
+        let shape = right.dimensions()
+        if shape[0] != self.lower.dimensions()[0] {
+            return .Err(.Shape)
+        }
+        let data = self.solve_values(right.values(), shape[1])?
+        Tensor.from_storage(data, shape).map_err(linear_error)
+    }
+
+    /// Solve A x = b for a single right-hand side.
+    pub fn solve_vector[R: CpuValues[T]](self: Self, right: Vector[T, R]) -> Result[Vector[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
+        let shape = right.dimensions()
+        if shape[0] != self.lower.dimensions()[0] {
+            return .Err(.Shape)
+        }
+        let data = self.solve_values(right.values(), 1)?
+        Tensor.from_storage(data, shape).map_err(linear_error)
+    }
+
+    fn solve_values(self: Self, right: mem.Slice[T], columns: UInt64) -> Result[Cpu[A, T], LinearError] where carries(.Ok: self) {
+        for index in UInt64(0)..right.length() {
+            if !right[index].lu_finite() {
+                return .Err(.NonFiniteInput)
+            }
+        }
+        defer var values = self.lower.data.allocate(right.length()).map_err(linear_error)?
+        if right.length() == 0 {
+            return .Ok(.{ values })
+        }
+        let lower = self.lower.values()
+        let size = self.lower.dimensions()[0]
+        for row in UInt64(0)..size {
+            let start = row * size
+            let diagonal = copy(lower[start + row])
+            for col in UInt64(0)..columns {
+                var value = copy(right[row * columns + col])
+                for previous in UInt64(0)..row {
+                    let product = lower[start + previous].cpu_multiply(values[previous * columns + col])
+                    value = value.lu_subtract(product)
+                }
+                value = value.lu_divide(diagonal)
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                &values.push(value).unwrap()
+            }
+        }
+        var row = size
+        while row > 0 {
+            row -= 1
+            let diagonal = copy(lower[row * size + row])
+            for col in UInt64(0)..columns {
+                let index = row * columns + col
+                var value = copy(values[index])
+                for following in (row + 1)..size {
+                    let product = lower[following * size + row].cpu_multiply(values[following * columns + col])
+                    value = value.lu_subtract(product)
+                }
+                value = value.lu_divide(diagonal)
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                values[index] = value
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
+test "cholesky factors reproduce a symmetric positive-definite matrix" {
+    let values = [Float64(4.0), 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
+    defer let source = from_slice_typed(values.as_slice(), [UInt64(3), 3]).unwrap()
+    defer let lower = source.cholesky().unwrap()
+    let reference = [Float64(2.0), 0.0, 0.0, 6.0, 1.0, 0.0, -8.0, 5.0, 3.0]
+    testing.assert_eq(lower.values(), reference.as_slice(), "Cholesky factor differs")?
+    for row in UInt64(0)..3 {
+        for col in UInt64(0)..3 {
+            var reconstructed = Float64(0.0)
+            for inner in UInt64(0)..3 {
+                reconstructed += lower.values()[row * 3 + inner] * lower.values()[col * 3 + inner]
+            }
+            testing.assert_eq(reconstructed, values[row * 3 + col], "Cholesky reconstruction differs")?
+        }
+    }
+    .Ok(())
+}
+
+test "cholesky reports asymmetric and nonpositive inputs" {
+    defer let asymmetric = from_slice_typed([Float32(4.0), 1.0, 2.0, 5.0].as_slice(), [UInt64(2), 2]).unwrap()
+    match asymmetric.cholesky() {
+        Err(NotSymmetric) => (),
+        Err(_) => return testing.assert(false, "asymmetric input returned the wrong error"),
+        Ok(factor) => {
+            factor.release()
+            return testing.assert(false, "asymmetric input produced a factor")
+        },
+    }
+    defer let singular = from_slice_typed([Float32(1.0), 1.0, 1.0, 1.0].as_slice(), [UInt64(2), 2]).unwrap()
+    match singular.cholesky() {
+        Err(NotPositiveDefinite(index)) => testing.assert_eq(index, UInt64(1), "wrong nonpositive pivot")?,
+        Err(_) => return testing.assert(false, "singular input returned the wrong error"),
+        Ok(factor) => {
+            factor.release()
+            return testing.assert(false, "singular input produced a factor")
+        },
+    }
+    .Ok(())
+}
