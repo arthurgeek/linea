@@ -73,6 +73,9 @@ The [row-centering example](../../examples/tensor_axis_reduction.lin) reduces
 each row, divides by its width, and then broadcasts and subtracts its mean.
 Its device test uses the same function over a device arena and compares the
 complete result with independently calculated values.
+Run `zig build test-gpu-axis-reductions` in the Nix shell to require the
+resident checks at `-O3`, including rejection of a forwarded plan whose
+input shape has a different element count from its backing storage.
 
 ## Upload, compute and download
 

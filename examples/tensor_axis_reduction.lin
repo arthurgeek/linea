@@ -86,13 +86,17 @@ test "resident axis reductions preserve group order and exact empty seeds" {
     defer let no_output_host = gpu.download(no_output).unwrap()
     testing.assert_eq(no_output_host.length(), UInt64(0), "empty output exposed an element")?
 
-    let repeated: [Float32; 140] = mem.filled(3.0)
-    defer let many_rows = device.upload(repeated.as_slice(), [UInt64(70), 2]).unwrap()
+    var distinct: [Float32; 140] = mem.filled(0.0)
+    for row in UInt64(0)..70 {
+        distinct[2 * row] = Float32(row + 1)
+        distinct[2 * row + 1] = Float32(row + 2)
+    }
+    defer let many_rows = device.upload(distinct.as_slice(), [UInt64(70), 2]).unwrap()
     defer let many_outputs = many_rows.reduce_axes_keep_dims([UInt64(1)], 7.0, subtract).unwrap()
     defer let many_host = gpu.download(many_outputs).unwrap()
     testing.assert_eq(many_host.length(), UInt64(70), "axis fold lost results across workgroups")?
     for i in UInt64(0)..many_host.length() {
-        testing.assert_eq(many_host[i], Float32(1.0), "axis fold addressed the wrong row")?
+        testing.assert_eq(many_host[i], Float32(4.0) - 2.0 * Float32(i), "axis fold addressed the wrong row")?
     }
 
     defer var arena = gpu.Arena.open(device, byte_limit: 1048576).unwrap()
