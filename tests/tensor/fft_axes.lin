@@ -1,0 +1,100 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn direct_dft(real: [Float32; 12], imaginary: [Float32; 12], row: UInt64, column: UInt64) -> (Float64, Float64) {
+    var re = Float64(0.0)
+    var im = Float64(0.0)
+    for r in UInt64(0)..3 {
+        for c in UInt64(0)..4 {
+            let index = r * 4 + c
+            let phase = -6.283185307179586 * (Float64(r * row) / 3.0 + Float64(c * column) / 4.0)
+            let sine = phase.sin()
+            let cosine = phase.cos()
+            re += Float64(real[index]) * cosine - Float64(imaginary[index]) * sine
+            im += Float64(real[index]) * sine + Float64(imaginary[index]) * cosine
+        }
+    }
+    (re, im)
+}
+
+fn rejects[R: Release, I: Release](sink result: Result[(R, I), tensor.CpuError], expected: tensor.CpuError) -> Bool {
+    match result {
+        Err(actual) => actual == expected,
+        Ok((real, imaginary)) => {
+            real.release()
+            imaginary.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let real = [Float32(1.0), -1.0, 5.0, 2.0, 0.0, 3.0, 1.0, -4.0, 2.0, 1.0, -2.0, 4.0]
+    let imag = [Float32(4.0), 0.0, 3.0, -2.0, 1.0, -1.0, 2.0, 3.0, -1.0, 4.0, 0.0, 2.0]
+    let shape = [UInt64(3), 4]
+    let axes = [UInt64(1), 0]
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let source = tensor.from_slice_in(allocator.handle(), real.as_slice(), shape).unwrap()
+    defer let imaginary = tensor.from_slice(imag.as_slice(), shape).unwrap()
+    let before = allocator.attempts()
+    let live_before = allocator.outstanding()
+    if !rejects(source.fft_axes(imaginary, [UInt64(0), 0]), .Shape) || !rejects(source.ifft_axes(imaginary, [UInt64(0), 2]), .Shape) || allocator.attempts() != before {
+        return 1
+    }
+
+    let (spectrum_real, spectrum_imag) = source.fft_axes(imaginary, axes).unwrap()
+    defer let re = spectrum_real
+    defer let im = spectrum_imag
+    // Two output allocations, two scratch allocations for length four,
+    // and four for length three.
+    if re.dimensions() != shape || im.dimensions() != shape || allocator.attempts() != before + 8 || allocator.outstanding() != live_before + 2 {
+        return 2
+    }
+    for row in UInt64(0)..3 {
+        for column in UInt64(0)..4 {
+            let (want_real, want_imag) = direct_dft(real, imag, row, column)
+            let index = row * 4 + column
+            if !((Float64(re.values()[index]) - want_real).abs() <= 0.00002) || !((Float64(im.values()[index]) - want_imag).abs() <= 0.00002) {
+                return 3
+            }
+        }
+    }
+
+    let (row_real, row_imag) = source.fft(imaginary, 1).unwrap()
+    defer let rr = row_real
+    defer let ri = row_imag
+    let (column_real, column_imag) = rr.fft(ri, 0).unwrap()
+    defer let cr = column_real
+    defer let ci = column_imag
+    for index in UInt64(0)..12 {
+        if cr.values()[index].to_bits() != re.values()[index].to_bits() || ci.values()[index].to_bits() != im.values()[index].to_bits() {
+            return 4
+        }
+    }
+
+    let (recovered_real, recovered_imag) = re.ifft_axes(im, [UInt64(0), 1]).unwrap()
+    defer let result_real = recovered_real
+    defer let result_imag = recovered_imag
+    for index in UInt64(0)..12 {
+        if !((result_real.values()[index] - real[index]).abs() <= 0.000003) || !((result_imag.values()[index] - imag[index]).abs() <= 0.000003) {
+            return 5
+        }
+    }
+
+    let none: [UInt64; 0] = []
+    let (identity_real, identity_imag) = source.fft_axes(imaginary, none).unwrap()
+    defer let unchanged_real = identity_real
+    defer let unchanged_imag = identity_imag
+    if unchanged_real.values() != real.as_slice() || unchanged_imag.values() != imag.as_slice() {
+        return 6
+    }
+
+    let live = allocator.outstanding()
+    let refusal = allocator.attempts() + 8
+    allocator.fail_at(.Some(refusal))
+    if !rejects(source.fft_axes(imaginary, axes), .Allocation(.Exhausted)) || allocator.attempts() != refusal || allocator.outstanding() != live || source.values() != real.as_slice() || imaginary.values() != imag.as_slice() {
+        return 7
+    }
+    0
+}
