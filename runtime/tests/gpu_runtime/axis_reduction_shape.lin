@@ -1,0 +1,89 @@
+import std.gpu
+import std.tensor
+import std.testing
+
+use tensor.AllocationDomain
+use tensor.AxisReductionStorage
+
+@(linear, derive(Release))
+struct MismatchedReductionStorage {
+    backing: gpu.Storage,
+}
+
+impl tensor.Storage[Float32] for MismatchedReductionStorage {
+    type Error = gpu.GpuError
+
+    fn shape_error() -> Self.Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        let _ = borrow self
+        2
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = initial
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = (rows, inner, columns)
+        .Err(.Shape)
+    }
+}
+
+impl tensor.AxisReductionStorage[Float32] for MismatchedReductionStorage {
+    fn reduce_axes[let rank: UInt64, B: tensor.BinaryBody](self: Self, plan: tensor.AxisReductionPlan[rank], initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        // Only a refusal from the resident operation counts. Rewrapping
+        // success would let tensor adoption reject our artificial length.
+        match self.backing.reduce_axes(plan, initial, body) {
+            Err(error) => .Err(error),
+            Ok(output) => {
+                output.release()
+                .Err(.UnsupportedFunction)
+            },
+        }
+    }
+}
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+test "resident axis reductions refuse a forwarded plan for a different storage length" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let backing = device.copy_slice([Float32(5.0)].as_slice()).unwrap()
+    let created: Result[tensor.Tensor[Float32, 1, MismatchedReductionStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedReductionStorage { backing }, [UInt64(2)])
+    defer let input = created.unwrap()
+    let rejected = match input.reduce_axes_keep_dims([UInt64(0)], 0.0, add) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    testing.assert(rejected, "resident axis reduction did not reject mismatched storage with Shape")?
+}

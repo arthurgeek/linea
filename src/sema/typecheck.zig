@@ -10754,23 +10754,10 @@ const Checker = struct {
         return self.structuralSelected(owner, ref, run, from.ty);
     }
 
-    fn structuralSelected(self: *Checker, owner: DeclId, ref: node.TypeRef, run: Run, held: TypeId) std.mem.Allocator.Error!Selected {
-        // The first visit to declared parts runs before implementation heads
-        // are settled, so `Wrap[UInt8].E` would find no implementation of a
-        // generic head and be refused. Nothing is answered or reported then;
-        // the second visit reads the part again.
-        if (self.deferring_selections) {
-            self.skipped_selection = true;
-            return .{};
-        }
-        // A subject holding a type not yet answered, or already reported, has
-        // no implementation to look for: `Picker[Board.Elem]` while the
-        // delegation is still being settled. Nothing is reported for it.
-        if (self.argumentPoisoned(held)) return .{};
-        // A signature read where a call reaches it is read in the caller's
-        // scope: the type its `Self` stands for is the caller's, and so is
-        // what proves the implementation that type answers through.
-        const scope = if (self.ast.declIsSignature(owner) and self.self_at_call != null) self.generic else owner;
+    /// Finish lookup before recursively settling the selected member. Keep the
+    /// capability view and candidate lists off the stack of every pending link.
+    /// The caller owns the copied arguments and the retained admission IDs.
+    noinline fn structuralCandidate(self: *Checker, owner: DeclId, scope: DeclId, ref: node.TypeRef, run: Run, held: TypeId, admissions: *std.ArrayList(types_mod.BoundAdmissionId)) std.mem.Allocator.Error!?Associated {
         try self.builder.prepareLookupWithin(scope, held);
         const pool = try self.builder.capabilityView();
         var reach = self.reaching(&pool);
@@ -10788,13 +10775,11 @@ const Checker = struct {
             } else {
                 try self.sink.addErrorFmt(.n_ambiguous, self.ast.fileOf(ref.at), run.span, "select the associated type through one explicit bound", "`{s}` has more than one applicable trait key declaring `{s}`", .{ (try self.typeName(held)), self.ast.tokenText(ref.name) });
             }
-            return .{};
+            return null;
         }
         const selected = candidates.items[0];
         // Snapshot the selected admitted IDs before settling can reenter
         // type interning; never recover them from logical arguments afterward.
-        var admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
-        defer admissions.deinit(self.gpa);
         for (occurrences.items) |occurrence| {
             std.debug.assert(occurrence.candidate == 0); // Exactly one candidate survived the existing check above.
             const rows = self.bound_admissions.sources.get(occurrence.occurrence.source) orelse continue;
@@ -10804,6 +10789,30 @@ const Checker = struct {
         }
         // Interning can move pool arrays backing the selected key.
         const args = try self.gpa.dupe(TypeId, selected.args);
+        return .{ .trait = selected.trait, .sig = selected.sig, .args = args };
+    }
+
+    fn structuralSelected(self: *Checker, owner: DeclId, ref: node.TypeRef, run: Run, held: TypeId) std.mem.Allocator.Error!Selected {
+        // The first visit to declared parts runs before implementation heads
+        // are settled, so `Wrap[UInt8].E` would find no implementation of a
+        // generic head and be refused. Nothing is answered or reported then;
+        // the second visit reads the part again.
+        if (self.deferring_selections) {
+            self.skipped_selection = true;
+            return .{};
+        }
+        // A subject holding a type not yet answered, or already reported, has
+        // no implementation to look for: `Picker[Board.Elem]` while the
+        // delegation is still being settled. Nothing is reported for it.
+        if (self.argumentPoisoned(held)) return .{};
+        // A signature read where a call reaches it is read in the caller's
+        // scope: the type its `Self` stands for is the caller's, and so is
+        // what proves the implementation that type answers through.
+        const scope = if (self.ast.declIsSignature(owner) and self.self_at_call != null) self.generic else owner;
+        var admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
+        defer admissions.deinit(self.gpa);
+        const selected = try self.structuralCandidate(owner, scope, ref, run, held, &admissions) orelse return .{};
+        const args = selected.args;
         defer self.gpa.free(args);
         const settled = try self.settledReference(run, scope, selected.trait.index(), args, held, selected.sig, self.ast.tokenText(ref.name));
         if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, selected.trait, args, held, selected.sig, null, admissions.items);
