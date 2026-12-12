@@ -389,6 +389,10 @@ test "row gather plan keeps repeated indices and distinguishes source and result
     testing.assert_eq(plan.source_length(), UInt64(8), "the source length included repeated rows")?
     testing.assert_eq(plan.dimensions(), [UInt64(3), 4], "the result lost a repeated row")?
     testing.assert_eq(plan.length(), UInt64(12), "the result length missed a repeated row")?
+    let wide = UInt64(9007199254740993)
+    defer let input = from_slice_typed([UInt64(1), 2, wide, 4].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let rows = input.gather_rows(ids.as_slice()).unwrap()
+    testing.assert_eq(rows.values(), [wide, UInt64(4), 1, 2, wide, 4].as_slice(), "gather changed wide values or duplicate rows")?
 }
 
 internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
