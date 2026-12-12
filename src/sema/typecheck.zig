@@ -16267,8 +16267,9 @@ const Checker = struct {
         const trait_name = try self.traitInstanceName(trait, args);
         const type_name = try self.typeName(held);
         const trait_module = self.program.moduleOf(trait);
-        if (self.ast.declVisibility(trait) == .internal_ and trait_module != .none and self.current != .none and
-            !resolve_mod.reachableFrom(self.program.source, .root, trait_module, self.current))
+        const reach = resolve_mod.reachForVisibility(self.ast.declVisibility(trait));
+        if (reach == .root and trait_module != .none and self.current != .none and
+            !resolve_mod.reachableFrom(self.program.source, reach, trait_module, self.current))
         {
             return .{ .refused = .{
                 .reason = try std.fmt.allocPrint(self.sink.arena, "`{s}` is internal to another root", .{trait_name}),
