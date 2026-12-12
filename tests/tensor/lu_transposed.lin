@@ -37,6 +37,11 @@ fn multiple_columns() -> Bool {
     if solved.dimensions() != right.dimensions() || allocator.attempts() != before + 2 || rhs_allocator.attempts() != 1 || right.values() != answers.as_slice() {
         return false
     }
+    right.release()
+    if !rhs_allocator.all_disposed() {
+        return false
+    }
+    rhs_allocator.release()
     for row in UInt64(0)..3 {
         for column in UInt64(0)..2 {
             let index = row * 2 + column
@@ -75,7 +80,17 @@ fn vector_and_refusals() -> Bool {
     defer let tiny_factor = tiny_matrix.lu().unwrap()
     defer let one = tensor.from_slice([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
     let live = allocator.outstanding()
-    rejects(tiny_factor.solve_vector(one, transposed: true), .NonFiniteResult) && allocator.outstanding() == live
+    if !rejects(tiny_factor.solve_vector(one, transposed: true), .NonFiniteResult) || allocator.outstanding() != live {
+        return false
+    }
+
+    // U is the identity. Only the subsequent L transpose subtraction overflows.
+    let large = Float32.from_bits(2139095039)
+    defer let lower = tensor.from_slice_in(allocator.handle(), [Float32(1.0), 0.0, 1.0, 1.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let lower_factor = lower.lu().unwrap()
+    defer let extremes = tensor.from_slice([large, -large].as_slice(), [UInt64(2)]).unwrap()
+    let live_lower = allocator.outstanding()
+    rejects(lower_factor.solve_vector(extremes, transposed: true), .NonFiniteResult) && allocator.outstanding() == live_lower
 }
 
 fn main() -> UInt8 {

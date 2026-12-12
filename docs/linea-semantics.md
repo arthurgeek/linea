@@ -7676,18 +7676,15 @@ the upper factor on and above it. The diagonal of the lower factor is one.
 `a.solve(b)` factors a square matrix and solves `A X = B`. Every
 column of `B` is a right-hand side. Call `factor.solve(b)` to reuse an
 existing factorization or `factor.solve_vector(b)` for a rank-one right-hand
-side. The solution has the shape of the right-hand side and uses the
+side. Pass `transposed: true` to either factor method to solve against the
+transpose of the original matrix. It substitutes first against the
+transposed upper factor and then against the transposed unit-lower factor,
+applying the inverse row permutation to return the original coordinates.
+The solution has the shape of the right-hand side and uses the
 coefficient matrix's allocation domain. A zero pivot reports its zero-based
 step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
 results have distinct errors. Empty shapes preserve their checked dimensions.
 Even a matrix with zero columns needs a representable row permutation.
-
-Pass `transposed: true` to the reusable factor's `solve` or `solve_vector`
-to solve against the transpose of the original matrix. It substitutes first
-against the transposed upper factor and then against the transposed
-unit-lower factor. The solution uses original coordinate order after undoing
-the row permutation. Shape, allocation, and nonfinite error rules are the
-same as for an ordinary solve.
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
