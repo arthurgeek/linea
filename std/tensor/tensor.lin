@@ -48,6 +48,30 @@ pub trait ConvolutionStorage[T]: Storage[T] {
     fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+// Callers check the full nonempty shape before computing its strides.
+fn row_major_strides[let rank: UInt64](shape: [UInt64; rank]) -> [UInt64; rank] {
+    var strides: [UInt64; rank] = mem.filled(0)
+    var stride = UInt64(1)
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        strides[axis] = stride
+        stride *= shape[axis]
+    }
+    strides
+}
+
+// Only called for an index within the checked shape.
+fn strided_index[let rank: UInt64](shape: [UInt64; rank], strides: [UInt64; rank], index: UInt64) -> UInt64 {
+    var remaining = index
+    var result = UInt64(0)
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        result += (remaining % shape[axis]) * strides[axis]
+        remaining /= shape[axis]
+    }
+    result
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -113,14 +137,7 @@ impl[let rank: UInt64] WindowPlan[rank] {
     }
 
     fn source_offset(self: Self, tap: UInt64) -> UInt64 {
-        var remaining = tap
-        var source = UInt64(0)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            source += (remaining % self.window[axis]) * self.source_strides[axis]
-            remaining /= self.window[axis]
-        }
-        source
+        strided_index(self.window, self.source_strides, tap)
     }
 }
 
@@ -159,12 +176,7 @@ fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], 
     var taps = UInt64(0)
     if count != 0 {
         // Every live window fits within the checked input on every axis.
-        var stride = UInt64(1)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            source_strides[axis] = stride
-            stride *= input[axis]
-        }
+        source_strides = row_major_strides(input)
         taps = element_count(window).unwrap()
     }
     .Some(.{ input = copy(input), output, window = copy(window), steps = copy(steps), source_strides, source_count, count, taps })
@@ -405,15 +417,7 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
     }
 
     fn source_index(self: Self, index: UInt64) -> UInt64 {
-        var remaining = index
-        var source = UInt64(0)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            let extent = self.shape[axis]
-            source += (remaining % extent) * self.strides[axis]
-            remaining /= extent
-        }
-        source
+        strided_index(self.shape, self.strides, index)
     }
 }
 
@@ -535,13 +539,7 @@ fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank
     }
     var strides: [UInt64; rank] = mem.filled(0)
     if count != 0 {
-        var input_strides: [UInt64; rank] = mem.filled(0)
-        var stride = UInt64(1)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            input_strides[axis] = stride
-            stride *= input[axis]
-        }
+        let input_strides = row_major_strides(input)
         for axis in UInt64(0)..rank {
             strides[axis] = input_strides[axes[axis]]
         }
@@ -588,15 +586,7 @@ impl[let rank: UInt64] AxisReductionPlan[rank] {
     }
 
     fn output_index(self: Self, index: UInt64) -> UInt64 {
-        var remaining = index
-        var output = UInt64(0)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            let extent = self.input[axis]
-            output += (remaining % extent) * self.strides[axis]
-            remaining /= extent
-        }
-        output
+        strided_index(self.input, self.strides, index)
     }
 }
 

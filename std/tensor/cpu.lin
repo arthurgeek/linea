@@ -628,6 +628,33 @@ test "CPU pad refuses a plan for a different storage length" {
     testing.assert(rejected_shape(input.pad_edges(plan, Float32(0.0))), "nonempty storage accepted for an empty source")?
 }
 
+fn forward_max[S: MaxPoolStorage[Float32], let rank: UInt64](input: S, plan: WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.max_pool_windows(plan)
+}
+
+fn forward_mean[S: MeanPoolStorage[Float32], let rank: UInt64](input: S, plan: WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.mean_pool_windows(plan)
+}
+
+fn forward_convolution[S: ConvolutionStorage[Float32], let rank: UInt64](input: S, kernel: S, plan: WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.convolve_windows(kernel, plan)
+}
+
+test "CPU windows reject mismatched sources and kernels before allocation" {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let one = allocator.handle().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    defer let two = allocator.handle().copy_slice([Float32(2.0), 3.0].as_slice()).unwrap()
+    let before = allocator.attempts()
+    let live = window_plan([UInt64(2)], [UInt64(1)], [UInt64(1)]).unwrap()
+    let empty = window_plan([UInt64(1)], [UInt64(2)], [UInt64(1)]).unwrap()
+    testing.assert(rejected_shape(forward_max(one, live)), "maximum accepted a short source")?
+    testing.assert(rejected_shape(forward_mean(one, live)), "mean accepted a short source")?
+    testing.assert(rejected_shape(forward_convolution(one, one, live)), "convolution accepted a short source")?
+    testing.assert(rejected_shape(forward_convolution(two, two, live)), "convolution accepted an oversized kernel")?
+    testing.assert(rejected_shape(forward_convolution(one, one, empty)), "empty output hid a short kernel")?
+    testing.assert_eq(allocator.attempts(), before, "invalid window plan attempted to allocate output")?
+}
+
 fn forward_argmax[S: ArgmaxStorage[Float32]](storage: S, plan: ArgmaxPlan[1]) -> Result[S.Indices, S.Error] where carries(.Ok: storage) {
     storage.argmax_coordinates(plan)
 }
