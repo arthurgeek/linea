@@ -598,6 +598,36 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
+fn rejected_shape[T: Release](sink result: Result[T, CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+}
+
+fn forward_concat[S: ConcatStorage[Float32]](left: S, right: S, plan: ConcatPlan[1]) -> Result[S, S.Error] where carries(.Ok: left) {
+    left.concatenate(right, plan)
+}
+
+test "CPU concat validates each source length independently" {
+    defer let one = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    defer let two = mem.system().copy_slice([Float32(2.0), 3.0].as_slice()).unwrap()
+    let plan = concat_plan([UInt64(1)], [UInt64(2)], 0).unwrap()
+    testing.assert(rejected_shape(forward_concat(two, two, plan)), "wrong left length accepted")?
+    testing.assert(rejected_shape(forward_concat(one, one, plan)), "wrong right length accepted")?
+    testing.assert(rejected_shape(forward_concat(two, one, plan)), "swapped lengths with the same total accepted")?
+}
+
+test "CPU pad refuses a plan for a different storage length" {
+    defer let input = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    let plan = pad_plan([UInt64(0)], [UInt64(1)], [UInt64(1)]).unwrap()
+    testing.assert(rejected_shape(input.pad_edges(plan, Float32(0.0))), "nonempty storage accepted for an empty source")?
+}
+
 fn forward_argmax[S: ArgmaxStorage[Float32]](storage: S, plan: ArgmaxPlan[1]) -> Result[S.Indices, S.Error] where carries(.Ok: storage) {
     storage.argmax_coordinates(plan)
 }
@@ -607,15 +637,7 @@ test "CPU argmax refuses a plan for a different storage length" {
     let empty = argmax_plan[2, 1]([UInt64(0), 1], 1, false).unwrap()
     let larger = argmax_plan[2, 1]([UInt64(2), 1], 1, false).unwrap()
     for plan in [empty, larger] {
-        let rejected = match forward_argmax(input, plan) {
-            Err(Shape) => true,
-            Err(_) => false,
-            Ok(output) => {
-                output.release()
-                false
-            },
-        }
-        testing.assert(rejected, "mismatched argmax storage was accepted")?
+        testing.assert(rejected_shape(forward_argmax(input, plan)), "mismatched argmax storage was accepted")?
     }
 }
 

@@ -159,18 +159,16 @@ fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], ax
     }
     var shape = copy(left)
     shape[axis] += right[axis]
-    let count = element_count(shape) else {
+    let lines = axis_line_plan(shape, axis) else {
         return .None
     }
+    let count = lines.length()
     if count == 0 {
         return .Some(.{ shape, count, blocks = 0, left_block = 0, right_block = 0 })
     }
     // Each subproduct of a live output is bounded by its checked count.
-    var suffix = UInt64(1)
-    for dimension in (axis + 1)..rank {
-        suffix *= shape[dimension]
-    }
-    let blocks = count / (shape[axis] * suffix)
+    let suffix = lines.stride()
+    let blocks = count / (lines.width() * suffix)
     .Some(.{
         shape,
         count,
