@@ -641,6 +641,17 @@ pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
     compiled.run(value)
 }
 
+/// Map each input and reduce in the ordinary device reduction order.
+pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
+    value: tensor.Tensor[I, rank, Resident[B, I]],
+    initial: T,
+    map: fn(value: I) -> T where carries(),
+    combine: fn(left: T, right: T) -> T where carries(),
+) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
+    let compiled = compile_map_reduce[I, T](map, combine)?
+    compiled.run(value, initial)
+}
+
 /// A reusable admitted map and reduction with no tensor or seed bound.
 @(opaque, copyable)
 struct CompiledMapReduce[phantom I: Element, phantom T: Element] {
@@ -673,17 +684,6 @@ impl[I: Element, T: Element] CompiledMapReduce[I, T] {
         let result: Resident[B, T] = completed(job)?
         tensor.Tensor.from_storage(result, [])
     }
-}
-
-/// Map each input and reduce in the ordinary device reduction order.
-pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
-    value: tensor.Tensor[I, rank, Resident[B, I]],
-    initial: T,
-    map: fn(value: I) -> T where carries(),
-    combine: fn(left: T, right: T) -> T where carries(),
-) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
-    let compiled = compile_map_reduce[I, T](map, combine)?
-    compiled.run(value, initial)
 }
 
 fn product_shape[V: Element](left: [UInt64; 2], right: [UInt64; 2]) -> Option[[UInt64; 2]] {

@@ -22,3 +22,8 @@ reduction tree and seed representation.
   $ grep -q 'OpExecutionMode .* DenormPreserve 64' "$1"
   $ linea dump-mlir --target=gpu --stage=image --function=sum_wide "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_map_reduce.lin" > combination.dis
   $ grep -q 'OpEntryPoint GLCompute .* "linea_reduce"' combination.dis
+
+The eager adapter is the only caller that requests the shift/add pair.
+
+  $ linea dump-mlir --target=gpu --stage=image --function=shift "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_map_reduce.lin" > eager.dis
+  $ grep -q 'OpEntryPoint GLCompute .* "linea_reduce"' eager.dis
