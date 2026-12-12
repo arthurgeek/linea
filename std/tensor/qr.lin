@@ -1,0 +1,178 @@
+import std.mem
+
+/// The economy factors of a CPU matrix, with orthonormal columns in q.
+struct Qr[T: FactorFloat + Owned, A: Allocator] {
+    q: Matrix[T, Cpu[A, T]],
+    r: Matrix[T, Cpu[A, T]],
+}
+
+impl[T: FactorFloat + Owned, A: Allocator] Release for Qr[T, A] {
+    fn release(sink self: Self) {
+        let Qr { q, r } = self
+        q.release()
+        r.release()
+    }
+}
+
+fn qr_zeroes[A: Allocator, T: FactorFloat + Owned](allocator: A, count: UInt64) -> Result[mem.Vec[T, A], LinearError] where carries(.Ok: allocator) {
+    var values: mem.Vec[T, A] = allocate_in(allocator, count).map_err(linear_error)?
+    for _ in UInt64(0)..count {
+        &values.push(T.cpu_zero()).unwrap()
+    }
+    .Ok(values)
+}
+
+fn qr_column_scale[T: FactorFloat + Owned](values: mem.Slice[T], width: UInt64, col: UInt64, pivot: UInt64, rows: UInt64) -> T {
+    var scale = T.cpu_zero()
+    for row in pivot..rows {
+        let magnitude = values[row * width + col].lu_magnitude()
+        if magnitude > scale {
+            scale = magnitude
+        }
+    }
+    scale
+}
+
+fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
+    inout values: mem.Vec[T, A],
+    reflector: mem.Slice[T],
+    tau: T,
+    width: UInt64,
+    col: UInt64,
+    pivot: UInt64,
+) -> Result[(), LinearError] {
+    let rows = reflector.length()
+    let scale = qr_column_scale(values.as_slice(), width, col, pivot, rows)
+    if scale == T.cpu_zero() {
+        return .Ok(())
+    }
+    var dot = T.cpu_zero()
+    for row in pivot..rows {
+        let normalized = values[row * width + col].lu_divide(scale)
+        dot = dot.cpu_add(reflector[row].cpu_multiply(normalized))
+    }
+    let correction = dot.cpu_multiply(tau)
+    for row in pivot..rows {
+        let index = row * width + col
+        let normalized_delta = reflector[row].cpu_multiply(correction)
+        let delta = normalized_delta.cpu_multiply(scale)
+        let current = copy(values[index])
+        let value = if delta.lu_finite() {
+            current.lu_subtract(delta)
+        } else {
+            // Scaling the subtraction can keep the result finite when the
+            // update itself is outside the element type's range.
+            current.lu_divide(scale).lu_subtract(normalized_delta).cpu_multiply(scale)
+        }
+        if !value.lu_finite() {
+            return .Err(.NonFiniteResult)
+        }
+        values[index] = value
+    }
+    .Ok(())
+}
+
+impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
+    /// Factor A as Q R with the smaller input extent as the inner dimension.
+    pub fn qr(self: Self) -> Result[Qr[T, S.Alloc], LinearError] where carries(.Ok: self) {
+        let shape = self.dimensions()
+        let rows = shape[0]
+        let columns = shape[1]
+        let inner = if rows < columns {
+            rows
+        } else {
+            columns
+        }
+        let source = self.data.cpu_values()
+        for i in UInt64(0)..source.length() {
+            if !source[i].lu_finite() {
+                return .Err(.NonFiniteInput)
+            }
+        }
+
+        let allocator = self.data.cpu_allocator()
+        defer var work: mem.Vec[T, S.Alloc] = allocate_in(allocator, source.length()).map_err(linear_error)?
+        for i in UInt64(0)..source.length() {
+            &work.push(copy(source[i])).unwrap()
+        }
+        let scratch_count = if inner == 0 {
+            UInt64(0)
+        } else {
+            rows
+        }
+        defer var reflector = qr_zeroes[S.Alloc, T](allocator, scratch_count)?
+        defer var coefficients = qr_zeroes[S.Alloc, T](allocator, inner)?
+        for pivot in UInt64(0)..inner {
+            let scale = qr_column_scale(work.as_slice(), columns, pivot, pivot, rows)
+            if scale == T.cpu_zero() {
+                continue
+            }
+            var squares = T.cpu_zero()
+            for row in pivot..rows {
+                let normalized = work[row * columns + pivot].lu_divide(scale)
+                reflector[row] = copy(normalized)
+                squares = squares.cpu_add(normalized.cpu_multiply(normalized))
+            }
+            let norm = squares.factor_root()
+            let leading = copy(reflector[pivot])
+            // Opposite signs avoid cancellation in the reflector denominator.
+            let diagonal = if leading < T.cpu_zero() {
+                norm
+            } else {
+                T.cpu_zero().lu_subtract(norm)
+            }
+            let denominator = leading.lu_subtract(diagonal)
+            let tau = diagonal.lu_subtract(leading).lu_divide(diagonal)
+            let rounded_diagonal = diagonal.cpu_multiply(scale)
+            if !rounded_diagonal.lu_finite() {
+                return .Err(.NonFiniteResult)
+            }
+            reflector[pivot] = T.lu_one()
+            for row in (pivot + 1)..rows {
+                let index = row * columns + pivot
+                reflector[row] = reflector[row].lu_divide(denominator)
+                work[index] = copy(reflector[row])
+            }
+            work[pivot * columns + pivot] = rounded_diagonal
+            coefficients[pivot] = copy(tau)
+            for col in (pivot + 1)..columns {
+                apply_qr_reflector(&work, reflector.as_slice(), tau, columns, col, pivot)?
+            }
+        }
+
+        defer var q_values = qr_zeroes[S.Alloc, T](allocator, rows * inner)?
+        for i in UInt64(0)..inner {
+            q_values[i * inner + i] = T.lu_one()
+        }
+        var pivot = inner
+        while pivot > 0 {
+            pivot -= 1
+            let tau = copy(coefficients[pivot])
+            if tau == T.cpu_zero() {
+                continue
+            }
+            reflector[pivot] = T.lu_one()
+            for row in (pivot + 1)..rows {
+                reflector[row] = copy(work[row * columns + pivot])
+            }
+            for col in pivot..inner {
+                apply_qr_reflector(&q_values, reflector.as_slice(), tau, inner, col, pivot)?
+            }
+        }
+
+        let q_storage: Cpu[S.Alloc, T] = .{ values = q_values }
+        let q_tensor: Result[Matrix[T, Cpu[S.Alloc, T]], CpuError] = Tensor.from_storage(q_storage, [rows, inner])
+        defer let q = q_tensor.map_err(linear_error)?
+        var r_values = qr_zeroes[S.Alloc, T](allocator, inner * columns)?
+        for row in UInt64(0)..inner {
+            for col in row..columns {
+                let index = row * columns + col
+                r_values[index] = copy(work[index])
+            }
+        }
+        let r_storage: Cpu[S.Alloc, T] = .{ values = r_values }
+        let r_tensor: Result[Matrix[T, Cpu[S.Alloc, T]], CpuError] = Tensor.from_storage(r_storage, [inner, columns])
+        let r = r_tensor.map_err(linear_error)?
+        .Ok(.{ q, r })
+    }
+}
