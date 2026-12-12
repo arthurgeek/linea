@@ -7672,6 +7672,22 @@ element bits. Device permutation copies resident elements and retains the
 allocation domain's dependencies through completion.
 See [ADR 0338](adr/0338-tensor-axis-permutation-copies-within-its-storage-domain.md).
 
+`tensor.reduce_axes_keep_dims(axes, seed, combine)` replaces each selected
+extent with one. `tensor.reduce_axes(axes, seed, combine)` instead drops the
+selected dimensions. Its expected tensor type supplies the result rank, which
+must match the input rank less the number of selected axes. Both operations
+require `AxisReductionStorage[T]`. Repeated or out-of-range axes, an
+incompatible result rank, and overflowing output counts report the storage's
+shape error before allocation.
+
+Each output starts at the seed, then applies `combine` to each contributing
+element in increasing row-major input order. The order in which the axis list
+names axes does not affect the fold. A group with no elements preserves the
+seed's bits. Results follow the input allocator and its dependencies.
+Admitted Float32 device combiners execute the fold on the device. Whole-tensor
+`reduce` keeps its existing tree reduction order.
+See [ADR 0339](adr/0339-tensor-axis-reductions-fold-in-row-major-order.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

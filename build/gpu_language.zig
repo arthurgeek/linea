@@ -62,6 +62,19 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     });
     permutation.dependOn(&permutation_tests.step);
     step.dependOn(&permutation_tests.step);
+    const axis_reduction = b.step("test-gpu-axis-reductions", "Require resident axis reductions on a real GPU");
+    const axis_tests = hardwareTests(b, compiler, runtime, "examples/tensor_axis_reduction.lin", "resident axis reductions", &.{
+        "resident axis reductions preserve group order and exact empty seeds",
+    });
+    const axis_shape = hardwareTests(b, compiler, runtime, "runtime/tests/gpu_runtime/axis_reduction_shape.lin", "resident axis reductions", &.{
+        "resident axis reductions refuse a forwarded plan for a different storage length",
+    });
+    axis_tests.addArg("-O3");
+    axis_shape.addArg("-O3");
+    axis_reduction.dependOn(&axis_tests.step);
+    axis_reduction.dependOn(&axis_shape.step);
+    step.dependOn(&axis_tests.step);
+    step.dependOn(&axis_shape.step);
     const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });

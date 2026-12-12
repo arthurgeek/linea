@@ -161,6 +161,9 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
  * checked broadcast. The submission retains its own uploaded metadata. */
 long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
                          unsigned long strides_at, unsigned long rank, unsigned long element_bytes);
+long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
+                           unsigned long input_shape_at, unsigned long kept_shape_at,
+                           unsigned long rank, unsigned long initial_bits);
 /* Successful admission consumes both independently owned pending handles. */
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,

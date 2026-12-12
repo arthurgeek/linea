@@ -3450,6 +3450,21 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return submit_outer(columns, rows, output, kernel, width, height, NULL, NULL);
 }
 
+static long dispatch_with_geometry(unsigned long input, unsigned long output,
+                                   struct gpu_kernel_selection image, const char *entry,
+                                   const uint32_t push[4], unsigned long groups,
+                                   const uint32_t *geometry, unsigned long bytes) {
+    const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
+    long allocation = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
+    if (allocation < 0) return allocation;
+    const unsigned long buffer = (unsigned long)allocation;
+    long result = linea_gpu_buffer_write(buffer, geometry, bytes);
+    if (result >= 0)
+        result = gpu_dispatch(input, buffer, output, image, entry, push, 16, groups, 0, NULL, NULL);
+    linea_gpu_buffer_drop(buffer);
+    return result;
+}
+
 static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
 #include <gpu_broadcast.inc>
 };
@@ -3501,16 +3516,79 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
         axes[axis * 2] = (uint32_t)dimensions[original];
         axes[axis * 2 + 1] = (uint32_t)strides[original];
     }
-    long metadata = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
-    long result = metadata;
-    if (metadata >= 0) {
-        const unsigned long buffer = (unsigned long)metadata;
-        result = linea_gpu_buffer_write(buffer, axes, bytes);
-        if (result >= 0)
-            result = gpu_dispatch(input, buffer, output, image, "linea_broadcast", push, sizeof(push), groups, 0, NULL, NULL);
-        linea_gpu_buffer_drop(buffer);
-    }
+    long result = dispatch_with_geometry(input, output, image, "linea_broadcast", push, groups, axes, bytes);
     free(axes);
+    return result;
+}
+
+long linea_gpu_reduce_axes(unsigned long input, unsigned long output, unsigned long kernel,
+                           unsigned long input_shape_at, unsigned long kept_shape_at,
+                           unsigned long rank, unsigned long initial_bits) {
+    const struct gpu_buffer *source = (const struct gpu_buffer *)(uintptr_t)input;
+    const struct gpu_buffer *target = (const struct gpu_buffer *)(uintptr_t)output;
+    if (!source || !target || !kernel || source->device != target->device ||
+        source->bytes % 4 || target->bytes % 4 || initial_bits > UINT32_MAX ||
+        (rank && (!input_shape_at || !kept_shape_at))) return -EINVAL;
+    const unsigned long input_count = source->bytes / 4;
+    const unsigned long output_count = target->bytes / 4;
+    if (rank > UINT32_MAX / 3 || input_count > UINT32_MAX / 4 || output_count > UINT32_MAX / 4)
+        return -EOVERFLOW;
+    struct gpu_kernel_selection image;
+    long status = kernel_image(source->device, kernel, 1u << 1, &image);
+    if (status < 0) return status;
+    if (image.input_bytes != 4 || image.right_bytes != 4 || image.output_bytes != 4) return -EINVAL;
+    image.linear_grid = 1;
+    image.tune_workgroup = 0;
+    uint32_t push[4] = { (uint32_t)output_count, (uint32_t)rank, 0, (uint32_t)initial_bits };
+    const uint64_t *input_shape = (const uint64_t *)(uintptr_t)input_shape_at;
+    const uint64_t *kept_shape = (const uint64_t *)(uintptr_t)kept_shape_at;
+    unsigned long kept_count = 1;
+    int input_empty = 0, output_empty = 0;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const uint64_t extent = input_shape[axis], kept = kept_shape[axis];
+        if (kept != extent && kept != 1) return -EINVAL;
+        if (output_count) {
+            if (!kept || kept > output_count / kept_count) return -EINVAL;
+            kept_count *= kept;
+        }
+        input_empty |= !extent;
+        output_empty |= !kept;
+    }
+    if (input_empty != !input_count || output_empty != !output_count) return -EINVAL;
+    if (!output_count)
+        return gpu_dispatch(input, input, output, image, "linea_axis_reduce", push, sizeof(push), 0, 0, NULL, NULL);
+    if (kept_count != output_count || input_count % output_count) return -EINVAL;
+    const unsigned long groups = ceil_div(output_count, gpu_workgroup_width);
+    push[2] = (uint32_t)(input_count / output_count);
+    if (!input_count || !rank) {
+        if (!rank && input_count != 1) return -EINVAL;
+        return gpu_dispatch(input, input, output, image, "linea_axis_reduce", push, sizeof(push), groups, 0, NULL, NULL);
+    }
+
+    unsigned long stride = 1;
+    for (unsigned long axis = rank; axis > 0; --axis) {
+        const uint64_t extent = input_shape[axis - 1];
+        if (extent > input_count / stride) return -EINVAL;
+        stride *= extent;
+    }
+    if (stride != input_count) return -EINVAL;
+
+    const unsigned long bytes = rank * 3 * sizeof(uint32_t);
+    if (bytes > source->device->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
+    uint32_t *geometry = calloc(rank * 3, sizeof(uint32_t));
+    if (!geometry) return -ENOMEM;
+    stride = 1;
+    for (unsigned long axis = 0; axis < rank; ++axis) {
+        const unsigned long original = rank - 1 - axis;
+        const uint32_t extent = (uint32_t)input_shape[original];
+        const uint32_t kept = (uint32_t)kept_shape[original];
+        geometry[axis * 3] = (uint32_t)stride;
+        geometry[axis * 3 + 1] = kept;
+        geometry[axis * 3 + 2] = extent / kept;
+        stride *= extent;
+    }
+    const long result = dispatch_with_geometry(input, output, image, "linea_axis_reduce", push, groups, geometry, bytes);
+    free(geometry);
     return result;
 }
 
