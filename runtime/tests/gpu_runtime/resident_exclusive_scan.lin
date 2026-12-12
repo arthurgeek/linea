@@ -5,12 +5,8 @@ fn add(left: Float32, right: Float32) -> Float32 {
     left + right
 }
 
-fn main() -> UInt8 {
-    defer let device = match gpu.Device.open() {
-        Ok(value) => value,
-        Err(Unavailable) => return 0,
-        Err(_) => return 1,
-    }
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
     var samples: [Float32; 210] = mem.filled(0.0)
     for index in UInt64(0)..210 {
         samples[index] = Float32(100 * (index / 105) + index % 35 + 1)
@@ -22,13 +18,13 @@ fn main() -> UInt8 {
     defer let inclusive = gpu.download(included).unwrap()
     defer let exclusive = gpu.download(excluded).unwrap()
     if included.dimensions() != [UInt64(2), 3, 35] || excluded.dimensions() != [UInt64(2), 3, 35] {
-        return 2
+        return .Ok(2)
     }
     for index in UInt64(0)..210 {
         let value = 100 * (index / 105) + index % 35 + 1
         let coordinate = index / 35 % 3
         if inclusive[index] != Float32((coordinate + 1) * value) || exclusive[index] != Float32(coordinate * value) {
-            return 3
+            return .Ok(3)
         }
     }
 
@@ -38,14 +34,14 @@ fn main() -> UInt8 {
     defer let prefixes = precise.cumulative_sum(0).unwrap()
     defer let bits = gpu.download(prefixes).unwrap()
     if bits[0] != 16777216.0 || bits[1] != 16777216.0 || bits[2].to_bits() != 0 || bits[3].to_bits() != 1 || bits[4].to_bits() != 2 {
-        return 4
+        return .Ok(4)
     }
     let none: [Float32; 0] = []
     defer let empty = device.upload(none.as_slice(), [UInt64(2), 0]).unwrap()
     defer let scanned = empty.cumulative_sum(1).unwrap()
     defer let empty_values = gpu.download(scanned).unwrap()
     if scanned.dimensions() != [UInt64(2), 0] || empty_values.length() != 0 {
-        return 5
+        return .Ok(5)
     }
     let nan = Float32.from_bits(2143289344)
     let negative_zero = Float32.from_bits(2147483648)
@@ -53,7 +49,20 @@ fn main() -> UInt8 {
     defer let seed = singleton.scan_axis(0, negative_zero, add, exclusive: true).unwrap()
     defer let seed_values = gpu.download(seed).unwrap()
     if seed_values[0].to_bits() != 2147483648 {
-        return 6
+        return .Ok(6)
     }
-    0
+    let unordered = Float32.from_bits(4290772993)
+    defer let maxima_input = device.upload([negative_zero, 0.0, unordered, 5.0].as_slice(), [UInt64(4)]).unwrap()
+    defer let inclusive_maxima = maxima_input.cumulative_max(0).unwrap()
+    defer let exclusive_maxima = maxima_input.cumulative_max(0, exclusive: true).unwrap()
+    defer let inclusive_bits = gpu.download(inclusive_maxima).unwrap()
+    defer let exclusive_bits = gpu.download(exclusive_maxima).unwrap()
+    let max_bits = [UInt32(2147483648), 0, 2143289344, 2143289344]
+    let exclusive_max_bits = [UInt32(4286578688), 2147483648, 0, 2143289344]
+    for index in UInt64(0)..4 {
+        if inclusive_bits[index].to_bits() != max_bits[index] || exclusive_bits[index].to_bits() != exclusive_max_bits[index] {
+            return .Ok(7)
+        }
+    }
+    .Ok(0)
 }

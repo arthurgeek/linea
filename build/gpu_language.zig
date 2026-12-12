@@ -7,6 +7,7 @@ const checked_wide_programs = [_][]const u8{
 };
 
 const programs = [_][]const u8{
+    "runtime/tests/gpu_runtime/resident_exclusive_scan.lin",
     "runtime/tests/gpu_runtime/numerical_map.lin",
     "runtime/tests/gpu_runtime/numerical_bits.lin",
     "runtime/tests/gpu_runtime/numerical_words.lin",
