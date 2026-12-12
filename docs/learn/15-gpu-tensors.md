@@ -624,8 +624,9 @@ different ranks.
 
 On macOS with MoltenVK available, `nix develop --command zig build
 test-gpu-pointwise-fusion` checks the actual Vulkan calls for both forms.
-Each run requires one compute dispatch, one queue submission, and two
-device buffers and allocations, one each for the input and final output.
+Each run requires one compute dispatch and one queue submission. A unary
+chain uses two device buffers and two allocations, one for the input and
+one for the result. A zip uses three of each for its two inputs and result.
 
 <!-- guide: check requires an available GPU device -->
 ```linea
