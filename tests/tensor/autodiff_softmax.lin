@@ -160,6 +160,73 @@ fn infinite_seed() -> Bool {
     gradient.values()[0].to_bits() == 2143289344 && gradient.values()[1].to_bits() == 4286578688
 }
 
+fn log_loss_reference(logits: [Float64; 4]) -> Float64 {
+    // Select the low logit in each column. Their log probabilities are
+    // finite even when the corresponding exponential rounds to zero.
+    let first_gap = logits[2] - logits[0]
+    let second_gap = logits[1] - logits[3]
+    (1.0 + first_gap.exp()).ln() - first_gap + (1.0 + second_gap.exp()).ln() - second_gap
+}
+
+fn log_softmax_loss() -> Bool {
+    let logits = [Float64(1000.0), -1001.0, -1000.0, 1001.0]
+    let shape = [UInt64(2), 2]
+    defer let input = tensor.from_slice_typed(logits.as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(0.0), -1.0, -1.0, 0.0].as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    match &tape.log_softmax(0, 0) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let leaf = &tape.input(input).unwrap()
+    match &tape.log_softmax(leaf, 2) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let normalized = &tape.log_softmax(leaf, 0).unwrap()
+    defer let probabilities = tape.value(normalized).unwrap()
+    defer let gradients = tape.backward_seeded(normalized, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    let loss = -probabilities.values()[1] - probabilities.values()[2]
+    if normalized != 1 || probabilities.dimensions() != shape || loss != log_loss_reference(logits) {
+        return false
+    }
+    let step = Float64(0.0001)
+    for i in UInt64(0)..4 {
+        var plus = copy(logits)
+        var minus = copy(logits)
+        plus[i] += step
+        minus[i] -= step
+        let estimate = (log_loss_reference(plus) - log_loss_reference(minus)) / (2.0 * step)
+        if !((gradient.values()[i] - estimate).abs() <= 0.00000001) {
+            return false
+        }
+    }
+    true
+}
+
+fn log_softmax_probability() -> Bool {
+    let shape = [UInt64(2), 2]
+    let infinity = Float32.from_bits(2139095040)
+    defer let input = tensor.from_slice_typed([Float32(4096.0), 4097.0, -infinity, 3.0].as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed([Float32(2.0), -3.0, 0.0, 1.0].as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    let normalized = &tape.log_softmax(leaf, 1).unwrap()
+    defer let values = tape.value(normalized).unwrap()
+    defer let gradients = tape.backward_seeded(normalized, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    let log_mass = (Float64(1.0) + Float64(-1.0).exp()).ln()
+    let p = (-1.0 - log_mass).exp()
+    let expected = [2.0 + p, -2.0 - p]
+    for i in UInt64(0)..2 {
+        if !((Float64(gradient.values()[i]) - expected[i]).abs() <= 0.000001) {
+            return false
+        }
+    }
+    (Float64(values.values()[0]) + 1.0 + log_mass).abs() <= 0.000001 && (Float64(values.values()[1]) + log_mass).abs() <= 0.000001 && values.values()[2].to_bits() == 4286578688 && values.values()[3].to_bits() == 0 && gradient.values()[2].to_bits() == 0 && gradient.values()[3].to_bits() == 0
+}
+
 fn main() -> UInt8 {
     if !strided_softmax() {
         return 1
@@ -178,6 +245,12 @@ fn main() -> UInt8 {
     }
     if !infinite_seed() {
         return 6
+    }
+    if !log_softmax_loss() {
+        return 7
+    }
+    if !log_softmax_probability() {
+        return 8
     }
     0
 }

@@ -7779,6 +7779,12 @@ probability-weighted sum of incoming gradients on that line. Backward uses
 the same compensation for that weighted sum when its arithmetic stays
 finite. A nonfinite intermediate uses the ordinary scalar addition and
 clears the correction. Empty lines produce no values or gradients.
+`log_softmax` preserves the shape and subtracts the logarithm of the centered
+weight sum from each centered logit. A finite centered logit can therefore
+produce a finite log probability even when its exponential rounds to zero.
+Backward subtracts the exponentiated log probability times the sum of the
+incoming line gradients from each incoming gradient. It uses the same axis
+order, compensation and nonfinite sum handling as `softmax`.
 
 `backward(output)` starts with gradient one for a one-element output.
 `backward_seeded(output, seed)` accepts a seed tensor of the output shape.
