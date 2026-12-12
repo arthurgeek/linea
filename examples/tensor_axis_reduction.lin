@@ -41,13 +41,16 @@ fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Fl
 fn main() -> Result[UInt8, CenterError] {
     defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]])?
     defer let output = centered(input)?
-    let expected = [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0]
     let values = output.values()
-    if values != expected.as_slice() {
-        return .Ok(1)
-    }
     println("[{values[0]}, {values[1]}, {values[2]}], [{values[3]}, {values[4]}, {values[5]}]")?
     .Ok(0)
+}
+
+test "centering subtracts the mean of each row independently" {
+    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]]).unwrap()
+    defer let output = centered(input).unwrap()
+    let expected = [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0]
+    testing.assert_eq(output.values(), expected.as_slice(), "wrong centered rows")
 }
 
 test "resident axis reductions preserve group order and exact empty seeds" {

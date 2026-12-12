@@ -2,8 +2,8 @@
 
 Follow the axis-reduction contract in the
 [tensor expansion specification](../specs/2026-11-30-tensor-library-expansion-design.md).
-This branch is based on the reshape and broadcasting work in PR #226.
-Axis reduction can be delivered independently of permutation.
+Axis reduction shares the tensor storage interface with reshape and broadcasting.
+It folds each group directly in source order.
 
 ## Contract
 
