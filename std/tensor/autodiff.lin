@@ -145,6 +145,12 @@ struct GradientScan {
 }
 
 @(copyable, derive(Release))
+struct GradientNormalization {
+    axis: UInt64,
+    logarithmic: Bool,
+}
+
+@(copyable, derive(Release))
 enum GradientOp[let rank: UInt64] {
     Input,
     Binary(GradientBinary),
@@ -163,7 +169,7 @@ enum GradientOp[let rank: UInt64] {
     CumulativeSum(GradientScan),
     AxisTotal(Option[UInt64]),
     AxisMaximum(UInt64),
-    SoftmaxAxis(UInt64),
+    NormalizeAxis(GradientNormalization),
     Matmul([UInt64; 3]),
     OpaqueMap,
 }
@@ -610,6 +616,15 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
 
     /// Normalize along one axis after centering each line at its maximum.
     pub fn softmax(inout self: Self, input: UInt64, axis: UInt64) -> Result[UInt64, GradientError] {
+        &self.normalize_axis(input, axis, logarithmic: false)
+    }
+
+    /// Compute log probabilities along an axis directly from centered logits.
+    pub fn log_softmax(inout self: Self, input: UInt64, axis: UInt64) -> Result[UInt64, GradientError] {
+        &self.normalize_axis(input, axis, logarithmic: true)
+    }
+
+    fn normalize_axis(inout self: Self, input: UInt64, axis: UInt64, logarithmic: Bool) -> Result[UInt64, GradientError] {
         if input >= self.nodes.length() {
             return .Err(.UnknownNode)
         }
@@ -636,19 +651,34 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                 var correction = T.cpu_zero()
                 for coordinate in UInt64(0)..line.width {
                     let index = origin + coordinate * line.stride
-                    let weight = self.values[source.start + index].gradient_subtract(maximum).gradient_exp()
-                    self.values[start + index] = copy(weight)
+                    let centered = self.values[source.start + index].gradient_subtract(maximum)
+                    let weight = centered.gradient_exp()
+                    self.values[start + index] = if logarithmic {
+                        centered
+                    } else {
+                        copy(weight)
+                    }
                     let (next, lost) = compensated_add(total, correction, weight, add_gradient[T], subtract_gradient[T])
                     total = next
                     correction = lost
                 }
+                let normalizer = if logarithmic {
+                    total.gradient_ln()
+                } else {
+                    total
+                }
                 for coordinate in UInt64(0)..line.width {
                     let index = start + origin + coordinate * line.stride
-                    self.values[index] = self.values[index].gradient_divide(total)
+                    let value = copy(self.values[index])
+                    self.values[index] = if logarithmic {
+                        value.gradient_subtract(normalizer)
+                    } else {
+                        value.gradient_divide(normalizer)
+                    }
                 }
             }
         }
-        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .SoftmaxAxis(axis)))
+        .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .NormalizeAxis(GradientNormalization { axis = axis, logarithmic = logarithmic })))
     }
 
     pub fn value(self: Self, node: UInt64) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
@@ -950,34 +980,44 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                         adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + index])
                     }
                 },
-                SoftmaxAxis(axis) => {
+                NormalizeAxis(normalization) => {
                     active[node.left] = true
                     if node.count == 0 {
                         continue
                     }
                     let source = nodes[node.left].adjoint_start
-                    let line = axis_line_plan(node.shape, axis).unwrap()
+                    let line = axis_line_plan(node.shape, normalization.axis).unwrap()
                     for group in UInt64(0)..(node.count / line.width) {
                         let origin = line.line_origin(group)
-                        var dot = T.cpu_zero()
+                        var total = T.cpu_zero()
                         var correction = T.cpu_zero()
                         for coordinate in UInt64(0)..line.width {
                             let index = origin + coordinate * line.stride
-                            let weight = self.values[node.start + index].cpu_multiply(adjoints[node.adjoint_start + index])
-                            let (next, lost) = compensated_add(dot, correction, weight, add_gradient[T], subtract_gradient[T])
+                            let incoming = copy(adjoints[node.adjoint_start + index])
+                            let term = if normalization.logarithmic {
+                                incoming
+                            } else {
+                                self.values[node.start + index].cpu_multiply(incoming)
+                            }
+                            let (next, lost) = compensated_add(total, correction, term, add_gradient[T], subtract_gradient[T])
                             if gradient_finite(next) && gradient_finite(lost) {
-                                dot = next
+                                total = next
                                 correction = lost
                             } else {
                                 // Preserve ordinary scalar behavior for nonfinite sums.
-                                dot = dot.cpu_add(weight)
+                                total = total.cpu_add(term)
                                 correction = T.cpu_zero()
                             }
                         }
                         for coordinate in UInt64(0)..line.width {
                             let index = origin + coordinate * line.stride
-                            let incoming = adjoints[node.adjoint_start + index].gradient_subtract(dot)
-                            let contribution = self.values[node.start + index].cpu_multiply(incoming)
+                            let incoming = copy(adjoints[node.adjoint_start + index])
+                            let value = copy(self.values[node.start + index])
+                            let contribution = if normalization.logarithmic {
+                                incoming.gradient_subtract(value.gradient_exp().cpu_multiply(total))
+                            } else {
+                                value.cpu_multiply(incoming.gradient_subtract(total))
+                            }
                             let target = source + index
                             adjoints[target] = adjoints[target].cpu_add(contribution)
                         }
