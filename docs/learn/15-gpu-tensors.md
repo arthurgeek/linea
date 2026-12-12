@@ -269,6 +269,10 @@ to return to the original domain. Prime and composite lengths are supported.
 Use `real.fft_axes(imaginary, [UInt64(0), 1])` for a two-dimensional
 transform. The same two result buffers hold the intermediate values
 between axes. `ifft_axes` applies the inverse along the selected axes.
+The transforms rescale very large or tiny lines internally. Each line has
+its own scale, so a large signal in one row cannot drown out a small
+signal in another. Within a line, widely different magnitudes can still
+lose precision, and the final values must fit the chosen element type.
 
 For a real signal, `samples.rfft(axis)` returns the real and imaginary
 parts of the nonnegative frequencies. A line of length five stores three

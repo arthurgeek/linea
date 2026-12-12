@@ -7853,6 +7853,11 @@ input dtype when storing results. The implementation uses radix two for
 powers of two and Bluestein's algorithm for other lengths. Empty lines
 produce empty results, and singleton lines preserve their bits. A shape
 mismatch, invalid axis, or unrepresentable workspace reports `CpuError.Shape`.
+Extreme finite lines are scaled by a power of two before the first rotation.
+The scale is removed together with any inverse normalization, independently
+for each line. This limits intermediate overflow and underflow. It cannot
+prevent rounding or cancellation, preserve every tiny component alongside
+a much larger one, or represent results outside the output dtype's range.
 The `fft_axes(imaginary, axes)` and `ifft_axes(imaginary, axes)` forms
 transform distinct axes in the supplied order. They round to the input
 dtype after each axis, as a sequence of the one-axis forms does. Duplicate

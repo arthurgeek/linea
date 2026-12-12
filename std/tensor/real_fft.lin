@@ -9,16 +9,6 @@ fn half_spectrum_width(width: UInt64) -> UInt64 {
     }
 }
 
-fn real_fourier_work(count: UInt64, width: UInt64) -> Result[UInt64, CpuError] {
-    if count == 0 {
-        return .Ok(0)
-    }
-    let work = fft_work_length(width) else {
-        return .Err(.Shape)
-    }
-    .Ok(work)
-}
-
 fn real_fourier_zeroes[A: Allocator, T: FftFloat + Owned](allocator: A, count: UInt64) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     var values: mem.Vec[T, A] = allocate_in(allocator, count)?
     for _ in UInt64(0)..count {
@@ -29,6 +19,23 @@ fn real_fourier_zeroes[A: Allocator, T: FftFloat + Owned](allocator: A, count: U
 
 fn real_frequency_bin(coordinate: UInt64, width: UInt64) -> Bool {
     coordinate == 0 || (width % 2 == 0 && coordinate == width / 2)
+}
+
+test "Fourier inverse normalizes large and subnormal lines before rounding" {
+    let large = Float64(1e308)
+    let small = Float64.from_bits(1)
+    let shape = [UInt64(2), 2]
+    defer let real = from_slice_typed([large, small, large, small].as_slice(), shape).unwrap()
+    let zero: [Float64; 4] = mem.filled(0.0)
+    defer let imag = from_slice_typed(zero.as_slice(), shape).unwrap()
+    let (first, second) = real.ifft(imag, 0).unwrap()
+    defer let re = first
+    defer let im = second
+    defer let restored = real.irfft(imag, 0, 2).unwrap()
+    let expected = [large, small, 0.0, 0.0]
+    testing.assert_eq(re.values(), expected.as_slice(), "complex inverse lost the normalized magnitude")?
+    testing.assert_eq(im.values(), zero.as_slice(), "complex inverse introduced imaginary values")?
+    testing.assert_eq(restored.values(), expected.as_slice(), "real inverse lost the normalized magnitude")
 }
 
 test "Fourier real transforms retain the last imaginary bin for odd lengths" {
@@ -61,7 +68,7 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
         let count = element_count(shape) else {
             return .Err(.Shape)
         }
-        let work = real_fourier_work(line.length(), width)?
+        let work = fourier_work(line.length(), width)?
         let allocator = self.data.cpu_allocator()
         let source = self.data.cpu_values()
         defer var real = if work == 1 {
@@ -106,7 +113,7 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
         let line = axis_line_plan(shape, axis) else {
             return .Err(.Shape)
         }
-        let work = real_fourier_work(line.length(), width)?
+        let work = fourier_work(line.length(), width)?
         let allocator = self.data.cpu_allocator()
         let real_values = self.data.cpu_values()
         if work <= 1 {

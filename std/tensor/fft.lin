@@ -66,6 +66,16 @@ fn fft_work_length(width: UInt64) -> Option[UInt64] {
     .Some(work)
 }
 
+fn fourier_work(count: UInt64, width: UInt64) -> Result[UInt64, CpuError] {
+    if count == 0 {
+        return .Ok(0)
+    }
+    let work = fft_work_length(width) else {
+        return .Err(.Shape)
+    }
+    .Ok(work)
+}
+
 test "Fourier workspace bounds include Bluestein padding" {
     // A pair occupies 16 bytes. The largest representable power-of-two
     // workspace holds 2^59 pairs, or a Bluestein line just below 2^58.
@@ -186,14 +196,7 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
             if plans[axis].is_some() {
                 return .Err(.Shape)
             }
-            let work = if line.length() == 0 {
-                UInt64(0)
-            } else {
-                let work_length = fft_work_length(line.width()) else {
-                    return .Err(.Shape)
-                }
-                work_length
-            }
+            let work = fourier_work(line.length(), line.width())?
             plans[axis] = .Some(.{ stride = line.stride(), work })
         }
         let allocator = self.data.cpu_allocator()
@@ -232,6 +235,25 @@ test "Fourier complex tone selects the positive frequency and inverts at unit am
     .Ok(())
 }
 
+test "Fourier Bluestein preserves extreme impulses on adjacent lines" {
+    let large = Float64(1e308)
+    let small = Float64.from_bits(1)
+    let shape = [UInt64(2), 3]
+    defer let input = from_slice_typed([large, 0.0, 0.0, small, 0.0, 0.0].as_slice(), shape).unwrap()
+    let zero: [Float64; 6] = mem.filled(0.0)
+    defer let imag = from_slice_typed(zero.as_slice(), shape).unwrap()
+    let (first, second) = input.fft(imag, 1).unwrap()
+    defer let re = first
+    defer let im = second
+    for i in UInt64(0)..3 {
+        testing.assert((re.values()[i] / large - 1.0).abs() < 1e-14, "large impulse overflowed")?
+        testing.assert(im.values()[i].abs() / large < 1e-14, "large impulse acquired a phase")?
+        testing.assert_eq(re.values()[3 + i], small, "small impulse lost its scale")?
+        testing.assert_eq(im.values()[3 + i].abs(), Float64(0.0), "small impulse acquired a phase")?
+    }
+    .Ok(())
+}
+
 test "Fourier transforms normalize both axes independently" {
     let shape = [UInt64(2), 2]
     defer let real = from_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), shape).unwrap()
@@ -248,7 +270,45 @@ test "Fourier transforms normalize both axes independently" {
     testing.assert_eq(restored_imag.values(), imag.values(), "inverse introduced imaginary terms")
 }
 
+// Reserve one exponent bit per radix-two stage for magnitude growth.
+// Bluestein multiplies two forward spectra before its unnormalized inverse,
+// so allow three transforms plus room for complex components and rounding.
+// The workspace is a power of two no larger than 2^59.
+fn fourier_scale(line: mem.Slice[FftPair], width: UInt64) -> Float64 {
+    var peak = Float64(0.0)
+    for index in UInt64(0)..width {
+        let re = line[index].0.abs()
+        let im = line[index].1.abs()
+        if re > peak {
+            peak = re
+        }
+        if im > peak {
+            peak = im
+        }
+    }
+    let exponent = peak.to_bits() >> 52
+    if peak == 0.0 || exponent == 2047 {
+        return 1.0
+    }
+    let stages = (Float64(line.length()).to_bits() >> 52) - 1023
+    let reserve = if line.length() == width {
+        stages + 1
+    } else {
+        3 * stages + 3
+    }
+    if exponent + reserve > 2046 {
+        let shift = exponent + reserve - 2046
+        return Float64.from_bits((UInt64(1023) - shift) << 52)
+    }
+    // Lift uniformly tiny lines before rotating or normalizing them.
+    if exponent < 512 {
+        return Float64.from_bits(UInt64(1535) << 52)
+    }
+    1.0
+}
+
 struct FourierBuffers[A: Allocator] {
+    scale: Float64,
     roots: mem.Vec[FftPair, A],
     line: mem.Vec[FftPair, A],
     chirp: mem.Vec[FftPair, A],
@@ -257,7 +317,7 @@ struct FourierBuffers[A: Allocator] {
 
 impl[A: Allocator] Release for FourierBuffers[A] {
     fn release(sink self: Self) {
-        let FourierBuffers { roots, line, chirp, kernel } = self
+        let FourierBuffers { scale: _, roots, line, chirp, kernel } = self
         roots.release()
         line.release()
         chirp.release()
@@ -290,24 +350,30 @@ impl[A: Allocator] FourierBuffers[A] {
         if bluestein {
             prepare_chirp(&chirp, &kernel, roots.as_slice())
         }
-        .Ok(.{ roots, line, chirp, kernel })
+        .Ok(.{ scale = 1.0, roots, line, chirp, kernel })
     }
 
     fn load(inout self: Self, coordinate: UInt64, re: Float64, im: Float64, inverse: Bool) {
-        let value = if inverse {
+        self.line[coordinate] = if inverse {
             (re, -im)
         } else {
             (re, im)
-        }
-        self.line[coordinate] = if self.chirp.length() != 0 {
-            complex_product(value, self.chirp[coordinate])
-        } else {
-            value
         }
     }
 
     fn transform(inout self: Self, width: UInt64) {
         let work = self.line.length()
+        self.scale = fourier_scale(self.line.as_slice(), width)
+        if self.scale != 1.0 || self.chirp.length() != 0 {
+            for index in UInt64(0)..width {
+                let value = (self.line[index].0 * self.scale, self.line[index].1 * self.scale)
+                self.line[index] = if self.chirp.length() != 0 {
+                    complex_product(value, self.chirp[index])
+                } else {
+                    value
+                }
+            }
+        }
         for index in width..work {
             self.line[index] = (0.0, 0.0)
         }
@@ -327,10 +393,10 @@ impl[A: Allocator] FourierBuffers[A] {
             copy(self.line[coordinate])
         }
         if inverse {
-            let divisor = Float64(width)
+            let divisor = Float64(width) * self.scale
             (value.0 / divisor, -value.1 / divisor)
         } else {
-            value
+            (value.0 / self.scale, value.1 / self.scale)
         }
     }
 }
