@@ -176,6 +176,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
+        "gpu.resident casts round integer ties to even and preserve shape",
         "gpu.pending batched products preserve batch order and reject oversized results",
         "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.pending row gather stages host indices before a dependent map",

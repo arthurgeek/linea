@@ -1,5 +1,6 @@
 import std.mem
 import std.tensor
+import std.testing
 
 internal trait ResidentCastTo[U: Element] {
     fn cast_component(self: Self) -> U where carries()
@@ -92,4 +93,21 @@ pub fn cast[U: Element, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
     value: tensor.Tensor[T, rank, Resident[B, T]],
 ) -> Result[tensor.Tensor[U, rank, Resident[B, U]], GpuError] where T: ResidentCastTo[U], carries(.Ok: value) {
     map(value, cast_element[T, U])
+}
+
+test "resident casts round integer ties to even and preserve shape" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let shape = [UInt64(1), 2]
+    let input = device.upload([UInt32(16777217), 16777219].as_slice(), shape).unwrap()
+    let converted: Result[tensor.Matrix[Float32, Storage], GpuError] = cast(input)
+    defer let output = converted.unwrap()
+    input.release()
+    defer let actual = download(output).unwrap()
+    let expected = [Float32(16777216.0), 16777220.0]
+    testing.assert_eq(output.dimensions(), shape, "cast changed dimensions")?
+    testing.assert_eq(actual.as_slice(), expected.as_slice(), "cast rounded a halfway value incorrectly")?
 }
