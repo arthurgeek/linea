@@ -786,6 +786,23 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         self.data.cpu_values()
     }
 
+    /// Copy the requested indices along one axis in the supplied order.
+    pub fn gather_axis(self: Self, axis: UInt64, ids: mem.Slice[UInt32]) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        let plan = gather_axis_plan(self.shape, axis, ids) else {
+            return .Err(.Shape)
+        }
+        if plan.count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        var values: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.count)?
+        for index in UInt64(0)..plan.count {
+            &values.push(copy(source[plan.source_index(ids, index)])).unwrap()
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values }
+        Tensor.from_storage(storage, plan.output)
+    }
+
     /// Stably order each axis line using a strict weak comparison.
     pub fn sort_axis_by[F: inout fn(read left: T, read right: T) -> Bool](self: Self, axis: UInt64, inout less: F) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
         let plan = axis_line_plan(self.shape, axis) else {

@@ -436,6 +436,11 @@ Use `&tape.gather_rows(table, ids)` for an embedding lookup on a rank-two
 node. The tape snapshots the `UInt32` indices it needs. When an index occurs
 more than once, its source row receives the sum of those gradient contributions
 in selection order.
+For a CPU tensor of any rank with a valid axis, `input.gather_axis(1, ids)`
+selects coordinates along axis one in the order supplied by the UInt32 slice.
+For shape `[2, 3, 4]` and indices `[2, 0, 2, 1]`, the result has shape
+`[2, 4, 4]`. The corresponding tape operation is `&tape.gather_axis(node, 1, ids)`.
+The two selections of coordinate two both contribute to its gradient.
 `&tape.scatter_add_rows(updates, ids, row_count)` adds updates into a fresh output
 in source order. Backward gives each update the gradient of its destination row,
 even when several updates share that destination.

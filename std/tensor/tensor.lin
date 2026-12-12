@@ -591,9 +591,9 @@ impl RowGatherPlan {
     }
 }
 
-fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
-    for row in UInt64(0)..ids.length() {
-        if UInt64(ids[row]) >= rows {
+fn axis_ids_in_bounds(ids: mem.Slice[UInt32], extent: UInt64) -> Bool {
+    for index in UInt64(0)..ids.length() {
+        if UInt64(ids[index]) >= extent {
             return false
         }
     }
@@ -603,10 +603,38 @@ fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
 internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
     let input_count = element_count(input)?
     let output_count = element_count([ids.length(), input[1]])?
-    if !row_ids_in_bounds(ids, input[0]) {
+    if !axis_ids_in_bounds(ids, input[0]) {
         return .None
     }
     .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
+}
+
+struct GatherAxisPlan[let rank: UInt64] {
+    output: [UInt64; rank],
+    source_width: UInt64,
+    output_width: UInt64,
+    stride: UInt64,
+    count: UInt64,
+}
+
+impl[let rank: UInt64] GatherAxisPlan[rank] {
+    fn source_index(self: Self, ids: mem.Slice[UInt32], index: UInt64) -> UInt64 {
+        let coordinate = index / self.stride
+        let line = (coordinate / self.output_width) * self.stride + index % self.stride
+        let origin = axis_line_origin(line, self.source_width, self.stride)
+        origin + UInt64(ids[coordinate % self.output_width]) * self.stride
+    }
+}
+
+fn gather_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32]) -> Option[GatherAxisPlan[rank]] {
+    let source = axis_line_plan(input, axis)?
+    if !axis_ids_in_bounds(ids, source.width) {
+        return .None
+    }
+    var output = copy(input)
+    output[axis] = ids.length()
+    let count = element_count(output)?
+    .Some(.{ output, source_width = source.width, output_width = ids.length(), stride = source.stride, count })
 }
 
 @opaque
@@ -636,7 +664,7 @@ impl RowScatterPlan {
 }
 
 internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: UInt64) -> Option[RowScatterPlan] where carries(.Some: ids) {
-    if ids.length() != input[0] || !row_ids_in_bounds(ids, rows) {
+    if ids.length() != input[0] || !axis_ids_in_bounds(ids, rows) {
         return .None
     }
     let output = [rows, input[1]]

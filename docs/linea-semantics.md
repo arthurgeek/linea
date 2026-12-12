@@ -7767,6 +7767,10 @@ Rank-two `matmul` records the ordinary matrix product.
 extents and matching contraction extents. It multiplies and differentiates
 each pair of matrices independently, in leading-coordinate order. A zero
 contraction extent contributes zero to each output and has no input gradients.
+`gather_axis(input, axis, ids)` records the CPU gather and saves the indices
+needed by backward. The reverse pass adds each seed to its input coordinate
+in row-major output order. Repeated indices each contribute, and unselected
+coordinates retain zero adjoints. Empty results have no input contributions.
 `gather_rows` takes a rank-two node and a slice of `UInt32` row indices. It
 validates the indices before recording and owns the indices needed by backward
 evaluation. Backward adds contributions from repeated indices in selection
@@ -7846,6 +7850,16 @@ powers of two and Bluestein's algorithm for other lengths. Empty lines
 produce empty results, and singleton lines preserve their bits. A shape
 mismatch, invalid axis, or unrepresentable workspace reports `CpuError.Shape`.
 See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
+
+For CPU tensors, `tensor.gather_axis(axis, ids)` replaces the selected
+axis extent with the length of a `mem.Slice[UInt32]`. Each index selects
+the corresponding input coordinate for every line along that axis.
+Selection preserves order, duplicates, and element bits. An invalid axis,
+out-of-range index, or unrepresentable output extent reports `Shape`
+before allocation, including index validation when other axes make the
+result empty. The owned output uses the source allocator and carries no
+dependency on the index slice.
+See [ADR 0358](adr/0358-axis-gather-copies-checked-index-selections.md).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
