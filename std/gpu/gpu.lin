@@ -421,6 +421,17 @@ test "resident broadcast zip aligns trailing axes and preserves operand order" {
     testing.assert_eq(output.dimensions(), [UInt64(2), 3], "broadcast zip returned the wrong shape")?
     testing.assert_eq(actual.as_slice(), expected.as_slice(), "broadcast zip changed row order or swapped operands")?
     &arena.reset().unwrap()
+
+    let empty_values: [Float32; 0] = []
+    let empty = device.upload(empty_values.as_slice(), [UInt64(2), 0]).unwrap()
+    let scalar = device.upload([Float32(2.0)].as_slice(), []).unwrap()
+    let combined: Result[tensor.Matrix[Float32, Storage], GpuError] = empty.zip_broadcast(scalar, subtract_broadcast_values)
+    defer let empty_result = combined.unwrap()
+    empty.release()
+    scalar.release()
+    defer let empty_output = download(empty_result).unwrap()
+    testing.assert_eq(empty_result.dimensions(), [UInt64(2), 0], "an empty axis did not survive broadcast zip")?
+    testing.assert_eq(empty_output.length(), UInt64(0), "an empty broadcast zip exposed an element")?
 }
 
 impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] {

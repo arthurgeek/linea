@@ -1,7 +1,10 @@
 import std.mem
 import std.tensor
+import std.testing
 
 use mem.Lender
+
+alias TrackedMatrix = tensor.Matrix[Float32, tensor.Cpu[testing.TestHandle[mem.SystemAllocator]]]
 
 fn subtract(left: Float32, right: Float32) -> Float32 {
     left - right
@@ -47,6 +50,55 @@ fn rejects_incompatible_shapes() -> Bool {
     rejects_incompatible && rejects_wrong_rank && rejects_shape(left.zip_with(singleton, subtract))
 }
 
+fn allocation_refused[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Allocation(Exhausted)) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn temporary_allocations() -> Bool {
+    defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let rows = tensor.matrix_in(left_allocator.handle(), [[Float32(10.0)], [20.0]]).unwrap()
+    defer let columns = tensor.from_slice_in(right_allocator.handle(), [Float32(1.0), 2.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    let left_live = left_allocator.outstanding()
+    let right_live = right_allocator.outstanding()
+
+    let right_attempts = right_allocator.attempts()
+    left_allocator.fail_at(.Some(left_allocator.attempts() + 1))
+    let left_refused: Result[TrackedMatrix, tensor.CpuError] = rows.zip_broadcast(columns, subtract)
+    if !allocation_refused(left_refused) || left_allocator.outstanding() != left_live || right_allocator.attempts() != right_attempts {
+        return false
+    }
+    left_allocator.fail_at(.None)
+
+    // The left expansion has succeeded when the right allocator refuses one.
+    right_allocator.fail_at(.Some(right_allocator.attempts() + 1))
+    let right_refused: Result[TrackedMatrix, tensor.CpuError] = rows.zip_broadcast(columns, subtract)
+    if !allocation_refused(right_refused) || left_allocator.outstanding() != left_live || right_allocator.outstanding() != right_live {
+        return false
+    }
+    right_allocator.fail_at(.None)
+
+    // Let both expansions succeed before refusing the final result.
+    left_allocator.fail_at(.Some(left_allocator.attempts() + 2))
+    let final_refused: Result[TrackedMatrix, tensor.CpuError] = rows.zip_broadcast(columns, subtract)
+    if !allocation_refused(final_refused) || left_allocator.outstanding() != left_live || right_allocator.outstanding() != right_live {
+        return false
+    }
+    left_allocator.fail_at(.None)
+
+    let retried: Result[TrackedMatrix, tensor.CpuError] = rows.zip_broadcast(columns, subtract)
+    defer let output = retried.unwrap()
+    let expected = [Float32(9.0), 8.0, 7.0, 19.0, 18.0, 17.0]
+    output.values() == expected.as_slice() && left_allocator.outstanding() == left_live + 1 && right_allocator.outstanding() == right_live
+}
+
 fn main() -> UInt8 {
     if !trailing_broadcast() {
         return 1
@@ -56,6 +108,9 @@ fn main() -> UInt8 {
     }
     if !rejects_incompatible_shapes() {
         return 3
+    }
+    if !temporary_allocations() {
+        return 4
     }
     0
 }
