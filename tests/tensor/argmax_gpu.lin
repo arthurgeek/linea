@@ -256,6 +256,12 @@ fn check_forwarded_plans(device: gpu.Device) -> UInt8 {
     if !shape_error(input.argmax[1](1)) {
         return 10
     }
+    if !shape_error(input.sort_axis(1)) {
+        return 11
+    }
+    if !shape_error(input.top_k(1, 0)) {
+        return 12
+    }
     let full = device.copy_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice()).unwrap()
     let valid: Result[tensor.Tensor[Float32, 2, MismatchedStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedStorage { backing = full }, [UInt64(2), 2])
     defer let other = valid.unwrap()
@@ -290,4 +296,33 @@ fn check_forwarded_plans(device: gpu.Device) -> UInt8 {
         failures += 128
     }
     failures
+}
+
+impl tensor.SortStorage[Float32] for MismatchedStorage {
+    fn sort_lines(self: Self, plan: tensor.SortPlan, descending: Bool) -> Result[Self, Self.Error] {
+        refusal(forward_sort(self.backing, plan, descending))
+    }
+}
+
+fn forward_sort[S: tensor.SortStorage[Float32]](input: S, plan: tensor.SortPlan, descending: Bool) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.sort_lines(plan, descending)
+}
+
+impl tensor.TopKStorage[Float32] for MismatchedStorage {
+    type Indices = gpu.Storage[UInt64]
+
+    fn top_k_lines(self: Self, plan: tensor.TopKPlan) -> Result[(Self, Self.Indices), Self.Error] {
+        match forward_selection(self.backing, plan) {
+            Err(error) => .Err(error),
+            Ok((values, indices)) => {
+                values.release()
+                indices.release()
+                .Err(.UnsupportedFunction)
+            },
+        }
+    }
+}
+
+fn forward_selection[S: tensor.TopKStorage[Float32]](input: S, plan: tensor.TopKPlan) -> Result[(S, S.Indices), S.Error] where carries(.Ok: input) {
+    input.top_k_lines(plan)
 }
