@@ -7712,6 +7712,10 @@ element count and flat order. It shares the input's stored forward values
 and keeps a separate adjoint range. `permute_axes` maps each output axis to a
 distinct input axis, reorders the forward values, and sends each backward
 contribution to its original input coordinate.
+`concat(left, right, axis)` uses the eager concatenation shape and block
+order. Backward routes each seed coordinate to the operand that supplied it.
+If both operands are the same node, their contributions add in output
+row-major order. Empty blocks contribute no gradient values.
 `sum` returns a one-element tensor. `sum_axes_keep_dims` sums over
 distinct axes, retains each selected dimension at extent one, and uses
 the same row-major accumulation order as the eager reduction.

@@ -447,6 +447,9 @@ and positive.
 `&tape.sqrt(node)` records the elementwise square root. For finite positive
 inputs, backward divides each incoming gradient by twice the recorded root.
 Use it with reductions and broadcasting to express normalization.
+`&tape.concat(left, right, axis)` joins tensors along an axis. Backward routes
+each incoming gradient to the operand that supplied its element. Using the
+same node twice adds both contributions to that node.
 `&tape.softmax(logits, axis)` records stable normalization along one axis.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization
