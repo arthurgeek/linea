@@ -517,7 +517,7 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.ConcatStorage[T] for Resident[
         let bytes = mem.gpu_size[T]()
         let words = bytes / 4
         let count = plan.length()
-        if count > UInt64(4294967295) / words {
+        if !plan.matches_sources(self.element_count(), right.element_count()) || count > UInt64(UInt32.max) / words {
             return .Err(.Shape)
         }
         match mem.GpuJob.concat(self.buffer, right.buffer, count * bytes, plan.left_block_length() * words, plan.right_block_length() * words) {
@@ -531,7 +531,7 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.PadStorage[T] for Resident[B, 
     fn pad_edges[let rank: UInt64](self: Self, plan: tensor.PadPlan[rank], value: T) -> Result[Self, GpuError] where carries(.Ok: self, value) {
         let bytes = mem.gpu_size[T]()
         let count = plan.length()
-        if count > UInt64(4294967295) / (bytes / 4) {
+        if !plan.matches_source(self.element_count()) || count > UInt64(UInt32.max) / (bytes / 4) {
             return .Err(.Shape)
         }
         match mem.GpuJob.pad(self.buffer, plan.input_dimensions(), plan.dimensions(), plan.lower_edges(), count * bytes, bytes, mem.gpu_bits(value)) {

@@ -58,6 +58,10 @@ impl[let rank: UInt64] PadPlan[rank] {
         copy(self.low)
     }
 
+    internal fn matches_source(self: Self, length: UInt64) -> Bool {
+        self.source_count == length
+    }
+
     pub fn length(self: Self) -> UInt64 {
         self.count
     }
@@ -82,6 +86,14 @@ impl[let rank: UInt64] PadPlan[rank] {
         }
         .Some(source)
     }
+}
+
+test "pad plan places the source at the lower edges" {
+    let plan = pad_plan([UInt64(2), 3], [UInt64(1), 2], [UInt64(0), 1]).unwrap()
+    testing.assert_eq(plan.input_dimensions(), [UInt64(2), 3], "plan changed the source dimensions")?
+    testing.assert_eq(plan.dimensions(), [UInt64(3), 6], "plan lost a padded edge")?
+    testing.assert_eq(plan.lower_edges(), [UInt64(1), 2], "plan moved the interior")?
+    testing.assert_eq(plan.length(), UInt64(18), "plan changed the padded length")?
 }
 
 fn pad_plan[let rank: UInt64](input: [UInt64; rank], low: [UInt64; rank], high: [UInt64; rank]) -> Option[PadPlan[rank]] {
@@ -123,6 +135,17 @@ impl[let rank: UInt64] ConcatPlan[rank] {
     pub fn right_block_length(self: Self) -> UInt64 {
         self.right_block
     }
+
+    internal fn matches_sources(self: Self, left: UInt64, right: UInt64) -> Bool {
+        left == self.blocks * self.left_block && right == self.blocks * self.right_block
+    }
+}
+
+test "concat plan includes trailing dimensions in both block lengths" {
+    let plan = concat_plan([UInt64(2), 1, 3], [UInt64(2), 4, 3], 1).unwrap()
+    testing.assert_eq(plan.left_block_length(), UInt64(3), "left block lost the trailing axis")?
+    testing.assert_eq(plan.right_block_length(), UInt64(12), "right block lost the trailing axis")?
+    testing.assert_eq(plan.length(), UInt64(30), "plan lost a pair of blocks")?
 }
 
 fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], axis: UInt64) -> Option[ConcatPlan[rank]] {
@@ -1218,6 +1241,17 @@ impl[T, let rank: UInt64, S: ConcatStorage[T]] Tensor[T, rank, S] {
     }
 }
 
+test "tensor concat interleaves unequal rows in owned storage" {
+    let left = matrix([[Float32(1.0)], [4.0]]).unwrap()
+    let right = matrix([[Float32(2.0), 3.0], [5.0, 6.0]]).unwrap()
+    defer let result = left.concat(right, 1).unwrap()
+    left.release()
+    right.release()
+    let expected = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    testing.assert_eq(result.dimensions(), [UInt64(2), 3], "concat changed the row count")?
+    testing.assert_eq(result.values(), expected.as_slice(), "concat mixed rows")?
+}
+
 impl[T, let rank: UInt64, S: PadStorage[T]] Tensor[T, rank, S] {
     /// Add cells with value around the lower and upper edges of each axis.
     pub fn pad(self: Self, low: [UInt64; rank], high: [UInt64; rank], value: T) -> Result[Self, S.Error] where carries(.Ok: self, value) {
@@ -1227,6 +1261,15 @@ impl[T, let rank: UInt64, S: PadStorage[T]] Tensor[T, rank, S] {
         let data = self.data.pad_edges(plan, value)?
         Tensor.from_storage(data, plan.output)
     }
+}
+
+test "tensor pad fills asymmetric edges around the source" {
+    let input = matrix([[Float32(2.0), 3.0]]).unwrap()
+    defer let result = input.pad([UInt64(0), 1], [UInt64(1), 0], -1.0).unwrap()
+    input.release()
+    let expected = [Float32(-1.0), 2.0, 3.0, -1.0, -1.0, -1.0]
+    testing.assert_eq(result.dimensions(), [UInt64(2), 3], "pad changed the output dimensions")?
+    testing.assert_eq(result.values(), expected.as_slice(), "pad misplaced the source")?
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
