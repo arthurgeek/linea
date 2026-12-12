@@ -488,6 +488,13 @@ impl AxisScanPlan {
     }
 }
 
+test "axis scan plan preserves line geometry across an interior axis" {
+    let plan = axis_scan_plan([UInt64(2), 3, 5], 1).unwrap()
+    testing.assert_eq(plan.length(), UInt64(30), "scan lost input elements")?
+    testing.assert_eq(plan.width(), UInt64(3), "scan used the wrong axis width")?
+    testing.assert_eq(plan.stride(), UInt64(5), "scan lost the stride between line elements")?
+}
+
 fn axis_scan_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
     if axis >= rank {
         return .None
