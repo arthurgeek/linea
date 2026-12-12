@@ -154,13 +154,14 @@ true of a different implementation.
 | [0334](0334-fixed-array-columnar-storage-is-a-qualification.md) | Columnar storage qualifies a fixed array | Accepted; extended by 0336 |
 | [0336](0336-array-aliases-preserve-storage-and-infer-lengths-at-bindings.md) | Array aliases preserve storage and infer lengths at bindings | Accepted; extends 0194 and 0334 |
 | [0337](0337-tensor-reshape-and-broadcast-preserve-storage-placement.md) | Tensor reshape and broadcast preserve storage placement | Accepted. Extends 0309 and 0322 |
-| [0346](0346-argmax-returns-first-axis-coordinates.md) | Argmax returns first axis coordinates | Accepted |
+| [0346](0346-argmax-returns-first-axis-coordinates.md) | Argmax returns first axis coordinates | Accepted. Extended by 0357 |
 | [0347](0347-concat-preserves-blocks-and-placement.md) | Concatenation preserves blocks and placement | Accepted |
 | [0348](0348-padding-copies-a-checked-interior.md) | Padding copies a checked interior | Accepted |
-| [0349](0349-pooling-reduces-complete-windows.md) | Pooling reduces complete windows | Accepted. Extended by 0350 and 0351 |
+| [0349](0349-pooling-reduces-complete-windows.md) | Pooling reduces complete windows | Accepted. Extended by 0350, 0351 and 0357 |
 | [0350](0350-mean-pooling-folds-in-window-order.md) | Mean pooling folds in window order | Accepted. Extends 0349. Extended by 0356 |
 | [0351](0351-convolution-contracts-reversed-windows.md) | Convolution contracts reversed windows | Accepted. Extends 0349 |
 | [0356](0356-cpu-mean-pooling-uses-the-element-type.md) | CPU mean pooling uses the element type | Accepted. Extends 0350 |
+| [0357](0357-cpu-maximum-selection-keeps-float64-precision.md) | CPU maximum selection keeps Float64 precision | Accepted. Extends 0346 and 0349 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |

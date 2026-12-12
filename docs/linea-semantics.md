@@ -7663,8 +7663,9 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
-For a Float32 CPU or resident device tensor, `argmax(axis)` returns an owned UInt64 tensor
-of coordinates within the selected axis. The output removes that axis.
+For CPU Float32 and Float64 tensors and resident Float32 tensors,
+`argmax(axis)` returns an owned UInt64 tensor of coordinates within the
+selected axis. The output removes that axis.
 `argmax_keep_dims(axis)` keeps the axis at extent one. Each line chooses its
 first NaN if present, otherwise its first greatest value. Signed zeros compare
 equal. An out-of-range axis or a zero-width line with a required output
@@ -7674,7 +7675,8 @@ encodings to preserve subnormal ordering and stores each index in two 32-bit
 words. It requires no shader Int64 capability. Device indexing supports at
 most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
-See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
+See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md) and
+[ADR 0357](adr/0357-cpu-maximum-selection-keeps-float64-precision.md).
 
 `tensor.sort_axis(axis, descending: false)` returns a stable sort of each
 line along the selected axis, preserving shape and element bits. An invalid
@@ -7722,6 +7724,10 @@ row-major order. Empty blocks contribute no gradient values.
 input and constant fill bits. Backward routes the seeds from the original
 input window to their source coordinates. Padding coordinates have no
 input gradient, and the constant fill is outside the tape.
+`max_pool(input, window, strides)` saves the eager winner for each window.
+Backward adds each seed to that input coordinate in row-major output order.
+A nonfinite selected value reports `UnsupportedDerivative`, even if its seed
+is zero. An empty result has no input contributions.
 `mean_pool(input, window, strides)` uses the eager complete-window geometry.
 Backward divides each output seed by the tap count in the element type and
 adds it to each input coordinate in that window. Overlapping contributions
@@ -7864,14 +7870,16 @@ fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
 See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
 
 `tensor.max_pool(window, strides)` returns the maximum of each complete
-window in a Float32 tensor. Both arrays match the tensor rank and require
-positive entries. Each axis of extent `n` produces `1 + (n - w) / s` entries
-when its window `w` fits, and zero otherwise. The division by stride `s`
+window. It admits CPU Float32 and Float64 and resident Float32. Both arrays
+match the tensor rank and require positive entries. Each axis of extent `n`
+produces `1 + (n - w) / s` entries when its window `w` fits, and zero
+otherwise. The division by stride `s`
 rounds down. The first NaN in row-major window order wins. With numeric
 values, the first greatest value wins and signed zeros tie. The selected
 element retains its bits. Results use the source allocation domain and
 remain resident for device inputs. Rank-zero pooling copies the scalar.
-See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
+See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md) and
+[ADR 0357](adr/0357-cpu-maximum-selection-keeps-float64-precision.md).
 
 `tensor.mean_pool(window, strides)` uses the same complete windows. It admits
 Float32 and Float64 on CPU and Float32 on device. It adds each window's

@@ -1,6 +1,7 @@
 # 346. Argmax returns first axis coordinates
 
-Status: Accepted, 2026-12-11.
+Status: Accepted, 2026-12-11. Extended by
+[0357](0357-cpu-maximum-selection-keeps-float64-precision.md).
 
 ## Context
 

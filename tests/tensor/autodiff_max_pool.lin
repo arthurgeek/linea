@@ -1,0 +1,111 @@
+import std.tensor
+
+fn overlapping_windows() -> Bool {
+    let shape = [UInt64(2), 4]
+    let window = [UInt64(2), 2]
+    let strides = [UInt64(1), 1]
+    let samples = [Float64(-0.0), 0.0, 3.0, 3.0, -1.0, -2.0, 3.0, 2.0]
+    defer let input = tensor.from_slice_typed(samples.as_slice(), shape).unwrap()
+    defer let eager = input.max_pool(window, strides).unwrap()
+    defer let coordinates = input.argmax_keep_dims(1).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(2.0), 4.0, 8.0].as_slice(), [UInt64(1), 3]).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    match &tape.max_pool(0, window, strides) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let source = &tape.input(input).unwrap()
+    match &tape.max_pool(source, [UInt64(0), 2], strides) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let axis_maximum = &tape.max_axes_keep_dims(source, [UInt64(1)]).unwrap()
+    let node = &tape.max_pool(source, window, strides).unwrap()
+    let axis_total = &tape.sum(axis_maximum).unwrap()
+    defer let output = tape.value(node).unwrap()
+    defer let derivatives = tape.backward_seeded(node, seed).unwrap()
+    defer let dx = derivatives.value(source).unwrap()
+    defer let axis_derivatives = tape.backward(axis_total).unwrap()
+    defer let axis_dx = axis_derivatives.value(source).unwrap()
+    let axis_expected = [Float64(0.0), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    if node != 2 || axis_dx.values() != axis_expected.as_slice() || output.dimensions() != [UInt64(1), 3] || output.values() != [Float64(0.0), 3.0, 3.0].as_slice() {
+        return false
+    }
+    for i in UInt64(0)..3 {
+        if output.values()[i].to_bits() != eager.values()[i].to_bits() {
+            return false
+        }
+    }
+    // Signed zeros tie; the first zero wins. The first three wins twice.
+    let expected = [Float64(2.0), 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    output.values()[0].to_bits() == 9223372036854775808 && coordinates.values() == [UInt64(2), 2].as_slice() && dx.dimensions() == shape && dx.values() == expected.as_slice()
+}
+
+fn nonfinite_winner() -> Bool {
+    let first_nan = Float32.from_bits(2143290375)
+    let second_nan = Float32.from_bits(2143290376)
+    defer let input = tensor.from_slice([Float32(4.0), first_nan, second_nan].as_slice(), [UInt64(3)]).unwrap()
+    defer let seed = tensor.from_slice([Float32(0.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 1] = tensor.GradientTape.new()
+    let source = &tape.input(input).unwrap()
+    let node = &tape.max_pool(source, [UInt64(3)], [UInt64(1)]).unwrap()
+    defer let output = tape.value(node).unwrap()
+    if output.values()[0].to_bits() != first_nan.to_bits() {
+        return false
+    }
+    match tape.backward_seeded(node, seed) {
+        Err(UnsupportedDerivative) => true,
+        Err(_) => false,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn float64_order() -> Bool {
+    let larger = Float64.from_bits(4607182418800017409)
+    defer let input = tensor.from_slice_typed([Float64(1.0), larger].as_slice(), [UInt64(2)]).unwrap()
+    defer let pool = input.max_pool([UInt64(2)], [UInt64(1)]).unwrap()
+    defer let index = input.argmax_keep_dims(0).unwrap()
+    pool.values()[0].to_bits() == larger.to_bits() && index.values()[0] == 1
+}
+
+fn opaque_offset(value: Float64) -> Float64 {
+    value + 1.0
+}
+
+fn accumulation_order_and_empty_output() -> Bool {
+    let shape = [UInt64(5)]
+    defer let input = tensor.from_slice_typed([Float64(0.0), 0.0, 9.0, 0.0, 0.0].as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(9007199254740992.0), 1.0, -9007199254740992.0].as_slice(), [UInt64(3)]).unwrap()
+    let no_values: [Float64; 0] = []
+    defer let empty_seed = tensor.from_slice_typed(no_values.as_slice(), [UInt64(0)]).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 1] = tensor.GradientTape.new()
+    let source = &tape.input(input).unwrap()
+    let pool = &tape.max_pool(source, [UInt64(3)], [UInt64(1)]).unwrap()
+    let mapped = &tape.map(source, opaque_offset).unwrap()
+    let empty = &tape.max_pool(mapped, [UInt64(6)], [UInt64(1)]).unwrap()
+    defer let ordered = tape.backward_seeded(pool, seed).unwrap()
+    defer let no_windows = tape.backward_seeded(empty, empty_seed).unwrap()
+    defer let dx = ordered.value(source).unwrap()
+    defer let empty_dx = no_windows.value(source).unwrap()
+    let zero = [Float64(0.0), 0.0, 0.0, 0.0, 0.0]
+    dx.values() == zero.as_slice() && dx.values()[2].to_bits() == 0 && empty_dx.values() == zero.as_slice()
+}
+
+fn main() -> UInt8 {
+    if !overlapping_windows() {
+        return 1
+    }
+    if !nonfinite_winner() {
+        return 2
+    }
+    if !float64_order() {
+        return 3
+    }
+    if !accumulation_order_and_empty_output() {
+        return 4
+    }
+    0
+}
