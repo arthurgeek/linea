@@ -658,11 +658,12 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
     let inverted = mask.map(flip_cpu_flag).unwrap()
     let any = inverted.reduce(false, any_cpu_flag).unwrap()
     testing.assert(any.values()[0], "Boolean reduction lost a true element")?
-    // The first column has only an early path, the second has two,
-    // and the third has none.
-    let edges = from_slice_typed_in(arena.handle(), [true, true, false, false, true, false].as_slice(), [UInt64(2), 3]).unwrap()
+    // The columns have an early path only, both paths, a late path only,
+    // and no path, respectively.
+    let edges = from_slice_typed_in(arena.handle(), [true, true, false, false, false, true, true, false].as_slice(), [UInt64(2), 4]).unwrap()
     let product = mask.matmul(edges).unwrap()
-    let any_path = [true, true, false, false, false, false]
+    let any_path = [true, true, true, false, false, false, false, false]
+    testing.assert_eq(product.dimensions(), [UInt64(2), 4], "Boolean matrix product changed dimensions")?
     testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
     defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
     testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
