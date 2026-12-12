@@ -1,0 +1,311 @@
+import std.mem
+
+internal trait FftFloat: CpuArithmetic {
+    fn fft_widen(self: Self) -> Float64
+
+    fn fft_narrow(value: Float64) -> Self
+}
+
+impl FftFloat for Float32 {
+    fn fft_widen(self: Self) -> Float64 {
+        Float64(self)
+    }
+
+    fn fft_narrow(value: Float64) -> Self {
+        Float32(value)
+    }
+}
+
+impl FftFloat for Float64 {
+    fn fft_widen(self: Self) -> Float64 {
+        self
+    }
+
+    fn fft_narrow(value: Float64) -> Self {
+        value
+    }
+}
+
+alias FftPair = (Float64, Float64)
+
+@copyable
+struct FourierAxis {
+    stride: UInt64,
+    work: UInt64,
+}
+
+fn complex_product(a: FftPair, b: FftPair) -> FftPair {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn fft_work_length(width: UInt64) -> Option[UInt64] {
+    let capacity = UInt64.max / 16
+    if width <= 1 {
+        return .Some(width)
+    }
+    if width & (width - 1) == 0 {
+        return if width <= capacity {
+            .Some(width)
+        } else {
+            .None
+        }
+    }
+    // Bluestein's cyclic convolution must hold the full 2*n-1 interval.
+    if width > capacity / 2 {
+        return .None
+    }
+    let minimum = 2 * width - 1
+    var work = UInt64(1)
+    while work < minimum {
+        if work > capacity / 2 {
+            return .None
+        }
+        work *= 2
+    }
+    .Some(work)
+}
+
+fn fft_buffer[A: Allocator](allocator: A, count: UInt64) -> Result[mem.Vec[FftPair, A], CpuError] where carries(.Ok: allocator) {
+    let result: Result[mem.Vec[FftPair, A], mem.Oom] = mem.Vec.filled_in(allocator, count, (Float64(0.0), 0.0))
+    result.map_err(.Allocation)
+}
+
+fn radix_two_fft[A: Allocator](inout values: mem.Vec[FftPair, A], roots: mem.Slice[FftPair], inverse: Bool) {
+    let size = values.length()
+    var reversed = UInt64(0)
+    for index in UInt64(1)..size {
+        var bit = size / 2
+        while (reversed & bit) != 0 {
+            reversed = reversed ^ bit
+            bit /= 2
+        }
+        reversed = reversed ^ bit
+        if index < reversed {
+            let saved = copy(values[index])
+            values[index] = copy(values[reversed])
+            values[reversed] = saved
+        }
+    }
+
+    var half = UInt64(1)
+    while half < size {
+        let span = half * 2
+        let step = size / span
+        for group in UInt64(0)..(size / span) {
+            let base = group * span
+            for lane in UInt64(0)..half {
+                let left = base + lane
+                let right = left + half
+                let original = copy(values[left])
+                let root = copy(roots[lane * step])
+                let angle = if inverse {
+                    (root.0, -root.1)
+                } else {
+                    root
+                }
+                let rotated = complex_product(values[right], angle)
+                values[left] = (original.0 + rotated.0, original.1 + rotated.1)
+                values[right] = (original.0 - rotated.0, original.1 - rotated.1)
+            }
+        }
+        half = span
+    }
+    if inverse {
+        let divisor = Float64(size)
+        for index in UInt64(0)..size {
+            values[index] = (values[index].0 / divisor, values[index].1 / divisor)
+        }
+    }
+}
+
+// The phase uses j² modulo 2*n. Advance the residue by 2*j+1 so large
+// indices do not square in UInt64 or turn into large trigonometric angles.
+fn prepare_chirp[A: Allocator](inout chirp: mem.Vec[FftPair, A], inout kernel: mem.Vec[FftPair, A], roots: mem.Slice[FftPair]) {
+    let width = chirp.length()
+    let size = kernel.length()
+    let period = width * 2
+    let scale = -3.141592653589793 / Float64(width)
+    var residue = UInt64(0)
+    for index in UInt64(0)..width {
+        let phase = scale * Float64(residue)
+        let real = phase.cos()
+        let imaginary = phase.sin()
+        chirp[index] = (real, imaginary)
+        kernel[index] = (real, -imaginary)
+        if index != 0 {
+            kernel[size - index] = (real, -imaginary)
+        }
+        residue = (residue + 2 * index + 1) % period
+    }
+    radix_two_fft(&kernel, roots, false)
+}
+
+impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+    /// Transform equal-shaped real and imaginary components along one axis.
+    pub fn fft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.fft_axes(imaginary, [axis])
+    }
+
+    /// Apply the inverse transform, dividing each line by its length.
+    pub fn ifft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.ifft_axes(imaginary, [axis])
+    }
+
+    /// Apply forward transforms along distinct axes in the given order.
+    pub fn fft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.transform_fourier(imaginary, axes, false)
+    }
+
+    /// Apply inverse transforms along distinct axes in the given order.
+    pub fn ifft_axes[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count]) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        self.transform_fourier(imaginary, axes, true)
+    }
+
+    fn transform_fourier[R: CpuValues[T], let axes_count: UInt64](self: Self, imaginary: Tensor[T, rank, R], axes: [UInt64; axes_count], inverse: Bool) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        let shape = self.dimensions()
+        if shape != imaginary.dimensions() || axes_count > rank {
+            return .Err(.Shape)
+        }
+        var plans: [Option[FourierAxis]; rank] = mem.filled(.None)
+        for index in UInt64(0)..axes_count {
+            let axis = axes[index]
+            let line = axis_line_plan(shape, axis) else {
+                return .Err(.Shape)
+            }
+            if plans[axis].is_some() {
+                return .Err(.Shape)
+            }
+            let work = if line.length() == 0 {
+                UInt64(0)
+            } else {
+                let work_length = fft_work_length(line.axis_width()) else {
+                    return .Err(.Shape)
+                }
+                work_length
+            }
+            plans[axis] = .Some(.{ stride = line.axis_stride(), work })
+        }
+        let allocator = self.data.cpu_allocator()
+        defer var real_data = copy_cpu_slice(allocator, self.data.cpu_values())?
+        defer var imag_data = copy_cpu_slice(allocator, imaginary.data.cpu_values())?
+        for index in UInt64(0)..axes_count {
+            let axis = axes[index]
+            let plan = copy(plans[axis]).unwrap()
+            if plan.work > 1 {
+                fourier_lines(allocator, &real_data.values, &imag_data.values, shape[axis], plan, inverse)?
+            }
+        }
+        defer let real_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(real_data, shape)?
+        let imag_result: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(imag_data, shape)?
+        .Ok((real_result, imag_result))
+    }
+}
+
+struct FourierBuffers[A: Allocator] {
+    roots: mem.Vec[FftPair, A],
+    line: mem.Vec[FftPair, A],
+    chirp: mem.Vec[FftPair, A],
+    kernel: mem.Vec[FftPair, A],
+}
+
+impl[A: Allocator] Release for FourierBuffers[A] {
+    fn release(sink self: Self) {
+        let FourierBuffers { roots, line, chirp, kernel } = self
+        roots.release()
+        line.release()
+        chirp.release()
+        kernel.release()
+    }
+}
+
+impl[A: Allocator] FourierBuffers[A] {
+    fn new(allocator: A, width: UInt64, work: UInt64) -> Result[Self, CpuError] where carries(.Ok: allocator) {
+        let bluestein = width != work
+        defer var roots = fft_buffer(allocator, work / 2)?
+        defer let line = fft_buffer(allocator, work)?
+        let chirp_width = if bluestein {
+            width
+        } else {
+            UInt64(0)
+        }
+        let kernel_width = if bluestein {
+            work
+        } else {
+            UInt64(0)
+        }
+        defer var chirp = fft_buffer(allocator, chirp_width)?
+        var kernel = fft_buffer(allocator, kernel_width)?
+        let scale = -6.283185307179586 / Float64(work)
+        for index in UInt64(0)..roots.length() {
+            let phase = scale * Float64(index)
+            roots[index] = (phase.cos(), phase.sin())
+        }
+        if bluestein {
+            prepare_chirp(&chirp, &kernel, roots.as_slice())
+        }
+        .Ok(.{ roots, line, chirp, kernel })
+    }
+
+    fn load(inout self: Self, coordinate: UInt64, re: Float64, im: Float64, inverse: Bool) {
+        let value = if inverse {
+            (re, -im)
+        } else {
+            (re, im)
+        }
+        self.line[coordinate] = if self.chirp.length() != 0 {
+            complex_product(value, self.chirp[coordinate])
+        } else {
+            value
+        }
+    }
+
+    fn transform(inout self: Self, width: UInt64) {
+        let work = self.line.length()
+        for index in width..work {
+            self.line[index] = (0.0, 0.0)
+        }
+        radix_two_fft(&self.line, self.roots.as_slice(), false)
+        if self.chirp.length() != 0 {
+            for index in UInt64(0)..work {
+                self.line[index] = complex_product(self.line[index], self.kernel[index])
+            }
+            radix_two_fft(&self.line, self.roots.as_slice(), true)
+        }
+    }
+
+    fn sample(self: Self, coordinate: UInt64, width: UInt64, inverse: Bool) -> FftPair {
+        let value = if self.chirp.length() != 0 {
+            complex_product(self.line[coordinate], self.chirp[coordinate])
+        } else {
+            copy(self.line[coordinate])
+        }
+        if inverse {
+            let divisor = Float64(width)
+            (value.0 / divisor, -value.1 / divisor)
+        } else {
+            value
+        }
+    }
+}
+
+fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
+    let count = real.length()
+    let stride = plan.stride
+    defer var buffers: FourierBuffers[A] = FourierBuffers.new(allocator, width, plan.work)?
+    for axis_line in UInt64(0)..(count / width) {
+        // Read the entire line before writing its transform to the same cells.
+        let start = axis_line_origin(axis_line, width, stride)
+        for coordinate in UInt64(0)..width {
+            let at = start + coordinate * stride
+            &buffers.load(coordinate, real[at].fft_widen(), imaginary[at].fft_widen(), inverse)
+        }
+        &buffers.transform(width)
+        for coordinate in UInt64(0)..width {
+            let at = start + coordinate * stride
+            let sample = buffers.sample(coordinate, width, inverse)
+            real[at] = T.fft_narrow(sample.0)
+            imaginary[at] = T.fft_narrow(sample.1)
+        }
+    }
+    .Ok(())
+}

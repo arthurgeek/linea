@@ -567,7 +567,7 @@ impl[A: Allocator, T: CpuMaximum + Owned] ArgmaxStorage[T] for Cpu[A, T] {
         }
         var output: mem.Vec[UInt64, A] = allocate_in(self.values.allocator(), plan.count)?
         for line in UInt64(0)..plan.count {
-            let start = (line / plan.stride) * plan.width * plan.stride + line % plan.stride
+            let start = axis_line_origin(line, plan.width, plan.stride)
             var best = copy(source[start])
             var coordinate = UInt64(0)
             for index in UInt64(1)..plan.width {
@@ -685,9 +685,7 @@ impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
                 &indices.push(UInt64(0)).unwrap()
             }
             for line in UInt64(0)..(plan.length() / k) {
-                let outer = line / stride
-                let inner = line % stride
-                let start = outer * width * stride + inner
+                let start = axis_line_origin(line, width, stride)
                 for coordinate in UInt64(0)..k {
                     &heap.push((copy(self.values[start + coordinate * stride]), coordinate)).unwrap()
                 }
@@ -704,7 +702,7 @@ impl[A: Allocator, T: CpuSortElement + Owned] TopKStorage[T] for Cpu[A, T] {
                     }
                 }
                 &heap.sort_by(|left, right| top_k_precedes(left, right))
-                let output = outer * k * stride + inner
+                let output = axis_line_origin(line, k, stride)
                 for coordinate in UInt64(0)..k {
                     let at = output + coordinate * stride
                     values[at] = copy(heap[coordinate].0)
@@ -731,10 +729,9 @@ fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left:
     }
     if count != 0 && width > 1 {
         let stride = plan.stride
-        let block = width * stride
         defer var line: mem.Vec[T, A] = allocate_in(allocator, width)?
         for line_index in UInt64(0)..(count / width) {
-            let start = (line_index / stride) * block + line_index % stride
+            let start = axis_line_origin(line_index, width, stride)
             for coordinate in UInt64(0)..width {
                 &line.push(copy(source[start + coordinate * stride])).unwrap()
             }
@@ -755,7 +752,7 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
 
     /// Stably order each axis line using a strict weak comparison.
     pub fn sort_axis_by[F: inout fn(read left: T, read right: T) -> Bool](self: Self, axis: UInt64, inout less: F) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
-        let plan = sort_plan(self.shape, axis) else {
+        let plan = axis_line_plan(self.shape, axis) else {
             return .Err(.Shape)
         }
         let storage = sort_cpu_lines(self.data.cpu_allocator(), self.data.cpu_values(), plan, &less)?

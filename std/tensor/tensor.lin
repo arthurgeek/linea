@@ -103,7 +103,7 @@ impl SortPlan {
     }
 }
 
-fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
+fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
     if axis >= rank {
         return .None
     }
@@ -120,6 +120,12 @@ fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[So
         stride *= shape[index]
     }
     .Some(.{ count, width = shape[axis], stride })
+}
+
+// Map a line number into checked row-major storage. A changed axis extent
+// may use a different width while keeping the same suffix stride.
+fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
+    line / stride * width * stride + line % stride
 }
 
 @opaque
@@ -820,7 +826,7 @@ impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
 impl[T, let rank: UInt64, S: SortStorage[T]] Tensor[T, rank, S] {
     /// Stably order each axis line, keeping the shape and element bits.
     pub fn sort_axis(self: Self, axis: UInt64, descending: Bool = false) -> Result[Self, S.Error] where carries(.Ok: self) {
-        let plan = sort_plan(self.shape, axis) else {
+        let plan = axis_line_plan(self.shape, axis) else {
             return .Err(S.shape_error())
         }
         let data = self.data.sort_lines(plan, descending)?
@@ -831,7 +837,7 @@ impl[T, let rank: UInt64, S: SortStorage[T]] Tensor[T, rank, S] {
 impl[T, let rank: UInt64, S: TopKStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
     /// Return the greatest values and their original axis coordinates.
     pub fn top_k(self: Self, axis: UInt64, count: UInt64) -> Result[(Self, Tensor[UInt64, rank, S.Indices]), S.Error] where carries(.Ok: self) {
-        let input = sort_plan(self.shape, axis) else {
+        let input = axis_line_plan(self.shape, axis) else {
             return .Err(S.shape_error())
         }
         if count > self.shape[axis] {
