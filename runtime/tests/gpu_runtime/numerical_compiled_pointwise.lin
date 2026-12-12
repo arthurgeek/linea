@@ -50,6 +50,56 @@ fn keep_scale(value: UInt32) -> UInt32 {
     value
 }
 
+fn check_compiled_deferred(device: gpu.Device) -> Result[UInt8, gpu.GpuError] {
+    let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt32](scale_pair, raw_bits)?
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let shape = [UInt64(1), 3]
+    let left = left_arena.handle().upload([Float32(8.0), 0.0, -0.0].as_slice(), shape)?
+    let right = right_arena.handle().upload([UInt32(1065353216), 1065353216, 1056964608].as_slice(), shape)?
+    defer let first = gpu.prepare_map(left, halve)?
+    let second = gpu.prepare_map(right, keep_scale)?
+    let joined = gpu.zip_deferred_compiled(first, second, plan)?.then_map(replace_zero)?
+    defer let pending = joined.submit()?
+    &right_arena.reset()?
+    let result = pending.wait()?
+    defer let host = gpu.download(result)?
+    if result.dimensions() != shape || host.as_slice() != [UInt32(1082130432), 7, 2147483648].as_slice() {
+        return .Ok(20)
+    }
+    &left_arena.reset()?
+    .Ok(0)
+}
+
+fn refused_compiled_deferred(device: gpu.Device, compatible: Bool) -> Result[Bool, gpu.GpuError] {
+    let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt32](scale_pair, raw_bits)?
+    defer let left_host = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let right_host = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let left = device.upload([Float32(8.0), 0.0].as_slice(), [UInt64(1), 2])?
+    let right_shape = if compatible {
+        [UInt64(1), 2]
+    } else {
+        [UInt64(2), 1]
+    }
+    defer let right = device.upload([UInt32(1065353216), 1065353216].as_slice(), right_shape)?
+    defer let first = gpu.prepare_map_in(left_host.handle(), left, halve)?
+    let second = gpu.prepare_map_in(right_host.handle(), right, keep_scale)?
+    left_host.fail_at(.Some(left_host.attempts() + 1))
+    let expected: gpu.GpuError = if compatible {
+        .Allocation
+    } else {
+        .Shape
+    }
+    let refused = match gpu.zip_deferred_compiled(first, second, plan) {
+        Err(error) => error == expected,
+        Ok(joined) => {
+            joined.release()
+            false
+        },
+    }
+    .Ok(refused && left_host.all_disposed() && right_host.all_disposed())
+}
+
 fn check_compiled_join(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gpu.GpuError] {
     let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt32](scale_pair, raw_bits)?
     defer var left_arena = gpu.Arena.open(device, 65536)?
@@ -271,5 +321,12 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if zip_status != 0 {
         return .Ok(zip_status)
     }
-    check_compiled_join(device, false)
+    let join_status = check_compiled_join(device, false)?
+    if join_status != 0 {
+        return .Ok(join_status)
+    }
+    if !refused_compiled_deferred(device, true)? || !refused_compiled_deferred(device, false)? {
+        return .Ok(21)
+    }
+    check_compiled_deferred(device)
 }
