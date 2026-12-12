@@ -106,6 +106,30 @@ fn add_gradient[T: GradientFloat](left: T, right: T) -> T where carries() {
     left.cpu_add(right)
 }
 
+fn gradient_line_maximum[T: GradientFloat + Owned](values: mem.Slice[T], origin: UInt64, width: UInt64, stride: UInt64) -> T {
+    var maximum = copy(values[origin])
+    for coordinate in UInt64(1)..width {
+        let value = copy(values[origin + coordinate * stride])
+        if value != value || maximum.gradient_less(value) {
+            maximum = value
+        }
+    }
+    maximum
+}
+
+fn gradient_line_normalizer[T: GradientFloat + Owned](values: mem.Slice[T], origin: UInt64, width: UInt64, stride: UInt64) -> (T, T) {
+    let maximum = gradient_line_maximum(values, origin, width, stride)
+    var total = T.cpu_zero()
+    var correction = T.cpu_zero()
+    for coordinate in UInt64(0)..width {
+        let weight = values[origin + coordinate * stride].gradient_subtract(maximum).gradient_exp()
+        let (next, lost) = compensated_add(total, correction, weight, add_gradient[T], subtract_gradient[T])
+        total = next
+        correction = lost
+    }
+    (maximum, total)
+}
+
 fn quotient_denominator_term[T: GradientFloat](incoming: T, numerator_term: T, numerator: T, denominator: T, quotient: T) -> T where carries() {
     let zero = T.cpu_zero()
     let term = numerator_term.cpu_multiply(quotient)
@@ -151,6 +175,12 @@ struct GradientNormalization {
 }
 
 @(copyable, derive(Release))
+struct GradientCrossEntropy {
+    axis: UInt64,
+    first_target: UInt64,
+}
+
+@(copyable, derive(Release))
 enum GradientOp[let rank: UInt64] {
     Input,
     Binary(GradientBinary),
@@ -170,6 +200,7 @@ enum GradientOp[let rank: UInt64] {
     AxisTotal(Option[UInt64]),
     AxisMaximum(UInt64),
     NormalizeAxis(GradientNormalization),
+    CrossEntropy(GradientCrossEntropy),
     Matmul([UInt64; 3]),
     OpaqueMap,
 }
@@ -640,13 +671,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         if source.count != 0 {
             for group in UInt64(0)..(source.count / line.width) {
                 let origin = line.line_origin(group)
-                var maximum = copy(self.values[source.start + origin])
-                for coordinate in UInt64(1)..line.width {
-                    let value = copy(self.values[source.start + origin + coordinate * line.stride])
-                    if value != value || maximum.gradient_less(value) {
-                        maximum = value
-                    }
-                }
+                let maximum = gradient_line_maximum(self.values.as_slice(), source.start + origin, line.width, line.stride)
                 var total = T.cpu_zero()
                 var correction = T.cpu_zero()
                 for coordinate in UInt64(0)..line.width {
@@ -679,6 +704,42 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             }
         }
         .Ok(&self.record(source.shape, start, source.count, input, right: 0, operation: .NormalizeAxis(GradientNormalization { axis = axis, logarithmic = logarithmic })))
+    }
+
+    /// Record one categorical loss per line, retaining a singleton class axis.
+    pub fn cross_entropy(inout self: Self, input: UInt64, axis: UInt64, targets: mem.Slice[UInt32]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let line = axis_line_plan(source.shape, axis) else {
+            return .Err(.Shape)
+        }
+        var shape = copy(source.shape)
+        shape[axis] = 1
+        let count = element_count(shape) else {
+            return .Err(.Shape)
+        }
+        if targets.length() != count || (count != 0 && line.width == 0) {
+            return .Err(.Shape)
+        }
+        for group in UInt64(0)..count {
+            if UInt64(targets[group]) >= line.width {
+                return .Err(.Shape)
+            }
+        }
+        let start = self.values.length()
+        &self.reserve_node(count)?
+        let first_target = &self.record_row_indices(targets, count)?
+        for group in UInt64(0)..count {
+            let origin = source.start + line.line_origin(group)
+            let (maximum, total) = gradient_line_normalizer(self.values.as_slice(), origin, line.width, line.stride)
+            let target = origin + UInt64(targets[group]) * line.stride
+            // Subtract first so a large common logit cannot erase the log mass.
+            let loss = maximum.gradient_subtract(self.values[target]).cpu_add(total.gradient_ln())
+            &self.values.push(loss).unwrap()
+        }
+        .Ok(&self.record(shape, start, count, input, right: 0, operation: .CrossEntropy(GradientCrossEntropy { axis = axis, first_target = first_target })))
     }
 
     pub fn value(self: Self, node: UInt64) -> Result[Tensor[T, rank, Cpu[mem.SystemAllocator, T]], GradientError] {
@@ -1020,6 +1081,29 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                             }
                             let target = source + index
                             adjoints[target] = adjoints[target].cpu_add(contribution)
+                        }
+                    }
+                },
+                CrossEntropy(cross_entropy) => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    let line = axis_line_plan(source.shape, cross_entropy.axis).unwrap()
+                    for group in UInt64(0)..node.count {
+                        let origin = line.line_origin(group)
+                        let (maximum, total) = gradient_line_normalizer(self.values.as_slice(), source.start + origin, line.width, line.stride)
+                        let label = UInt64(self.row_indices[cross_entropy.first_target + group])
+                        let incoming = copy(adjoints[node.adjoint_start + group])
+                        for coordinate in UInt64(0)..line.width {
+                            let index = origin + coordinate * line.stride
+                            let probability = self.values[source.start + index].gradient_subtract(maximum).gradient_exp().gradient_divide(total)
+                            let target = if coordinate == label {
+                                T.gradient_one()
+                            } else {
+                                T.cpu_zero()
+                            }
+                            let contribution = incoming.cpu_multiply(probability.gradient_subtract(target))
+                            let destination = source.adjoint_start + index
+                            adjoints[destination] = adjoints[destination].cpu_add(contribution)
                         }
                     }
                 },

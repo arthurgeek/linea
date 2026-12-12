@@ -454,6 +454,11 @@ same node twice adds both contributions to that node.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization
 and in the weighted gradient. The tape never constructs a full Jacobian matrix.
+Use `&tape.log_softmax(logits, axis)` for log probabilities or
+`&tape.cross_entropy(logits, axis, targets)` for one loss per line.
+Cross-entropy takes one UInt32 class index per line and keeps the class
+axis at length one. Sum or average the losses before calling `backward`,
+or supply line weights through `backward_seeded`.
 Use `&tape.map_with_derivative(node, body)` to supply a derivative for a
 custom pointwise function. For example, a squaring function returns
 `(x * x, 2.0 * x)`. The tape saves both values and uses the slope during

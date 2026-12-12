@@ -7786,6 +7786,18 @@ Backward subtracts the exponentiated log probability times the sum of the
 incoming line gradients from each incoming gradient. It uses the same axis
 order, compensation and nonfinite sum handling as `softmax`.
 
+`cross_entropy(input, axis, targets)` records a categorical loss from logits.
+It expects one in-range `UInt32` target for each line, in the row-major order
+of the result. The result keeps the class axis at extent one. Each line adds
+the logarithm of the centered exponential sum to the maximum minus the
+target logit. This keeps a large common logit from absorbing the correction.
+The tape owns the selected targets. Backward scales each class's probability
+minus its target indicator by the incoming line gradient. Negative infinite
+logits contribute zero probability when a finite maximum exists. Other
+nonfinite normalizations propagate NaNs as in `softmax`. A missing class
+dimension for a live line, wrong target count, invalid axis, or out-of-range
+target reports `Shape`. An empty set of lines produces an empty result.
+
 `backward(output)` starts with gradient one for a one-element output.
 `backward_seeded(output, seed)` accepts a seed tensor of the output shape.
 Backward evaluation visits active nodes in reverse recording order and
