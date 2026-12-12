@@ -237,25 +237,26 @@ impl[T: LuFloat + Owned, A: Allocator] Lu[T, A] {
         Tensor.from_storage(data, [size, self.columns]).map_err(linear_error)
     }
 
-    pub fn solve[R: CpuValues[T]](self: Self, right: Tensor[T, 2, R]) -> Result[Matrix[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
+    /// Solve against the original matrix, or its transpose using the same factor.
+    pub fn solve[R: CpuValues[T]](self: Self, right: Tensor[T, 2, R], transposed: Bool = false) -> Result[Matrix[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
         let shape = right.dimensions()
         if self.rows != self.columns || shape[0] != self.rows {
             return .Err(.Shape)
         }
-        let data = self.solve_values(right.data.cpu_values(), shape[1])?
+        let data = self.solve_values(right.data.cpu_values(), shape[1], transposed)?
         Tensor.from_storage(data, shape).map_err(linear_error)
     }
 
-    pub fn solve_vector[R: CpuValues[T]](self: Self, right: Tensor[T, 1, R]) -> Result[Vector[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
+    pub fn solve_vector[R: CpuValues[T]](self: Self, right: Tensor[T, 1, R], transposed: Bool = false) -> Result[Vector[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
         let shape = right.dimensions()
         if self.rows != self.columns || shape[0] != self.rows {
             return .Err(.Shape)
         }
-        let data = self.solve_values(right.data.cpu_values(), 1)?
+        let data = self.solve_values(right.data.cpu_values(), 1, transposed)?
         Tensor.from_storage(data, shape).map_err(linear_error)
     }
 
-    fn solve_values(self: Self, right: mem.Slice[T], columns: UInt64) -> Result[Cpu[A, T], LinearError] where carries(.Ok: self) {
+    fn solve_values(self: Self, right: mem.Slice[T], columns: UInt64, transposed: Bool) -> Result[Cpu[A, T], LinearError] where carries(.Ok: self) {
         for index in UInt64(0)..right.length() {
             if !right[index].lu_finite() {
                 return .Err(.NonFiniteInput)
@@ -263,6 +264,10 @@ impl[T: LuFloat + Owned, A: Allocator] Lu[T, A] {
         }
         defer var values: mem.Vec[T, A] = allocate_in(self.factors.allocator(), right.length()).map_err(linear_error)?
         if right.length() == 0 {
+            return .Ok(.{ values })
+        }
+        if transposed {
+            self.substitute_transposed(right, columns, &values)?
             return .Ok(.{ values })
         }
         for row in UInt64(0)..self.rows {
@@ -298,5 +303,49 @@ impl[T: LuFloat + Owned, A: Allocator] Lu[T, A] {
             }
         }
         .Ok(.{ values })
+    }
+
+    fn substitute_transposed(self: Self, right: mem.Slice[T], columns: UInt64, inout values: mem.Vec[T, A]) -> Result[(), LinearError] {
+        for _ in UInt64(0)..right.length() {
+            &values.push(T.cpu_zero()).unwrap()
+        }
+        // P A = L U, so A transpose is U transpose times L transpose times P.
+        // Working in permutation-addressed rows applies the final P transpose
+        // in place and leaves every answer in its original row order.
+        for row in UInt64(0)..self.rows {
+            let destination = self.permutation[row] * columns
+            let diagonal = copy(self.factors[row * self.rows + row])
+            for col in UInt64(0)..columns {
+                var value = copy(right[row * columns + col])
+                for previous in UInt64(0)..row {
+                    let coefficient = copy(self.factors[previous * self.rows + row])
+                    let known = copy(values[self.permutation[previous] * columns + col])
+                    value = value.lu_subtract(coefficient.cpu_multiply(known))
+                }
+                value = value.lu_divide(diagonal)
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                values[destination + col] = value
+            }
+        }
+        var row = self.rows
+        while row > 0 {
+            row -= 1
+            let destination = self.permutation[row] * columns
+            for col in UInt64(0)..columns {
+                var value = copy(values[destination + col])
+                for following in (row + 1)..self.rows {
+                    let coefficient = copy(self.factors[following * self.rows + row])
+                    let known = copy(values[self.permutation[following] * columns + col])
+                    value = value.lu_subtract(coefficient.cpu_multiply(known))
+                }
+                if !value.lu_finite() {
+                    return .Err(.NonFiniteResult)
+                }
+                values[destination + col] = value
+            }
+        }
+        .Ok(())
     }
 }

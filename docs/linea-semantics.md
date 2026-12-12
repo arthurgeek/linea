@@ -7682,6 +7682,13 @@ step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
 results have distinct errors. Empty shapes preserve their checked dimensions.
 Even a matrix with zero columns needs a representable row permutation.
 
+Pass `transposed: true` to the reusable factor's `solve` or `solve_vector`
+to solve against the transpose of the original matrix. It substitutes first
+against the transposed upper factor and then against the transposed
+unit-lower factor. The solution uses original coordinate order after undoing
+the row permutation. Shape, allocation, and nonfinite error rules are the
+same as for an ordinary solve.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

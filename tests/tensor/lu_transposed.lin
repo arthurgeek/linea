@@ -1,0 +1,89 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn rejects[T: Release](sink result: Result[T, tensor.LinearError], expected: tensor.LinearError) -> Bool {
+    match result {
+        Err(actual) => actual == expected,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn multiple_columns() -> Bool {
+    let entries = [Float64(0.0), 2.0, 1.0, 1.0, 0.0, 4.0, 8.0, 3.0, 0.0]
+    let known = [Float64(1.0), 2.0, -2.0, 3.0, 4.0, -1.0]
+    let answers = [Float64(30.0), -5.0, 14.0, 1.0, -7.0, 14.0]
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let factor = {
+        defer let matrix = tensor.from_slice_typed_in(allocator.handle(), entries.as_slice(), [UInt64(3), 3]).unwrap()
+        matrix.lu().unwrap()
+    }
+    // The cycle separates P from its transpose, unlike a single swap.
+    if factor.row_permutation() != [UInt64(2), 0, 1].as_slice() {
+        return false
+    }
+    let before = allocator.attempts()
+    let live = allocator.outstanding()
+    defer let rhs_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right = tensor.from_slice_typed_in(rhs_allocator.handle(), answers.as_slice(), [UInt64(3), 2]).unwrap()
+    allocator.fail_at(.Some(before + 1))
+    if !rejects(factor.solve(right, transposed: true), .Allocation(.Exhausted)) || allocator.outstanding() != live {
+        return false
+    }
+    defer let solved = factor.solve(right, transposed: true).unwrap()
+    if solved.dimensions() != right.dimensions() || allocator.attempts() != before + 2 || rhs_allocator.attempts() != 1 || right.values() != answers.as_slice() {
+        return false
+    }
+    for row in UInt64(0)..3 {
+        for column in UInt64(0)..2 {
+            let index = row * 2 + column
+            var residual = -answers[index]
+            for k in UInt64(0)..3 {
+                residual += entries[k * 3 + row] * solved.values()[k * 2 + column]
+            }
+            if !(residual.abs() <= 0.000000000001) || !((solved.values()[index] - known[index]).abs() <= 0.000000000001) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn vector_and_refusals() -> Bool {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let input = tensor.from_slice_in(allocator.handle(), [Float32(0.0), 2.0, 1.0, 3.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let factor = input.lu().unwrap()
+    defer let right = tensor.from_slice([Float32(2.0), 14.0].as_slice(), [UInt64(2)]).unwrap()
+    let before = allocator.attempts()
+    defer let short = tensor.from_slice([Float32(0.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer let nonfinite = tensor.from_slice([Float32(1.0), Float32.from_bits(2139095040)].as_slice(), [UInt64(2)]).unwrap()
+    if !rejects(factor.solve_vector(short, transposed: true), .Shape) || !rejects(factor.solve_vector(nonfinite, transposed: true), .NonFiniteInput) || allocator.attempts() != before {
+        return false
+    }
+    defer let solved = factor.solve_vector(right, transposed: true).unwrap()
+    let none: [Float32; 0] = []
+    defer let empty_rhs = tensor.from_slice(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let empty = factor.solve(empty_rhs, transposed: true).unwrap()
+    if solved.values() != [Float32(4.0), 2.0].as_slice() || allocator.attempts() != before + 1 || empty.dimensions() != empty_rhs.dimensions() || empty.values().length() != 0 {
+        return false
+    }
+    let tiny = Float32.from_bits(1)
+    defer let tiny_matrix = tensor.from_slice_in(allocator.handle(), [tiny].as_slice(), [UInt64(1), 1]).unwrap()
+    defer let tiny_factor = tiny_matrix.lu().unwrap()
+    defer let one = tensor.from_slice([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    let live = allocator.outstanding()
+    rejects(tiny_factor.solve_vector(one, transposed: true), .NonFiniteResult) && allocator.outstanding() == live
+}
+
+fn main() -> UInt8 {
+    if !multiple_columns() {
+        return 1
+    }
+    if !vector_and_refusals() {
+        return 2
+    }
+    0
+}
