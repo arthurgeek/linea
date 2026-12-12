@@ -582,8 +582,8 @@ impl[B: mem.GpuResidentBuffer, T: WindowElement] tensor.MeanPoolStorage[T] for R
 
 impl[B: mem.GpuResidentBuffer, T: WindowElement] tensor.ConvolutionStorage[T] for Resident[B, T] {
     fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        let kernel_count = kernel.element_length()
-        if !plan.matches_source(self.element_length()) || !plan.matches_kernel(kernel_count) {
+        let kernel_count = kernel.element_count()
+        if !plan.matches_source(self.element_count()) || !plan.matches_kernel(kernel_count) {
             return .Err(.Shape)
         }
         let contract = mem.gpu_matrix[T]()
@@ -611,7 +611,7 @@ impl[B: mem.GpuResidentBuffer, T: WindowElement] tensor.ConvolutionStorage[T] fo
 
 impl[B: mem.GpuResidentBuffer, T: WindowElement] Resident[B, T] {
     fn pool_windows[let output_rank: UInt64](self: Self, plan: tensor.WindowPlan[output_rank], mean: Bool) -> Result[Self, GpuError] where carries(.Ok: self) {
-        if !plan.matches_source(self.element_length()) {
+        if !plan.matches_source(self.element_count()) {
             return .Err(.Shape)
         }
         match mem.GpuJob.window_pool(self.buffer, plan.input_dimensions(), plan.window_dimensions(), plan.stride_dimensions(), plan.length(), mean) {
