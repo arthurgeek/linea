@@ -70,8 +70,14 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
-    for ([_][]const u8{ "argmax", "concat", "pad" }) |operation| {
-        const path = b.fmt("tests/tensor/{s}_gpu.lin", .{operation});
+    for ([_][]const u8{
+        "tests/tensor/argmax_gpu.lin",
+        "tests/tensor/concat_gpu.lin",
+        "tests/tensor/pad_gpu.lin",
+        "tests/tensor/max_pool_gpu.lin",
+        "tests/tensor/mean_pool.lin",
+        "runtime/tests/gpu_runtime/resident_convolution.lin",
+    }) |path| {
         const run = command(b, compiler, runtime, "run", path);
         run.addArgs(&.{ "--", "--require-device" });
         step.dependOn(&run.step);

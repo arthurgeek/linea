@@ -391,8 +391,31 @@ fn runtimeObject(
 }
 
 fn gpuShaderHeader(b: *std.Build, name: []const u8) std.Build.LazyPath {
+    const template = b.path(b.fmt("runtime/gpu_{s}.mlir", .{name}));
+    const shader_source = if (std.mem.eql(u8, name, "maximum")) blk: {
+        // The window shader uses the same strict Float32 operations as generated kernels.
+        const assemble = b.addSystemCommand(&.{
+            "sh",                     "-ec",
+            \\awk -v arithmetic="$2" -v conversion="$3" '
+            \\    $0 == "  // Strict Float32 functions" {
+            \\        while ((getline line < arithmetic) > 0) print line
+            \\        while ((getline line < conversion) > 0) print line
+            \\        found = 1
+            \\        next
+            \\    }
+            \\    { print }
+            \\    END { if (!found) exit 1 }
+            \\' "$1" > "$4"
+            ,
+            "assemble-window-shader",
+        });
+        assemble.addFileArg(template);
+        assemble.addFileArg(b.path("src/backend/gpu/float32.mlir"));
+        assemble.addFileArg(b.path("src/backend/gpu/uint32_to_float32.mlir"));
+        break :blk assemble.addOutputFileArg("window.mlir");
+    } else template;
     const check = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module" });
-    check.addFileArg(b.path(b.fmt("runtime/gpu_{s}.mlir", .{name})));
+    check.addFileArg(shader_source);
     check.addArg("-o");
     const checked = check.addOutputFileArg("checked.mlir");
     const translate = b.addSystemCommand(&.{ "mlir-translate", "--no-implicit-module", "--serialize-spirv" });
@@ -417,7 +440,7 @@ fn gpuShaderHeader(b: *std.Build, name: []const u8) std.Build.LazyPath {
 
 fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const files = b.addWriteFiles();
-    for ([_][]const u8{ "broadcast", "argmax", "concat", "pad" }) |name| {
+    for ([_][]const u8{ "broadcast", "maximum", "concat", "pad" }) |name| {
         _ = files.addCopyFile(gpuShaderHeader(b, name), b.fmt("gpu_{s}.inc", .{name}));
     }
     return files.getDirectory();

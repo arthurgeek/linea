@@ -233,6 +233,19 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
     return -ENODEV;
 }
 
+long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
+                           unsigned long window_at, unsigned long strides_at, unsigned long rank,
+                           unsigned long operation) {
+    (void)input;
+    (void)output;
+    (void)shape_at;
+    (void)window_at;
+    (void)strides_at;
+    (void)rank;
+    (void)operation;
+    return -ENODEV;
+}
+
 long linea_gpu_concat(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long left_words, unsigned long right_words) {
     (void)left;

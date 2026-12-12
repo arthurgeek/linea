@@ -471,17 +471,86 @@ impl[A: Allocator, T: CpuArithmetic + Owned] CpuValues[T] for Cpu[A, T] {
     }
 }
 
-internal trait CpuArgmaxOrder: CpuArithmetic {
-    fn replaces_argmax(self: Self, best: Self) -> Bool where carries()
+internal trait CpuMaximum: CpuArithmetic {
+    fn replaces_maximum(self: Self, best: Self) -> Bool where carries()
 }
 
-impl CpuArgmaxOrder for Float32 {
-    fn replaces_argmax(self: Self, best: Self) -> Bool where carries() {
+internal trait CpuMean: CpuArithmetic {
+    fn divide_by_count(self: Self, count: UInt64) -> Self where carries()
+}
+
+impl CpuMean for Float32 {
+    fn divide_by_count(self: Self, count: UInt64) -> Self where carries() {
+        self / Float32(count)
+    }
+}
+
+impl CpuMaximum for Float32 {
+    fn replaces_maximum(self: Self, best: Self) -> Bool where carries() {
         !best.is_nan() && (self.is_nan() || self > best)
     }
 }
 
-impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
+impl[A: Allocator, T: CpuMaximum + Owned] MaxPoolStorage[T] for Cpu[A, T] {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_count || plan.count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
+        for i in UInt64(0)..plan.count {
+            let origin = plan.source_origin(i)
+            var best = copy(self.values[origin])
+            for tap in UInt64(1)..plan.taps {
+                let candidate = copy(self.values[origin + plan.source_offset(tap)])
+                if candidate.replaces_maximum(best) {
+                    best = candidate
+                }
+            }
+            &output.push(best).unwrap()
+        }
+        .Ok(.{ values = output })
+    }
+}
+
+impl[A: Allocator, T: CpuMean + Owned] MeanPoolStorage[T] for Cpu[A, T] {
+    fn mean_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_count || plan.count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
+        for i in UInt64(0)..plan.count {
+            let origin = plan.source_origin(i)
+            var sum = T.cpu_zero()
+            for tap in UInt64(0)..plan.taps {
+                sum = sum.cpu_add(self.values[origin + plan.source_offset(tap)])
+            }
+            &output.push(sum.divide_by_count(plan.taps)).unwrap()
+        }
+        .Ok(.{ values = output })
+    }
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] ConvolutionStorage[T] for Cpu[A, T] {
+    fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: WindowPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_count || plan.count > UInt64.max / T.cpu_bytes() || (plan.count != 0 && kernel.values.length() != plan.taps) {
+            return .Err(.Shape)
+        }
+        var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
+        for i in UInt64(0)..plan.count {
+            let origin = plan.source_origin(i)
+            var sum = T.cpu_zero()
+            for tap in UInt64(0)..plan.taps {
+                let reversed = plan.taps - 1 - tap
+                let index = origin + plan.source_offset(reversed)
+                sum = sum.cpu_add(self.values[index].cpu_multiply(kernel.values[tap]))
+            }
+            &output.push(sum).unwrap()
+        }
+        .Ok(.{ values = output })
+    }
+}
+
+impl[A: Allocator, T: CpuMaximum + Owned] ArgmaxStorage[T] for Cpu[A, T] {
     type Indices = Cpu[A, UInt64]
 
     fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, CpuError] where carries(.Ok: self) {
@@ -503,7 +572,7 @@ impl[A: Allocator, T: CpuArgmaxOrder + Owned] ArgmaxStorage[T] for Cpu[A, T] {
             var coordinate = UInt64(0)
             for index in UInt64(1)..plan.width {
                 let candidate = copy(source[start + index * plan.stride])
-                if candidate.replaces_argmax(best) {
+                if candidate.replaces_maximum(best) {
                     best = candidate
                     coordinate = index
                 }

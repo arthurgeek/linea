@@ -83,6 +83,19 @@ The two arrays give the added extents at the lower and upper ends of each
 axis. Original values keep their bits and every added cell receives `value`.
 The result is owned in the source allocation domain.
 
+`tensor.max_pool(window, strides)` selects the maximum of each complete
+Float32 window on CPU or device. The window and stride arrays give one
+positive value per axis. Call `pad` first when windows need added edge cells.
+An oversized window yields an empty result on that axis.
+`tensor.mean_pool(window, strides)` uses the same windows and computes each
+mean with a row-major Float32 sum followed by division.
+
+`tensor.convolve(kernel, strides)` uses the kernel's shape as the window. It
+walks the kernel in row-major order and reads each sample from the opposite
+coordinate in the input window. Pad the source first when a window
+should include values outside the original extent. CPU and device Float32
+convolution preserve the same multiplication and addition order.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

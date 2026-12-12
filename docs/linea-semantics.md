@@ -7698,6 +7698,36 @@ empty. Rank zero has no edges, so padding copies its scalar. A resident result
 fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
 See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
 
+`tensor.max_pool(window, strides)` returns the maximum of each complete
+window in a Float32 tensor. Both arrays match the tensor rank and require
+positive entries. Each axis of extent `n` produces `1 + (n - w) / s` entries
+when its window `w` fits, and zero otherwise. The division by stride `s`
+rounds down. The first NaN in row-major window order wins. With numeric
+values, the first greatest value wins and signed zeros tie. The selected
+element retains its bits. Results use the source allocation domain and
+remain resident for device inputs. Rank-zero pooling copies the scalar.
+See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
+
+`tensor.mean_pool(window, strides)` uses the same complete Float32 windows.
+It adds each window's elements in row-major order starting at positive zero,
+converts the tap count to Float32, and divides the sum by that count. The normal
+Float32 rules for rounding, NaNs and overflow apply at each step. Empty outputs
+contain no means, and a rank-zero input is a window of one element.
+See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md).
+
+`tensor.convolve(kernel, strides)` contracts complete windows whose sizes
+are the kernel's dimensions. The kernel must have the same rank, element
+type, and storage type. For each output, kernel taps are accumulated in
+row-major order from zero, paired with input samples reversed on every window
+axis. Floating-point products and sums round separately. CPU integer
+convolution uses checked multiplication and addition. Boolean CPU
+convolution uses conjunction for products and disjunction for sums. The
+result uses the input allocation domain. Device Float32 convolution requires
+both inputs on one device and queues a strict matrix product after resident
+window packing.
+The temporary window matrix must fit the device's checked storage limits.
+See [ADR 0351](adr/0351-convolution-contracts-reversed-windows.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
