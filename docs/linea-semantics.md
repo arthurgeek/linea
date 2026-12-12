@@ -7696,6 +7696,18 @@ shape mismatches and nonfinite inputs are refused before allocation.
 Nonfinite substitution results report `NonFiniteResult`. Empty right-hand
 sides retain their checked dimensions.
 
+CPU Float32 and Float64 matrices also support economy Householder QR.
+`a.qr()` returns `q` and `r` in the input's allocation domain. For an
+`m × n` input and `k = min(m, n)`, the shapes are `m × k` and `k × n`
+respectively. Within rounding error, the columns of `q` are orthonormal
+and `q r` reconstructs the input. Entries below the diagonal of `r` are
+positive zero. Reflectors use scaled column norms and choose the opposite
+sign to the leading component, treating zero as nonnegative. An exactly
+zero trailing column uses an identity reflector. Rank deficiency may leave
+small rounded diagonal entries. The operation does not estimate rank.
+Nonfinite inputs are refused before allocation, and nonfinite factor
+results report `NonFiniteResult`. Empty inputs retain their checked shapes.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

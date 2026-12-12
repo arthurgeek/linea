@@ -83,6 +83,12 @@ Call `factor.solve(b)` for one right-hand side per column or
 `factor.solve_vector(b)` for a single rank-one input. Each solution uses
 the factor's allocation domain and keeps the shape of the right-hand side.
 
+Use `a.qr()` to factor a rectangular CPU Float32 or Float64 matrix.
+The result has two matrices, `q` and `r`. For a `3 × 2` input, `q` has
+shape `3 × 2` and orthonormal columns, and `r` is upper triangular
+with shape `2 × 2`. Their product reconstructs the original matrix
+up to rounding. Both factors use the input's allocation domain.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

@@ -1,29 +1,29 @@
 import std.mem
 import std.testing
 
-internal trait CholeskyFloat: LuFloat {
-    fn cholesky_root(self: Self) -> Self where carries()
+internal trait FactorFloat: LuFloat {
+    fn factor_root(self: Self) -> Self where carries()
 }
 
-impl CholeskyFloat for Float32 {
-    fn cholesky_root(self: Self) -> Self where carries() {
+impl FactorFloat for Float32 {
+    fn factor_root(self: Self) -> Self where carries() {
         Float32(Float64(self).sqrt())
     }
 }
 
-impl CholeskyFloat for Float64 {
-    fn cholesky_root(self: Self) -> Self where carries() {
+impl FactorFloat for Float64 {
+    fn factor_root(self: Self) -> Self where carries() {
         self.sqrt()
     }
 }
 
 /// An owned lower factor for repeated positive-definite solves.
 @opaque
-struct Cholesky[T: CholeskyFloat + Owned, A: Allocator = mem.SystemAllocator] {
+struct Cholesky[T: FactorFloat + Owned, A: Allocator = mem.SystemAllocator] {
     lower: Matrix[T, Cpu[A, T]],
 }
 
-impl[T: CholeskyFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
+impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
     /// Factor a finite symmetric positive-definite matrix as L times its transpose.
     /// The result is lower triangular and uses the input allocator.
     pub fn cholesky(self: Self) -> Result[Matrix[T, Cpu[S.Alloc, T]], LinearError] where carries(.Ok: self) {
@@ -64,7 +64,7 @@ impl[T: CholeskyFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
                     return .Err(.NotPositiveDefinite(row))
                 }
                 let value = if row == col {
-                    updated.cholesky_root()
+                    updated.factor_root()
                 } else {
                     updated.lu_divide(factors[other + col])
                 }
@@ -84,14 +84,14 @@ impl[T: CholeskyFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
     }
 }
 
-impl[T: CholeskyFloat + Owned, A: Allocator] Release for Cholesky[T, A] {
+impl[T: FactorFloat + Owned, A: Allocator] Release for Cholesky[T, A] {
     fn release(sink self: Self) {
         let Cholesky { lower } = self
         lower.release()
     }
 }
 
-impl[T: CholeskyFloat + Owned, A: Allocator] Cholesky[T, A] {
+impl[T: FactorFloat + Owned, A: Allocator] Cholesky[T, A] {
     /// Solve A X = B. Each column is a separate right-hand side.
     pub fn solve[R: CpuValues[T]](self: Self, right: Matrix[T, R]) -> Result[Matrix[T, Cpu[A, T]], LinearError] where carries(.Ok: self) {
         let shape = right.dimensions()
