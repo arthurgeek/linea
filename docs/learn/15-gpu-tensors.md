@@ -51,6 +51,32 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+## Copy a tensor window
+
+`slice(origin, extent)` copies a rectangular window and keeps the input rank.
+Origins start at zero. A zero extent can begin at the end of its axis.
+The result owns its storage, so you can release the input before reading
+the window. When the input is resident on a device, the result stays there.
+
+```linea
+import std.io
+import std.tensor
+
+fn main() -> UInt8 {
+    let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    let window = input.slice([UInt64(0), 1], [UInt64(2), 2])
+    input.release()
+    defer let answer = window.unwrap()
+    let values = answer.values()
+    io.println("[{values[0]}, {values[1]}, {values[2]}, {values[3]}]").unwrap()
+    0
+}
+```
+
+```text
+[2.0, 3.0, 5.0, 6.0]
+```
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

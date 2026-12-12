@@ -27,16 +27,31 @@ impl[A: Allocator] Cpu[A] {
     }
 }
 
-impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
-    fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+impl[A: Allocator] Cpu[A] {
+    fn copy_strided[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank], first: UInt64) -> Result[Self, CpuError] where carries(.Ok: self) {
         if plan.length() > UInt64.max / 4 {
             return .Err(.Shape)
         }
         var values = self.allocate(plan.length())?
         for index in UInt64(0)..plan.length() {
-            &values.push(self.values[plan.source_index(index)]).unwrap()
+            &values.push(self.values[first + plan.source_index(index)]).unwrap()
         }
         .Ok(.{ values })
+    }
+}
+
+impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
+    fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        self.copy_strided(plan, 0)
+    }
+}
+
+impl[A: Allocator] SliceStorage[Float32] for Cpu[A] {
+    fn slice[let rank: UInt64](self: Self, plan: SlicePlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_length() {
+            return .Err(.Shape)
+        }
+        self.copy_strided(plan.relative, plan.source_offset())
     }
 }
 

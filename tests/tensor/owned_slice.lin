@@ -1,0 +1,115 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    let data = [Float32(0.0), 1.0, 2.0, Float32.from_bits(2147483648), 4.0, Float32.from_bits(2143289410), 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    let dimensions = [UInt64(2), 3, 2]
+    let origin = [UInt64(0), 1, 1]
+    let extent = [UInt64(2), 2, 1]
+    let input = tensor.from_slice(data.as_slice(), dimensions).unwrap()
+    let answer = input.slice(origin, extent)
+    input.release()
+    defer let output = answer.unwrap()
+    if output.dimensions() != extent {
+        return 1
+    }
+    let expected = [UInt32(2147483648), 2143289410, Float32(9.0).to_bits(), Float32(11.0).to_bits()]
+    for i in UInt64(0)..4 {
+        if output.values()[i].to_bits() != expected[i] {
+            return 2
+        }
+    }
+    defer let empty = output.slice([UInt64(2), 0, 0], [UInt64(0), 2, 1]).unwrap()
+    if empty.values().length() != 0 || empty.dimensions() != [UInt64(0), 2, 1] {
+        return 3
+    }
+    match output.slice([UInt64.max, 0, 0], extent) {
+        Err(Shape) => {},
+        Err(_) => return 4,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 5
+        },
+    }
+    let no_values: [Float32; 0] = []
+    defer let huge = tensor.from_slice(no_values.as_slice(), [UInt64.max, UInt64.max, 0]).unwrap()
+    defer let empty_corner = huge.slice([UInt64.max, UInt64.max, 0], [UInt64(0), 0, 0]).unwrap()
+    if empty_corner.dimensions() != [UInt64(0), 0, 0] {
+        return 9
+    }
+    defer let scalar = tensor.from_slice([Float32.from_bits(2147483648)].as_slice(), []).unwrap()
+    defer let scalar_copy = scalar.slice([], []).unwrap()
+    if scalar_copy.values()[0].to_bits() != 2147483648 {
+        return 10
+    }
+    // The source uses the available room. An invalid range must still report
+    // Shape, while the valid range must report the input allocator's refusal.
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    let limited = tensor.from_slice_in(arena.handle(), [Float32(42.0)].as_slice(), [UInt64(1)]).unwrap()
+    match limited.slice([UInt64(1)], [UInt64(1)]) {
+        Err(Shape) => {},
+        Err(_) => return 13,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 14
+        },
+    }
+    match limited.slice([UInt64(0)], [UInt64(1)]) {
+        Err(Allocation(Exhausted)) => {},
+        Err(_) => return 15,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 16
+        },
+    }
+    if limited.values()[0] != 42.0 {
+        return 17
+    }
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
+        Err(_) => return 6,
+    }
+    let gpu_input = device.upload(data.as_slice(), dimensions).unwrap()
+    let gpu_answer = gpu_input.slice(origin, extent)
+    gpu_input.release()
+    defer let resident = gpu_answer.unwrap()
+    defer let values = gpu.download(resident).unwrap()
+    if resident.dimensions() != extent || values.length() != 4 {
+        return 7
+    }
+    for i in UInt64(0)..4 {
+        if values[i].to_bits() != expected[i] {
+            return 8
+        }
+    }
+    let empty_extent = [UInt64(0), 2, 1]
+    defer let resident_empty = resident.slice([UInt64(2), 0, 0], empty_extent).unwrap()
+    defer let empty_values = gpu.download(resident_empty).unwrap()
+    if resident_empty.dimensions() != empty_extent || empty_values.length() != 0 {
+        return 18
+    }
+    defer let resident_scalar = device.upload([Float32.from_bits(2147483648)].as_slice(), []).unwrap()
+    defer let resident_scalar_copy = resident_scalar.slice([], []).unwrap()
+    defer let scalar_values = gpu.download(resident_scalar_copy).unwrap()
+    if scalar_values.length() != 1 || scalar_values[0].to_bits() != 2147483648 {
+        return 19
+    }
+    let words = [UInt64(0), UInt64.max, 1, 9223372036854775808]
+    defer let wide = device.upload(words.as_slice(), [UInt64(2), 2]).unwrap()
+    defer let last_column = wide.slice([UInt64(0), 1], [UInt64(2), 1]).unwrap()
+    defer let actual = gpu.download(last_column).unwrap()
+    if actual.length() != 2 || actual[0] != words[1] || actual[1] != words[3] {
+        return 11
+    }
+    0
+}

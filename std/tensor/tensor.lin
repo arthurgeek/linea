@@ -83,6 +83,61 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     .Some(.{ shape = copy(output), strides, count })
 }
 
+pub trait SliceStorage[T]: Storage[T] {
+    fn slice[let rank: UInt64](self: Self, plan: SlicePlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct SlicePlan[let rank: UInt64] {
+    relative: BroadcastPlan[rank],
+    first: UInt64,
+    source_count: UInt64,
+}
+
+impl[let rank: UInt64] SlicePlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        self.relative.dimensions()
+    }
+
+    pub fn source_strides(self: Self) -> [UInt64; rank] {
+        self.relative.source_strides()
+    }
+
+    pub fn source_offset(self: Self) -> UInt64 {
+        self.first
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.source_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.relative.length()
+    }
+}
+
+fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], extent: [UInt64; rank]) -> Option[SlicePlan[rank]] {
+    for axis in UInt64(0)..rank {
+        if origin[axis] > input[axis] || extent[axis] > input[axis] - origin[axis] {
+            return .None
+        }
+    }
+    let source_count = element_count(input)?
+    let count = element_count(extent)?
+    var strides: [UInt64; rank] = mem.filled(0)
+    var first = UInt64(0)
+    if count != 0 {
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            first += origin[axis] * stride
+            strides[axis] = stride
+            stride *= input[axis]
+        }
+    }
+    .Some(.{ relative = .{ shape = copy(extent), strides, count }, first, source_count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -308,6 +363,16 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
+    }
+}
+
+impl[T, let rank: UInt64, S: SliceStorage[T]] Tensor[T, rank, S] {
+    pub fn slice(self: Self, origin: [UInt64; rank], extent: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = slice_plan(self.shape, origin, extent) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.slice(plan)?
+        Tensor.from_storage(data, plan.dimensions())
     }
 }
 
