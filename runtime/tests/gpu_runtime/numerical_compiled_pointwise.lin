@@ -46,6 +46,44 @@ fn wide_bits(value: Float32) -> UInt64 {
     UInt64(1099511627776) + UInt64(value.to_bits())
 }
 
+fn keep_scale(value: UInt32) -> UInt32 {
+    value
+}
+
+fn check_compiled_join(device: gpu.Device, trace_only: Bool) -> Result[UInt8, gpu.GpuError] {
+    let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt32](scale_pair, raw_bits)?
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let shape = [UInt64(1), 2]
+    let left = left_arena.handle().upload([Float32(8.0), -0.0].as_slice(), shape)?
+    let right = right_arena.handle().upload([UInt32(1065353216), 1056964608].as_slice(), shape)?
+    defer let first = gpu.submit_map(left, halve)?
+    let second = gpu.submit_map(right, keep_scale)?
+    let pending = gpu.zip_pending_compiled(first, second, plan)?
+    let result = pending.wait()?
+    &right_arena.reset()?
+    defer let host = gpu.download(result)?
+    if result.dimensions() != shape || host.as_slice() != [UInt32(1082130432), 2147483648].as_slice() {
+        return .Ok(18)
+    }
+    if trace_only {
+        return .Ok(0)
+    }
+    defer let first = gpu.submit_map(left, halve)?
+    let wrong = right_arena.handle().upload([UInt32(1065353216), 1056964608].as_slice(), [UInt64(2), 1])?
+    let second = gpu.submit_map(wrong, keep_scale)?
+    match gpu.zip_pending_compiled(first, second, plan) {
+        Err(Shape) => (),
+        Err(error) => return .Err(error),
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(19)
+        },
+    }
+    &right_arena.reset()?
+    .Ok(0)
+}
+
 fn check_wide_zip(device: gpu.Device) -> Result[UInt8, gpu.GpuError] {
     let plan = gpu.compile_zip_map[Float32, UInt32, Float32, UInt64](scale_pair, wide_bits)?
     let values = [Float32(-0.0), 4.0]
@@ -164,6 +202,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if env.args().at(1) == .Some("--zip-wide") {
         return check_wide_zip(device)
     }
+    if env.args().at(1) == .Some("--zip-join") {
+        return check_compiled_join(device, true)
+    }
     let values = [-0.0, 4.0, Float32.from_bits(3), Float32.from_bits(2143289345), -2.0, Float32.from_bits(2139095040)]
     defer let input = device.upload(values.as_slice(), [UInt64(2), 3])?
     defer let result = compiled.run(input)?
@@ -226,5 +267,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     if !refuses_output_allocation(device, compiled)? {
         return .Ok(8)
     }
-    check_zip_expression(device, false)
+    let zip_status = check_zip_expression(device, false)?
+    if zip_status != 0 {
+        return .Ok(zip_status)
+    }
+    check_compiled_join(device, false)
 }
