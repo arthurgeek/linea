@@ -2039,3 +2039,29 @@ test "named scans handle exceptional values and empty shapes" {
         },
     }
 }
+
+test "ordering plans preserve the interior stride and distinguish output length" {
+    let input = sort_plan([UInt64(2), 3, 5], 1).unwrap()
+    testing.assert_eq(input.length(), UInt64(30), "input count")?
+    testing.assert_eq(input.axis_width(), UInt64(3), "axis width")?
+    testing.assert_eq(input.axis_stride(), UInt64(5), "axis stride")?
+    let plan = TopKPlan { input, selected = 2, output_count = 20 }
+    testing.assert_eq(plan.input_length(), UInt64(30), "top-k input count")?
+    testing.assert_eq(plan.axis_width(), UInt64(3), "top-k width")?
+    testing.assert_eq(plan.axis_stride(), UInt64(5), "top-k stride")?
+    testing.assert_eq(plan.selection_size(), UInt64(2), "selected per line")?
+    testing.assert_eq(plan.length(), UInt64(20), "output count")
+}
+
+test "ordering strided lines keeps earlier coordinates on ties" {
+    let input = [Int32(5), 0, 2, 4, 5, 7]
+    defer let source = from_slice_typed(input.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let sorted = source.sort_axis(0).unwrap()
+    testing.assert_eq(sorted.values(), [Int32(2), 0, 5, 4, 5, 7].as_slice(), "ascending columns")?
+    let (selected, positions) = source.top_k(0, 2).unwrap()
+    defer let values = selected
+    defer let indices = positions
+    testing.assert_eq(values.values(), [Int32(5), 7, 5, 4].as_slice(), "largest values")?
+    testing.assert_eq(indices.values(), [UInt64(0), 2, 2, 1].as_slice(), "source coordinates")?
+    testing.assert_eq(source.values(), input.as_slice(), "ordering mutated its source")
+}
