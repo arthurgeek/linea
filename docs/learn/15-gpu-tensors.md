@@ -444,6 +444,9 @@ each incoming gradient by the corresponding forward value.
 `&tape.ln(node)` records the natural logarithm. Backward divides each
 incoming gradient by the original input and requires that input to be finite
 and positive.
+`&tape.sqrt(node)` records the elementwise square root. For finite positive
+inputs, backward divides each incoming gradient by twice the recorded root.
+Use it with reductions and broadcasting to express normalization.
 `&tape.softmax(logits, axis)` records stable normalization along one axis.
 Backward uses the recorded probabilities to compute a vector–Jacobian product
 on each line. Compensated sums keep small contributions in the normalization

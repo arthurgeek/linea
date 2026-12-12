@@ -7750,6 +7750,12 @@ the result to Float32. For a finite positive input, backward divides the
 incoming gradient by that input in the tape's floating-point type. An
 active logarithm with a nonpositive or nonfinite input reports
 `UnsupportedDerivative`, including for a zero seed.
+`sqrt` applies the scalar square root in the original shape. The Float32 tape
+widens to Float64 for the operation and rounds the result to Float32. For a
+finite positive input, backward divides the incoming gradient by twice the
+recorded root in the tape's floating-point type. An active square root with
+a nonpositive or nonfinite input reports `UnsupportedDerivative`, including
+for a zero seed. An empty tensor has no derivative inputs to check.
 `softmax` normalizes one axis without changing the shape. It subtracts each
 line's maximum before exponentiation and uses a compensated sum of the
 weights in axis order.
