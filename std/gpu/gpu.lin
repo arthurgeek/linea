@@ -342,6 +342,10 @@ fn completed[B: mem.GpuResidentBuffer, T: Element](sink job: mem.GpuJob[B]) -> R
 }
 
 impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
+    fn element_count(self: Self) -> UInt64 {
+        self.buffer.resident_bytes() / mem.gpu_size[T]()
+    }
+
     fn copy_indexed[let rank: UInt64](self: Self, shape: [UInt64; rank], strides: [UInt64; rank], count: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()
         if count > UInt64.max / element_bytes {
@@ -362,7 +366,7 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Reside
 
 impl[B: mem.GpuResidentBuffer, T: Element] tensor.PermutationStorage[T] for Resident[B, T] {
     fn permute[let rank: UInt64](self: Self, plan: tensor.PermutationPlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        if plan.length() != self.buffer.resident_bytes() / mem.gpu_size[T]() {
+        if plan.length() != self.element_count() {
             return .Err(.Shape)
         }
         self.copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
@@ -461,7 +465,7 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
     }
 
     fn length(self: Self) -> UInt64 {
-        self.buffer.resident_bytes() / mem.gpu_size[T]()
+        self.element_count()
     }
 
     fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, GpuError] where B.Element == T {

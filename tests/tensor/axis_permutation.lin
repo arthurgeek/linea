@@ -58,7 +58,7 @@ fn failed_with[T: Release](sink answer: Result[T, tensor.CpuError], expected: te
 fn rejects_axes_before_allocating() -> Bool {
     defer let arena = mem.Arena.open(mem.system(), 24)
     let input = tensor.from_slice_in(arena.handle(), [Float32(7.0)].as_slice(), [UInt64(1), 1]).unwrap()
-    failed_with(input.permute_axes([UInt64(0), 0]), .Shape) && failed_with(input.permute_axes([UInt64(0), UInt64.max]), .Shape) && failed_with(input.permute_axes([UInt64(1), 0]), .Allocation(.Exhausted)) && input.values()[0] == 7.0
+    failed_with(input.permute_axes([UInt64(0), 0]), .Shape) && failed_with(input.permute_axes([UInt64(0), UInt64.max]), .Shape) && failed_with(input.permute_axes([UInt64(1), 0]), .Allocation(.Exhausted)) && failed_with(input.permute_axes([UInt64(0), 1]), .Allocation(.Exhausted)) && input.values()[0] == 7.0
 }
 
 fn main() -> UInt8 {
