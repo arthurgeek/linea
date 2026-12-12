@@ -425,7 +425,6 @@ impl Float32 {
         // alone encodes the smallest normal. Scaling by 2^23 normalizes
         // every positive subnormal and adds 23 to the usual bias of 127.
         let exponent_unit = UInt32(8388608)
-        let one_bits = UInt32(1065353216)
         let subnormal = self < Float32.from_bits(exponent_unit)
         let normalized = if subnormal {
             self * Float32(exponent_unit)
@@ -438,8 +437,11 @@ impl Float32 {
             Float32(127.0)
         }
         let word = normalized.to_bits()
-        let exponent = Float32((word / exponent_unit) % 256) - bias
-        let fraction = Float32.from_bits(one_bits + word % exponent_unit)
+        // Keep the exponent unit (2^23) and the bits of 1.0 (1065353216)
+        // literal here so device admission can prove the divisors nonzero
+        // and the addition of the fraction bits in range.
+        let exponent = Float32((word / UInt32(8388608)) % 256) - bias
+        let fraction = Float32.from_bits(1065353216 + word % UInt32(8388608))
 
         // Keep the significand near one so the odd series in z converges
         // quickly and subtraction is exact at both neighbors of one.
