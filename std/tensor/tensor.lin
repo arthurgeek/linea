@@ -790,6 +790,14 @@ test "tensor slice owns a window across source row boundaries" {
     let expected = [Float32(2.0), 3.0, 5.0, 6.0]
     testing.assert_eq(window.dimensions(), [UInt64(2), 2], "window shape changed")?
     testing.assert_eq(window.values(), expected.as_slice(), "window included elements outside the selected columns")?
+
+    let wide = UInt64(9007199254740993)
+    defer let typed = from_slice_typed([UInt64(0), wide, 2, 3].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let column = typed.slice([UInt64(0), 1], [UInt64(2), 1]).unwrap()
+    testing.assert_eq(column.values(), [wide, UInt64(3)].as_slice(), "slice changed integer bits or row stride")?
+    let other = slice_plan([UInt64(3), 2], [UInt64(0), 1], [UInt64(2), 1]).unwrap()
+    let attempted = typed.data.copy_strided(other.relative, other.source_offset())
+    testing.assert(broadcast_failed_with(attempted, .Shape), "slice accepted a plan for longer storage")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

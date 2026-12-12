@@ -206,13 +206,13 @@ impl[A: Allocator, T: CpuArithmetic + Owned] AxisReductionStorage[T] for Cpu[A, 
     }
 }
 
-impl[A: Allocator, T: CpuArithmetic + Owned]  for Cpu[A, T] {
+impl[A: Allocator, T: CpuArithmetic + Owned] SliceStorage[T] for Cpu[A, T] {
     fn slice[let rank: UInt64](self: Self, plan: SlicePlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
         self.copy_strided(plan.relative, plan.source_offset())
     }
 }
 
-impl[A: Allocator, T: CpuArithmetic + Owned]  for Cpu[A, T] {
+impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     type Error = CpuError
 
     fn shape_error() -> CpuError {
