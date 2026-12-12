@@ -59,5 +59,22 @@ fn main() -> UInt8 {
     if scalar_values[0].to_bits() != scalar_data[0].to_bits() {
         return 7
     }
+    defer var arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    let zero = arena.handle().upload(empty_values.as_slice(), [UInt64(0), 2]).unwrap()
+    match zero.pad([UInt64(1), 0], [UInt64(0), 32767], pattern) {
+        Err(Allocation) => (),
+        _ => return 8,
+    }
+    let filled_in_arena = zero.pad([UInt64(2), 0], [UInt64(0), 0], pattern).unwrap()
+    defer let arena_values = gpu.download(filled_in_arena).unwrap()
+    &arena.reset().unwrap()
+    if arena_values.length() != 4 {
+        return 9
+    }
+    for i in UInt64(0)..4 {
+        if arena_values[i].to_bits() != pattern.to_bits() {
+            return 10
+        }
+    }
     0
 }
