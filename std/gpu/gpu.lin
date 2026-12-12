@@ -1682,6 +1682,11 @@ test "typed resident Boolean masks preserve logical values and device words" {
     defer let matrix_host = download(matrix).unwrap()
     let diagonal = [true, false, false, true]
     testing.assert(matrix_host.as_slice() == diagonal.as_slice(), "Boolean row upload differs")?
+    defer let flags = arena.handle().matrix([[true, true, false], [false, true, false]]).unwrap()
+    defer let transposed = flags.permute_axes([UInt64(1), 0]).unwrap()
+    defer let host_flags = download(transposed).unwrap()
+    testing.assert_eq(transposed.dimensions(), [UInt64(3), 2], "Boolean permutation lost its shape")?
+    testing.assert_eq(host_flags.as_slice(), [true, false, true, true, false, false].as_slice(), "Boolean permutation used host byte strides")?
     let empty: [Bool; 0] = []
     defer let no_rows = device.upload(empty.as_slice(), [UInt64(0)]).unwrap()
     defer let none = reduce_map(no_rows, true, mask_identity, mask_or).unwrap()
