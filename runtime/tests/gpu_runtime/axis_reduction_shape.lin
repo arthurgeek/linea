@@ -52,7 +52,15 @@ impl tensor.Storage[Float32] for MismatchedReductionStorage {
 
 impl tensor.AxisReductionStorage[Float32] for MismatchedReductionStorage {
     fn reduce_axes[let rank: UInt64, B: tensor.BinaryBody](self: Self, plan: tensor.AxisReductionPlan[rank], initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
-        self.backing.reduce_axes(plan, initial, body).map(|sink backing| .{ backing })
+        // Only a refusal from the resident operation counts. Rewrapping
+        // success would let tensor adoption reject our artificial length.
+        match self.backing.reduce_axes(plan, initial, body) {
+            Err(error) => .Err(error),
+            Ok(output) => {
+                output.release()
+                .Err(.UnsupportedFunction)
+            },
+        }
     }
 }
 
