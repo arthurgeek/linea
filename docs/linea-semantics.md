@@ -7713,11 +7713,16 @@ See [ADR 0339](adr/0339-tensor-axis-reductions-fold-in-row-major-order.md).
 of the same rank, at least two. The leading dimensions must agree. The last
 two axes have the ordinary matrix product contract. For dimensions
 `[..., rows, inner]` and `[..., inner, columns]`, the result has dimensions
-`[..., rows, columns]`. Each matrix reads only its corresponding batch, starts
-each output at positive zero, and performs multiplication and addition
-separately in increasing inner-axis order. An inner extent of zero gives
-positive zero for each present output element. Shape incompatibility or an
-overflowing element count is reported as a shape error before allocation.
+`[..., rows, columns]`. Each matrix reads only its corresponding batch.
+Each output starts at the additive identity and folds separate products in
+increasing inner-axis order. An inner extent of zero leaves that identity
+in every output element. Floating-point products start at positive zero.
+CPU integer products use checked arithmetic. Boolean products start at
+`false` and accumulate the disjunction of pairwise conjunctions.
+Resident products use Float32 or device-supported Float64. A valid integer
+product on resident storage returns `UnsupportedFunction`.
+Incompatible shapes and overflowing element counts return a shape error
+before allocation.
 The result belongs to the left input's allocation domain.
 An empty product with empty input storage preserves its result shape even if
 the leading dimensions have an unrepresentable product. The storage method

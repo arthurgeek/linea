@@ -531,8 +531,9 @@ matrix.
 Use `batched_matmul` to multiply independent pairs of matrices. Both operands
 must have the same leading dimensions. For attention, dimensions such as
 `[batch, heads, time, width]` and `[batch, heads, width, time]` produce one
-`[time, time]` matrix for each batch and head. On resident device storage one
-dispatch computes the whole product.
+`[time, time]` matrix for each batch and head. One device dispatch computes
+a nonempty resident product for Float32 or for Float64 on devices that
+support it. Resident integer tensors return `UnsupportedFunction`.
 
 ```linea
 import std.io
