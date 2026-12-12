@@ -28,6 +28,7 @@ int main(void) {
     assert(output == 37);
     assert(linea_gpu_reduce(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_batched_matmul(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_uniform(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_zip(0, 0, 0, 0, 0) == -ENODEV);

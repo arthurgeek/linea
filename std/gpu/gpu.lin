@@ -603,6 +603,15 @@ test "resident batched matmul isolates batch offsets and initializes empty contr
     testing.assert_eq(result.dimensions(), [UInt64(2), 2, 2], "resident products returned the wrong shape")?
     testing.assert_eq(values.as_slice(), expected.as_slice(), "resident product crossed batch boundaries")?
 
+    // At 2^24, adding one rounds back to the even significand before cancellation.
+    let terms = [Float32(16777216.0), 1.0, -16777216.0, 16777216.0, -16777216.0, 1.0]
+    let ones = [Float32(1.0), 1.0, 1.0, 1.0, 1.0, 1.0]
+    defer let rows = device.upload(terms.as_slice(), [UInt64(2), 1, 3]).unwrap()
+    defer let columns = device.upload(ones.as_slice(), [UInt64(2), 3, 1]).unwrap()
+    defer let dots = rows.batched_matmul(columns).unwrap()
+    defer let sums = download(dots).unwrap()
+    testing.assert_eq(sums.as_slice(), [Float32(0.0), 1.0].as_slice(), "resident product reordered the inner sum")?
+
     let empty: [Float32; 0] = []
     defer let no_inner_left = device.upload(empty.as_slice(), [UInt64(2), 2, 0]).unwrap()
     defer let no_inner_right = device.upload(empty.as_slice(), [UInt64(2), 0, 2]).unwrap()
