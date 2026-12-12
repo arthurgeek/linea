@@ -228,6 +228,10 @@ impl[let rank: UInt64] WindowPlan[rank] {
     fn source_offset(self: Self, tap: UInt64) -> UInt64 {
         strided_index(self.window, self.source_strides, tap)
     }
+
+    fn convolution_offset(self: Self, tap: UInt64) -> UInt64 {
+        self.source_offset(self.taps - 1 - tap)
+    }
 }
 
 test "window plan counts only complete windows at the requested strides" {
