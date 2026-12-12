@@ -355,6 +355,44 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Reside
     }
 }
 
+fn logarithm_element(value: Float32) -> Float32 {
+    value.ln()
+}
+
+test "resident Float32 logarithm matches CPU bits and a decimal oracle" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let words = [UInt32(0), 2147483648, 3212836864, 4286578688, 2139095040, 4290772993, 1, 8388607, 8388608, 1056964608, 1065353215, 1065353216, 1065353217, 1068827891, 1073741824, 2139095039]
+    // Correctly rounded binary32 values from 100-digit decimal logarithms.
+    let expected = [UInt32(4286578688), 4286578688, 2143289344, 2143289344, 2139095040, 2143289344, 3268316880, 3266227280, 3266227280, 3207688728, 3011510272, 0, 872415231, 1051816471, 1060205080, 1118925336]
+    var values: [Float32; 16] = mem.filled(0.0)
+    for index in UInt64(0)..16 {
+        values[index] = Float32.from_bits(words[index])
+    }
+    defer let input = device.upload(values.as_slice(), [UInt64(16)]).unwrap()
+    defer let output = input.map(logarithm_element).unwrap()
+    defer let actual = download(output).unwrap()
+    for index in UInt64(0)..16 {
+        let bits = actual[index].to_bits()
+        testing.assert_eq(bits, values[index].ln().to_bits(), "resident logarithm differs from CPU bits")?
+        let want = expected[index]
+        let error = if bits >= want {
+            bits - want
+        } else {
+            want - bits
+        }
+        let tolerance = if index < 6 || index == 11 {
+            UInt32(0)
+        } else {
+            UInt32(2)
+        }
+        testing.assert(error <= tolerance, "resident logarithm differs from the decimal reference")?
+    }
+}
+
 test "resident tensor broadcast preserves wide bits across an interior axis" {
     defer let device = match Device.open() {
         Ok(value) => value,
