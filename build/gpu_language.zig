@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const owned_slice_program = "tests/tensor/owned_slice.lin";
+
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
@@ -70,6 +72,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
+    const owned_slice = command(b, compiler, runtime, "run", owned_slice_program);
+    owned_slice.addArgs(&.{ "--", "--require-device" });
+    step.dependOn(&owned_slice.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -122,7 +127,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs ++ checked_wide_programs) |path| {
+    for (programs ++ checked_wide_programs ++ [_][]const u8{owned_slice_program}) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));
