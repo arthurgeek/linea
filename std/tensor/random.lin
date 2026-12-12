@@ -1,4 +1,5 @@
 import std.mem
+import std.testing
 
 // The seed names a Philox key, and the stream names part of the counter.
 // Copies can be passed to independent CPU and device computations.
@@ -13,8 +14,26 @@ impl RandomKey {
         .{ seed, stream = 0 }
     }
 
+    test "keyed random seed zero matches the Philox known answer" {
+        // Random123 Philox4x32-10, all-zero key and counter.
+        let words = uniform_words(RandomKey.from_seed(0), 0)
+        let expected = [UInt32(1713891541), 3781805453, 3159862348, 2600524760]
+        testing.assert_eq(words, expected, "first Philox block differs")
+    }
+
     pub fn with_stream(self: Self, stream: UInt32) -> Self {
         .{ seed = self.seed, stream }
+    }
+
+    test "keyed random stream selection preserves both seed words and the original key" {
+        let original = RandomKey.from_seed(81985529216486895)
+        let selected = original.with_stream(324508639)
+        let (seed, stream) = original.parameters()
+        testing.assert_eq(seed, UInt64(81985529216486895), "seed changed")?
+        testing.assert_eq(stream, UInt32(0), "original stream changed")?
+        let words = uniform_words(selected, 4294967296)
+        let expected = [UInt32(313182676), 3075709090, 2589460815, 4017497992]
+        testing.assert_eq(words, expected, "high counter word or stream misplaced")
     }
 
     internal fn parameters(self: Self) -> (UInt64, UInt32) {
@@ -35,8 +54,41 @@ pub fn random_uniform_in[D: RandomDomain, let rank: UInt64](domain: D, key: Rand
     Tensor.from_storage(storage, shape)
 }
 
+test "keyed random allocation checks byte extent before reserving storage" {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let key = RandomKey.from_seed(0)
+    match random_uniform_in(allocator.handle(), key, [UInt64.max / 4 + 1]) {
+        Err(Shape) => (),
+        Err(_) => return testing.assert(false, "wrong error for overflowing byte extent"),
+        Ok(value) => {
+            value.release()
+            return testing.assert(false, "overflowing byte extent accepted")
+        },
+    }
+    testing.assert_eq(allocator.attempts(), UInt64(0), "invalid extent reached the allocator")?
+    defer let samples = random_uniform_in(allocator.handle(), key, [UInt64(5)]).unwrap()
+    testing.assert_eq(allocator.outstanding(), UInt64(1), "samples used the wrong allocator")?
+    samples.release()
+    testing.assert_eq(allocator.outstanding(), UInt64(0), "samples leaked storage")
+}
+
 pub fn random_uniform[let rank: UInt64](key: RandomKey, shape: [UInt64; rank]) -> Result[Tensor[Float32, rank, Cpu[mem.SystemAllocator]], CpuError] {
     random_uniform_in(mem.system(), key, shape)
+}
+
+test "keyed random prefixes agree across shapes and partial blocks" {
+    let key = RandomKey.from_seed(81985529216486895).with_stream(324508639)
+    defer let matrix = random_uniform(key, [UInt64(2), 3]).unwrap()
+    defer let prefix = random_uniform(key, [UInt64(5)]).unwrap()
+    let expected = [UInt32(1045853008), 1055338528, 1043681144, 1030850080, 1058708537, 1064168637]
+    testing.assert_eq(matrix.dimensions(), [UInt64(2), 3], "requested shape changed")?
+    for index in UInt64(0)..6 {
+        testing.assert_eq(matrix.values()[index].to_bits(), expected[index], "scaled sample differs")?
+    }
+    for index in UInt64(0)..5 {
+        testing.assert_eq(prefix.values()[index].to_bits(), expected[index], "prefix depends on shape")?
+    }
+    .Ok(())
 }
 
 // Philox4x32-10, with the 64-bit block in the two low counter words and
