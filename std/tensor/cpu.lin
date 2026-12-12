@@ -163,7 +163,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
     }
 
     fn copy_indexed[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        if plan.source_length() != self.values.length() || plan.length() > UInt64.max / T.cpu_bytes() {
+        if plan.source_length() != self.values.length() {
             return .Err(.Shape)
         }
         var values = self.allocate(plan.length())?
@@ -291,7 +291,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         let output_count = element_count([rows, columns]) else {
             return .Err(.Shape)
         }
-        if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / T.cpu_bytes() {
+        if left_count != self.values.length() || right_count != right.values.length() {
             return .Err(.Shape)
         }
         var values = self.allocate(output_count)?
@@ -314,6 +314,9 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
 // Allocate all output slots before invoking a caller's body. No later push
 // grows the vector, and errors release the empty vector before returning.
 fn allocate_in[A: Allocator, T: CpuArithmetic + Owned](allocator: A, count: UInt64) -> Result[mem.Vec[T, A], CpuError] where carries(.Ok: allocator) {
+    if count > UInt64.max / T.cpu_bytes() {
+        return .Err(.Shape)
+    }
     var values: mem.Vec[T, A] = mem.Vec.new_in(allocator)
     match &values.reserve(count) {
         Err(reason) => {
@@ -326,9 +329,6 @@ fn allocate_in[A: Allocator, T: CpuArithmetic + Owned](allocator: A, count: UInt
 
 fn copy_cpu_slice[A: Allocator, T: CpuArithmetic + Owned](allocator: A, values: mem.Slice[T]) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     let count = values.length()
-    if count > UInt64.max / T.cpu_bytes() {
-        return .Err(.Shape)
-    }
     var copied: mem.Vec[T, A] = allocate_in(allocator, count)?
     for index in UInt64(0)..count {
         &copied.push(copy(values[index])).unwrap()
@@ -490,9 +490,6 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
     pub fn map_to[U: CpuArithmetic + Owned](self: Self, body: fn(value: T) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
         let source = self.data.cpu_values()
         let count = source.length()
-        if count > UInt64.max / U.cpu_bytes() {
-            return .Err(.Shape)
-        }
         var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
         for index in UInt64(0)..count {
             &converted.push(body(source[index])).unwrap()
@@ -509,9 +506,6 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         let left_values = self.data.cpu_values()
         let right_values = right.data.cpu_values()
         let count = left_values.length()
-        if count > UInt64.max / U.cpu_bytes() {
-            return .Err(.Shape)
-        }
         var converted: mem.Vec[U, S.Alloc] = allocate_in(self.data.cpu_allocator(), count)?
         for index in UInt64(0)..count {
             &converted.push(body(left_values[index], right_values[index])).unwrap()
@@ -664,8 +658,11 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
     let inverted = mask.map(flip_cpu_flag).unwrap()
     let any = inverted.reduce(false, any_cpu_flag).unwrap()
     testing.assert(any.values()[0], "Boolean reduction lost a true element")?
-    let product = mask.matmul(inverted).unwrap()
-    let any_path = [true, true, false, false]
+    // The first column has only an early path, the second has two,
+    // and the third has none.
+    let edges = from_slice_typed_in(arena.handle(), [true, true, false, false, true, false].as_slice(), [UInt64(2), 3]).unwrap()
+    let product = mask.matmul(edges).unwrap()
+    let any_path = [true, true, false, false, false, false]
     testing.assert_eq(product.values(), any_path.as_slice(), "Boolean matrix product changed logical path reachability")?
     defer let differently_shaped = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(1), 4]).unwrap()
     testing.assert(broadcast_failed_with(left.zip_to(differently_shaped, cpu_wider_than), .Shape), "mixed zip accepted equal counts with different shapes")?
