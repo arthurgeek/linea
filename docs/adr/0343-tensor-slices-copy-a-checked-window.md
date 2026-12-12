@@ -23,6 +23,12 @@ the runtime checks that the origin and the largest reachable source index
 fit inside the input buffer. This keeps 64-bit element transfers available
 without requiring a 64-bit arithmetic profile.
 
+## Consequences
+
+A nonempty slice can require a new allocation and copies the selected
+elements once. The result can outlive the source tensor. A result allocated
+in an arena still depends on that arena.
+
 ## Alternatives considered
 
 A borrowed view would need strided storage throughout consumer APIs and

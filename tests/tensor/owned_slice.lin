@@ -1,3 +1,4 @@
+import std.env
 import std.gpu
 import std.mem
 import std.tensor
@@ -5,6 +6,7 @@ import std.tensor
 use mem.Lender
 
 fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
     let data = [Float32(0.0), 1.0, 2.0, Float32.from_bits(2147483648), 4.0, Float32.from_bits(2143289410), 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
     let dimensions = [UInt64(2), 3, 2]
     let origin = [UInt64(0), 1, 1]
@@ -70,7 +72,11 @@ fn main() -> UInt8 {
     }
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
-        Err(Unavailable) => return 0,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
         Err(_) => return 6,
     }
     let gpu_input = device.upload(data.as_slice(), dimensions).unwrap()
@@ -85,6 +91,18 @@ fn main() -> UInt8 {
         if values[i].to_bits() != expected[i] {
             return 8
         }
+    }
+    let empty_extent = [UInt64(0), 2, 1]
+    defer let resident_empty = resident.slice([UInt64(2), 0, 0], empty_extent).unwrap()
+    defer let empty_values = gpu.download(resident_empty).unwrap()
+    if resident_empty.dimensions() != empty_extent || empty_values.length() != 0 {
+        return 18
+    }
+    defer let resident_scalar = device.upload([Float32.from_bits(2147483648)].as_slice(), []).unwrap()
+    defer let resident_scalar_copy = resident_scalar.slice([], []).unwrap()
+    defer let scalar_values = gpu.download(resident_scalar_copy).unwrap()
+    if scalar_values.length() != 1 || scalar_values[0].to_bits() != 2147483648 {
+        return 19
     }
     let words = [UInt64(0), UInt64.max, 1, 9223372036854775808]
     defer let wide = device.upload(words.as_slice(), [UInt64(2), 2]).unwrap()
