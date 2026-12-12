@@ -83,6 +83,92 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     .Some(.{ shape = copy(output), strides, count })
 }
 
+pub trait AxisReductionStorage[T]: Storage[T] {
+    fn reduce_axes[let rank: UInt64, B: BinaryBody](self: Self, plan: AxisReductionPlan[rank], initial: T, body: B) -> Result[Self, Self.Error] where B.Element == T, carries(.Ok: self, initial, body)
+}
+
+@opaque
+struct AxisReductionPlan[let rank: UInt64] {
+    input: [UInt64; rank],
+    output: [UInt64; rank],
+    selected: [Bool; rank],
+    strides: [UInt64; rank],
+    count: UInt64,
+}
+
+impl[let rank: UInt64] AxisReductionPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.output)
+    }
+
+    pub fn input_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.input)
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn dropped_dimensions[let output_rank: UInt64](self: Self) -> [UInt64; output_rank] {
+        var shape: [UInt64; output_rank] = mem.filled(0)
+        var output_axis = UInt64(0)
+        for axis in UInt64(0)..rank {
+            if !self.selected[axis] {
+                shape[output_axis] = self.output[axis]
+                output_axis += 1
+            }
+        }
+        shape
+    }
+
+    fn output_index(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var output = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let extent = self.input[axis]
+            output += (remaining % extent) * self.strides[axis]
+            remaining /= extent
+        }
+        output
+    }
+}
+
+test "axis reduction plan counts groups even when the selected axis is empty" {
+    let plan = axis_reduction_plan([UInt64(2), 0, 3], [UInt64(1)]).unwrap()
+    testing.assert_eq(plan.input_dimensions(), [UInt64(2), 0, 3], "plan changed the input shape")?
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 1, 3], "plan lost the selected axis")?
+    testing.assert_eq(plan.length(), UInt64(6), "plan lost empty groups")?
+}
+
+fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64; rank], axes: [UInt64; axes_count]) -> Option[AxisReductionPlan[rank]] {
+    var selected: [Bool; rank] = mem.filled(false)
+    var output = copy(input)
+    for index in UInt64(0)..axes_count {
+        let axis = axes[index]
+        if axis >= rank || selected[axis] {
+            return .None
+        }
+        selected[axis] = true
+        output[axis] = 1
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var strides: [UInt64; rank] = mem.filled(0)
+    if count != 0 {
+        var stride = UInt64(1)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            if !selected[axis] {
+                strides[axis] = stride
+                stride *= output[axis]
+            }
+        }
+    }
+    .Some(.{ input = copy(input), output, selected, strides, count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -309,6 +395,41 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         let data = self.data.broadcast(plan)?
         Tensor.from_storage(data, shape)
     }
+}
+
+impl[T, let rank: UInt64, S: AxisReductionStorage[T]] Tensor[T, rank, S] {
+    pub fn reduce_axes_keep_dims[let axes_count: UInt64, B: BinaryBody](self: Self, axes: [UInt64; axes_count], initial: T, body: B) -> Result[Self, S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
+        let plan = axis_reduction_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.reduce_axes(plan, initial, body)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
+
+    pub fn reduce_axes[let output_rank: UInt64, let axes_count: UInt64, B: BinaryBody](self: Self, axes: [UInt64; axes_count], initial: T, body: B) -> Result[Tensor[T, output_rank, S], S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
+        if axes_count > rank || output_rank != rank - axes_count {
+            return .Err(S.shape_error())
+        }
+        let plan = axis_reduction_plan(self.shape, axes) else {
+            return .Err(S.shape_error())
+        }
+        let shape = plan.dropped_dimensions[output_rank]()
+        let data = self.data.reduce_axes(plan, initial, body)?
+        Tensor.from_storage(data, shape)
+    }
+}
+
+test "tensor axis reductions drop only selected dimensions and preserve seeded sums" {
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    defer let input = from_slice(values.as_slice(), [UInt64(1), 2, 3]).unwrap()
+    defer let kept = input.reduce_axes_keep_dims([UInt64(2)], 1.0, add_elements).unwrap()
+    let reduced: Result[Matrix[Float32, Cpu[mem.SystemAllocator]], CpuError] = input.reduce_axes([UInt64(2)], 1.0, add_elements)
+    defer let dropped = reduced.unwrap()
+    let expected = [Float32(7.0), 16.0]
+    testing.assert_eq(kept.dimensions(), [UInt64(1), 2, 1], "kept result lost an axis")?
+    testing.assert_eq(dropped.dimensions(), [UInt64(1), 2], "dropping removed an unselected singleton")?
+    testing.assert_eq(kept.values(), expected.as_slice(), "kept result lost a seeded sum")?
+    testing.assert_eq(dropped.values(), expected.as_slice(), "dropped result lost a seeded sum")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

@@ -51,6 +51,32 @@ fn main() -> UInt8 {
 [14.0, 25.0, 36.0]
 ```
 
+## Reduce along an axis
+
+An axis reduction groups the input by its other coordinates. Keeping
+dimensions leaves a singleton axis where the reduction happened, which makes
+the result compatible with broadcasting back over the input. Each group folds
+its values in row-major order from the supplied seed.
+
+<!-- guide: excerpt examples/tensor_axis_reduction.lin -->
+```linea
+fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
+    let count = Float32(input.dimensions()[1])
+    defer let sums = input.reduce_axes_keep_dims([UInt64(1)], 0.0, add)?
+    defer let averages = sums.map(tensor.uniform(divide, count))?
+    defer let rows = averages.broadcast_to(input.dimensions())?
+    input.zip_with(rows, subtract)
+}
+```
+
+The [row-centering example](../../examples/tensor_axis_reduction.lin) reduces
+each row, divides by its width, and then broadcasts and subtracts its mean.
+Its device test uses the same function over a device arena and compares the
+complete result with independently calculated values.
+Run `zig build test-gpu-axis-reductions` in the Nix shell to require the
+resident checks at `-O3`, including rejection of a forwarded plan whose
+input shape has a different element count from its backing storage.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

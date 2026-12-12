@@ -566,13 +566,11 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.optimised-corpus == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # On the four-vCPU runner in November 2026 the step took 35 minutes, the
-    # compiles of the compiler and the runner included. The outcome cache is
-    # keyed on the emitted IR and a stamp of every tool, so a change to the
-    # toolchain invocation re-records every case and the whole corpus builds
-    # and runs from nothing; the bound fits that run and still fires on a
-    # stall.
-    timeout-minutes: 120
+    # Without a matching outcome cache, the corpus builds and runs every case.
+    # Cold four-vCPU runs have reached the two-hour limit while still running
+    # transcripts. Allow another hour for those runs while retaining a bound
+    # on stalled jobs.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
 

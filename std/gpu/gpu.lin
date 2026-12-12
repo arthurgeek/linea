@@ -393,6 +393,27 @@ test "resident Float32 logarithm matches CPU bits and a decimal oracle" {
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: Element] tensor.AxisReductionStorage[T] for Resident[B, T] {
+    fn reduce_axes[let rank: UInt64, C: tensor.BinaryBody](self: Self, plan: tensor.AxisReductionPlan[rank], initial: T, body: C) -> Result[Self, GpuError] where C.Element == T {
+        let kernel = tensor.device_binary(body)
+        if mem.gpu_size[T]() != 4 || !kernel.is_available() {
+            return .Err(.UnsupportedFunction)
+        }
+        let input_shape = plan.input_dimensions()
+        if tensor.element_count(input_shape) != .Some(self.buffer.resident_bytes() / 4) {
+            return .Err(.Shape)
+        }
+        let count = plan.length()
+        if count > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        match mem.GpuJob.reduce_axes(self.buffer, kernel, input_shape, plan.dimensions(), count * 4, mem.gpu_bits(initial)) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 test "resident tensor broadcast preserves wide bits across an interior axis" {
     defer let device = match Device.open() {
         Ok(value) => value,

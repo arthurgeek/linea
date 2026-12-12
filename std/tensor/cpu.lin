@@ -40,6 +40,26 @@ impl[A: Allocator] BroadcastStorage[Float32] for Cpu[A] {
     }
 }
 
+impl[A: Allocator] AxisReductionStorage[Float32] for Cpu[A] {
+    fn reduce_axes[let rank: UInt64, B: BinaryBody](self: Self, plan: AxisReductionPlan[rank], initial: Float32, body: B) -> Result[Self, CpuError] where B.Element == Float32 {
+        let input_count = element_count(plan.input_dimensions()) else {
+            return .Err(.Shape)
+        }
+        if input_count != self.values.length() || plan.length() > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        for _index in UInt64(0)..plan.length() {
+            &values.push(initial).unwrap()
+        }
+        for index in UInt64(0)..self.values.length() {
+            let output = plan.output_index(index)
+            values[output] = body.call(values[output], self.values[index])
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator] Storage[Float32] for Cpu[A] {
     type Error = CpuError
 
@@ -277,5 +297,22 @@ test "tensor broadcast expands a rank-zero value" {
 impl[let rank: UInt64, A: Allocator] Tensor[Float32, rank, Cpu[A]] {
     pub fn values(self: Self) -> mem.Slice[Float32] where borrows(self) {
         self.data.values.as_slice()
+    }
+}
+
+test "CPU axis reduction refuses a plan for a different storage length" {
+    defer let input = mem.system().copy_slice([Float32(1.0)].as_slice()).unwrap()
+    let empty = axis_reduction_plan([UInt64(0)], [UInt64(0)]).unwrap()
+    let larger = axis_reduction_plan([UInt64(2)], [UInt64(0)]).unwrap()
+    for plan in [empty, larger] {
+        let rejected = match input.reduce_axes(plan, 0.0, add_elements) {
+            Err(Shape) => true,
+            Err(_) => false,
+            Ok(output) => {
+                output.release()
+                false
+            },
+        }
+        testing.assert(rejected, "mismatched axis reduction storage was accepted")?
     }
 }

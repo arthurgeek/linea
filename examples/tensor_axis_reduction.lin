@@ -1,0 +1,114 @@
+// Center rows with one ordinary algorithm over host or device storage.
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+import std.testing
+
+use io.IoError
+use io.println
+
+@derive(Display, Release, From[tensor.CpuError], From[IoError])
+enum CenterError {
+    Cpu(tensor.CpuError),
+    Output(IoError),
+}
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn subtract(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+fn divide(value: Float32, by: Float32) -> Float32 {
+    value / by
+}
+
+fn encode(left: Float32, right: Float32) -> Float32 {
+    left * 10.0 + right
+}
+
+fn centered[S: tensor.AxisReductionStorage[Float32] + tensor.BroadcastStorage[Float32]](input: tensor.Matrix[Float32, S]) -> Result[tensor.Matrix[Float32, S], S.Error] where carries(.Ok: input) {
+    let count = Float32(input.dimensions()[1])
+    defer let sums = input.reduce_axes_keep_dims([UInt64(1)], 0.0, add)?
+    defer let averages = sums.map(tensor.uniform(divide, count))?
+    defer let rows = averages.broadcast_to(input.dimensions())?
+    input.zip_with(rows, subtract)
+}
+
+fn main() -> Result[UInt8, CenterError] {
+    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]])?
+    defer let output = centered(input)?
+    let values = output.values()
+    println("[{values[0]}, {values[1]}, {values[2]}], [{values[3]}, {values[4]}, {values[5]}]")?
+    .Ok(0)
+}
+
+test "centering subtracts the mean of each row independently" {
+    defer let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]]).unwrap()
+    defer let output = centered(input).unwrap()
+    let expected = [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0]
+    testing.assert_eq(output.values(), expected.as_slice(), "wrong centered rows")
+}
+
+test "resident axis reductions preserve group order and exact empty seeds" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    defer let input = device.upload(values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    let reduced: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = input.reduce_axes([UInt64(2), 0], 0.0, encode)
+    defer let output = reduced.unwrap()
+    defer let host = gpu.download(output).unwrap()
+    let expected = [Float32(1256.0), 3478.0]
+    testing.assert_eq(output.dimensions(), [UInt64(2)], "axis fold returned the wrong shape")?
+    testing.assert_eq(host.as_slice(), expected.as_slice(), "axis fold changed the order within its groups")?
+
+    let no_values: [Float32; 0] = []
+    let seed = Float32.from_bits(2147483648)
+    defer let empty = device.upload(no_values.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let seeded = empty.reduce_axes_keep_dims([UInt64(1)], seed, subtract).unwrap()
+    defer let exact = gpu.download(seeded).unwrap()
+    testing.assert_eq(exact.length(), UInt64(2), "axis fold lost empty groups")?
+    for i in UInt64(0)..exact.length() {
+        testing.assert_eq(exact[i].to_bits(), seed.to_bits(), "empty group changed the seed's bits")?
+    }
+
+    let no_axes: [UInt64; 0] = []
+    defer let scalar = device.upload([Float32(3.0)].as_slice(), no_axes).unwrap()
+    defer let scalar_fold = scalar.reduce_axes_keep_dims(no_axes, 10.0, subtract).unwrap()
+    defer let scalar_host = gpu.download(scalar_fold).unwrap()
+    testing.assert_eq(scalar_host[0], Float32(7.0), "rank-zero fold did not start with the seed")?
+
+    defer let no_rows = device.upload(no_values.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let no_output = no_rows.reduce_axes_keep_dims([UInt64(1)], 7.0, subtract).unwrap()
+    defer let no_output_host = gpu.download(no_output).unwrap()
+    testing.assert_eq(no_output_host.length(), UInt64(0), "empty output exposed an element")?
+
+    var distinct: [Float32; 140] = mem.filled(0.0)
+    for row in UInt64(0)..70 {
+        distinct[2 * row] = Float32(row + 1)
+        distinct[2 * row + 1] = Float32(row + 2)
+    }
+    defer let many_rows = device.upload(distinct.as_slice(), [UInt64(70), 2]).unwrap()
+    defer let many_outputs = many_rows.reduce_axes_keep_dims([UInt64(1)], 7.0, subtract).unwrap()
+    defer let many_host = gpu.download(many_outputs).unwrap()
+    testing.assert_eq(many_host.length(), UInt64(70), "axis fold lost results across workgroups")?
+    for i in UInt64(0)..many_host.length() {
+        testing.assert_eq(many_host[i], Float32(4.0) - 2.0 * Float32(i), "axis fold addressed the wrong row")?
+    }
+
+    defer var arena = gpu.Arena.open(device, byte_limit: 1048576).unwrap()
+    for _epoch in UInt64(0)..2 {
+        let arena_input = tensor.matrix_in(arena.handle(), [[Float32(1.0), 2.0, 3.0], [Float32(4.0), 7.0, 10.0]]).unwrap()
+        let arena_output = centered(arena_input).unwrap()
+        defer let arena_values = gpu.download(arena_output).unwrap()
+        let centered_values = [Float32(-1.0), 0.0, 1.0, -3.0, 0.0, 3.0]
+        testing.assert_eq(arena_values.as_slice(), centered_values.as_slice(), "resident row centering returned the wrong values")?
+        &arena.reset().unwrap()
+    }
+}
