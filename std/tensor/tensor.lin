@@ -134,6 +134,13 @@ impl[let rank: UInt64] AxisReductionPlan[rank] {
     }
 }
 
+test "axis reduction plan counts groups even when the selected axis is empty" {
+    let plan = axis_reduction_plan([UInt64(2), 0, 3], [UInt64(1)]).unwrap()
+    testing.assert_eq(plan.input_dimensions(), [UInt64(2), 0, 3], "plan changed the input shape")?
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 1, 3], "plan lost the selected axis")?
+    testing.assert_eq(plan.length(), UInt64(6), "plan lost empty groups")?
+}
+
 fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64; rank], axes: [UInt64; axes_count]) -> Option[AxisReductionPlan[rank]] {
     var selected: [Bool; rank] = mem.filled(false)
     var output = copy(input)
@@ -410,6 +417,19 @@ impl[T, let rank: UInt64, S: AxisReductionStorage[T]] Tensor[T, rank, S] {
         let data = self.data.reduce_axes(plan, initial, body)?
         Tensor.from_storage(data, shape)
     }
+}
+
+test "tensor axis reductions drop only selected dimensions and preserve seeded sums" {
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    defer let input = from_slice(values.as_slice(), [UInt64(1), 2, 3]).unwrap()
+    defer let kept = input.reduce_axes_keep_dims([UInt64(2)], 1.0, add_elements).unwrap()
+    let reduced: Result[Matrix[Float32, Cpu[mem.SystemAllocator]], CpuError] = input.reduce_axes([UInt64(2)], 1.0, add_elements)
+    defer let dropped = reduced.unwrap()
+    let expected = [Float32(7.0), 16.0]
+    testing.assert_eq(kept.dimensions(), [UInt64(1), 2, 1], "kept result lost an axis")?
+    testing.assert_eq(dropped.dimensions(), [UInt64(1), 2], "dropping removed an unselected singleton")?
+    testing.assert_eq(kept.values(), expected.as_slice(), "kept result lost a seeded sum")?
+    testing.assert_eq(dropped.values(), expected.as_slice(), "dropped result lost a seeded sum")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

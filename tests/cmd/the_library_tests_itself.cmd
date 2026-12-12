@@ -1803,8 +1803,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU axis reduction refuses a plan for a different storage length
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
+  ok    tensor.axis reduction plan counts groups even when the selected axis is empty
   ok    tensor.element count handles scalar empty and overflowing dimensions
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
+  ok    tensor.tensor axis reductions drop only selected dimensions and preserve seeded sums
   ok    tensor.tensor broadcast copies bit patterns across leading and interior singleton axes
   ok    tensor.tensor broadcast expands a rank-zero value
   ok    tensor.tensor broadcast validates rank and extents before reserving storage
