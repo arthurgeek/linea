@@ -273,7 +273,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), rows, inner, columns, cpu_identity[T])
+        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, cpu_identity[T])
     }
 }
 
@@ -281,34 +281,41 @@ fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic +
     allocator: A,
     left: mem.Slice[I],
     right: mem.Slice[I],
+    batches: UInt64,
     rows: UInt64,
     inner: UInt64,
     columns: UInt64,
     map: F,
 ) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
-    let left_count = element_count([rows, inner]) else {
+    let left_count = element_count([batches, rows, inner]) else {
         return .Err(.Shape)
     }
-    let right_count = element_count([inner, columns]) else {
+    let right_count = element_count([batches, inner, columns]) else {
         return .Err(.Shape)
     }
-    let output_count = element_count([rows, columns]) else {
+    let output_count = element_count([batches, rows, columns]) else {
         return .Err(.Shape)
     }
     if left_count != left.length() || right_count != right.length() || output_count > UInt64.max / I.cpu_bytes() || output_count > UInt64.max / T.cpu_bytes() {
         return .Err(.Shape)
     }
     var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
-    if rows == 0 || columns == 0 {
+    if output_count == 0 {
         return .Ok(.{ values })
     }
-    for row in UInt64(0)..rows {
-        for column in UInt64(0)..columns {
-            var value = I.cpu_zero()
-            for k in UInt64(0)..inner {
-                value = value.cpu_add(left[row * inner + k].cpu_multiply(right[k * columns + column]))
+    let left_stride = rows * inner
+    let right_stride = inner * columns
+    for batch in UInt64(0)..batches {
+        let left_base = batch * left_stride
+        let right_base = batch * right_stride
+        for row in UInt64(0)..rows {
+            for column in UInt64(0)..columns {
+                var value = I.cpu_zero()
+                for k in UInt64(0)..inner {
+                    value = value.cpu_add(left[left_base + row * inner + k].cpu_multiply(right[right_base + k * columns + column]))
+                }
+                &values.push(map(value)).unwrap()
             }
-            &values.push(map(value)).unwrap()
         }
     }
     .Ok(.{ values })
@@ -617,21 +624,29 @@ impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledMatmulMap[I, T]
         left: Matrix[I, LS],
         right: Matrix[I, RS],
     ) -> Result[Matrix[T, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
-        let left_shape = left.dimensions()
-        let right_shape = right.dimensions()
-        if left_shape[1] != right_shape[0] {
+        self.run_batched(left, right)
+    }
+
+    /// Apply the epilogue to the product at each matching leading coordinate.
+    pub fn run_batched[let rank: UInt64, LS: CpuValues[I], RS: CpuValues[I]](
+        self: Self,
+        left: Tensor[I, rank, LS],
+        right: Tensor[I, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        let product = batched_product(left.dimensions(), right.dimensions()) else {
             return .Err(.Shape)
         }
         let storage = matmul_cpu_storage(
             left.data.cpu_allocator(),
             left.data.cpu_values(),
             right.data.cpu_values(),
-            left_shape[0],
-            left_shape[1],
-            right_shape[1],
+            product.batches,
+            product.rows,
+            product.inner,
+            product.columns,
             self.body,
         )?
-        Tensor.from_storage(storage, [left_shape[0], right_shape[1]])
+        Tensor.from_storage(storage, product.shape)
     }
 }
 

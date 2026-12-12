@@ -7866,6 +7866,11 @@ type `I`, using the same order as `matmul`. The epilogue receives
 the rounded cell before the next contraction begins, in row-major
 order. An empty result invokes no epilogue. A zero-width contraction
 passes the zero of `I` to the epilogue for each output cell.
+`run_batched(left, right)` accepts equal-rank inputs of rank at least two,
+with matching leading dimensions and contraction extents. It computes each
+pair of matrices in leading-coordinate order and applies the same epilogue
+rules. A wholly empty product needs no batch index, even when its leading
+dimensions cannot be multiplied in `UInt64`.
 `gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
 `gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
 statically established callables with the same intermediate type `M`.

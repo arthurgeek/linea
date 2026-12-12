@@ -354,6 +354,10 @@ Use `tensor.compile_matmul_map[I, T](body)` to apply a CPU epilogue to
 each completed matrix product element. The contraction still uses type
 `I`. The epilogue can write type `T` directly into the output matrix
 allocated by the left operand.
+Use `run_batched(left, right)` on the same plan to multiply one pair of
+matrices per leading coordinate. The leading dimensions must match.
+Each rounded matrix element goes directly to the epilogue, with one
+allocation for the full output batch.
 
 Use `gpu.compile_pointwise(body)` when a single scalar function composes
 several admitted helpers. Values passed between those helpers stay inside

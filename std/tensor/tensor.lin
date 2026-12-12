@@ -495,6 +495,45 @@ impl[T, let rank: UInt64, S: Storage[T]] Release for Tensor[T, rank, S] {
     }
 }
 
+internal struct BatchedProduct[let rank: UInt64] {
+    shape: [UInt64; rank],
+    batches: UInt64,
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+}
+
+internal fn batched_product[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank]) -> Option[BatchedProduct[rank]] {
+    if rank < 2 {
+        return .None
+    }
+    let rows_axis = rank - 2
+    let columns_axis = rank - 1
+    for axis in UInt64(0)..rows_axis {
+        if left[axis] != right[axis] {
+            return .None
+        }
+    }
+    let inner = left[columns_axis]
+    if inner != right[rows_axis] {
+        return .None
+    }
+    var shape = copy(left)
+    shape[columns_axis] = right[columns_axis]
+    let output_count = element_count(shape)?
+    var prefix = copy(left)
+    prefix[rows_axis] = 1
+    prefix[columns_axis] = 1
+    let batches = element_count(prefix) else {
+        // A wholly empty product needs no batch index, even if its prefix overflows.
+        if output_count == 0 && element_count(left) == .Some(0) && element_count(right) == .Some(0) {
+            return .Some(.{ shape, batches = 0, rows = 0, inner = 0, columns = 0 })
+        }
+        return .None
+    }
+    .Some(.{ shape, batches, rows = left[rows_axis], inner, columns = right[columns_axis] })
+}
+
 // Check zero dimensions before multiplying: [MAX, 2, 0] is empty. The empty
 // dimension list describes a scalar and therefore contains one element.
 pub fn element_count[let rank: UInt64](shape: [UInt64; rank]) -> Option[UInt64] {
