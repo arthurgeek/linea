@@ -3856,15 +3856,8 @@ long linea_gpu_pad(unsigned long input, unsigned long output, unsigned long inpu
         metadata[offset + 3] = (uint32_t)stride;
         stride *= input_shape[original];
     }
-    const long buffer = linea_gpu_buffer_new((unsigned long)(uintptr_t)source->device, bytes);
-    long result = buffer;
-    if (buffer >= 0) {
-        result = linea_gpu_buffer_write((unsigned long)buffer, metadata, bytes);
-        if (result >= 0)
-            result = gpu_dispatch(input, (unsigned long)buffer, output, image, "linea_pad", push, sizeof(push),
-                                  ceil_div(output_words, gpu_workgroup_width), 0, NULL, NULL);
-        linea_gpu_buffer_drop((unsigned long)buffer);
-    }
+    const long result = dispatch_with_geometry(input, output, image, "linea_pad", push,
+                                               ceil_div(output_words, gpu_workgroup_width), metadata, bytes);
     free(metadata);
     return result;
 }
