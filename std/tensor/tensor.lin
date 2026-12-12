@@ -56,6 +56,42 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
     }
 }
 
+fn broadcast_extent(left: UInt64, right: UInt64) -> Option[UInt64] {
+    if left == right || right == 1 {
+        .Some(left)
+    } else if left == 1 {
+        .Some(right)
+    } else {
+        .None
+    }
+}
+
+fn broadcast_shape[let left_rank: UInt64, let right_rank: UInt64, let output_rank: UInt64](left: [UInt64; left_rank], right: [UInt64; right_rank]) -> Option[[UInt64; output_rank]] {
+    let rank = if left_rank >= right_rank {
+        left_rank
+    } else {
+        right_rank
+    }
+    if output_rank != rank {
+        return .None
+    }
+    var shape: [UInt64; output_rank] = mem.filled(1)
+    for offset in UInt64(0)..output_rank {
+        let a = if offset < left_rank {
+            left[left_rank - 1 - offset]
+        } else {
+            UInt64(1)
+        }
+        let b = if offset < right_rank {
+            right[right_rank - 1 - offset]
+        } else {
+            UInt64(1)
+        }
+        shape[output_rank - 1 - offset] = broadcast_extent(a, b)?
+    }
+    .Some(shape)
+}
+
 fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt64; input_rank], output: [UInt64; output_rank]) -> Option[BroadcastPlan[output_rank]] {
     if input_rank > output_rank {
         return .None
@@ -68,7 +104,7 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     for offset in UInt64(0)..input_rank {
         let input_extent = input[input_rank - 1 - offset]
         let axis = output_rank - 1 - offset
-        if input_extent != output[axis] && input_extent != 1 {
+        if broadcast_extent(input_extent, output[axis]) != .Some(output[axis]) {
             return .None
         }
         // Empty output has no source addresses to compute. For live output,
@@ -306,9 +342,61 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         let plan = broadcast_plan(self.shape, shape) else {
             return .Err(S.shape_error())
         }
-        let data = self.data.broadcast(plan)?
+        let data = checked_broadcast[T, output_rank, S](self.data, plan)?
+        .Ok(.{ data, shape = copy(shape) })
+    }
+
+    pub fn zip_broadcast[let right_rank: UInt64, let output_rank: UInt64, B: BinaryBody](self: Self, right: Tensor[T, right_rank, S], body: B) -> Result[Tensor[T, output_rank, S], S.Error] where B.Element == T, carries(.Ok: self, right, body) {
+        let shape = broadcast_shape[rank, right_rank, output_rank](self.shape, right.shape) else {
+            return .Err(S.shape_error())
+        }
+        let left_plan = broadcast_plan(self.shape, shape) else {
+            return .Err(S.shape_error())
+        }
+        let right_plan = broadcast_plan(right.shape, shape) else {
+            return .Err(S.shape_error())
+        }
+        // Valid broadcasting with the same element count keeps the flat order.
+        let data = if self.data.length() == left_plan.length() {
+            zip_broadcast_right(self.data, right.data, right_plan, body)?
+        } else {
+            defer let expanded = checked_broadcast[T, output_rank, S](self.data, left_plan)?
+            zip_broadcast_right(expanded, right.data, right_plan, body)?
+        }
         Tensor.from_storage(data, shape)
     }
+}
+
+test "broadcast zip places an equal-shape result in the left allocator without copies" {
+    defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let left = matrix_in(left_allocator.handle(), [[Float32(1.0), 2.0]]).unwrap()
+    defer let right = matrix_in(right_allocator.handle(), [[Float32(3.0), 4.0]]).unwrap()
+    let left_before = left_allocator.attempts()
+    let right_before = right_allocator.attempts()
+    let result: Result[Matrix[Float32, Cpu[testing.TestHandle[mem.SystemAllocator]]], CpuError] = left.zip_broadcast(right, add_elements)
+    defer let output = result.unwrap()
+    testing.assert_eq(output.values()[0], Float32(4.0), "broadcast zip added the wrong first value")?
+    testing.assert_eq(output.values()[1], Float32(6.0), "broadcast zip added the wrong second value")?
+    testing.assert_eq(left_allocator.attempts(), left_before + 1, "broadcast zip allocated more than its result")?
+    testing.assert_eq(right_allocator.attempts(), right_before, "broadcast zip copied the right input")?
+}
+
+fn zip_broadcast_right[T, let output_rank: UInt64, S: BroadcastStorage[T], B: BinaryBody](left: S, right: S, plan: BroadcastPlan[output_rank], body: B) -> Result[S, S.Error] where B.Element == T, carries(.Ok: left, right, body) {
+    if right.length() == plan.length() {
+        return left.zip_with(right, body)
+    }
+    defer let expanded = checked_broadcast[T, output_rank, S](right, plan)?
+    left.zip_with(expanded, body)
+}
+
+fn checked_broadcast[T, let output_rank: UInt64, S: BroadcastStorage[T]](source: S, plan: BroadcastPlan[output_rank]) -> Result[S, S.Error] where carries(.Ok: source) {
+    let expanded = source.broadcast(plan)?
+    if expanded.length() != plan.length() {
+        expanded.release()
+        return .Err(S.shape_error())
+    }
+    .Ok(expanded)
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

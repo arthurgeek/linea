@@ -13,6 +13,7 @@ BEGIN {
     gpu["gpu.projected uploads hold device inputs through pending zip settlement"] = 1
     gpu["gpu.raw byte downloads preserve the complete device representation"] = 1
     gpu["gpu.upload preserves raw bits and checks zero dimensions before overflow"] = 1
+    gpu["gpu.resident broadcast zip aligns trailing axes and preserves operand order"] = 1
     for (name in gpu) named_gpu++
 }
 substr($0, 7) in gpu {
