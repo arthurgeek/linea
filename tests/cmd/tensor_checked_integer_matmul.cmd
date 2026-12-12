@@ -11,6 +11,7 @@ overflow. Both paths retain checked arithmetic under optimization.
   > }
   > END
   $ sed 's/UInt64.max, 0/UInt64.max, 1/; s/UInt64(2), 1/UInt64(1), 1/' multiply.lin > addition.lin
+  $ grep -Fq "[UInt64.max, 1].as_slice()" addition.lin && grep -Fq "[UInt64(1), 1].as_slice()" addition.lin
   $ for opt in 0 3; do
   >     for stage in multiply addition; do
   >         linea build --check-storage "-O$opt" "$stage.lin" -o "$stage" || exit

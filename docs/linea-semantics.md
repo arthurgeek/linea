@@ -7779,7 +7779,9 @@ It performs no broadcasting. `reduce` takes an initial element and a
 binary body, then produces a fresh rank-zero tensor. `matmul` takes
 rank-two `[M, K]` and `[K, N]` tensors and produces a fresh `[M, N]`
 tensor. These operations leave their inputs intact. CPU callables may use
-host facilities and captured closures outside the device profile.
+host facilities. The default Float32 map and binary bodies accept captured
+closures. The additional scalar function implementations and the function
+parameters of `map_to` and `zip_to` require a noncapturing function.
 
 Completed tensor operations return `Result[Output, S.Error]`, with Output the
 operation's tensor type. GPU waiting uses the calling task's existing park:
@@ -8026,9 +8028,11 @@ input returns the initial bits unchanged. No identity or associativity property
 is assumed, and a sequential fold can produce a different result.
 
 Matrix multiplication visits `k = 0` through `K - 1` in ascending order for
-each output. Its accumulator starts at positive zero; each product is rounded
-before the separately rounded addition to the accumulator. A zero K produces
-positive-zero outputs, and a zero M or N produces an empty tensor. The current
+each output. Floating-point products start with positive zero and round each
+product before the separately rounded addition. Integer products use checked
+multiplication and addition. A zero K produces positive zero for floating-point
+elements, zero for integers and false for Booleans. A zero M or N produces
+an empty tensor. The current
 runtime uses Vulkan. Hardware validation on the Apple/MoltenVK path does not
 establish CUDA or NVIDIA execution support.
 

@@ -133,7 +133,9 @@ default Float32 tensor. Float64 tensors offer
 `to_float32` and Float32 tensors offer `to_float64`. For integer or mixed
 conversions, `map_to` accepts a function returning the supported destination
 element type. These operations allocate the result in the
-input's allocation domain.
+input's allocation domain. Pass a named function or a captureless lambda to
+`map_to` and `zip_to`. The default Float32 `map` also accepts closures that
+capture local values.
 
 A CPU `zip_to` applies a typed binary function to tensors with equal
 shapes. For example, a comparison between Float32 and Float64 elements

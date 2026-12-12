@@ -196,7 +196,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] AxisReductionStorage[T] for Cpu[A, 
         }
         var values = self.allocate(plan.length())?
         for _index in UInt64(0)..plan.length() {
-            &values.push(initial).unwrap()
+            &values.push(copy(initial)).unwrap()
         }
         for index in UInt64(0)..self.values.length() {
             let output = plan.output_index(index)
@@ -597,8 +597,17 @@ test "typed CPU Float64 tensors preserve precision across products and casts" {
     defer let tripled = doubled.zip_with(left, add_wide_cpu_value).unwrap()
     testing.assert_eq(tripled.values()[0], Float64(50331651.0), "wide map or zip lost Float64 precision")?
     defer let columns = left.broadcast_to([UInt64(2), 2]).unwrap()
+    defer let totals = columns.reduce_axes_keep_dims([UInt64(0)], 1.0, add_wide_cpu_value).unwrap()
+    testing.assert_eq(totals.dimensions(), [UInt64(1), 2], "wide reduction lost the kept axis")?
+    testing.assert_eq(totals.values(), [Float64(33554435.0), 3.0].as_slice(), "axis sum narrowed the input or lost its seed")?
     defer let sum = columns.reduce(0.0, add_wide_cpu_value).unwrap()
     testing.assert_eq(sum.values()[0], Float64(33554436.0), "wide broadcast or reduction lost precision")?
+
+    // The output count fits UInt64, but its Float64 byte extent is exactly 2^64.
+    let empty: [Float64; 0] = []
+    defer let tall = from_slice_typed(empty.as_slice(), [UInt64(2305843009213693952), 0]).unwrap()
+    defer let thin = from_slice_typed(empty.as_slice(), [UInt64(0), 1]).unwrap()
+    testing.assert(broadcast_failed_with(tall.matmul(thin), .Shape), "Float64 product accepted byte extent overflow")?
 }
 
 fn increment_wide_integer(value: UInt64) -> UInt64 {
