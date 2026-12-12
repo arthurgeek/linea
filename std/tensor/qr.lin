@@ -1,4 +1,5 @@
 import std.mem
+import std.testing
 
 /// The economy factors of a CPU matrix, with orthonormal columns in q.
 struct Qr[T: FactorFloat + Owned, A: Allocator] {
@@ -116,7 +117,8 @@ impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
             let norm = squares.factor_root()
             let leading = copy(reflector[pivot])
             // Opposite signs avoid cancellation in the reflector denominator.
-            let diagonal = if leading < T.cpu_zero() {
+            // Scaling a tiny negative pivot can round it to negative zero.
+            let diagonal = if work[pivot * columns + pivot] < T.cpu_zero() {
                 norm
             } else {
                 T.cpu_zero().lu_subtract(norm)
@@ -175,4 +177,20 @@ impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
         let r = r_tensor.map_err(linear_error)?
         .Ok(.{ q, r })
     }
+}
+
+test "QR reconstructs a tall column with a zero leading entry" {
+    let values = [Float64(0.0), 3.0, 4.0]
+    defer let source = from_slice_typed(values.as_slice(), [UInt64(3), 1]).unwrap()
+    defer let factors = source.qr().unwrap()
+    testing.assert_eq(factors.q.dimensions(), [UInt64(3), 1], "economy Q shape")?
+    testing.assert_eq(factors.r.dimensions(), [UInt64(1), 1], "economy R shape")?
+    var norm_squared = Float64(0.0)
+    for i in UInt64(0)..3 {
+        let q = factors.q.values()[i]
+        norm_squared += q * q
+        let error = q * factors.r.values()[0] - values[i]
+        testing.assert(error > -1.0e-14 && error < 1.0e-14, "QR reconstruction differs")?
+    }
+    testing.assert(norm_squared > 1.0 - 1.0e-14 && norm_squared < 1.0 + 1.0e-14, "Q column is not normalized")
 }

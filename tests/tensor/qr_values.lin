@@ -48,6 +48,12 @@ fn checks_qr(values: mem.Slice[Float64], rows: UInt64, columns: UInt64, inner: U
 }
 
 fn extreme_scales() -> Bool {
+    // Scaling loses the sign comparison when a nonzero pivot rounds to negative zero.
+    defer let unbalanced = tensor.from_slice_typed([Float64(-1e-300), 1e300].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let factors = unbalanced.qr().unwrap()
+    if factors.r.values()[0] != 1e300 {
+        return false
+    }
     defer let big = tensor.from_slice_typed([Float64(3e299), 4e299].as_slice(), [UInt64(2), 1]).unwrap()
     defer let big_factors = big.qr().unwrap()
     let tiny_unit = Float32.from_bits(1)

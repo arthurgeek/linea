@@ -201,3 +201,14 @@ test "cholesky reports asymmetric and nonpositive inputs" {
     }
     .Ok(())
 }
+
+test "cholesky reuses one factor for matrix and vector solutions" {
+    defer let source = from_slice_typed([Float64(4.0), 2.0, 2.0, 5.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let factor = source.factor_cholesky().unwrap()
+    defer let columns = from_slice_typed([Float64(4.0), 2.0, 2.0, 5.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let identity = factor.solve(columns).unwrap()
+    testing.assert_eq(identity.values(), [Float64(1.0), 0.0, 0.0, 1.0].as_slice(), "matrix solution differs")?
+    defer let right = from_slice_typed([Float64(0.0), 8.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let vector = factor.solve_vector(right).unwrap()
+    testing.assert_eq(vector.values(), [Float64(-1.0), 2.0].as_slice(), "vector solution differs")
+}
