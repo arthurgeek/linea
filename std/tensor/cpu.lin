@@ -171,6 +171,76 @@ impl CpuPromote[Float32] for Float64 {
     }
 }
 
+impl CpuPromote[Int64] for Float64 {
+    fn cpu_promote(self: Self) -> Option[Int64] where carries() {
+        if !(self >= -9223372036854775808.0 && self < 9223372036854775808.0) {
+            return .None
+        }
+        let value = Int64(self)
+        if Float64(value) != self {
+            return .None
+        }
+        .Some(value)
+    }
+}
+
+impl CpuPromote[UInt64] for Float64 {
+    fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
+        if !(self >= 0.0 && self < 18446744073709551616.0) {
+            return .None
+        }
+        let value = UInt64(self)
+        if Float64(value) != self {
+            return .None
+        }
+        .Some(value)
+    }
+}
+
+impl CpuPromote[Int32] for Float64 {
+    fn cpu_promote(self: Self) -> Option[Int32] where carries() {
+        let wide: Option[Int64] = self.cpu_promote()
+        let value = wide else {
+            return .None
+        }
+        value.cpu_promote()
+    }
+}
+
+impl CpuPromote[UInt32] for Float64 {
+    fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
+        let wide: Option[UInt64] = self.cpu_promote()
+        let value = wide else {
+            return .None
+        }
+        value.cpu_promote()
+    }
+}
+
+impl CpuPromote[Int64] for Float32 {
+    fn cpu_promote(self: Self) -> Option[Int64] where carries() {
+        Float64(self).cpu_promote()
+    }
+}
+
+impl CpuPromote[UInt64] for Float32 {
+    fn cpu_promote(self: Self) -> Option[UInt64] where carries() {
+        Float64(self).cpu_promote()
+    }
+}
+
+impl CpuPromote[Int32] for Float32 {
+    fn cpu_promote(self: Self) -> Option[Int32] where carries() {
+        Float64(self).cpu_promote()
+    }
+}
+
+impl CpuPromote[UInt32] for Float32 {
+    fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
+        Float64(self).cpu_promote()
+    }
+}
+
 impl CpuPromote[Int64] for Int32 {
     fn cpu_promote(self: Self) -> Option[Int64] where carries() {
         .Some(Int64(self))
@@ -794,6 +864,69 @@ test "typed CPU mixed zip builds and computes Boolean masks" {
 
 fn add_promoted_integer(left: Int64, right: Int64) -> Int64 {
     left + right
+}
+
+fn expect_inexact_integer_cast[T: CpuArithmetic + Owned, S: CpuValues[T]](sink result: Result[Tensor[T, 1, S], CpuPromotionError]) -> Result[(), testing.Failure] where carries() {
+    match result {
+        Err(Inexact(index)) => testing.assert_eq(index, UInt64(1), "integer conversion reported the wrong index"),
+        Err(_) => testing.assert(false, "integer conversion returned the wrong error"),
+        Ok(value) => {
+            value.release()
+            testing.assert(false, "inexact integer conversion was accepted")
+        },
+    }
+}
+
+test "typed CPU exact integer casts check floating boundaries" {
+    let small = [Float32(-0.0), 42.0]
+    defer let source = from_slice_typed(small.as_slice(), [UInt64(2)]).unwrap()
+    defer let signed32 = source.cast_exact[Int32]().unwrap()
+    defer let unsigned32 = source.cast_exact[UInt32]().unwrap()
+    defer let signed64 = source.cast_exact[Int64]().unwrap()
+    defer let unsigned64 = source.cast_exact[UInt64]().unwrap()
+    testing.assert_eq(signed32.values(), [Int32(0), 42].as_slice(), "Float32 to Int32 changed an exact integer")?
+    testing.assert_eq(unsigned32.values(), [UInt32(0), 42].as_slice(), "Float32 to UInt32 changed an exact integer")?
+    testing.assert_eq(signed64.values(), [Int64(0), 42].as_slice(), "Float32 to Int64 changed an exact integer")?
+    testing.assert_eq(unsigned64.values(), [UInt64(0), 42].as_slice(), "Float32 to UInt64 changed an exact integer")?
+    defer let mixed = source.zip_promoted[UInt32, Int64, Int64, Cpu[mem.SystemAllocator, UInt32]](unsigned32, add_promoted_integer).unwrap()
+    testing.assert_eq(mixed.values(), [Int64(0), 84].as_slice(), "promoted zip lost an exact floating input")?
+
+    let signed = [Float64(-9223372036854775808.0), 9223372036854774784.0]
+    defer let wide_signed = from_slice_typed(signed.as_slice(), [UInt64(2)]).unwrap()
+    defer let signed_output = wide_signed.cast_exact[Int64]().unwrap()
+    testing.assert_eq(signed_output.values(), [Int64.min, Int64(9223372036854774784)].as_slice(), "Int64 boundary lost an exact integer")?
+    let unsigned = [Float64(0.0), 18446744073709549568.0]
+    defer let wide_unsigned = from_slice_typed(unsigned.as_slice(), [UInt64(2)]).unwrap()
+    defer let unsigned_output = wide_unsigned.cast_exact[UInt64]().unwrap()
+    testing.assert_eq(unsigned_output.values(), [UInt64(0), 18446744073709549568].as_slice(), "UInt64 boundary lost an exact integer")?
+
+    defer let signed_narrow = from_slice_typed([Float64(-2147483648.0), 2147483647.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let signed_narrow_output = signed_narrow.cast_exact[Int32]().unwrap()
+    testing.assert_eq(signed_narrow_output.values(), [Int32.min, Int32.max].as_slice(), "Int32 boundary lost an exact integer")?
+    defer let unsigned_narrow = from_slice_typed([Float64(-0.0), 4294967295.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let unsigned_narrow_output = unsigned_narrow.cast_exact[UInt32]().unwrap()
+    testing.assert_eq(unsigned_narrow_output.values(), [UInt32(0), UInt32.max].as_slice(), "UInt32 boundary lost an exact integer")?
+
+    let nan = Float64.from_bits(9221120237041090560)
+    let infinity = Float64.from_bits(9218868437227405312)
+    for value in [Float64(-0.5), nan, infinity, -infinity, 9223372036854775808.0, -9223372036854777856.0] {
+        defer let input = from_slice_typed([Float64(1.0), value].as_slice(), [UInt64(2)]).unwrap()
+        expect_inexact_integer_cast(input.cast_exact[Int64]())?
+    }
+    for value in [Float64(0.5), -1.0, nan, infinity, 18446744073709551616.0] {
+        defer let input = from_slice_typed([Float64(1.0), value].as_slice(), [UInt64(2)]).unwrap()
+        expect_inexact_integer_cast(input.cast_exact[UInt64]())?
+    }
+    defer let too_large_signed = from_slice_typed([Float64(1.0), 2147483648.0].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(too_large_signed.cast_exact[Int32]())?
+    defer let too_large_unsigned = from_slice_typed([Float64(1.0), 4294967296.0].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(too_large_unsigned.cast_exact[UInt32]())?
+
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let subnormal = from_slice_typed_in(allocator.handle(), [Float32(1.0), Float32.from_bits(1)].as_slice(), [UInt64(2)]).unwrap()
+    expect_inexact_integer_cast(subnormal.cast_exact[Int32]())?
+    testing.assert_eq(allocator.outstanding(), UInt64(1), "failed floating cast retained its partial result")?
+    testing.assert_eq(subnormal.values()[1].to_bits(), UInt32(1), "failed floating cast changed its input")?
 }
 
 test "typed CPU promotion checks integer and floating representability" {

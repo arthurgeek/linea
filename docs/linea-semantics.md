@@ -7711,6 +7711,14 @@ type for the new tensor. `to_float32` and `to_float64` apply the ordinary
 scalar conversions. Each conversion retains the input shape and uses its
 allocator, with the original tensor available after success or refusal.
 
+CPU `cast_exact` converts elements in row-major order to the requested
+supported element type. `zip_promoted` applies the same conversions to both
+operands before invoking the callback for each pair. Both report the first
+inexact conversion by its flat index and release any partial output. Float32
+and Float64 convert to Int32, UInt32, Int64, and UInt64 only for finite,
+integral values in the destination range. Both floating-point zeros produce
+integer zero.
+
 CPU `zip_to(right, body)` requires equal shapes. Its operands and result
 can have different supported CPU element types. The result uses the left
 tensor's allocator. Boolean matrix products use conjunction as the

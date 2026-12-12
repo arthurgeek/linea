@@ -77,6 +77,10 @@ the sign of zero. Float-width conversions canonicalize NaNs. Widening
 uses that scalar rule, and the bit check during narrowing rejects a Float64
 NaN with a noncanonical representation.
 
+Float32 and Float64 can also convert exactly to Int32, UInt32, Int64, or
+UInt64. The value must be finite, integral, and within the destination's
+range. Both floating-point zeros become integer zero.
+
 Use `zip_promoted` with a common callback input type to apply these conversions
 to corresponding elements before arithmetic. Both operations visit elements
 in row-major order and report the first failed conversion as
