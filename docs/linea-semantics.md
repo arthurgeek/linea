@@ -7852,6 +7852,14 @@ consumes it, interleaving the mapper and combiner calls before combining lane
 results. The seed is combined once with the tree result. For an empty input
 the seed is returned directly. The scalar result is allocated in the input's
 domain after the fold.
+`tensor.compile_matmul_map[I, T](body)` retains a CPU epilogue for a
+matrix product. The plan checks the input extents and the byte extent
+of both the logical product and the output, then allocates the output
+in the left input's domain. It contracts each cell in the original
+type `I`, using the same order as `matmul`. The epilogue receives
+the rounded cell before the next contraction begins, in row-major
+order. An empty result invokes no epilogue. A zero-width contraction
+passes the zero of `I` to the epilogue for each output cell.
 `gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
 `gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
 statically established callables with the same intermediate type `M`.

@@ -345,6 +345,11 @@ input's allocation domain. The reducer maps values as it visits them and
 allocates only that scalar. Reuse the same plan with another shape, rank,
 or seed.
 
+Use `tensor.compile_matmul_map[I, T](body)` to apply a CPU epilogue to
+each completed matrix product element. The contraction still uses type
+`I`. The epilogue can write type `T` directly into the output matrix
+allocated by the left operand.
+
 Use `gpu.compile_pointwise(body)` when a single scalar function composes
 several admitted helpers. Values passed between those helpers stay inside
 each device invocation.

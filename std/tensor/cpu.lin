@@ -163,7 +163,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
     }
 }
 
-fn cpu_reduce_identity[T: CpuArithmetic + Owned](value: T) -> T where carries() {
+fn cpu_identity[T: CpuArithmetic + Owned](value: T) -> T where carries() {
     copy(value)
 }
 
@@ -262,7 +262,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         let answer = reduce_cpu_values(
             self.values.as_slice(),
             initial,
-            cpu_reduce_identity[T],
+            cpu_identity[T],
             [body] |left: T, right: T| -> T where carries() {
                 body.call(left, right)
             },
@@ -273,33 +273,45 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        let left_count = element_count([rows, inner]) else {
-            return .Err(.Shape)
-        }
-        let right_count = element_count([inner, columns]) else {
-            return .Err(.Shape)
-        }
-        let output_count = element_count([rows, columns]) else {
-            return .Err(.Shape)
-        }
-        if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / T.cpu_bytes() {
-            return .Err(.Shape)
-        }
-        var values = self.allocate(output_count)?
-        if rows == 0 || columns == 0 {
-            return .Ok(.{ values })
-        }
-        for row in UInt64(0)..rows {
-            for column in UInt64(0)..columns {
-                var value = T.cpu_zero()
-                for k in UInt64(0)..inner {
-                    value = value.cpu_add(self.values[row * inner + k].cpu_multiply(right.values[k * columns + column]))
-                }
-                &values.push(value).unwrap()
-            }
-        }
-        .Ok(.{ values })
+        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), rows, inner, columns, cpu_identity[T])
     }
+}
+
+fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries()](
+    allocator: A,
+    left: mem.Slice[I],
+    right: mem.Slice[I],
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    map: F,
+) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let left_count = element_count([rows, inner]) else {
+        return .Err(.Shape)
+    }
+    let right_count = element_count([inner, columns]) else {
+        return .Err(.Shape)
+    }
+    let output_count = element_count([rows, columns]) else {
+        return .Err(.Shape)
+    }
+    if left_count != left.length() || right_count != right.length() || output_count > UInt64.max / I.cpu_bytes() || output_count > UInt64.max / T.cpu_bytes() {
+        return .Err(.Shape)
+    }
+    var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
+    if rows == 0 || columns == 0 {
+        return .Ok(.{ values })
+    }
+    for row in UInt64(0)..rows {
+        for column in UInt64(0)..columns {
+            var value = I.cpu_zero()
+            for k in UInt64(0)..inner {
+                value = value.cpu_add(left[row * inner + k].cpu_multiply(right[k * columns + column]))
+            }
+            &values.push(map(value)).unwrap()
+        }
+    }
+    .Ok(.{ values })
 }
 
 // Allocate all output slots before invoking a caller's body. No later push
@@ -579,6 +591,43 @@ impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledMapReduce[I, T]
         &values.push(answer).unwrap()
         let storage: Cpu[S.Alloc, T] = .{ values }
         Tensor.from_storage(storage, [])
+    }
+}
+
+/// A reusable CPU matrix product with a pointwise epilogue.
+@(opaque, copyable)
+struct CompiledMatmulMap[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(value: I) -> T where carries(),
+}
+
+/// Prepare a matrix product that maps each rounded result directly to the output.
+pub fn compile_matmul_map[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(value: I) -> T where carries(),
+) -> CompiledMatmulMap[I, T] {
+    .{ body = copy(body) }
+}
+
+impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledMatmulMap[I, T] {
+    pub fn run[LS: CpuValues[I], RS: CpuValues[I]](
+        self: Self,
+        left: Matrix[I, LS],
+        right: Matrix[I, RS],
+    ) -> Result[Matrix[T, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        let left_shape = left.dimensions()
+        let right_shape = right.dimensions()
+        if left_shape[1] != right_shape[0] {
+            return .Err(.Shape)
+        }
+        let storage = matmul_cpu_storage(
+            left.data.cpu_allocator(),
+            left.data.cpu_values(),
+            right.data.cpu_values(),
+            left_shape[0],
+            left_shape[1],
+            right_shape[1],
+            self.body,
+        )?
+        Tensor.from_storage(storage, [left_shape[0], right_shape[1]])
     }
 }
 
