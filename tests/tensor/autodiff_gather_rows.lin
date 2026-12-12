@@ -39,7 +39,7 @@ fn repeated_indices() -> Bool {
         plus[index] += epsilon
         minus[index] -= epsilon
         let estimate = (weighted_lookup(plus, original_ids, weights) - weighted_lookup(minus, original_ids, weights)) / (2.0 * epsilon)
-        if (estimate - dx.values()[index]).abs() > 0.000001 {
+        if !((estimate - dx.values()[index]).abs() <= 0.000001) {
             return false
         }
     }

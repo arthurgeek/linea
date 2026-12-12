@@ -55,7 +55,7 @@ fn seeded_batches() -> Bool {
         right_minus[i] -= epsilon
         let dx_estimate = (weighted_product(left_plus, b, weights) - weighted_product(left_minus, b, weights)) / (2.0 * epsilon)
         let dy_estimate = (weighted_product(a, right_plus, weights) - weighted_product(a, right_minus, weights)) / (2.0 * epsilon)
-        if (dx_estimate - dx.values()[i]).abs() > 0.000001 || (dy_estimate - dy.values()[i]).abs() > 0.000001 {
+        if !((dx_estimate - dx.values()[i]).abs() <= 0.000001) || !((dy_estimate - dy.values()[i]).abs() <= 0.000001) {
             return false
         }
     }

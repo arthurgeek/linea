@@ -29,7 +29,7 @@ fn finite_differences() -> Bool {
         plus[i] += step
         minus[i] -= step
         let estimated = (weighted_root(plus) - weighted_root(minus)) / (2.0 * step)
-        if (estimated - gradient.values()[i]).abs() >= 0.00000001 {
+        if !((estimated - gradient.values()[i]).abs() < 0.00000001) {
             return false
         }
     }

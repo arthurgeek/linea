@@ -42,7 +42,7 @@ fn seeded_broadcast() -> Bool {
         plus[row] += step
         minus[row] -= step
         let estimate = (weighted_product(plus, b, weights) - weighted_product(minus, b, weights)) / (2.0 * step)
-        if (estimate - dx.values()[row]).abs() > 0.000001 {
+        if !((estimate - dx.values()[row]).abs() <= 0.000001) {
             return false
         }
     }
@@ -52,7 +52,7 @@ fn seeded_broadcast() -> Bool {
         plus[column] += step
         minus[column] -= step
         let estimate = (weighted_product(a, plus, weights) - weighted_product(a, minus, weights)) / (2.0 * step)
-        if (estimate - dy.values()[column]).abs() > 0.000001 {
+        if !((estimate - dy.values()[column]).abs() <= 0.000001) {
             return false
         }
     }

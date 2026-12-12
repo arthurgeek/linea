@@ -1,4 +1,5 @@
 import std.mem
+import std.testing
 
 @derive(Equatable, Display, Debug, Release)
 pub enum GradientError {
@@ -1442,4 +1443,144 @@ impl[T: GradientFloat + Owned, let rank: UInt64] Release for Gradients[T, rank] 
         nodes.release()
         values.release()
     }
+}
+
+fn tape_square(value: Float64) -> Float64 {
+    value * value
+}
+
+fn tape_square_rule(value: Float64) -> (Float64, Float64) {
+    (value * value, 2.0 * value)
+}
+
+test "gradient tape rejects missing rules only on the selected path" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    defer let input = from_slice_typed([Float64(3.0), -2.0].as_slice(), [UInt64(2)]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let unruled = &tape.map(leaf, tape_square).unwrap()
+    let loss = &tape.sum(unruled).unwrap()
+    match tape.backward(loss) {
+        Err(UnsupportedDerivative) => (),
+        Err(_) => return testing.assert(false, "wrong missing derivative error"),
+        Ok(unexpected) => {
+            unexpected.release()
+            return testing.assert(false, "accepted a missing derivative")
+        },
+    }
+    let square = &tape.map_with_derivative(leaf, tape_square_rule).unwrap()
+    defer let seed = from_slice_typed([Float64(2.0), -3.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let gradients = tape.backward_seeded(square, seed).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values(), [Float64(12.0), 12.0].as_slice(), "seeded custom gradient")
+}
+
+test "gradient tape accumulates repeated inputs across broadcast axes" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let x = from_slice_typed([Float64(2.0), 3.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let leaf = &tape.input(x).unwrap()
+    let expanded = &tape.broadcast_to(leaf, [UInt64(3), 2]).unwrap()
+    let scaled = &tape.binary_broadcast(expanded, leaf, .Multiply).unwrap()
+    let doubled = &tape.binary(scaled, scaled, .Add).unwrap()
+    let rows = &tape.sum_axis_keep_dims(doubled, 1).unwrap()
+    let total = &tape.sum_axes_keep_dims(rows, [UInt64(0)]).unwrap()
+    defer let result = tape.value(total).unwrap()
+    testing.assert_eq(result.values()[0], Float64(78.0), "forward sum")?
+    defer let gradients = tape.backward(total).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.dimensions(), x.dimensions(), "expanded adjoint shape")?
+    testing.assert_eq(actual.values(), [Float64(24.0), 36.0].as_slice(), "broadcast gradient")
+}
+
+test "gradient tape sums duplicate axis and row coordinates" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let x = from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+    let ids = [UInt32(1), 1, 0]
+    let leaf = &tape.input(x).unwrap()
+    let rows = &tape.gather_rows(leaf, ids.as_slice()).unwrap()
+    let restored = &tape.scatter_add_rows(rows, ids.as_slice(), 2).unwrap()
+    let columns = &tape.gather_axis(restored, 1, ids.as_slice()).unwrap()
+    let output = &tape.scatter_add_axis(columns, 1, ids.as_slice(), 2).unwrap()
+    defer let result = tape.value(output).unwrap()
+    testing.assert_eq(result.values(), [Float64(1.0), 4.0, 6.0, 16.0].as_slice(), "duplicate sums")?
+    let loss = &tape.sum(output).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values(), [Float64(1.0), 2.0, 2.0, 4.0].as_slice(), "duplicate gradients")
+}
+
+test "gradient tape differentiates stable equal logits at a large offset" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let logits = from_slice_typed([Float64(1000.0), 1000.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let leaf = &tape.input(logits).unwrap()
+    let probabilities = &tape.softmax(leaf, 1).unwrap()
+    let logs = &tape.log_softmax(leaf, 1).unwrap()
+    let loss = &tape.cross_entropy(leaf, 1, [UInt32(1)].as_slice()).unwrap()
+    defer let p = tape.value(probabilities).unwrap()
+    defer let lp = tape.value(logs).unwrap()
+    defer let entropy = tape.value(loss).unwrap()
+    testing.assert_eq(p.values(), [Float64(0.5), 0.5].as_slice(), "equal logits")?
+    testing.assert((entropy.values()[0] - 0.6931471805599453).abs() < 1e-14, "wrong binary entropy")?
+    testing.assert_eq(lp.values()[1], -entropy.values()[0], "log probability differs")?
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values(), [Float64(0.5), -0.5].as_slice(), "wrong target gradient")
+}
+
+test "gradient tape differentiates the scalar elementary chain" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    defer let input = from_slice_typed([Float64(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let log = &tape.ln(leaf).unwrap()
+    let restored = &tape.exp(log).unwrap()
+    let root = &tape.sqrt(restored).unwrap()
+    defer let gradients = tape.backward(root).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values()[0], Float64(0.5), "derivative of sqrt(exp(ln(x))) at one")
+}
+
+test "gradient tape restores coordinates through padding and permutation" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let input = from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let row = &tape.concat(leaf, leaf, 1).unwrap()
+    let matrix = &tape.reshape(row, [UInt64(2), 2]).unwrap()
+    let transposed = &tape.permute_axes(matrix, [UInt64(1), 0]).unwrap()
+    let padded = &tape.pad(transposed, [UInt64(0), 1], [UInt64(0), 0], 0.0).unwrap()
+    let scanned = &tape.cumulative_sum(padded, 0).unwrap()
+    let loss = &tape.sum(scanned).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values(), [Float64(4.0), 2.0].as_slice(), "reverse prefix weights")
+}
+
+test "gradient tape accumulates matrix products with shared operands" {
+    defer var tape: GradientTape[Float64, 2] = GradientTape.new()
+    defer let input = from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let column = &tape.permute_axes(leaf, [UInt64(1), 0]).unwrap()
+    let dot = &tape.matmul(leaf, column).unwrap()
+    let other = &tape.batched_matmul(leaf, column).unwrap()
+    let total = &tape.binary(dot, other, .Add).unwrap()
+    defer let gradients = tape.backward(total).unwrap()
+    defer let actual = gradients.value(leaf).unwrap()
+    testing.assert_eq(actual.values(), [Float64(4.0), 8.0].as_slice(), "both operands contribute")
+}
+
+test "gradient tape routes pooling and reduction adjoints" {
+    defer var tape: GradientTape[Float64, 1] = GradientTape.new()
+    defer let input = from_slice_typed([Float64(1.0), 5.0, 3.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let filter = from_slice_typed([Float64(2.0)].as_slice(), [UInt64(1)]).unwrap()
+    let leaf = &tape.input(input).unwrap()
+    let kernel = &tape.input(filter).unwrap()
+    let signal = &tape.convolve(leaf, kernel, [UInt64(1)]).unwrap()
+    let maxima = &tape.max_pool(signal, [UInt64(2)], [UInt64(1)]).unwrap()
+    let means = &tape.mean_pool(signal, [UInt64(2)], [UInt64(1)]).unwrap()
+    let a = &tape.mean_axes_keep_dims(maxima, [UInt64(0)]).unwrap()
+    let b = &tape.max_axes_keep_dims(means, [UInt64(0)]).unwrap()
+    let loss = &tape.binary(a, b, .Add).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let dx = gradients.value(leaf).unwrap()
+    defer let dk = gradients.value(kernel).unwrap()
+    testing.assert_eq(dx.values(), [Float64(0.0), 3.0, 1.0].as_slice(), "window overlap")?
+    testing.assert_eq(dk.values()[0], Float64(9.0), "filter gradient")
 }

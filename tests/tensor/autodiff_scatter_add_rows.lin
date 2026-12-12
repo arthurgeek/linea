@@ -44,7 +44,7 @@ fn repeated_destinations() -> Bool {
         plus[index] += step
         minus[index] -= step
         let estimate = (weighted_updates(plus, original_ids, weights) - weighted_updates(minus, original_ids, weights)) / (2.0 * step)
-        if (estimate - dx.values()[index]).abs() > 0.000001 {
+        if !((estimate - dx.values()[index]).abs() <= 0.000001) {
             return false
         }
     }
