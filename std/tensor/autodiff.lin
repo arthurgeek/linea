@@ -191,6 +191,7 @@ enum GradientOp[let rank: UInt64] {
     Pad([UInt64; rank]),
     MeanPool(([UInt64; rank], [UInt64; rank])),
     Convolve([UInt64; rank]),
+    GatherAxis((UInt64, UInt64)),
     GatherRows([UInt64; 3]),
     ScatterAddRows([UInt64; 3]),
     Exp,
@@ -226,7 +227,7 @@ struct GradientTape[T: GradientFloat + Owned, let rank: UInt64] {
     nodes: mem.Vec[GradientNode[rank]],
     values: mem.Vec[T],
     slopes: mem.Vec[T],
-    row_indices: mem.Vec[UInt32],
+    indices: mem.Vec[UInt32],
     maximum_indices: mem.Vec[UInt64],
     adjoint_count: UInt64,
 }
@@ -259,7 +260,7 @@ fn gradient_tensor[T: GradientFloat + Owned, let rank: UInt64](
 
 impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
     pub fn new() -> Self {
-        .{ nodes = mem.Vec.new(), values = mem.Vec.new(), slopes = mem.Vec.new(), row_indices = mem.Vec.new(), maximum_indices = mem.Vec.new(), adjoint_count = 0 }
+        .{ nodes = mem.Vec.new(), values = mem.Vec.new(), slopes = mem.Vec.new(), indices = mem.Vec.new(), maximum_indices = mem.Vec.new(), adjoint_count = 0 }
     }
 
     fn reserve_node(inout self: Self, count: UInt64, store_forward: Bool = true) -> Result[(), GradientError] {
@@ -281,11 +282,11 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         index
     }
 
-    fn record_row_indices(inout self: Self, ids: mem.Slice[UInt32], rows: UInt64) -> Result[UInt64, GradientError] {
-        let first = self.row_indices.length()
-        &self.row_indices.reserve(rows).map_err(gradient_oom)?
-        for row in UInt64(0)..rows {
-            &self.row_indices.push(ids[row]).unwrap()
+    fn record_indices(inout self: Self, ids: mem.Slice[UInt32], count: UInt64) -> Result[UInt64, GradientError] {
+        let first = self.indices.length()
+        &self.indices.reserve(count).map_err(gradient_oom)?
+        for index in UInt64(0)..count {
+            &self.indices.push(ids[index]).unwrap()
         }
         .Ok(first)
     }
@@ -445,6 +446,32 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &self.values.push(value).unwrap()
         }
         .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .Pad(copy(low))))
+    }
+
+    /// Gather coordinates along an axis and save the indices for backward.
+    /// Repeated selections each add their upstream seed to the same input.
+    pub fn gather_axis(inout self: Self, input: UInt64, axis: UInt64, ids: mem.Slice[UInt32]) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = gather_axis_plan(source.shape, axis, ids) else {
+            return .Err(.Shape)
+        }
+        let retained = if plan.count == 0 {
+            UInt64(0)
+        } else {
+            ids.length()
+        }
+        let start = self.values.length()
+        &self.reserve_node(plan.count)?
+        let first = &self.record_indices(ids, retained)?
+        for index in UInt64(0)..plan.count {
+            let selected = plan.source_index(ids, index)
+            let value = copy(self.values[source.start + selected])
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .GatherAxis((axis, first))))
     }
 
     /// Choose the first maximum of each complete window. Backward adds each
@@ -797,7 +824,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         }
         let start = self.values.length()
         &self.reserve_node(count)?
-        let first_target = &self.record_row_indices(targets, count)?
+        let first_target = &self.record_indices(targets, count)?
         for group in UInt64(0)..count {
             let origin = source.start + line.line_origin(group)
             let (maximum, total) = gradient_line_normalizer(self.values.as_slice(), origin, line.width, line.stride)
@@ -1046,6 +1073,17 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                         }
                     }
                 },
+                GatherAxis(saved) => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    let (axis, first) = saved
+                    let ids = self.indices.as_slice().subspan(first, node.shape[axis]).unwrap()
+                    let plan = gather_axis_plan(source.shape, axis, ids).unwrap()
+                    for index in UInt64(0)..node.count {
+                        let target = source.adjoint_start + plan.source_index(ids, index)
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + index])
+                    }
+                },
                 GatherRows(geometry) => {
                     active[node.left] = true
                     let start = nodes[node.left].adjoint_start
@@ -1053,7 +1091,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     let rows = geometry[1]
                     let width = geometry[2]
                     for row in UInt64(0)..rows {
-                        let source = UInt64(self.row_indices[first_index + row]) * width
+                        let source = UInt64(self.indices[first_index + row]) * width
                         for column in UInt64(0)..width {
                             let target = start + source + column
                             let incoming = copy(adjoints[node.adjoint_start + row * width + column])
@@ -1068,7 +1106,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     let rows = geometry[1]
                     let width = geometry[2]
                     for row in UInt64(0)..rows {
-                        let destination = UInt64(self.row_indices[first_index + row]) * width
+                        let destination = UInt64(self.indices[first_index + row]) * width
                         for column in UInt64(0)..width {
                             let target = start + row * width + column
                             let incoming = copy(adjoints[node.adjoint_start + destination + column])
@@ -1186,7 +1224,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     for group in UInt64(0)..node.count {
                         let origin = line.line_origin(group)
                         let (maximum, total) = gradient_line_normalizer(self.values.as_slice(), source.start + origin, line.width, line.stride)
-                        let label = UInt64(self.row_indices[cross_entropy.first_target + group])
+                        let label = UInt64(self.indices[cross_entropy.first_target + group])
                         let incoming = copy(adjoints[node.adjoint_start + group])
                         for coordinate in UInt64(0)..line.width {
                             let index = origin + coordinate * line.stride
@@ -1288,7 +1326,7 @@ impl[T: GradientFloat + Owned] GradientTape[T, 2] {
         }
         let start = self.values.length()
         &self.reserve_node(count)?
-        let first_index = &self.record_row_indices(ids, rows)?
+        let first_index = &self.record_indices(ids, rows)?
         for row in UInt64(0)..rows {
             let source_start = source.start + UInt64(ids[row]) * width
             for column in UInt64(0)..width {
@@ -1318,7 +1356,7 @@ impl[T: GradientFloat + Owned] GradientTape[T, 2] {
         }
         let start = self.values.length()
         &self.reserve_node(count)?
-        let first_index = &self.record_row_indices(ids, updates)?
+        let first_index = &self.record_indices(ids, updates)?
         for _ in UInt64(0)..count {
             &self.values.push(T.cpu_zero()).unwrap()
         }
@@ -1336,11 +1374,11 @@ impl[T: GradientFloat + Owned] GradientTape[T, 2] {
 
 impl[T: GradientFloat + Owned, let rank: UInt64] Release for GradientTape[T, rank] {
     fn release(sink self: Self) {
-        let GradientTape { nodes, values, slopes, row_indices, maximum_indices, adjoint_count: _ } = self
+        let GradientTape { nodes, values, slopes, indices, maximum_indices, adjoint_count: _ } = self
         nodes.release()
         values.release()
         slopes.release()
-        row_indices.release()
+        indices.release()
         maximum_indices.release()
     }
 }
