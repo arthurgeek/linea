@@ -1,0 +1,89 @@
+import std.mem
+
+// The seed names a Philox key, and the stream names part of the counter.
+// Copies can be passed to independent CPU and device computations.
+@(opaque, copyable)
+struct RandomKey {
+    seed: UInt64,
+    stream: UInt32,
+}
+
+impl RandomKey {
+    pub fn from_seed(seed: UInt64) -> Self {
+        .{ seed, stream = 0 }
+    }
+
+    pub fn with_stream(self: Self, stream: UInt32) -> Self {
+        .{ seed = self.seed, stream }
+    }
+
+    internal fn parameters(self: Self) -> (UInt64, UInt32) {
+        (self.seed, self.stream)
+    }
+}
+
+pub trait RandomDomain: AllocationDomain {
+    fn uniform_samples(self: Self, key: RandomKey, count: UInt64) -> Result[Self.Store, Self.Store.Error] where carries(.Ok: self)
+}
+
+/// Generate deterministic Float32 samples in [0, 1) in row-major order.
+pub fn random_uniform_in[D: RandomDomain, let rank: UInt64](domain: D, key: RandomKey, shape: [UInt64; rank]) -> Result[Tensor[Float32, rank, D.Store], D.Store.Error] where carries(.Ok: domain) {
+    let count = float_count(shape) else {
+        return .Err(domain_shape_error[D.Store]())
+    }
+    let storage = domain.uniform_samples(key, count)?
+    Tensor.from_storage(storage, shape)
+}
+
+pub fn random_uniform[let rank: UInt64](key: RandomKey, shape: [UInt64; rank]) -> Result[Tensor[Float32, rank, Cpu[mem.SystemAllocator]], CpuError] {
+    random_uniform_in(mem.system(), key, shape)
+}
+
+// Philox4x32-10, with the 64-bit block in the two low counter words and
+// the stream in the next word. Products fit UInt64. The key schedule
+// explicitly keeps the low 32 bits of each addition.
+fn uniform_words(key: RandomKey, block: UInt64) -> [UInt32; 4] {
+    let mask = UInt64(4294967295)
+    var x0 = UInt32(block & mask)
+    var x1 = UInt32(block >> 32)
+    var x2 = key.stream
+    var x3 = UInt32(0)
+    var key0 = UInt32(key.seed & mask)
+    var key1 = UInt32(key.seed >> 32)
+    for _ in UInt64(0)..10 {
+        let p0 = UInt64(x0) * 3528531795
+        let p1 = UInt64(x2) * 3449720151
+        x0 = UInt32(p1 >> 32) ^ x1 ^ key0
+        x1 = UInt32(p1 & mask)
+        x2 = UInt32(p0 >> 32) ^ x3 ^ key1
+        x3 = UInt32(p0 & mask)
+        key0 = UInt32((UInt64(key0) + 2654435769) & mask)
+        key1 = UInt32((UInt64(key1) + 3144134277) & mask)
+    }
+    [x0, x1, x2, x3]
+}
+
+impl[A: Allocator] RandomDomain for A {
+    fn uniform_samples(self: Self, key: RandomKey, count: UInt64) -> Result[Cpu[A], CpuError] where carries(.Ok: self) {
+        if count > UInt64.max / 4 {
+            return .Err(.Shape)
+        }
+        var values: mem.Vec[Float32, A] = allocate_in(self, count)?
+        var index = UInt64(0)
+        while index < count {
+            let words = uniform_words(key, index / 4)
+            let remaining = count - index
+            let lanes = if remaining < 4 {
+                remaining
+            } else {
+                4
+            }
+            for lane in UInt64(0)..lanes {
+                let sample = Float32(words[lane] >> 8) * 0.000000059604644775390625
+                &values.push(sample).unwrap()
+            }
+            index += lanes
+        }
+        .Ok(.{ values })
+    }
+}

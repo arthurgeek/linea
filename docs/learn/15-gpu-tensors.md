@@ -255,6 +255,13 @@ coordinates along that axis. For example, the top two values of
 `[7, 2, 7, 3]` are `[7, 7]` at coordinates `[0, 2]`. Both output shapes
 keep the input rank, with the selected extent set to `count`.
 
+`tensor.random_uniform(key, shape)` generates reproducible Float32 values
+between zero inclusive and one exclusive. Obtain a key with
+`tensor.RandomKey.from_seed(seed)` and use `key.with_stream(stream)` to
+give different computations separate streams. With
+`tensor.random_uniform_in(device, key, shape)`, the generator runs on the
+device and produces the same Float32 bits.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and
