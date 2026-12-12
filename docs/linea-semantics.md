@@ -7711,6 +7711,31 @@ type for the new tensor. `to_float32` and `to_float64` apply the ordinary
 scalar conversions. Each conversion retains the input shape and uses its
 allocator, with the original tensor available after success or refusal.
 
+CPU `cast_exact` converts elements in row-major order to the requested
+supported element type. `zip_promoted` requires equal input shapes and
+applies the same conversions to both operands before invoking the callback
+for each pair. Both report the first inexact conversion by its flat index
+and release any partial output. Float32 and Float64 convert to Int32, UInt32,
+Int64, and UInt64 only for finite, integral values in the destination range.
+Both floating-point zeros produce integer zero. These four integer types
+convert to one another when the destination can hold the value.
+Conversion from an integer to Float32 or
+Float64 succeeds when that floating-point type represents the integer exactly.
+Float32 to Float64 uses the ordinary scalar widening rule, including NaN
+canonicalization. Float64 to Float32 succeeds when widening the converted
+value produces the original Float64 bits. This preserves the sign of zero
+and accepts a Float64 NaN only when its bits are already canonical.
+
+`gpu.cast(input)` converts resident elements in their original shape and
+allocates its result in the input's device or arena. The expected result
+type can select the destination element type. It supports Float32 to Float64
+and Float64 to Float32, Int32, UInt32, Int64 and UInt64 to either floating-point
+type, Int32 and UInt32 to Int64, and UInt32 to UInt64. The ordinary scalar
+conversion supplies rounding and special-value behavior. Other pairs are
+rejected during type checking.
+Submission on a device that lacks a required arithmetic profile reports
+`.Unavailable`.
+
 CPU `zip_to(right, body)` requires equal shapes. Its operands and result
 can have different supported CPU element types. The result uses the left
 tensor's allocator. Boolean matrix products use conjunction as the

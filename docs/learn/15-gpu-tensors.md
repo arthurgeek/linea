@@ -61,10 +61,40 @@ conversions, `map_to` accepts a function returning the supported destination
 element type. These operations allocate the result in the
 input's allocation domain.
 
+For a resident tensor, use `gpu.cast(input)` and annotate the result with
+the destination tensor type. It supports conversions between Float32 and
+Float64, from Int32, UInt32, Int64 and UInt64 to either float type, from Int32
+and UInt32 to Int64, and from UInt32 to UInt64. It keeps the original dimensions
+and allocates in the same device or arena. Float-width changes and
+integer-to-float conversions use ordinary scalar rounding. Float64 and
+64-bit integer conversions require the device
+capabilities used by the corresponding scalar operations.
+
 A CPU `zip_to` applies a typed binary function to tensors with equal
 shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
+
+Use `cast_exact[U]()` to convert a tensor to a supported destination type
+with the same dimensions. Int32, UInt32, Int64, and UInt64 can convert to one
+another when the value fits the destination range. They can convert to
+Float32 or Float64 when the result represents the integer exactly. Float32
+widens to Float64 with the scalar conversion rules. Float64 narrows to Float32
+only when widening the result back reproduces the original Float64 bits,
+including the sign of zero. Float-width conversions canonicalize NaNs.
+Widening uses that scalar rule, and the bit check during narrowing rejects
+a Float64 NaN with a noncanonical representation.
+
+Float32 and Float64 can also convert exactly to Int32, UInt32, Int64, or
+UInt64. The value must be finite, integral, and within the destination's
+range. Both floating-point zeros become integer zero.
+
+Use `zip_promoted` with a common callback input type to apply these conversions
+to corresponding elements before arithmetic. Both operations visit elements
+in row-major order and report the first failed conversion as
+`CpuPromotionError.Inexact` with its flat index. A zip callback may have run
+for earlier pairs. The output uses the input allocator for a cast and the
+left allocator for a zip. The inputs remain available after either call.
 
 ## Upload, compute and download
 

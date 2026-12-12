@@ -1,0 +1,95 @@
+import std.mem
+import std.tensor
+
+internal trait ResidentCastTo[U: Element] {
+    fn cast_component(self: Self) -> U where carries()
+}
+
+impl ResidentCastTo[Float64] for Float32 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for Float64 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for Int32 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for UInt32 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for Int32 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for UInt32 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+impl ResidentCastTo[Int64] for Int32 {
+    fn cast_component(self: Self) -> Int64 where carries() {
+        Int64(self)
+    }
+}
+
+impl ResidentCastTo[Int64] for UInt32 {
+    fn cast_component(self: Self) -> Int64 where carries() {
+        Int64(self)
+    }
+}
+
+impl ResidentCastTo[UInt64] for UInt32 {
+    fn cast_component(self: Self) -> UInt64 where carries() {
+        UInt64(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for Int64 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for UInt64 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for Int64 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for UInt64 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+fn cast_element[T: Element, U: Element](value: T) -> U where T: ResidentCastTo[U], carries() {
+    value.cast_component()
+}
+
+/// Convert each element using the ordinary scalar conversion on the device.
+pub fn cast[U: Element, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    value: tensor.Tensor[T, rank, Resident[B, T]],
+) -> Result[tensor.Tensor[U, rank, Resident[B, U]], GpuError] where T: ResidentCastTo[U], carries(.Ok: value) {
+    map(value, cast_element[T, U])
+}
