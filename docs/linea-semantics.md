@@ -7714,6 +7714,18 @@ dtype after each axis, as a sequence of the one-axis forms does. Duplicate
 or out-of-range axes and unrepresentable workspace are refused before
 allocation. The two owned component buffers are reused between axes.
 An empty axis list returns owned copies in the real input's domain.
+
+`real.rfft(axis)` takes real CPU samples and returns real and imaginary
+spectra with frequencies from zero through `floor(n / 2)` along the selected
+axis. An empty axis yields an empty spectrum. The imaginary component is
+positive zero at frequency zero and, for even lengths, at the Nyquist
+frequency. The omitted frequencies are the conjugates of the stored ones.
+`real.irfft(imaginary, axis, n)` takes that compact representation and
+returns a real tensor with extent `n`. It checks both spectrum shapes and
+the expected stored extent before allocating. It ignores the imaginary
+components at the two real-only frequencies. A singleton preserves the
+real component's bits. Both operations use the real input's allocator and
+the same arithmetic and normalization as the complex transforms.
 See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,

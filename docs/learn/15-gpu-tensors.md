@@ -86,11 +86,16 @@ keep the input rank, with the selected extent set to `count`.
 CPU Float32 and Float64 tensors use separate real and imaginary components
 for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
 spectral components with the same shape. Call `spectrum_real.ifft(spectrum_imaginary, axis)`
-to return to the original domain. For a real signal, supply an imaginary
-tensor of zeros with the same shape. Prime and composite lengths are supported.
+to return to the original domain. Prime and composite lengths are supported.
 Use `real.fft_axes(imaginary, [UInt64(0), 1])` for a two-dimensional
 transform. The same two result buffers hold the intermediate values
 between axes. `ifft_axes` applies the inverse along the selected axes.
+
+For a real signal, `samples.rfft(axis)` returns the real and imaginary
+parts of the nonnegative frequencies. A line of length five stores three
+bins, as does a line of length four. Pass the original length to
+`spectrum_real.irfft(spectrum_imaginary, axis, length)` to recover
+the real samples.
 
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
