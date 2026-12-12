@@ -59,6 +59,30 @@ impl ResidentCastTo[UInt64] for UInt32 {
     }
 }
 
+impl ResidentCastTo[Float32] for Int64 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float32] for UInt64 {
+    fn cast_component(self: Self) -> Float32 where carries() {
+        Float32(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for Int64 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
+impl ResidentCastTo[Float64] for UInt64 {
+    fn cast_component(self: Self) -> Float64 where carries() {
+        Float64(self)
+    }
+}
+
 fn cast_element[T: Element, U: Element](value: T) -> U where T: ResidentCastTo[U], carries() {
     value.cast_component()
 }
