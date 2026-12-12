@@ -485,10 +485,44 @@ impl CpuMean for Float32 {
     }
 }
 
+impl CpuMean for Float64 {
+    fn divide_by_count(self: Self, count: UInt64) -> Self where carries() {
+        self / Float64(count)
+    }
+}
+
+fn mean_pool_value[T: CpuMean + Owned, let rank: UInt64](values: mem.Slice[T], plan: WindowPlan[rank], origin: UInt64) -> T {
+    var sum = T.cpu_zero()
+    for tap in UInt64(0)..plan.taps {
+        sum = sum.cpu_add(values[origin + plan.source_offset(tap)])
+    }
+    sum.divide_by_count(plan.taps)
+}
+
 impl CpuMaximum for Float32 {
     fn replaces_maximum(self: Self, best: Self) -> Bool where carries() {
         !best.is_nan() && (self.is_nan() || self > best)
     }
+}
+
+impl CpuMaximum for Float64 {
+    fn replaces_maximum(self: Self, best: Self) -> Bool where carries() {
+        !best.is_nan() && (self.is_nan() || self > best)
+    }
+}
+
+fn max_pool_winner[T: CpuMaximum + Owned, let rank: UInt64](values: mem.Slice[T], plan: WindowPlan[rank], origin: UInt64) -> (T, UInt64) {
+    var best = copy(values[origin])
+    var winner = origin
+    for tap in UInt64(1)..plan.taps {
+        let index = origin + plan.source_offset(tap)
+        let candidate = copy(values[index])
+        if candidate.replaces_maximum(best) {
+            best = candidate
+            winner = index
+        }
+    }
+    (best, winner)
 }
 
 impl[A: Allocator, T: CpuMaximum + Owned] MaxPoolStorage[T] for Cpu[A, T] {
@@ -499,13 +533,7 @@ impl[A: Allocator, T: CpuMaximum + Owned] MaxPoolStorage[T] for Cpu[A, T] {
         var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
         for i in UInt64(0)..plan.count {
             let origin = plan.source_origin(i)
-            var best = copy(self.values[origin])
-            for tap in UInt64(1)..plan.taps {
-                let candidate = copy(self.values[origin + plan.source_offset(tap)])
-                if candidate.replaces_maximum(best) {
-                    best = candidate
-                }
-            }
+            let (best, _) = max_pool_winner(self.values.as_slice(), plan, origin)
             &output.push(best).unwrap()
         }
         .Ok(.{ values = output })
@@ -520,14 +548,25 @@ impl[A: Allocator, T: CpuMean + Owned] MeanPoolStorage[T] for Cpu[A, T] {
         var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
         for i in UInt64(0)..plan.count {
             let origin = plan.source_origin(i)
-            var sum = T.cpu_zero()
-            for tap in UInt64(0)..plan.taps {
-                sum = sum.cpu_add(self.values[origin + plan.source_offset(tap)])
-            }
-            &output.push(sum.divide_by_count(plan.taps)).unwrap()
+            &output.push(mean_pool_value(self.values.as_slice(), plan, origin)).unwrap()
         }
         .Ok(.{ values = output })
     }
+}
+
+fn convolution_value[T: CpuArithmetic + Owned, let rank: UInt64](
+    values: mem.Slice[T],
+    kernel: mem.Slice[T],
+    plan: WindowPlan[rank],
+    origin: UInt64,
+    kernel_start: UInt64 = 0,
+) -> T {
+    var sum = T.cpu_zero()
+    for tap in UInt64(0)..plan.taps {
+        let index = origin + plan.convolution_offset(tap)
+        sum = sum.cpu_add(values[index].cpu_multiply(kernel[kernel_start + tap]))
+    }
+    sum
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] ConvolutionStorage[T] for Cpu[A, T] {
@@ -538,13 +577,7 @@ impl[A: Allocator, T: CpuArithmetic + Owned] ConvolutionStorage[T] for Cpu[A, T]
         var output: mem.Vec[T, A] = allocate_in(self.values.allocator(), plan.count)?
         for i in UInt64(0)..plan.count {
             let origin = plan.source_origin(i)
-            var sum = T.cpu_zero()
-            for tap in UInt64(0)..plan.taps {
-                let reversed = plan.taps - 1 - tap
-                let index = origin + plan.source_offset(reversed)
-                sum = sum.cpu_add(self.values[index].cpu_multiply(kernel.values[tap]))
-            }
-            &output.push(sum).unwrap()
+            &output.push(convolution_value(self.values.as_slice(), kernel.values.as_slice(), plan, origin)).unwrap()
         }
         .Ok(.{ values = output })
     }
@@ -748,6 +781,44 @@ fn sort_cpu_lines[A: Allocator, T: CpuArithmetic + Owned, F: inout fn(read left:
 impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     pub fn values(self: Self) -> mem.Slice[T] where borrows(self) {
         self.data.cpu_values()
+    }
+
+    /// Copy the requested indices along one axis in the supplied order.
+    pub fn gather_axis(self: Self, axis: UInt64, ids: mem.Slice[UInt32]) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        let plan = gather_axis_plan(self.shape, axis, ids) else {
+            return .Err(.Shape)
+        }
+        if plan.count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        var values: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.count)?
+        for index in UInt64(0)..plan.count {
+            &values.push(copy(source[plan.source_index(ids, index)])).unwrap()
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values }
+        Tensor.from_storage(storage, plan.output)
+    }
+
+    /// Add updates into a zero-filled result in row-major input order.
+    pub fn scatter_add_axis(self: Self, axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        let (shape, plan) = scatter_axis_plan(self.shape, axis, ids, extent) else {
+            return .Err(.Shape)
+        }
+        if plan.source_count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        var values: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.source_count)?
+        for _ in UInt64(0)..plan.source_count {
+            &values.push(T.cpu_zero()).unwrap()
+        }
+        for index in UInt64(0)..plan.count {
+            let target = plan.source_index(ids, index)
+            values[target] = values[target].cpu_add(source[index])
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values }
+        Tensor.from_storage(storage, shape)
     }
 
     /// Stably order each axis line using a strict weak comparison.

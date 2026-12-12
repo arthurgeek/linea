@@ -380,6 +380,110 @@ unavailable, the program verifies both CPU results and prints
 `GPU: unavailable`. Construction and observation select placement. The
 numerical functions use the same operations on every backend.
 
+## Differentiate a CPU tensor calculation
+
+A `tensor.GradientTape[Float32, rank]` or `GradientTape[Float64, rank]`
+records inputs and numerical operations and returns node numbers. Prepend
+singleton dimensions to include a lower-rank input in the same tape.
+`tape.value(node)` recovers a forward value. For an output with one
+element, `tape.backward(node)` starts with a gradient of one. For a tensor
+output, `tape.backward_seeded(node, seed)` takes the gradient of each
+output element from a tensor with the same dimensions.
+Use `gradients.value(input_node)` to recover an input's gradient.
+Use `&tape.reshape(node, shape)` to change a node's dimensions without copying
+its forward values. The shape must keep the tape's rank and the node's element
+count. In `&tape.permute_axes(node, axes)`, each entry names the input axis
+for that output position. For example, `[1, 2, 0]` changes shape `[2, 3, 4]`
+to `[3, 4, 2]`. Backward evaluation returns contributions to the original
+coordinates for both operations.
+Use `&tape.binary(left, right, .Divide)` to divide corresponding values.
+Use `&tape.binary_broadcast(left, right, .Divide)` to divide by a row of
+values. It records one node for the operation. During backward evaluation,
+the gradient of the divisor sums the contributions from each row that used it.
+
+```linea
+import std.tensor
+
+fn main() -> UInt8 {
+    defer let input = tensor.matrix([[Float32(6.0), 4.0], [10.0, 8.0]]).unwrap()
+    defer let divisor = tensor.matrix([[Float32(2.0), 4.0]]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let left = &tape.input(input).unwrap()
+    let right = &tape.input(divisor).unwrap()
+    let divided = &tape.binary_broadcast(left, right, .Divide).unwrap()
+    let loss = &tape.sum(divided).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let gradient = gradients.value(right).unwrap()
+    if gradient.values() != [Float32(-4.0), -0.75].as_slice() {
+        return 1
+    }
+    0
+}
+```
+
+`&tape.sum_axis_keep_dims(node, axis)` sums each line on one axis and
+keeps that axis at extent one. For an input of shape `[2, 3, 2]`,
+summing axis one gives shape `[2, 1, 2]`. During backward evaluation,
+the gradient at each output coordinate is added to the gradients at all
+three contributing input coordinates. Use `&tape.sum_axes_keep_dims(node, axes)`
+to sum over several axes at once. On the same input, selecting axes zero
+and two yields shape `[1, 3, 1]` and broadcasts each output gradient to the
+corresponding four input coordinates. An empty group sums to zero and has
+no input gradients. Use `&tape.mean_axes_keep_dims(node, axes)` to average
+the same groups. Each input receives its group's output gradient divided
+by the number of input elements in the group.
+Use `&tape.max_axes_keep_dims(node, axes)` to keep each group's maximum.
+The seed goes to the first greatest input in each group. When a group's
+maximum is NaN or infinite, backward reports `UnsupportedDerivative` for
+nonempty groups even when their seed is zero. Empty groups have no input
+gradients.
+`&tape.batched_matmul(left, right)` uses the last two axes for the
+matrix product. The leading axes must match. A seed applies independently to
+the product at each leading coordinate during backward evaluation.
+Use `&tape.gather_rows(table, ids)` for an embedding lookup on a rank-two
+node. The tape snapshots the `UInt32` indices it needs. When an index occurs
+more than once, its source row receives the sum of those gradient contributions
+in selection order.
+For a CPU tensor of any rank with a valid axis, `input.gather_axis(1, ids)`
+selects coordinates along axis one in the order supplied by the UInt32 slice.
+For shape `[2, 3, 4]` and indices `[2, 0, 2, 1]`, the result has shape
+`[2, 4, 4]`. The corresponding tape operation is `&tape.gather_axis(node, 1, ids)`.
+The two selections of coordinate two both contribute to its gradient.
+Use `updates.scatter_add_axis(1, ids, extent)` to add each CPU update to its
+indexed destination along axis one. Repeated destinations add in input order,
+and destinations without updates start and stay at zero.
+`&tape.scatter_add_axis(node, 1, ids, extent)` gives each update the gradient
+of its destination, including when another update used that destination.
+`&tape.scatter_add_rows(updates, ids, row_count)` adds updates into a fresh output
+in source order. Backward gives each update the gradient of its destination row,
+even when several updates share that destination.
+`&tape.exp(node)` records elementwise exponentiation. Backward multiplies
+each incoming gradient by the corresponding forward value.
+`&tape.ln(node)` records the natural logarithm. Backward divides each
+incoming gradient by the original input and requires that input to be finite
+and positive.
+`&tape.sqrt(node)` records the elementwise square root. For finite positive
+inputs, backward divides each incoming gradient by twice the recorded root.
+Use it with reductions and broadcasting to express normalization.
+`&tape.concat(left, right, axis)` joins tensors along an axis. Backward routes
+each incoming gradient to the operand that supplied its element. Using the
+same node twice adds both contributions to that node.
+`&tape.softmax(logits, axis)` records stable normalization along one axis.
+Backward uses the recorded probabilities to compute a vector–Jacobian product
+on each line. Compensated sums keep small contributions in the normalization
+and in the weighted gradient. The tape never constructs a full Jacobian matrix.
+Use `&tape.log_softmax(logits, axis)` for log probabilities or
+`&tape.cross_entropy(logits, axis, targets)` for one loss per line.
+Cross-entropy takes one UInt32 class index per line and keeps the class
+axis at length one. Sum or average the losses before calling `backward`,
+or supply line weights through `backward_seeded`.
+Use `&tape.map_with_derivative(node, body)` to supply a derivative for a
+custom pointwise function. For example, a squaring function returns
+`(x * x, 2.0 * x)`. The tape saves both values and uses the slope during
+backward. An ordinary function recorded with `tape.map` supplies a forward
+value. Differentiating a result that depends on it reports
+`UnsupportedDerivative`.
+
 ## Bounded device arenas
 
 `gpu.Arena.open(device, byte_limit)` owns blocks independently of the public

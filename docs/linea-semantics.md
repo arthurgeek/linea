@@ -7663,8 +7663,9 @@ uses the input's allocation domain. Device broadcasting copies one or two
 An incompatible or overflowing shape reports the storage's shape error.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
 
-For a Float32 CPU or resident device tensor, `argmax(axis)` returns an owned UInt64 tensor
-of coordinates within the selected axis. The output removes that axis.
+For CPU Float32 and Float64 tensors and resident Float32 tensors,
+`argmax(axis)` returns an owned UInt64 tensor of coordinates within the
+selected axis. The output removes that axis.
 `argmax_keep_dims(axis)` keeps the axis at extent one. Each line chooses its
 first NaN if present, otherwise its first greatest value. Signed zeros compare
 equal. An out-of-range axis or a zero-width line with a required output
@@ -7674,7 +7675,8 @@ encodings to preserve subnormal ordering and stores each index in two 32-bit
 words. It requires no shader Int64 capability. Device indexing supports at
 most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
 subject to device allocation limits.
-See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
+See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md) and
+[ADR 0357](adr/0357-cpu-maximum-selection-keeps-float64-precision.md).
 
 `tensor.sort_axis(axis, descending: false)` returns a stable sort of each
 line along the selected axis, preserving shape and element bits. An invalid
@@ -7697,6 +7699,149 @@ or an empty set of lines returns empty tensors. Both results use the input
 allocation domain, and Float32 device selection keeps both results resident.
 The resident sort and selection paths admit up to 1,073,741,823 Float32
 input elements, subject to device allocation limits.
+
+`GradientTape[T, rank]` records CPU Float32 or Float64 tensor operations.
+The tape owns snapshots of its inputs in the system allocator. Node numbers
+are local to the tape, and a position outside it reports `UnknownNode`.
+Backward skips nodes with no output elements, even if they were recorded with
+an operation whose nonempty form needs an explicit derivative.
+Prepend singleton dimensions to record a lower-rank input in the same tape.
+`binary` requires equal shapes. `binary_broadcast` aligns compatible extents
+and records the result directly from the original operands. Backward visits
+output coordinates in row-major order and accumulates each contribution into
+the matching input coordinate. `broadcast_to` records expansion as a separate
+node and uses the same coordinate rule for backward contributions.
+`reshape` changes the dimensions at the recording's rank while preserving the
+element count and flat order. It shares the input's stored forward values
+and keeps a separate adjoint range. `permute_axes` maps each output axis to a
+distinct input axis, reorders the forward values, and sends each backward
+contribution to its original input coordinate.
+`concat(left, right, axis)` uses the eager concatenation shape and block
+order. Backward routes each seed coordinate to the operand that supplied it.
+If both operands are the same node, their contributions add in output
+row-major order. Empty blocks contribute no gradient values.
+`pad(input, low, high, fill)` uses the eager padding shape and copies the
+input and constant fill bits. Backward routes the seeds from the original
+input window to their source coordinates. Padding coordinates have no
+input gradient, and the constant fill is outside the tape.
+`max_pool(input, window, strides)` saves the eager winner for each window.
+Backward adds each seed to that input coordinate in row-major output order.
+A nonfinite selected value reports `UnsupportedDerivative`, even if its seed
+is zero. An empty result has no input contributions.
+`mean_pool(input, window, strides)` uses the eager complete-window geometry.
+Backward divides each output seed by the tap count in the element type and
+adds it to each input coordinate in that window. Overlapping contributions
+add in row-major output order.
+`convolve(input, kernel, strides)` uses the eager convolution's reversed
+window taps. Backward visits outputs in row-major order and then kernel taps
+in row-major order. For each tap it adds the seed times the kernel value to
+the input gradient and the seed times the input value to the kernel gradient,
+in that order. If both operands are the same node, both contributions go to
+its adjoint. Empty pooling and convolution outputs contribute no gradients.
+`sum` returns a one-element tensor. `sum_axes_keep_dims` sums over
+distinct axes, retains each selected dimension at extent one, and uses
+the same row-major accumulation order as the eager reduction.
+Each input coordinate receives the seed of its output group during
+backward evaluation. Duplicate and out-of-range axes report `Shape`.
+`sum_axis_keep_dims` is the one-axis form. An empty group sums to zero.
+`mean_axes_keep_dims` uses the same groups and divides each row-major sum
+by the group width. Backward divides each seed by that width before adding
+it to the matching input gradients. An empty group yields NaN and has no
+input gradients.
+`max_axes_keep_dims` returns each group's maximum with the selected extents
+at one. NaN propagates canonically, mixed signed zeros produce positive
+zero, and an empty group yields negative infinity. Backward sends the
+group's seed to its first greatest input in row-major order. Signed zeros
+tie for gradient routing. Empty groups contribute no gradient. Backward
+reports `UnsupportedDerivative` when a visited maximum node has a nonempty
+group whose maximum is NaN or infinite, including when its seed is zero.
+`cumulative_sum(input, axis, exclusive: false)` records a prefix sum
+from zero along each independent line, keeping the input shape. An
+exclusive prefix omits its current input. Backward adds each line's seeds
+in descending coordinate order, including the current seed for an
+inclusive prefix and excluding it for an exclusive prefix. Empty scans
+and exclusive scans of singleton lines have no input contributions.
+`cumulative_sum` reports `Shape` for an axis outside the recording rank.
+Rank-two `matmul` records the ordinary matrix product.
+`batched_matmul` takes two nodes of rank at least two with equal leading
+extents and matching contraction extents. It multiplies and differentiates
+each pair of matrices independently, in leading-coordinate order. A zero
+contraction extent contributes zero to each output and has no input gradients.
+`gather_axis(input, axis, ids)` records the CPU gather and saves the indices
+needed by backward. The reverse pass adds each seed to its input coordinate
+in row-major output order. Repeated indices each contribute, and unselected
+coordinates retain zero adjoints. Empty results have no input contributions.
+`scatter_add_axis(input, axis, ids, extent)` records the additive scatter
+and saves its indices. Backward sends each update the adjoint of its
+destination. Updates with the same destination each receive that adjoint.
+With no updates, the result is constant and backward does not visit the input.
+`gather_rows` takes a rank-two node and a slice of `UInt32` row indices. It
+validates the indices before recording and owns the indices needed by backward
+evaluation. Backward adds contributions from repeated indices in selection
+order and leaves untouched rows at zero.
+`scatter_add_rows` accumulates each input row at its `UInt32` destination in
+source order. The output starts at zero. Backward gives every input row the
+incoming gradient of its destination, including each row with a repeated index.
+`exp` applies the scalar exponential to each element in its original shape.
+Backward multiplies the incoming gradient by the recorded exponential at
+each coordinate, using the tape's floating-point type.
+`ln` applies the scalar natural logarithm in the original shape. The
+Float32 tape widens the input to Float64 for the logarithm and rounds
+the result to Float32. For a finite positive input, backward divides the
+incoming gradient by that input in the tape's floating-point type. An
+active logarithm with a nonpositive or nonfinite input reports
+`UnsupportedDerivative`, including for a zero seed.
+`sqrt` applies the scalar square root in the original shape. The Float32 tape
+widens to Float64 for the operation and rounds the result to Float32. For a
+finite positive input, backward divides the incoming gradient by twice the
+recorded root in the tape's floating-point type. An active square root with
+a nonpositive or nonfinite input reports `UnsupportedDerivative`, including
+for a zero seed. An empty tensor has no derivative inputs to check.
+`softmax` normalizes one axis without changing the shape. It subtracts each
+line's maximum before exponentiation and uses a compensated sum of the
+weights in axis order.
+Backward multiplies each probability by its incoming gradient minus the
+probability-weighted sum of incoming gradients on that line. Backward uses
+the same compensation for that weighted sum when its arithmetic stays
+finite. A nonfinite intermediate uses the ordinary scalar addition and
+clears the correction. Empty lines produce no values or gradients.
+`log_softmax` preserves the shape and subtracts the logarithm of the centered
+weight sum from each centered logit. A finite centered logit can therefore
+produce a finite log probability even when its exponential rounds to zero.
+Backward subtracts the exponentiated log probability times the sum of the
+incoming line gradients from each incoming gradient. It uses the same axis
+order, compensation and nonfinite sum handling as `softmax`.
+
+`cross_entropy(input, axis, targets)` records a categorical loss from logits.
+It expects one in-range `UInt32` target for each line, in the row-major order
+of the result. The result keeps the class axis at extent one. Each line adds
+the logarithm of the centered exponential sum to the maximum minus the
+target logit. This keeps a large common logit from absorbing the correction.
+The tape owns the selected targets. Backward scales each class's probability
+minus its target indicator by the incoming line gradient. Negative infinite
+logits contribute zero probability when a finite maximum exists. Other
+nonfinite normalizations propagate NaNs as in `softmax`. A missing class
+dimension for a live line, wrong target count, invalid axis, or out-of-range
+target reports `Shape`. An empty set of lines produces an empty result.
+
+`backward(output)` starts with gradient one for a one-element output.
+`backward_seeded(output, seed)` accepts a seed tensor of the output shape.
+Backward evaluation visits active nodes in reverse recording order and
+accumulates contributions at shared parents. For a division `x / y` with
+incoming gradient `g`, it adds `g / y` to the left gradient and subtracts
+`(g / y) * (x / y)` from the right gradient, using the rounded forward
+quotient. If this right contribution is zero or non-finite, the tape tries
+`(g * (x / y)) / y` when the incoming gradient, denominator and rounded
+quotient are finite and nonzero. If the quotient rounded to zero or
+infinity from finite nonzero operands and `g` is finite and nonzero, the
+tape instead tries `((g / y) * x) / y`. It uses an alternative only when it
+is finite and nonzero. `map_with_derivative` calls its body once per input
+element in row-major order. The body returns the forward value and the
+derivative with respect to that element. The tape saves both and multiplies
+each incoming gradient by the corresponding derivative during backward.
+An ordinary callable recorded with `map` supplies a forward value. Backward
+reports `UnsupportedDerivative` if it reaches that node. Unreached nodes have zero gradients, and
+`Gradients.value` returns an independently owned tensor.
 
 On CPU Float32 and Float64 tensors, `real.fft(imaginary, axis)` and
 `real.ifft(imaginary, axis)` transform the equal-shaped real and imaginary
@@ -7729,6 +7874,27 @@ input's allocator and the same arithmetic and normalization as the complex
 transforms.
 See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
 
+For CPU tensors, `tensor.gather_axis(axis, ids)` replaces the selected
+axis extent with the length of a `mem.Slice[UInt32]`. Each index selects
+the corresponding input coordinate for every line along that axis.
+Selection preserves order, duplicates, and element bits. An invalid axis,
+out-of-range index, or unrepresentable output extent reports `Shape`
+before allocation, including index validation when other axes make the
+result empty. The owned output uses the source allocator and carries no
+dependency on the index slice.
+See [ADR 0358](adr/0358-axis-gather-copies-checked-index-selections.md).
+
+CPU `tensor.scatter_add_axis(axis, ids, extent)` requires one UInt32 index
+per input coordinate on the selected axis, with each index below `extent`.
+It replaces the selected output extent and starts with zeros. It passes each
+input element to its destination in row-major input order using the element
+type's CPU addition. Integer addition is checked, and Boolean addition is
+disjunction. Repeated destinations accumulate; unselected coordinates keep
+their initial zeros. Invalid geometry and unrepresentable output extents
+report `Shape` before allocation. The output uses the source allocator and
+carries no dependency on the index slice.
+See [ADR 0359](adr/0359-axis-scatter-adds-updates-in-input-order.md).
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left
@@ -7752,21 +7918,25 @@ fits at most 4,294,967,295 32-bit words, subject to device allocation limits.
 See [ADR 0348](adr/0348-padding-copies-a-checked-interior.md).
 
 `tensor.max_pool(window, strides)` returns the maximum of each complete
-window in a Float32 tensor. Both arrays match the tensor rank and require
-positive entries. Each axis of extent `n` produces `1 + (n - w) / s` entries
-when its window `w` fits, and zero otherwise. The division by stride `s`
+window. It admits CPU Float32 and Float64 and resident Float32. Both arrays
+match the tensor rank and require positive entries. Each axis of extent `n`
+produces `1 + (n - w) / s` entries when its window `w` fits, and zero
+otherwise. The division by stride `s`
 rounds down. The first NaN in row-major window order wins. With numeric
 values, the first greatest value wins and signed zeros tie. The selected
 element retains its bits. Results use the source allocation domain and
 remain resident for device inputs. Rank-zero pooling copies the scalar.
-See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md).
+See [ADR 0349](adr/0349-pooling-reduces-complete-windows.md) and
+[ADR 0357](adr/0357-cpu-maximum-selection-keeps-float64-precision.md).
 
-`tensor.mean_pool(window, strides)` uses the same complete Float32 windows.
-It adds each window's elements in row-major order starting at positive zero,
-converts the tap count to Float32, and divides the sum by that count. The normal
-Float32 rules for rounding, NaNs and overflow apply at each step. Empty outputs
-contain no means, and a rank-zero input is a window of one element.
-See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md).
+`tensor.mean_pool(window, strides)` uses the same complete windows. It admits
+Float32 and Float64 on CPU and Float32 on device. It adds each window's
+elements in row-major order starting at positive zero, converts the tap count
+to the element type, and divides the sum by that count. The element type's
+ordinary floating-point rules apply at each step. Empty outputs contain no
+means, and a rank-zero input is a window of one element.
+See [ADR 0350](adr/0350-mean-pooling-folds-in-window-order.md) and
+[ADR 0356](adr/0356-cpu-mean-pooling-uses-the-element-type.md).
 
 `tensor.convolve(kernel, strides)` contracts complete windows whose sizes
 are the kernel's dimensions. The kernel must have the same rank, element

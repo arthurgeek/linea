@@ -1,0 +1,136 @@
+import std.tensor
+
+fn weighted_product(left: [Float64; 8], right: [Float64; 8], weights: [Float64; 8]) -> Float64 {
+    var total = Float64(0.0)
+    for batch in UInt64(0)..2 {
+        for row in UInt64(0)..2 {
+            for column in UInt64(0)..2 {
+                let start = 4 * batch
+                let first = left[start + 2 * row] * right[start + column]
+                let second = left[start + 2 * row + 1] * right[start + 2 + column]
+                total += (first + second) * weights[start + 2 * row + column]
+            }
+        }
+    }
+    total
+}
+
+fn seeded_batches() -> Bool {
+    let a = [Float64(1.0), 2.0, 3.0, 4.0, 2.0, 1.0, -1.0, 3.0]
+    let b = [Float64(5.0), 6.0, 7.0, 8.0, 4.0, 2.0, 0.0, -1.0]
+    let weights = [Float64(1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    let shape = [UInt64(2), 1, 2, 2]
+    defer let left = tensor.from_slice_typed(a.as_slice(), shape).unwrap()
+    defer let right = tensor.from_slice_typed(b.as_slice(), shape).unwrap()
+    defer let wrong = tensor.from_slice_typed(b.as_slice(), [UInt64(1), 2, 2, 2]).unwrap()
+    defer let seed = tensor.from_slice_typed(weights.as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 4] = tensor.GradientTape.new()
+    let x = &tape.input(left).unwrap()
+    let y = &tape.input(right).unwrap()
+    let incompatible = &tape.input(wrong).unwrap()
+    match &tape.batched_matmul(x, incompatible) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let product = &tape.batched_matmul(x, y).unwrap()
+    defer let value = tape.value(product).unwrap()
+    defer let gradient = tape.backward_seeded(product, seed).unwrap()
+    defer let dx = gradient.value(x).unwrap()
+    defer let dy = gradient.value(y).unwrap()
+    if product != 3 || value.dimensions() != shape || value.values() != [Float64(19.0), 22.0, 43.0, 50.0, 8.0, 3.0, -4.0, -5.0].as_slice() {
+        return false
+    }
+    if dx.dimensions() != shape || dy.dimensions() != shape || dx.values() != [Float64(5.0), 7.0, 0.0, 0.0, 0.0, 0.0, 4.0, -2.0].as_slice() || dy.values() != [Float64(1.0), 0.0, 2.0, 0.0, 0.0, -2.0, 0.0, 6.0].as_slice() {
+        return false
+    }
+    let epsilon = Float64(0.0001)
+    for i in UInt64(0)..8 {
+        var left_plus = copy(a)
+        var left_minus = copy(a)
+        var right_plus = copy(b)
+        var right_minus = copy(b)
+        left_plus[i] += epsilon
+        left_minus[i] -= epsilon
+        right_plus[i] += epsilon
+        right_minus[i] -= epsilon
+        let dx_estimate = (weighted_product(left_plus, b, weights) - weighted_product(left_minus, b, weights)) / (2.0 * epsilon)
+        let dy_estimate = (weighted_product(a, right_plus, weights) - weighted_product(a, right_minus, weights)) / (2.0 * epsilon)
+        if (dx_estimate - dx.values()[i]).abs() > 0.000001 || (dy_estimate - dy.values()[i]).abs() > 0.000001 {
+            return false
+        }
+    }
+    true
+}
+
+fn opaque_offset(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn empty_products() -> Bool {
+    let empty: [Float32; 0] = []
+    defer let left = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 1, 0]).unwrap()
+    defer let right = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 0, 2]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 3] = tensor.GradientTape.new()
+    let x = &tape.input(left).unwrap()
+    let y = &tape.input(right).unwrap()
+    let mapped_x = &tape.map(x, opaque_offset).unwrap()
+    let mapped_y = &tape.map(y, opaque_offset).unwrap()
+    let product = &tape.batched_matmul(mapped_x, mapped_y).unwrap()
+    let sum = &tape.sum(product).unwrap()
+    defer let value = tape.value(product).unwrap()
+    defer let gradient = tape.backward(sum).unwrap()
+    defer let dx = gradient.value(x).unwrap()
+    defer let dy = gradient.value(y).unwrap()
+    if value.dimensions() != [UInt64(2), 1, 2] || value.values() != [Float32(0.0), 0.0, 0.0, 0.0].as_slice() || dx.values().length() != 0 || dy.values().length() != 0 {
+        return false
+    }
+    defer let many_left = tensor.from_slice_typed(empty.as_slice(), [UInt64.max, 2, 0, 1]).unwrap()
+    defer let many_right = tensor.from_slice_typed(empty.as_slice(), [UInt64.max, 2, 1, 0]).unwrap()
+    defer var many: tensor.GradientTape[Float32, 4] = tensor.GradientTape.new()
+    let a = &many.input(many_left).unwrap()
+    let b = &many.input(many_right).unwrap()
+    let none = &many.batched_matmul(a, b).unwrap()
+    defer let absent = many.value(none).unwrap()
+    absent.dimensions() == [UInt64.max, 2, 0, 0] && absent.values().length() == 0
+}
+
+fn empty_output_with_nonempty_input() -> Bool {
+    let empty: [Float32; 0] = []
+    defer let left = tensor.from_slice_typed([Float32(1.0), 2.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = tensor.from_slice_typed(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let x = &tape.input(left).unwrap()
+    let y = &tape.input(right).unwrap()
+    let opaque_left = &tape.map(x, opaque_offset).unwrap()
+    let product = &tape.matmul(opaque_left, y).unwrap()
+    let sum = &tape.sum(product).unwrap()
+    defer let gradient = tape.backward(sum).unwrap()
+    defer let dx = gradient.value(x).unwrap()
+    dx.dimensions() == [UInt64(1), 2] && dx.values() == [Float32(0.0), 0.0].as_slice()
+}
+
+fn matrix_rank_validation() -> Bool {
+    defer let vector = tensor.from_slice_typed([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 1] = tensor.GradientTape.new()
+    let x = &tape.input(vector).unwrap()
+    match &tape.batched_matmul(x, x) {
+        Err(Shape) => true,
+        _ => false,
+    }
+}
+
+fn main() -> UInt8 {
+    if !seeded_batches() {
+        return 1
+    }
+    if !empty_products() {
+        return 2
+    }
+    if !matrix_rank_validation() {
+        return 3
+    }
+    if !empty_output_with_nonempty_input() {
+        return 4
+    }
+    0
+}

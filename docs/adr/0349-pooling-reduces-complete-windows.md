@@ -1,8 +1,9 @@
 # 349. Pooling reduces complete windows
 
 Status: Accepted, 2026-12-11. Extended by
-[0350](0350-mean-pooling-folds-in-window-order.md) and
-[0351](0351-convolution-contracts-reversed-windows.md).
+[0350](0350-mean-pooling-folds-in-window-order.md),
+[0351](0351-convolution-contracts-reversed-windows.md), and
+[0357](0357-cpu-maximum-selection-keeps-float64-precision.md).
 
 ## Context
 
