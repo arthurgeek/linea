@@ -3734,11 +3734,11 @@ static const unsigned char argmax_image[] __attribute__((aligned(4))) = {
 #include <gpu_argmax.inc>
 };
 
-long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride) {
+long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
     if (!source || !target || source == target || source->device != target->device ||
-        source->bytes % 4 || target->bytes % 8) return -EINVAL;
+        source->bytes % 4 || target->bytes % 8 || order > 2) return -EINVAL;
     const unsigned long elements = source->bytes / 4;
     const unsigned long lines = target->bytes / 8;
     if (elements > UINT32_MAX || lines > UINT32_MAX / 2) return -EOVERFLOW;
@@ -3754,7 +3754,7 @@ long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long w
         .image = argmax_image, .bytes = sizeof(argmax_image),
         .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
-    const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, 0 };
+    const uint32_t push[4] = { (uint32_t)lines, (uint32_t)width, (uint32_t)stride, (uint32_t)order };
     return gpu_dispatch(input, input, output, image, "linea_argmax", push, sizeof(push),
                         ceil_div(lines, gpu_workgroup_width), 0, NULL, NULL);
 }

@@ -1968,24 +1968,26 @@ static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
 static void argmax_checks_geometry_before_dispatch(void) {
     reset();
     const long d = device(), input = buffer(d), output = buffer(d);
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 0) == -EINVAL);
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 3) == -EINVAL);
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 3, 4) == -EINVAL);
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)input, 2, 4) == -EINVAL);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 0, 0) == -EINVAL);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 3, 0) == -EINVAL);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 3, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 4, 3) == -EINVAL);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)input, 2, 4, 0) == -EINVAL);
     REQUIRE(state.queue_submits == 0);
     state.fail_cpu = state.cpu_calls + 1;
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 4) == -ENOMEM);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 4, 0) == -ENOMEM);
     state.fail_cpu = 0;
-    const long job = linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 4);
+    const long job = linea_gpu_argmax((unsigned long)input, (unsigned long)output, 2, 4, 1);
     REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    REQUIRE(state.push_bytes == 16 && state.push_words[3] == 1);
     REQUIRE(state.queue_submits == 1);
     linea_gpu_submission_drop((unsigned long)job);
 
     const long empty = linea_gpu_buffer_new((unsigned long)d, 0);
     const long no_indices = linea_gpu_buffer_new((unsigned long)d, 0);
     REQUIRE(empty > 0 && no_indices > 0);
-    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)no_indices, 2, 4) == -EINVAL);
-    const long no_work = linea_gpu_argmax((unsigned long)empty, (unsigned long)no_indices, ULONG_MAX, 0);
+    REQUIRE(linea_gpu_argmax((unsigned long)input, (unsigned long)no_indices, 2, 4, 0) == -EINVAL);
+    const long no_work = linea_gpu_argmax((unsigned long)empty, (unsigned long)no_indices, ULONG_MAX, 0, 0);
     REQUIRE(no_work > 0 && linea_gpu_wait((unsigned long)no_work) == 0);
     REQUIRE(state.queue_submits == 1);
     linea_gpu_submission_drop((unsigned long)no_work);
@@ -2007,7 +2009,7 @@ static void argmax_accepts_word_aligned_coordinates(void) {
     const long output = linea_gpu_buffer_sized_like((unsigned long)input, 8);
     REQUIRE(output > 0);
     REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->offset == 4);
-    const long job = linea_gpu_argmax((unsigned long)input, (unsigned long)output, 1, 1);
+    const long job = linea_gpu_argmax((unsigned long)input, (unsigned long)output, 1, 1, 0);
     REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
     REQUIRE(state.queue_submits == 1);
     linea_gpu_submission_drop((unsigned long)job);

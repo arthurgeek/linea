@@ -37,12 +37,17 @@ pub trait ArgmaxStorage[T]: Storage[T] {
 @opaque
 struct ArgmaxPlan[let output_rank: UInt64] {
     shape: [UInt64; output_rank],
+    input_count: UInt64,
     count: UInt64,
     width: UInt64,
     stride: UInt64,
 }
 
 impl[let output_rank: UInt64] ArgmaxPlan[output_rank] {
+    pub fn input_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
     pub fn length(self: Self) -> UInt64 {
         self.count
     }
@@ -72,7 +77,7 @@ fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank],
         return .None
     }
     let width = input[axis]
-    if count != 0 && width == 0 {
+    if count != 0 && (width == 0 || width > UInt64.max / count) {
         return .None
     }
     var stride = UInt64(1)
@@ -82,7 +87,7 @@ fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank],
             stride *= input[index]
         }
     }
-    .Some(.{ shape, count, width, stride })
+    .Some(.{ shape, input_count = count * width, count, width, stride })
 }
 
 @opaque

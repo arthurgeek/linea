@@ -70,5 +70,32 @@ fn main() -> UInt8 {
     if coordinate.values().length() != 1 || coordinate.values()[0] != 0 {
         return 10
     }
+    let f64 = [Float64(-0.0), 0.0, -1.0, 4.0, Float64.from_bits(9221120237041090561), Float64.from_bits(9221120237041090562)]
+    defer let wide = tensor.from_slice_typed(f64.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let wide_indices = wide.argmax[1](1).unwrap()
+    if wide_indices.values() != [UInt64(0), 1].as_slice() {
+        return 11
+    }
+
+    let i64 = [Int64.min, Int64(-1), -1]
+    defer let signed = tensor.from_slice_typed(i64.as_slice(), [UInt64(3)]).unwrap()
+    defer let signed_index = signed.argmax[0](0).unwrap()
+    if signed_index.values()[0] != 1 {
+        return 12
+    }
+
+    let u64 = [UInt64(0), 9223372036854775808, UInt64.max, UInt64.max]
+    defer let unsigned = tensor.from_slice_typed(u64.as_slice(), [UInt64(4)]).unwrap()
+    defer let unsigned_index = unsigned.argmax[0](0).unwrap()
+    if unsigned_index.values()[0] != 2 {
+        return 13
+    }
+
+    let bools = [false, false, false, false, true, true]
+    defer let boolean = tensor.from_slice_typed(bools.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let boolean_indices = boolean.argmax[1](1).unwrap()
+    if boolean_indices.values() != [UInt64(0), 1].as_slice() {
+        return 14
+    }
     0
 }
