@@ -55,6 +55,13 @@ const programs = [_][]const u8{
 /// Execute through the actual driver, with mandatory hardware discovery.
 pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-language", "Execute Linea tensor programs on a real GPU");
+    const permutation = b.step("test-gpu-tensor-permutation", "Require resident tensor axis permutation on a real GPU");
+    const permutation_tests = hardwareTests(b, compiler, runtime, "examples/tensor_axis_permutation.lin", "device tensor permutation", &.{
+        "device tensor permutation copies wide integer bits and keeps arena row order",
+        "device tensor permutation exchanges sequence and head axes bit for bit",
+    });
+    permutation.dependOn(&permutation_tests.step);
+    step.dependOn(&permutation_tests.step);
     const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
@@ -91,6 +98,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.an arena opens without committing bytes and rejects a zero budget reservation",
         "gpu.an arena handle copies rows directly without changing their bits",
         "gpu.reset permits another epoch after the last observation",
+        "gpu.resident Float32 logarithm matches CPU bits and a decimal oracle",
     });
     step.dependOn(&library_tests.step);
     for ([_][]const u8{ "examples/gpu_readings.lin", "examples/gpu_matrix.lin", "examples/numerical_gpu.lin" }) |path| {

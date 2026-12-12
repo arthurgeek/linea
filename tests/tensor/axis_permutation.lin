@@ -1,0 +1,78 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn transpose_matches() -> Bool {
+    let words = [UInt32(2147483648), 2143294004, 1, 1065353216, 1073741824, 1077936128]
+    let values = [
+        Float32.from_bits(words[0]),
+        Float32.from_bits(words[1]),
+        Float32.from_bits(words[2]),
+        Float32.from_bits(words[3]),
+        Float32.from_bits(words[4]),
+        Float32.from_bits(words[5]),
+    ]
+    defer let input = tensor.from_slice(values.as_slice(), [UInt64(2), 3]).unwrap()
+    defer let output = input.permute_axes([UInt64(1), 0]).unwrap()
+    if output.dimensions() != [UInt64(3), 2] {
+        return false
+    }
+    let expected = [words[0], words[3], words[1], words[4], words[2], words[5]]
+    for index in UInt64(0)..6 {
+        if output.values()[index].to_bits() != expected[index] || input.values()[index].to_bits() != words[index] {
+            return false
+        }
+    }
+    true
+}
+
+fn rank_three_matches() -> Bool {
+    let values = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    defer let input = tensor.from_slice(values.as_slice(), [UInt64(2), 3, 2]).unwrap()
+    defer let output = input.permute_axes([UInt64(1), 2, 0]).unwrap()
+    let expected = [Float32(1.0), 7.0, 2.0, 8.0, 3.0, 9.0, 4.0, 10.0, 5.0, 11.0, 6.0, 12.0]
+    output.dimensions() == [UInt64(3), 2, 2] && output.values() == expected.as_slice()
+}
+
+fn permuting_shapes() -> Bool {
+    let no_values: [Float32; 0] = []
+    defer let empty = tensor.from_slice(no_values.as_slice(), [UInt64.max, 2, 0]).unwrap()
+    defer let moved = empty.permute_axes([UInt64(2), 0, 1]).unwrap()
+    defer let scalar = tensor.from_slice([Float32(-0.0)].as_slice(), []).unwrap()
+    let no_axes: [UInt64; 0] = []
+    defer let scalar_copy = scalar.permute_axes(no_axes).unwrap()
+    moved.dimensions() == [UInt64(0), UInt64.max, 2] && moved.values().length() == 0 && scalar_copy.values()[0].to_bits() == 2147483648
+}
+
+fn failed_with[T: Release](sink answer: Result[T, tensor.CpuError], expected: tensor.CpuError) -> Bool {
+    match answer {
+        Err(error) => error == expected,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn rejects_axes_before_allocating() -> Bool {
+    defer let arena = mem.Arena.open(mem.system(), 24)
+    let input = tensor.from_slice_in(arena.handle(), [Float32(7.0)].as_slice(), [UInt64(1), 1]).unwrap()
+    failed_with(input.permute_axes([UInt64(0), 0]), .Shape) && failed_with(input.permute_axes([UInt64(0), UInt64.max]), .Shape) && failed_with(input.permute_axes([UInt64(1), 0]), .Allocation(.Exhausted)) && failed_with(input.permute_axes([UInt64(0), 1]), .Allocation(.Exhausted)) && input.values()[0] == 7.0
+}
+
+fn main() -> UInt8 {
+    if !transpose_matches() {
+        return 1
+    }
+    if !rank_three_matches() {
+        return 2
+    }
+    if !permuting_shapes() {
+        return 3
+    }
+    if !rejects_axes_before_allocating() {
+        return 4
+    }
+    0
+}

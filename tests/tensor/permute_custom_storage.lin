@@ -1,0 +1,85 @@
+import std.mem
+import std.tensor
+
+use tensor.AllocationDomain
+use tensor.PermutationStorage
+use tensor.Storage
+
+struct EmptyStorage { element: UInt8 }
+
+impl Release for EmptyStorage {
+    fn release(sink self: Self) {
+        let _ = self.element
+    }
+}
+
+impl tensor.Storage[Float32] for EmptyStorage {
+    type Error = tensor.CpuError
+
+    fn shape_error() -> Self.Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        UInt64(self.element)
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = initial
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = rows + inner + columns
+        .Err(.Shape)
+    }
+}
+
+impl tensor.PermutationStorage[Float32] for EmptyStorage {
+    fn permute[let rank: UInt64](self: Self, plan: tensor.PermutationPlan[rank]) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        defer let inconsistent = mem.system().copy_slice([Float32(1.0)].as_slice())?
+        let check = apply[Float32, tensor.Cpu, rank](inconsistent, plan)
+        match check {
+            Ok(value) => {
+                value.release()
+                .Err(.Allocation(.Exhausted))
+            },
+            Err(err) => .Err(err),
+        }
+    }
+}
+
+fn apply[T, S: tensor.PermutationStorage[T], let rank: UInt64](storage: S, plan: tensor.PermutationPlan[rank]) -> Result[S, S.Error] where carries(.Ok: storage) {
+    storage.permute(plan)
+}
+
+fn main() -> UInt8 {
+    let created: Result[tensor.Tensor[Float32, 1, EmptyStorage], tensor.CpuError] = tensor.Tensor.from_storage(EmptyStorage { element = 2 }, [UInt64(2)])
+    defer let input = created.unwrap()
+    match input.permute_axes([UInt64(0)]) {
+        Ok(output) => {
+            output.release()
+            1
+        },
+        Err(Shape) => 0,
+        Err(_) => 2,
+    }
+}
