@@ -1,0 +1,107 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn identity(value: Float32) -> Float32 {
+    value
+}
+
+// Scan the original indices separately for each output cell.
+fn reference(updates: mem.Slice[Float32], ids: mem.Slice[UInt32]) -> [Float32; 210] {
+    var output: [Float32; 210] = mem.filled(0.0)
+    for row in UInt64(0)..70 {
+        for column in UInt64(0)..3 {
+            var sum = Float32(0.0)
+            for source in UInt64(0)..129 {
+                if ids[source] == UInt32(row) {
+                    sum += updates[source * 3 + column]
+                }
+            }
+            output[row * 3 + column] = sum
+        }
+    }
+    output
+}
+
+fn equal_bits(actual: mem.Slice[Float32], expected: mem.Slice[Float32]) -> Bool {
+    if actual.length() != expected.length() {
+        return false
+    }
+    for index in UInt64(0)..expected.length() {
+        if actual[index].to_bits() != expected[index].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    var ids: [UInt32; 129] = mem.filled(0)
+    var updates: [Float32; 387] = mem.filled(0.0)
+    for row in UInt64(0)..129 {
+        ids[row] = UInt32(row * 11 % 67)
+        updates[row * 3] = Float32(row % 19) - 9.0
+        updates[row * 3 + 1] = Float32(row % 9) + 1.0
+        updates[row * 3 + 2] = 4.0 - Float32(row % 11)
+    }
+    // Put the order-sensitive group beyond the first workgroup.
+    ids[0] = 69
+    ids[43] = 69
+    ids[86] = 69
+    ids[128] = 69
+    let huge = Float32(100000000000000000000.0)
+    updates[0] = huge
+    updates[43 * 3] = 3.0
+    updates[86 * 3] = -huge
+    updates[128 * 3] = 4.0
+    let input_shape = [UInt64(129), 3]
+    let output_shape = [UInt64(70), 3]
+    let expected = reference(updates.as_slice(), ids.as_slice())
+    if expected[69 * 3] != 4.0 || expected[68 * 3].to_bits() != 0 {
+        return 1
+    }
+    defer let host = tensor.from_slice(updates.as_slice(), input_shape).unwrap()
+    defer let host_result = host.scatter_add_rows(ids.as_slice(), 70).unwrap()
+    if host_result.dimensions() != output_shape || !equal_bits(host_result.values(), expected.as_slice()) {
+        return 2
+    }
+
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            3
+        } else {
+            0
+        },
+        Err(_) => return 4,
+    }
+    defer let input = device.upload(updates.as_slice(), input_shape).unwrap()
+    defer let eager = input.scatter_add_rows(ids.as_slice(), 70).unwrap()
+    defer let values = gpu.download(eager).unwrap()
+    if eager.dimensions() != output_shape || !equal_bits(values.as_slice(), expected.as_slice()) {
+        return 5
+    }
+    if required {
+        let pending = {
+            let mapped = {
+                defer let source = device.upload(updates.as_slice(), input_shape).unwrap()
+                gpu.submit_map(source, identity).unwrap()
+            }
+            defer var scoped: mem.Vec[UInt32] = mem.Vec.new()
+            &scoped.append_slice(ids.as_slice()).unwrap()
+            let scattered = mapped.then_scatter_add_rows(scoped.as_slice(), 70).unwrap()
+            scoped[0] = 0
+            scattered
+        }
+        defer let output = pending.wait().unwrap()
+        defer let downloaded = gpu.download(output).unwrap()
+        if output.dimensions() != output_shape || !equal_bits(downloaded.as_slice(), expected.as_slice()) {
+            return 6
+        }
+    }
+    0
+}

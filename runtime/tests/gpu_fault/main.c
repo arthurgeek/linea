@@ -1911,7 +1911,8 @@ static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
     state.selective_completion = 1;
     const long d = device(), original = buffer(d), source = buffer(d), target = buffer(d);
     const unsigned long input = (unsigned long)source, output = (unsigned long)target;
-    const uint32_t ids[] = {3, 0, 3, 1}, bad[] = {3, 0, 4, 1};
+    uint32_t ids[] = {3, 0, 3, 1};
+    const uint32_t bad[] = {3, 0, 4, 1};
     REQUIRE(linea_gpu_scatter_add_rows(0, input, output, (uintptr_t)bad, 4, 4, 4) == -EINVAL);
     REQUIRE(linea_gpu_scatter_add_rows(0, input, output, (uintptr_t)ids, 3, 4, 4) == -EINVAL);
     REQUIRE(state.queue_submits == 0);
@@ -1924,7 +1925,12 @@ static void scatter_stages_row_groups_and_accepts_pending_updates(void) {
     REQUIRE(linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4) == -ENOMEM);
     const long job = linea_gpu_scatter_add_rows((unsigned long)prior, input, output, (uintptr_t)ids, 4, 4, 4);
     REQUIRE(job > 0);
-    const unsigned after = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+    const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
+    const unsigned after = ID(submission->recording.fence);
+    ids[0] = 0;
+    const uint32_t groups[] = {0, 1, 2, 2, 4, 1, 3, 0, 2};
+    REQUIRE(submission->right->in_flight == 1 && submission->right->bytes == sizeof(groups));
+    REQUIRE(memcmp(submission->right->mapped, groups, sizeof(groups)) == 0);
     lock_state();
     REQUIRE(state.thread_calls == 1 && state.queue_submits == 2);
     state.fence_allowed[before] = 1;

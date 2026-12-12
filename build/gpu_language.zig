@@ -10,6 +10,8 @@ const required_device_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/pending_batched_matmul.lin",
     "tests/tensor/owned_slice.lin",
     "tests/tensor/gather_rows.lin",
+    "tests/tensor/scatter_add_rows.lin",
+    "tests/tensor/scatter_add_rows_workgroups.lin",
 };
 
 const programs = [_][]const u8{
@@ -132,6 +134,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.pending batched products preserve batch order and reject oversized results",
         "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.pending row gather stages host indices before a dependent map",
+        "gpu.pending row scatter stages indices and accumulates in source order",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.resident batched matmul isolates batch offsets and initializes empty contractions",
         "gpu.resident batched matmul rejects mismatched storage and overflowing output bytes",
