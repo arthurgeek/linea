@@ -1,0 +1,128 @@
+import std.tensor
+
+fn reference_loss(logits: [Float64; 6], line: UInt64, label: UInt64) -> Float64 {
+    let shift = if line == 0 {
+        Float64(1000.0)
+    } else {
+        -1000.0
+    }
+    let first = (logits[line] - shift).exp()
+    let second = (logits[2 + line] - shift).exp()
+    let third = (logits[4 + line] - shift).exp()
+    (shift - logits[label * 2 + line]) + (first + second + third).ln()
+}
+
+fn seeded_strided_loss() -> Bool {
+    let logits = [Float64(999.0), -1000.0, 1001.0, -1002.0, 1000.0, -998.0]
+    let shape = [UInt64(3), 2]
+    let loss_shape = [UInt64(1), 2]
+    let seeds = [Float64(0.75), -2.0]
+    defer let input = tensor.from_slice_typed(logits.as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed(seeds.as_slice(), loss_shape).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    match &tape.cross_entropy(0, 0, [UInt32(2), 1].as_slice()) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let leaf = &tape.input(input).unwrap()
+    match &tape.cross_entropy(leaf, 0, [UInt32(2), 3].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    match &tape.cross_entropy(leaf, 0, [UInt32(2)].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    match &tape.cross_entropy(leaf, 2, [UInt32(2), 1].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    var targets = [UInt32(2), 1]
+    let node = &tape.cross_entropy(leaf, 0, targets.as_slice()).unwrap()
+    targets[0] = 0
+    targets[1] = 0
+    defer let losses = tape.value(node).unwrap()
+    defer let gradients = tape.backward_seeded(node, seed).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    if node != 1 || losses.dimensions() != loss_shape || gradient.dimensions() != shape {
+        return false
+    }
+    let labels = [UInt64(2), 1]
+    for line in UInt64(0)..2 {
+        if !((losses.values()[line] - reference_loss(logits, line, labels[line])).abs() <= 0.000000000001) {
+            return false
+        }
+    }
+    let step = Float64(0.0001)
+    for index in UInt64(0)..6 {
+        let line = index % 2
+        var plus = copy(logits)
+        var minus = copy(logits)
+        plus[index] += step
+        minus[index] -= step
+        let upper = reference_loss(plus, line, labels[line])
+        let lower = reference_loss(minus, line, labels[line])
+        let expected = seeds[line] * (upper - lower) / (2.0 * step)
+        if !((gradient.values()[index] - expected).abs() <= 0.00000001) {
+            return false
+        }
+    }
+    true
+}
+
+fn large_and_masked_logits() -> Bool {
+    let infinity = Float32.from_bits(2139095040)
+    let nan = Float32.from_bits(2143294004)
+    let logits = [Float32(1e20), 1e20, 1000.0, -1000.0, -infinity, 1.0, -infinity, 1.0, infinity, 1.0, -infinity, -infinity, nan, 1.0]
+    let shape = [UInt64(7), 2]
+    defer let input = tensor.from_slice(logits.as_slice(), shape).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    let node = &tape.cross_entropy(leaf, 1, [UInt32(0), 1, 1, 0, 0, 0, 0].as_slice()).unwrap()
+    let sum = &tape.sum(node).unwrap()
+    defer let losses = tape.value(node).unwrap()
+    defer let gradients = tape.backward(sum).unwrap()
+    defer let gradient = gradients.value(leaf).unwrap()
+    for row in UInt64(4)..7 {
+        if losses.values()[row].to_bits() != 2143289344 || gradient.values()[row * 2].to_bits() != 2143289344 || gradient.values()[row * 2 + 1].to_bits() != 2143289344 {
+            return false
+        }
+    }
+    if losses.values()[3].to_bits() != infinity.to_bits() || gradient.values()[6] != -1.0 || gradient.values()[7] != 1.0 {
+        return false
+    }
+    (losses.values()[0] - 0.69314718).abs() <= 0.000001 && losses.values()[1] == 2000.0 && losses.values()[2].to_bits() == 0 && gradient.values().subspan(0, 4).unwrap() == [Float32(-0.5), 0.5, 1.0, -1.0].as_slice() && gradient.values()[4].to_bits() == 0 && gradient.values()[5].to_bits() == 0
+}
+
+fn empty_layouts() -> Bool {
+    let none: [Float32; 0] = []
+    let targets: [UInt32; 0] = []
+    defer let no_rows = tensor.from_slice(none.as_slice(), [UInt64(0), 5]).unwrap()
+    defer let no_classes = tensor.from_slice(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let empty_leaf = &tape.input(no_rows).unwrap()
+    let invalid_leaf = &tape.input(no_classes).unwrap()
+    match &tape.cross_entropy(invalid_leaf, 1, [UInt32(0), 0].as_slice()) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let node = &tape.cross_entropy(empty_leaf, 1, targets.as_slice()).unwrap()
+    let sum = &tape.sum(node).unwrap()
+    defer let losses = tape.value(node).unwrap()
+    defer let gradients = tape.backward(sum).unwrap()
+    defer let gradient = gradients.value(empty_leaf).unwrap()
+    losses.dimensions() == [UInt64(0), 1] && losses.values().length() == 0 && gradient.dimensions() == [UInt64(0), 5] && gradient.values().length() == 0
+}
+
+fn main() -> UInt8 {
+    if !seeded_strided_loss() {
+        return 1
+    }
+    if !large_and_masked_logits() {
+        return 2
+    }
+    if !empty_layouts() {
+        return 3
+    }
+    0
+}
