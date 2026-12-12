@@ -6,6 +6,9 @@ import std.tensor
 use tensor.AllocationDomain
 use tensor.ArgmaxStorage
 use tensor.ConcatStorage
+use tensor.ConvolutionStorage
+use tensor.MaxPoolStorage
+use tensor.MeanPoolStorage
 use tensor.PadStorage
 
 fn arena_indexing(device: gpu.Device) -> Bool {
@@ -194,6 +197,36 @@ fn forward_pad[S: tensor.PadStorage[Float32], let rank: UInt64](input: S, plan: 
     input.pad_edges(plan, value)
 }
 
+impl tensor.MaxPoolStorage[Float32] for MismatchedStorage {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, Self.Error] {
+        refusal(forward_max(self.backing, plan))
+    }
+}
+
+impl tensor.MeanPoolStorage[Float32] for MismatchedStorage {
+    fn mean_pool_windows[let rank: UInt64](self: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, Self.Error] {
+        refusal(forward_mean(self.backing, plan))
+    }
+}
+
+impl tensor.ConvolutionStorage[Float32] for MismatchedStorage {
+    fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: tensor.WindowPlan[rank]) -> Result[Self, Self.Error] {
+        refusal(forward_convolution(self.backing, kernel.backing, plan))
+    }
+}
+
+fn forward_max[S: tensor.MaxPoolStorage[Float32], let rank: UInt64](input: S, plan: tensor.WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.max_pool_windows(plan)
+}
+
+fn forward_mean[S: tensor.MeanPoolStorage[Float32], let rank: UInt64](input: S, plan: tensor.WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.mean_pool_windows(plan)
+}
+
+fn forward_convolution[S: tensor.ConvolutionStorage[Float32], let rank: UInt64](input: S, kernel: S, plan: tensor.WindowPlan[rank]) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.convolve_windows(kernel, plan)
+}
+
 // Rewrapping a successful result would let tensor adoption mask the error.
 fn refusal(sink result: Result[gpu.Storage, gpu.GpuError]) -> Result[MismatchedStorage, gpu.GpuError] {
     match result {
@@ -227,6 +260,18 @@ fn check_forwarded_plans(device: gpu.Device) -> UInt8 {
     let valid: Result[tensor.Tensor[Float32, 2, MismatchedStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedStorage { backing = full }, [UInt64(2), 2])
     defer let other = valid.unwrap()
     var failures = UInt8(0)
+    if !shape_error(input.max_pool([UInt64(1), 2], [UInt64(1), 1])) {
+        failures += 1
+    }
+    if !shape_error(input.mean_pool([UInt64(1), 2], [UInt64(1), 1])) {
+        failures += 2
+    }
+    if !shape_error(input.convolve(other, [UInt64(1), 1])) {
+        failures += 4
+    }
+    if !shape_error(other.convolve(input, [UInt64(1), 1])) {
+        failures += 8
+    }
     if !shape_error(input.concat(other, 1)) {
         failures += 16
     }

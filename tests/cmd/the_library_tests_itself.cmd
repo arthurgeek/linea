@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2108 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2112 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1845,6 +1845,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.tensor broadcast expands a rank-zero value
   ok    tensor.tensor broadcast validates rank and extents before reserving storage
   ok    tensor.tensor concat interleaves unequal rows in owned storage
+  ok    tensor.tensor convolution reverses each window along both axes
+  ok    tensor.tensor max pool keeps the first maximum in overlapping windows
+  ok    tensor.tensor mean pool divides the ordered Float32 sum by the tap count
   ok    tensor.tensor numerical operations share shapes and complete their values
   ok    tensor.tensor pad fills asymmetric edges around the source
   ok    tensor.tensor permutation owns the transposed values after release
@@ -1856,6 +1859,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.typed CPU integers retain exact bits through checked operations
   ok    tensor.typed CPU mixed zip builds and computes Boolean masks
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
+  ok    tensor.window plan counts only complete windows at the requested strides
   ok    testing.a failure displays the caller's message
   ok    testing.a new recorder holds nothing
   ok    testing.a recorder keeps what was rendered into it
@@ -2113,4 +2117,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2088 passed, 0 failed
+  non-GPU: 2092 passed, 0 failed

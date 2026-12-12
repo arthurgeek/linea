@@ -82,6 +82,14 @@ impl[let rank: UInt64] WindowPlan[rank] {
         self.taps
     }
 
+    internal fn matches_source(self: Self, length: UInt64) -> Bool {
+        self.source_count == length
+    }
+
+    internal fn matches_kernel(self: Self, length: UInt64) -> Bool {
+        self.count == 0 || self.taps == length
+    }
+
     pub fn length(self: Self) -> UInt64 {
         self.count
     }
@@ -108,6 +116,18 @@ impl[let rank: UInt64] WindowPlan[rank] {
         }
         source
     }
+}
+
+test "window plan counts only complete windows at the requested strides" {
+    let plan = window_plan([UInt64(5), 8], [UInt64(2), 3], [UInt64(2), 1]).unwrap()
+    testing.assert_eq(plan.input_dimensions(), [UInt64(5), 8], "plan changed the input")?
+    testing.assert_eq(plan.window_dimensions(), [UInt64(2), 3], "plan changed the taps")?
+    testing.assert_eq(plan.stride_dimensions(), [UInt64(2), 1], "plan changed the steps")?
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 6], "plan included an incomplete window")?
+    testing.assert_eq(plan.taps_per_window(), UInt64(6), "wrong tap count")?
+    testing.assert_eq(plan.length(), UInt64(12), "wrong window count")?
+    let empty = window_plan([UInt64(1)], [UInt64(2)], [UInt64(1)]).unwrap()
+    testing.assert_eq(empty.taps_per_window(), UInt64(0), "empty output needs no taps")?
 }
 
 fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], steps: [UInt64; rank]) -> Option[WindowPlan[rank]] {
@@ -1386,6 +1406,14 @@ impl[T, let rank: UInt64, S: MaxPoolStorage[T]] Tensor[T, rank, S] {
     }
 }
 
+test "tensor max pool keeps the first maximum in overlapping windows" {
+    defer let input = matrix([[Float32(-0.0), 0.0, 2.0]]).unwrap()
+    defer let pooled = input.max_pool([UInt64(1), 2], [UInt64(1), 1]).unwrap()
+    testing.assert_eq(pooled.dimensions(), [UInt64(1), 2], "missing overlapping window")?
+    testing.assert_eq(pooled.values()[0].to_bits(), Float32(-0.0).to_bits(), "lost the first zero")?
+    testing.assert_eq(pooled.values()[1], Float32(2.0), "wrong second maximum")?
+}
+
 impl[T, let rank: UInt64, S: MeanPoolStorage[T]] Tensor[T, rank, S] {
     /// Average each complete window in row-major tap order.
     pub fn mean_pool(self: Self, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
@@ -1397,6 +1425,13 @@ impl[T, let rank: UInt64, S: MeanPoolStorage[T]] Tensor[T, rank, S] {
     }
 }
 
+test "tensor mean pool divides the ordered Float32 sum by the tap count" {
+    defer let input = matrix([[Float32(16777216.0), 1.0, -16777216.0], [2.0, 4.0, 6.0]]).unwrap()
+    defer let pooled = input.mean_pool([UInt64(1), 3], [UInt64(1), 1]).unwrap()
+    let expected = [Float32(0.0), 4.0]
+    testing.assert_eq(pooled.values(), expected.as_slice(), "mean changed the fold order or divisor")?
+}
+
 impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
     /// Walk kernel taps in order and read the opposite coordinate in each input window.
     pub fn convolve(self: Self, kernel: Self, strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
@@ -1406,6 +1441,15 @@ impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
         let data = self.data.convolve_windows(kernel.data, plan)?
         Tensor.from_storage(data, plan.output)
     }
+}
+
+test "tensor convolution reverses each window along both axes" {
+    defer let input = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let kernel = matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let result = input.convolve(kernel, [UInt64(1), 1]).unwrap()
+    let expected = [Float32(23.0), 33.0]
+    testing.assert_eq(result.dimensions(), [UInt64(1), 2], "wrong convolution shape")?
+    testing.assert_eq(result.values(), expected.as_slice(), "kernel orientation changed")?
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
