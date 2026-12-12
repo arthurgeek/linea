@@ -7716,6 +7716,10 @@ contribution to its original input coordinate.
 order. Backward routes each seed coordinate to the operand that supplied it.
 If both operands are the same node, their contributions add in output
 row-major order. Empty blocks contribute no gradient values.
+`pad(input, low, high, fill)` uses the eager padding shape and copies the
+input and constant fill bits. Backward routes the seeds from the original
+input window to their source coordinates. Padding coordinates have no
+input gradient, and the constant fill is outside the tape.
 `sum` returns a one-element tensor. `sum_axes_keep_dims` sums over
 distinct axes, retains each selected dimension at extent one, and uses
 the same row-major accumulation order as the eager reduction.

@@ -1,0 +1,72 @@
+import std.tensor
+
+fn padded_matrix() -> Bool {
+    let payload = Float64.from_bits(9221120237041090561)
+    let original = [UInt64(2), 2]
+    let padded = [UInt64(3), 4]
+    let low = [UInt64(1), 0]
+    let high = [UInt64(0), 2]
+    defer let input = tensor.from_slice_typed([Float64(-0.0), 2.0, 3.0, 4.0].as_slice(), original).unwrap()
+    defer let eager = input.pad(low, high, payload).unwrap()
+    let incoming = [payload, payload, payload, payload, Float64(5.0), 6.0, payload, payload, 9.0, 10.0, payload, payload]
+    defer let seed = tensor.from_slice_typed(incoming.as_slice(), padded).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 2] = tensor.GradientTape.new()
+    match &tape.pad(0, low, high, payload) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    let source = &tape.input(input).unwrap()
+    match &tape.pad(source, [UInt64.max, 0], high, payload) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let node = &tape.pad(source, low, high, payload).unwrap()
+    defer let output = tape.value(node).unwrap()
+    defer let gradients = tape.backward_seeded(node, seed).unwrap()
+    defer let gradient = gradients.value(source).unwrap()
+    if node != 1 || output.dimensions() != padded || gradient.dimensions() != original || gradient.values() != [Float64(5.0), 6.0, 9.0, 10.0].as_slice() {
+        return false
+    }
+    for i in UInt64(0)..12 {
+        if output.values()[i].to_bits() != eager.values()[i].to_bits() {
+            return false
+        }
+    }
+    output.values()[0].to_bits() == payload.to_bits() && output.values()[4].to_bits() == 9223372036854775808
+}
+
+fn empty_and_scalar() -> Bool {
+    let none: [Float32; 0] = []
+    let original = [UInt64(0), 2]
+    defer let empty = tensor.from_slice_typed(none.as_slice(), original).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let source = &tape.input(empty).unwrap()
+    let result = &tape.pad(source, [UInt64(1), 0], [UInt64(0), 0], 6.0).unwrap()
+    let loss = &tape.sum(result).unwrap()
+    defer let value = tape.value(result).unwrap()
+    defer let gradients = tape.backward(loss).unwrap()
+    defer let gradient = gradients.value(source).unwrap()
+    if value.dimensions() != [UInt64(1), 2] || value.values() != [Float32(6.0), 6.0].as_slice() || gradient.dimensions() != original || gradient.values().length() != 0 {
+        return false
+    }
+
+    let scalar_shape: [UInt64; 0] = []
+    defer let scalar = tensor.from_slice_typed([Float32(7.0)].as_slice(), scalar_shape).unwrap()
+    defer var scalar_tape: tensor.GradientTape[Float32, 0] = tensor.GradientTape.new()
+    let scalar_input = &scalar_tape.input(scalar).unwrap()
+    let scalar_pad = &scalar_tape.pad(scalar_input, scalar_shape, scalar_shape, 0.0).unwrap()
+    defer let scalar_value = scalar_tape.value(scalar_pad).unwrap()
+    defer let scalar_gradients = scalar_tape.backward(scalar_pad).unwrap()
+    defer let scalar_gradient = scalar_gradients.value(scalar_input).unwrap()
+    scalar_value.dimensions() == scalar_shape && scalar_value.values()[0] == 7.0 && scalar_gradient.values()[0] == 1.0
+}
+
+fn main() -> UInt8 {
+    if !padded_matrix() {
+        return 1
+    }
+    if !empty_and_scalar() {
+        return 2
+    }
+    0
+}

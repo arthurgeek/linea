@@ -146,6 +146,7 @@ enum GradientOp[let rank: UInt64] {
     Reshape,
     Permute([UInt64; rank]),
     Concat(UInt64),
+    Pad([UInt64; rank]),
     GatherRows([UInt64; 3]),
     ScatterAddRows([UInt64; 3]),
     Exp,
@@ -377,6 +378,27 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             }
         }
         .Ok(&self.record(plan.shape, start, plan.count, left, right, .Concat(axis)))
+    }
+
+    /// Pad the input with a constant along the lower and upper edges.
+    pub fn pad(inout self: Self, input: UInt64, low: [UInt64; rank], high: [UInt64; rank], fill: T) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let plan = pad_plan(source.shape, low, high) else {
+            return .Err(.Shape)
+        }
+        let start = self.values.length()
+        &self.reserve_node(plan.count)?
+        for i in UInt64(0)..plan.count {
+            let value = match plan.source_index(i) {
+                Some(index) => copy(self.values[source.start + index]),
+                None => copy(fill),
+            }
+            &self.values.push(value).unwrap()
+        }
+        .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .Pad(copy(low))))
     }
 
     /// Record a CPU map without a derivative rule. Backward reports
@@ -773,6 +795,24 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                         for i in UInt64(0)..plan.right_block {
                             let target = right_start + i
                             adjoints[target] = adjoints[target].cpu_add(adjoints[source + plan.left_block + i])
+                        }
+                    }
+                },
+                Pad(low) => {
+                    active[node.left] = true
+                    let source = copy(nodes[node.left])
+                    var high: [UInt64; rank] = mem.filled(0)
+                    for axis in UInt64(0)..rank {
+                        high[axis] = node.shape[axis] - source.shape[axis] - low[axis]
+                    }
+                    let plan = pad_plan(source.shape, low, high).unwrap()
+                    for i in UInt64(0)..node.count {
+                        match plan.source_index(i) {
+                            Some(index) => {
+                                let target = source.adjoint_start + index
+                                adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + i])
+                            },
+                            None => (),
                         }
                     }
                 },
