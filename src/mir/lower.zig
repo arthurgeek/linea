@@ -574,13 +574,17 @@ pub fn lower(
     };
 }
 
-/// Visit the mem adapters before the GPU library wrappers that call them.
+/// List the sealed wrappers with callees before callers so pair forwarding
+/// is independent of source declaration order.
 fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
     var declarations: std.ArrayList(DeclId) = .empty;
     errdefer declarations.deinit(gpa);
     for ([_][]const u8{ "gpu_map_reduce_typed", "gpu_map_chain_typed", "gpu_zip_map_typed" }) |name| {
         if (program.libraryDeclIn("mem", name)) |declaration| try declarations.append(gpa, declaration);
     }
+    // The eager adapter delegates to the reusable plan.
+    if (program.libraryDeclIn("gpu", "compile_map_reduce")) |declaration|
+        try declarations.append(gpa, declaration);
     const source = program.source;
     for (source.modules) |module| {
         if (!module.library or !std.mem.eql(u8, module.name, "gpu")) continue;
@@ -589,8 +593,7 @@ fn gpuPairWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]c
             const token = source.ast.declName(declaration);
             if (token == .none) continue;
             const name = source.ast.tokenText(token);
-            if (std.mem.eql(u8, name, "compile_map_reduce") or
-                std.mem.eql(u8, name, "reduce_map") or
+            if (std.mem.eql(u8, name, "reduce_map") or
                 std.mem.eql(u8, name, "then_reduce_map") or
                 std.mem.eql(u8, name, "compile_pointwise_chain") or
                 std.mem.eql(u8, name, "compile_zip_map"))
