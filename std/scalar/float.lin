@@ -405,6 +405,93 @@ impl Float64 {
 }
 
 impl Float32 {
+    pub fn ln(self: Self) -> Float32 {
+        // An all-ones exponent encodes infinity with a zero fraction.
+        // The highest fraction bit distinguishes a quiet NaN.
+        let quiet_nan_bits = UInt32(2143289344)
+        let negative_infinity_bits = UInt32(4286578688)
+        let positive_infinity_bits = UInt32(2139095040)
+        if self.is_nan() || self < 0.0 {
+            return Float32.from_bits(quiet_nan_bits)
+        }
+        if self == 0.0 {
+            return Float32.from_bits(negative_infinity_bits)
+        }
+        if self == Float32.from_bits(positive_infinity_bits) {
+            return self
+        }
+
+        // The exponent starts above 23 fraction bits. Its lowest bit
+        // alone encodes the smallest normal. Scaling by 2^23 normalizes
+        // every positive subnormal and adds 23 to the usual bias of 127.
+        let exponent_unit = UInt32(8388608)
+        let subnormal = self < Float32.from_bits(exponent_unit)
+        let normalized = if subnormal {
+            self * Float32(exponent_unit)
+        } else {
+            self
+        }
+        let bias = if subnormal {
+            Float32(150.0)
+        } else {
+            Float32(127.0)
+        }
+        let word = normalized.to_bits()
+        // Keep the exponent unit (2^23) and the bits of 1.0 (1065353216)
+        // literal here so device admission can prove the divisors nonzero
+        // and the addition of the fraction bits in range.
+        let exponent = Float32((word / UInt32(8388608)) % 256) - bias
+        let fraction = Float32.from_bits(1065353216 + word % UInt32(8388608))
+
+        // Keep the significand near one so the odd series in z converges
+        // quickly and subtraction is exact at both neighbors of one.
+        let sqrt_two = Float32(1.4142135623730951)
+        let halve = fraction > sqrt_two
+        let m = if halve {
+            fraction * 0.5
+        } else {
+            fraction
+        }
+        let k = if halve {
+            exponent + 1.0
+        } else {
+            exponent
+        }
+        let z = (m - 1.0) / (m + 1.0)
+        let square = z * z
+        let tail = 0.33333333333333333 + square * (0.2 + square * (0.14285714285714286 + square * (0.11111111111111111 + square * (0.090909090909090909 + square * 0.076923076923076923))))
+        let log_m = (2.0 * z) + ((2.0 * z) * square) * tail
+        // The high part of ln(2) has enough trailing zeros for k times
+        // that part to be exact. Add the remainder to log_m first.
+        let ln_two_high = Float32(0.693145751953125)
+        let ln_two_low = Float32(0.0000014286068203094172)
+        k * ln_two_high + (log_m + k * ln_two_low)
+    }
+}
+
+test "Float32 logarithm preserves special values and resolves neighbors of one" {
+    testing.assert_eq(Float32.ln(1.0).to_bits(), UInt32(0), "logarithm of one must be positive zero")?
+    testing.assert_eq(Float32.ln(-0.0).to_bits(), UInt32(4286578688), "logarithm of negative zero must be negative infinity")?
+    testing.assert_eq(Float32.ln(0.0).to_bits(), UInt32(4286578688), "logarithm of zero must be negative infinity")?
+    testing.assert_eq(Float32.ln(-1.0).to_bits(), UInt32(2143289344), "logarithm of a negative input must be canonical NaN")?
+    let infinity = Float32.from_bits(2139095040)
+    testing.assert_eq(infinity.ln(), infinity, "logarithm of infinity must be infinity")?
+    testing.assert_eq(Float32.from_bits(4290772993).ln().to_bits(), UInt32(2143289344), "logarithm must canonicalize a NaN")?
+    let words = [UInt32(1), 8388607, 8388608, 1056964608, 1065353215, 1065353217, 1068827891, 1073741824, 2139095039]
+    for word in words {
+        let x = Float32.from_bits(word)
+        let actual = x.ln().to_bits()
+        let expected = Float32(Float64(x).ln()).to_bits()
+        let error = if actual >= expected {
+            actual - expected
+        } else {
+            expected - actual
+        }
+        testing.assert(error <= 2, "Float32 logarithm differs by more than two ULPs from the widened reference")?
+    }
+}
+
+impl Float32 {
     // Return whether self is NaN. NaN is the only floating-point value unequal
     // to itself.
     pub fn is_nan(self: Self) -> Bool {

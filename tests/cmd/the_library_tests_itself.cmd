@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2061 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2063 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -399,6 +399,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.projected uploads hold device inputs through pending zip settlement
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
+  GPU   gpu.resident Float32 logarithm matches CPU bits and a decimal oracle
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
@@ -1688,6 +1689,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    result.unwrap_or_else calls only for err
   ok    result.unwrap_or_else takes a fallback that changes a lent count
   ok    scalar.Float32 exponential preserves special values and endpoint rounding
+  ok    scalar.Float32 logarithm preserves special values and resolves neighbors of one
   ok    scalar.a float32 absolute value drops the sign and keeps everything else
   ok    scalar.a float32 nan is equal to nothing including itself
   ok    scalar.a logarithm has defined limits
@@ -2066,4 +2068,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2048 passed, 0 failed
+  non-GPU: 2049 passed, 0 failed
