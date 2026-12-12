@@ -36,6 +36,14 @@ fn main() -> UInt8 {
             return 5
         },
     }
+    match output.slice([UInt64(2), 3, 0], [UInt64(0), 0, 1]) {
+        Err(Shape) => {},
+        Err(_) => return 20,
+        Ok(unexpected) => {
+            unexpected.release()
+            return 21
+        },
+    }
     let no_values: [Float32; 0] = []
     defer let huge = tensor.from_slice(no_values.as_slice(), [UInt64.max, UInt64.max, 0]).unwrap()
     defer let empty_corner = huge.slice([UInt64.max, UInt64.max, 0], [UInt64(0), 0, 0]).unwrap()

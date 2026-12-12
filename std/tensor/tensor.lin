@@ -316,6 +316,15 @@ impl[let rank: UInt64] SlicePlan[rank] {
     }
 }
 
+test "slice plan uses source strides and a flat element offset" {
+    let plan = slice_plan([UInt64(3), 4, 5], [UInt64(1), 2, 2], [UInt64(2), 2, 3]).unwrap()
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 2, 3], "plan changed the window dimensions")?
+    testing.assert_eq(plan.source_strides(), [UInt64(20), 5, 1], "plan used window strides")?
+    testing.assert_eq(plan.source_offset(), UInt64(32), "plan lost part of the origin")?
+    testing.assert_eq(plan.source_length(), UInt64(60), "plan changed the source length")?
+    testing.assert_eq(plan.length(), UInt64(12), "plan changed the window length")?
+}
+
 fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], extent: [UInt64; rank]) -> Option[SlicePlan[rank]] {
     for axis in UInt64(0)..rank {
         if origin[axis] > input[axis] || extent[axis] > input[axis] - origin[axis] {
@@ -772,6 +781,15 @@ impl[T, let rank: UInt64, S: SliceStorage[T]] Tensor[T, rank, S] {
         let data = self.data.slice(plan)?
         Tensor.from_storage(data, plan.dimensions())
     }
+}
+
+test "tensor slice owns a window across source row boundaries" {
+    let input = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let window = input.slice([UInt64(0), 1], [UInt64(2), 2]).unwrap()
+    input.release()
+    let expected = [Float32(2.0), 3.0, 5.0, 6.0]
+    testing.assert_eq(window.dimensions(), [UInt64(2), 2], "window shape changed")?
+    testing.assert_eq(window.values(), expected.as_slice(), "window included elements outside the selected columns")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
