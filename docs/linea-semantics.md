@@ -7806,6 +7806,10 @@ tensor or device. Its `prepare_zip` and `prepare_outer` methods can bind the
 callable independently to successive or concurrent sets of inputs. Each
 binding retains only its own observations and follows the same preparation
 and completion rules.
+`run_zip(left, right)` completes an equal-shape pair directly.
+`then_zip_compiled(right, operation)` applies the same admitted callable
+to a pending result or appends it to a deferred plan. The operands follow
+the shape, device, placement, and observation rules of `then_zip`.
 
 `gpu.matmul_map(left, right, body)` checks the ordinary matrix shape rules
 for two Float32 or two Float64 inputs on the same device. A unary callable
@@ -7821,8 +7825,84 @@ reduction is the result of applying `map` to the corresponding input.
 The combine order and empty input result follow ordinary device reduction.
 The seed has the mapper's result type and is passed directly to the reduction.
 Both ordinary callables must form a pair the compiler can establish at a
-reached direct call to `gpu.reduce_map` or `then_reduce_map`. A pair for which
-no admitted image exists returns `.UnsupportedFunction`.
+reached direct call through `gpu.reduce_map`, `gpu.compile_map_reduce`, or
+`then_reduce_map`. Eager `gpu.reduce_map` and `gpu.compile_map_reduce`
+report `.UnsupportedFunction` when the pair has no admitted image.
+Deferred `then_reduce_map` may run the map and reduction separately when
+both component kernels are available. `then_reduce_compiled` uses the
+admitted combined kernel.
+
+`tensor.compile_pointwise[I, T](body)` retains a typed CPU callable.
+Running it maps each input element to one output in row-major order,
+preserving the input shape and using its CPU allocator.
+`tensor.compile_pointwise_chain[I, M, T](first, second)` applies both
+callables to each element in that traversal. The first callable's result
+of type `M` passes directly to the second. Both calls complete before
+the next element. The evaluation and allocation behavior match `map_to`
+with one callable that composes the two functions. The plan can be
+reused across shapes and ranks.
+`tensor.elementwise[L, R, T](body)` retains a binary CPU callable.
+The plan's `run_zip(left, right)` accepts equally shaped inputs, combines
+corresponding elements in row-major order, and allocates the result in
+the left input's domain. It can be reused across shapes and ranks.
+`tensor.compile_map_reduce[I, T](map, combine)` retains two CPU callables.
+`run(input, seed)` uses the same 64 strided lanes and descending tree
+as `reduce`. It visits lanes in order and maps each element when that lane
+consumes it, interleaving the mapper and combiner calls before combining lane
+results. The seed is combined once with the tree result. For an empty input
+the seed is returned directly. The scalar result is allocated in the input's
+domain after the fold.
+`tensor.compile_zip_map[L, R, M, T](zip, map)` requires identical input
+shapes. It visits pairs in row-major order, passing each intermediate `M`
+from `zip` directly to `map` before visiting the next pair. Only the final
+`T` tensor is allocated, in the left input's domain. An empty shape invokes
+neither callable.
+
+`tensor.compile_matmul_map[I, T](body)` retains a CPU epilogue for a
+matrix product. The plan checks the input extents and the byte extent
+of both the logical product and the output, then allocates the output
+in the left input's domain. It contracts each cell in the original
+type `I`, using the same order as `matmul`. The epilogue receives
+the rounded cell before the next contraction begins, in row-major
+order. An empty result invokes no epilogue. A zero-width contraction
+passes the zero of `I` to the epilogue for each output cell.
+`run_batched(left, right)` accepts equal-rank inputs of rank at least two,
+with matching leading dimensions and contraction extents. It computes each
+pair of matrices in leading-coordinate order and applies the same epilogue
+rules. A wholly empty product needs no batch index, even when its leading
+dimensions cannot be multiplied in `UInt64`.
+`gpu.compile_pointwise[I, T](body)` selects an admitted scalar kernel.
+`gpu.compile_pointwise_chain[I, M, T](first, second)` selects two
+statically established callables with the same intermediate type `M`.
+It passes the first result's scalar bits to the second callable within the
+device invocation. The executable allocates the output in the input's
+allocation domain and creates no intermediate tensor. A nonempty run
+uses one dispatch. Unsupported functions or pairs report
+`.UnsupportedFunction` during compilation. A compiled device pointwise
+operation can also be submitted through the pending and deferred map APIs.
+
+`gpu.compile_zip_map[L, R, M, T](zip, map)` selects a reusable binary
+plan from two statically established callables. The first combines one
+element from each input. Its `M` result passes directly to the second
+callable within the invocation. There is no intermediate tensor. The
+plan uses the same shape, placement, and deferred binding rules as
+`gpu.elementwise`. Either callable being unsupported makes compilation
+report `.UnsupportedFunction`.
+
+`gpu.compile_map_reduce[I, T](map, combine)` and
+`gpu.compile_matmul_map[I, T](body)` select kernels without binding a
+tensor, seed, shape or device. Compilation reports unsupported callables
+before submitting work. Calling `run(input, seed)` or `run(left, right)`
+uses the same ordered arithmetic, shape checks, output allocation and
+completion rules as the corresponding eager operation. Eager matrix
+products validate geometry before selecting the epilogue. A compiled
+matrix product validates geometry when its operands are supplied.
+`then_reduce_compiled(initial, compiled)` uses a compiled map and reduction
+as one stage of a pending chain or deferred plan. It applies the same seed,
+input order, and allocation domain rules as `then_reduce_map`.
+`then_matmul_compiled(right, compiled)` likewise appends a matrix product
+with its compiled epilogue. It checks the matrix extents at that step and
+retains the right operand's observation just as `then_matmul_map` does.
 
 `gpu.submit_map(input, body)` queues a map and returns a pending result with
 the input shape and the callable's result element type.
@@ -7838,9 +7918,16 @@ pending tensor and applies the callable to each completed dot product.
 Each operation retains its own queue-acceptance boundary.
 `gpu.zip_pending(left, right, body)` consumes two pending tensors of
 matching shape and queues a binary map on their results.
+`gpu.zip_pending_compiled(left, right, plan)` uses the same join with an
+admitted binary plan, including a fused zip and map. Both inputs have to
+settle if the join rejects their shapes. A successful join carries both
+dependencies until settlement and places the result in the left allocation
+domain.
 `gpu.matmul_pending(left, right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
 product. Both operations require the inputs to use the same device.
+`gpu.matmul_pending_compiled(left, right, plan)` uses the same operation
+with an epilogue admitted by `gpu.compile_matmul_map`.
 The successor retains both dependencies through settlement and uses the
 left allocation domain. If its own dispatch succeeds, a failure in either
 input still prevents publication.
@@ -7869,11 +7956,15 @@ failure and submits no device work. Each stage can start a plan. A plan with
 no operations can be released or extended and has no `submit` operation.
 `gpu.zip_deferred(left, right, body)` consumes two nonempty descriptions
 of matching shapes and makes a deferred binary map of their results.
+`gpu.zip_deferred_compiled(left, right, plan)` uses the same shape,
+allocation and submission rules with a reusable admitted elementwise plan.
 `gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
 of matrices with compatible dimensions and applies the callable to each
-rounded dot product. `gpu.outer_deferred(columns, rows, body)` joins two
-nonempty vector descriptions into a rank-two Cartesian map. The body takes
-the column element first. Each join keeps its operands deferred. The
+rounded dot product. `gpu.matmul_deferred_compiled(left, right, plan)` uses
+the same join with an admitted epilogue.
+`gpu.outer_deferred(columns, rows, body)` joins two nonempty vector
+descriptions into a rank-two Cartesian map. The body takes the column
+element first. Each join keeps its operands deferred. The
 resulting description can take further stages or become either branch of
 another deferred join.
 At submission, the left description is queued before the right. The consumer

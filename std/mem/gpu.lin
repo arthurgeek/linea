@@ -29,6 +29,10 @@ extern fn linea_gpu_map(input: UInt64, output: UInt64, kernel: UInt64, count: UI
 
 extern fn linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries()) -> UInt64
 
+extern fn linea_gpu_map_chain_typed[I, M, T](first: fn(value: I) -> M where carries(), second: fn(value: M) -> T where carries()) -> UInt64
+
+extern fn linea_gpu_zip_map_typed[L, R, M, T](zip: fn(left: L, right: R) -> M where carries(), map: fn(value: M) -> T where carries()) -> UInt64
+
 extern fn linea_gpu_map_reduce_typed[I, T](map: fn(value: I) -> T where carries(), combine: fn(left: T, right: T) -> T where carries()) -> UInt64
 
 extern fn linea_gpu_matmul_map_typed[I, T](body: fn(value: I) -> T where carries()) -> UInt64
@@ -854,6 +858,20 @@ internal fn gpu_kernel_f64(body: fn(value: Float64) -> Float64) -> GpuKernel {
 
 internal fn gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64) -> GpuKernel {
     .{ handle = linea_gpu_reduce_function_f64(body) }
+}
+
+internal fn gpu_map_chain_typed[I: GpuElement, M: GpuElement, T: GpuElement](
+    first: fn(value: I) -> M where carries(),
+    second: fn(value: M) -> T where carries(),
+) -> GpuKernel {
+    .{ handle = linea_gpu_map_chain_typed(first, second) }
+}
+
+internal fn gpu_zip_map_typed[L: GpuElement, R: GpuElement, M: GpuElement, T: GpuElement](
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+) -> GpuKernel {
+    .{ handle = linea_gpu_zip_map_typed(zip, map) }
 }
 
 internal fn gpu_map_reduce_typed[I: GpuElement, T: GpuElement](

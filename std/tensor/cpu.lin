@@ -163,6 +163,58 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
     }
 }
 
+fn cpu_identity[T: CpuArithmetic + Owned](value: T) -> T where carries() {
+    copy(value)
+}
+
+// Mirror the device's 64 strided lanes and six descending tree stages.
+// Missing lanes contribute no synthetic identity. Initial is applied once.
+fn reduce_cpu_values[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries(), C: fn(left: T, right: T) -> T where carries()](
+    source: mem.Slice[I],
+    initial: T,
+    map: F,
+    combine: C,
+) -> T where carries() {
+    var partial: [T; 64] = mem.filled(T.cpu_zero())
+    var present: [Bool; 64] = mem.filled(false)
+    let count = source.length()
+    for lane in UInt64(0)..64 {
+        if lane < count {
+            present[lane] = true
+            partial[lane] = map(source[lane])
+            var index = lane + 64
+            while index < count {
+                let value = map(source[index])
+                partial[lane] = combine(partial[lane], value)
+                if count - index <= 64 {
+                    break
+                }
+                index += 64
+            }
+        }
+    }
+    var width = UInt64(32)
+    while width > 0 {
+        for lane in UInt64(0)..width {
+            let other = lane + width
+            if present[other] {
+                partial[lane] = if present[lane] {
+                    combine(partial[lane], partial[other])
+                } else {
+                    copy(partial[other])
+                }
+                present[lane] = true
+            }
+        }
+        width /= 2
+    }
+    if count == 0 {
+        copy(initial)
+    } else {
+        combine(initial, partial[0])
+    }
+}
+
 impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
         if plan.length() > UInt64.max / T.cpu_bytes() {
@@ -206,79 +258,67 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
         .Ok(.{ values })
     }
 
-    // Mirror the device's 64 strided lanes and six descending tree stages.
-    // Missing lanes contribute no synthetic identity. Initial is applied once.
     fn reduce[B: BinaryBody](self: Self, initial: T, body: B) -> Result[Self, CpuError] where B.Element == T {
-        var partial: [T; 64] = mem.filled(T.cpu_zero())
-        var present: [Bool; 64] = mem.filled(false)
-        let count = self.values.length()
-        for lane in UInt64(0)..64 {
-            if lane < count {
-                present[lane] = true
-                partial[lane] = copy(self.values[lane])
-                var index = lane + 64
-                while index < count {
-                    partial[lane] = body.call(partial[lane], self.values[index])
-                    if count - index <= 64 {
-                        break
-                    }
-                    index += 64
-                }
-            }
-        }
-        var width = UInt64(32)
-        while width > 0 {
-            for lane in UInt64(0)..width {
-                let other = lane + width
-                if present[other] {
-                    partial[lane] = if present[lane] {
-                        body.call(partial[lane], partial[other])
-                    } else {
-                        copy(partial[other])
-                    }
-                    present[lane] = true
-                }
-            }
-            width /= 2
-        }
-        let answer = if count == 0 {
-            copy(initial)
-        } else {
-            body.call(initial, partial[0])
-        }
+        let answer = reduce_cpu_values(
+            self.values.as_slice(),
+            initial,
+            cpu_identity[T],
+            [body] |left: T, right: T| -> T where carries() {
+                body.call(left, right)
+            },
+        )
         var values = self.allocate(1)?
         &values.push(answer).unwrap()
         .Ok(.{ values })
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        let left_count = element_count([rows, inner]) else {
-            return .Err(.Shape)
-        }
-        let right_count = element_count([inner, columns]) else {
-            return .Err(.Shape)
-        }
-        let output_count = element_count([rows, columns]) else {
-            return .Err(.Shape)
-        }
-        if left_count != self.values.length() || right_count != right.values.length() || output_count > UInt64.max / T.cpu_bytes() {
-            return .Err(.Shape)
-        }
-        var values = self.allocate(output_count)?
-        if rows == 0 || columns == 0 {
-            return .Ok(.{ values })
-        }
+        matmul_cpu_storage(self.values.allocator(), self.values.as_slice(), right.values.as_slice(), 1, rows, inner, columns, cpu_identity[T])
+    }
+}
+
+fn matmul_cpu_storage[A: Allocator, I: CpuArithmetic + Owned, T: CpuArithmetic + Owned, F: fn(value: I) -> T where carries()](
+    allocator: A,
+    left: mem.Slice[I],
+    right: mem.Slice[I],
+    batches: UInt64,
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    map: F,
+) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    let left_count = element_count([batches, rows, inner]) else {
+        return .Err(.Shape)
+    }
+    let right_count = element_count([batches, inner, columns]) else {
+        return .Err(.Shape)
+    }
+    let output_count = element_count([batches, rows, columns]) else {
+        return .Err(.Shape)
+    }
+    if left_count != left.length() || right_count != right.length() || output_count > UInt64.max / I.cpu_bytes() || output_count > UInt64.max / T.cpu_bytes() {
+        return .Err(.Shape)
+    }
+    var values: mem.Vec[T, A] = allocate_in(allocator, output_count)?
+    if output_count == 0 {
+        return .Ok(.{ values })
+    }
+    let left_stride = rows * inner
+    let right_stride = inner * columns
+    for batch in UInt64(0)..batches {
+        let left_base = batch * left_stride
+        let right_base = batch * right_stride
         for row in UInt64(0)..rows {
             for column in UInt64(0)..columns {
-                var value = T.cpu_zero()
+                var value = I.cpu_zero()
                 for k in UInt64(0)..inner {
-                    value = value.cpu_add(self.values[row * inner + k].cpu_multiply(right.values[k * columns + column]))
+                    value = value.cpu_add(left[left_base + row * inner + k].cpu_multiply(right[right_base + k * columns + column]))
                 }
-                &values.push(value).unwrap()
+                &values.push(map(value)).unwrap()
             }
         }
-        .Ok(.{ values })
     }
+    .Ok(.{ values })
 }
 
 // Allocate all output slots before invoking a caller's body. No later push
@@ -441,6 +481,10 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
 
     /// Apply an element conversion while preserving dimensions and the CPU allocator.
     pub fn map_to[U: CpuArithmetic + Owned](self: Self, body: fn(value: T) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        self.map_cpu_expression(body)
+    }
+
+    fn map_cpu_expression[U: CpuArithmetic + Owned, F: fn(value: T) -> U where carries()](self: Self, body: F) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
         let source = self.data.cpu_values()
         let count = source.length()
         if count > UInt64.max / U.cpu_bytes() {
@@ -456,6 +500,10 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
 
     /// Combine equal-shaped CPU tensors into a chosen element type using the left allocator.
     pub fn zip_to[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R]](self: Self, right: Tensor[R, rank, RS], body: fn(left: T, right: R) -> U where carries()) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
+        self.zip_cpu_expression(right, body)
+    }
+
+    fn zip_cpu_expression[R: CpuArithmetic + Owned, U: CpuArithmetic + Owned, RS: CpuValues[R], F: fn(left: T, right: R) -> U where carries()](self: Self, right: Tensor[R, rank, RS], body: F) -> Result[Tensor[U, rank, Cpu[S.Alloc, U]], CpuError] where carries(.Ok: self) {
         if self.shape != right.shape {
             return .Err(.Shape)
         }
@@ -471,6 +519,191 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         }
         let store: Cpu[S.Alloc, U] = .{ values = converted }
         Tensor.from_storage(store, self.shape)
+    }
+}
+
+/// A reusable CPU expression that preserves the input's allocation domain.
+@(opaque, copyable)
+struct CompiledPointwise[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(value: I) -> T where carries(),
+}
+
+/// Prepare one CPU traversal of a scalar expression and its helper calls.
+pub fn compile_pointwise[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(value: I) -> T where carries(),
+) -> CompiledPointwise[I, T] {
+    .{ body = copy(body) }
+}
+
+impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledPointwise[I, T] {
+    pub fn run[let rank: UInt64, S: CpuValues[I]](
+        self: Self,
+        value: Tensor[I, rank, S],
+    ) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: value) {
+        value.map_to(self.body)
+    }
+}
+
+/// A reusable pair of CPU conversions with a scalar intermediate.
+@(opaque, copyable)
+struct CompiledPointwiseChain[I: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    first: fn(value: I) -> M where carries(),
+    second: fn(value: M) -> T where carries(),
+}
+
+/// Prepare two scalar expressions for one CPU traversal.
+pub fn compile_pointwise_chain[I: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    first: fn(value: I) -> M where carries(),
+    second: fn(value: M) -> T where carries(),
+) -> CompiledPointwiseChain[I, M, T] {
+    .{ first = copy(first), second = copy(second) }
+}
+
+impl[I: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledPointwiseChain[I, M, T] {
+    /// Apply both expressions per element and allocate only the result.
+    pub fn run[let rank: UInt64, S: CpuValues[I]](
+        self: Self,
+        value: Tensor[I, rank, S],
+    ) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: value) {
+        let first = copy(self.first)
+        let second = copy(self.second)
+        value.map_cpu_expression(
+            [first, second] |element: I| -> T where carries() {
+                second(first(element))
+            },
+        )
+    }
+}
+
+/// A reusable CPU map and reduction with no tensor or seed bound.
+@(opaque, copyable)
+struct CompiledMapReduce[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    map: fn(value: I) -> T where carries(),
+    combine: fn(left: T, right: T) -> T where carries(),
+}
+
+/// Prepare a map and reduction that allocates only the scalar result.
+pub fn compile_map_reduce[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    map: fn(value: I) -> T where carries(),
+    combine: fn(left: T, right: T) -> T where carries(),
+) -> CompiledMapReduce[I, T] {
+    .{ map = copy(map), combine = copy(combine) }
+}
+
+impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledMapReduce[I, T] {
+    /// Map values on demand in the ordinary reduction's lane and tree order.
+    pub fn run[let rank: UInt64, S: CpuValues[I]](
+        self: Self,
+        value: Tensor[I, rank, S],
+        initial: T,
+    ) -> Result[Scalar[T, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: value) {
+        let answer = reduce_cpu_values(value.data.cpu_values(), initial, self.map, self.combine)
+        var values: mem.Vec[T, S.Alloc] = allocate_in(value.data.cpu_allocator(), 1)?
+        &values.push(answer).unwrap()
+        let storage: Cpu[S.Alloc, T] = .{ values }
+        Tensor.from_storage(storage, [])
+    }
+}
+
+/// A reusable CPU matrix product with a pointwise epilogue.
+@(opaque, copyable)
+struct CompiledMatmulMap[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(value: I) -> T where carries(),
+}
+
+/// Prepare a matrix product that maps each rounded result directly to the output.
+pub fn compile_matmul_map[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(value: I) -> T where carries(),
+) -> CompiledMatmulMap[I, T] {
+    .{ body = copy(body) }
+}
+
+impl[I: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledMatmulMap[I, T] {
+    pub fn run[LS: CpuValues[I], RS: CpuValues[I]](
+        self: Self,
+        left: Matrix[I, LS],
+        right: Matrix[I, RS],
+    ) -> Result[Matrix[T, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        self.run_batched(left, right)
+    }
+
+    /// Apply the epilogue to the product at each matching leading coordinate.
+    pub fn run_batched[let rank: UInt64, LS: CpuValues[I], RS: CpuValues[I]](
+        self: Self,
+        left: Tensor[I, rank, LS],
+        right: Tensor[I, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        let product = batched_product(left.dimensions(), right.dimensions()) else {
+            return .Err(.Shape)
+        }
+        let storage = matmul_cpu_storage(
+            left.data.cpu_allocator(),
+            left.data.cpu_values(),
+            right.data.cpu_values(),
+            product.batches,
+            product.rows,
+            product.inner,
+            product.columns,
+            self.body,
+        )?
+        Tensor.from_storage(storage, product.shape)
+    }
+}
+
+/// A reusable CPU expression over a pair of elements.
+@(opaque, copyable)
+struct Elementwise[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    body: fn(left: L, right: R) -> T where carries(),
+}
+
+/// Prepare one CPU traversal of a binary expression.
+pub fn elementwise[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Elementwise[L, R, T] {
+    .{ body = copy(body) }
+}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, T: CpuArithmetic + Owned] Elementwise[L, R, T] {
+    /// Apply the expression to corresponding elements of equal-shaped tensors.
+    pub fn run_zip[let rank: UInt64, LS: CpuValues[L], RS: CpuValues[R]](
+        self: Self,
+        left: Tensor[L, rank, LS],
+        right: Tensor[R, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        left.zip_to(right, self.body)
+    }
+}
+
+/// A reusable CPU zip followed by a scalar conversion of each paired result.
+@(opaque, copyable)
+struct CompiledZipMap[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] {
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+}
+
+/// Prepare a binary expression and an epilogue for one traversal.
+pub fn compile_zip_map[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned](
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+) -> CompiledZipMap[L, R, M, T] {
+    .{ zip = copy(zip), map = copy(map) }
+}
+
+impl[L: CpuArithmetic + Owned, R: CpuArithmetic + Owned, M: CpuArithmetic + Owned, T: CpuArithmetic + Owned] CompiledZipMap[L, R, M, T] {
+    /// Apply both operations per pair and allocate only the final result.
+    pub fn run[let rank: UInt64, LS: CpuValues[L], RS: CpuValues[R]](
+        self: Self,
+        left: Tensor[L, rank, LS],
+        right: Tensor[R, rank, RS],
+    ) -> Result[Tensor[T, rank, Cpu[LS.Alloc, T]], CpuError] where carries(.Ok: left) {
+        let zip = copy(self.zip)
+        let map = copy(self.map)
+        left.zip_cpu_expression(
+            right,
+            [zip, map] |left_value: L, right_value: R| -> T where carries() {
+                map(zip(left_value, right_value))
+            },
+        )
     }
 }
 

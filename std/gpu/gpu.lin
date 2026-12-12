@@ -551,11 +551,19 @@ pub fn zip_with[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, le
     right: tensor.Tensor[R, rank, Resident[B, R]],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
+    run_zip_kernel[B, L, R, T, rank](left, right, mem.gpu_binary_typed(body))
+}
+
+fn run_zip_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: tensor.Tensor[L, rank, Resident[B, L]],
+    right: tensor.Tensor[R, rank, Resident[B, R]],
+    kernel: mem.GpuKernel,
+) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
     let shape = left.dimensions()
     if shape != right.dimensions() {
         return .Err(.Shape)
     }
-    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem.gpu_binary_typed(body))
+    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, kernel)
 }
 
 /// Apply an ordinary binary function to each column and row pair.
@@ -569,22 +577,68 @@ pub fn outer_map[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element](
     run_elementwise(*columns.storage(), *rows.storage(), shape, .Outer, mem.gpu_binary_typed(body))
 }
 
+/// An admitted device kernel that can be reused with different resident inputs.
+@(opaque, copyable)
+struct CompiledPointwise[phantom I: Element, phantom T: Element] {
+    kernel: mem.GpuKernel,
+}
+
+/// Compile a scalar expression, including its admitted helper calls, as one
+/// device map. Compilation does not bind a device, tensor, or shape.
+pub fn compile_pointwise[I: Element, T: Element](
+    body: fn(value: I) -> T where carries(),
+) -> Result[CompiledPointwise[I, T], GpuError] {
+    let kernel = mem.gpu_unary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
+/// Compile two statically known device maps as one resident dispatch.
+pub fn compile_pointwise_chain[I: Element, M: Element, T: Element](
+    first: fn(value: I) -> M where carries(),
+    second: fn(value: M) -> T where carries(),
+) -> Result[CompiledPointwise[I, T], GpuError] {
+    let kernel = mem.gpu_map_chain_typed(first, second)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
+impl[I: Element, T: Element] CompiledPointwise[I, T] {
+    /// Run the expression without materializing intermediate tensors.
+    pub fn run[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        value: tensor.Tensor[I, rank, Resident[B, I]],
+    ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: value) {
+        let pending = mem.GpuJob.start_typed((*value.storage()).buffer, self.kernel, mem.gpu_size[I](), mem.gpu_size[T]())
+        let job = match pending {
+            Ok(job) => job,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        let result: Resident[B, T] = completed(job)?
+        tensor.Tensor.from_storage(result, value.dimensions())
+    }
+}
+
+impl[I: Element, T: Element] PendingMapBody for CompiledPointwise[I, T] {
+    type Input = I
+    type Output = T
+
+    fn select_pending_map(self: Self) -> tensor.DeviceMap {
+        .{ kernel = copy(self.kernel), uniform = 0.0, uses_uniform = false }
+    }
+}
+
 /// Apply an ordinary unary function to each device element.
 pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
     value: tensor.Tensor[I, rank, Resident[B, I]],
     body: fn(value: I) -> T where carries(),
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: value) {
-    let kernel = mem.gpu_unary_typed(body)
-    if !kernel.is_available() {
-        return .Err(.UnsupportedFunction)
-    }
-    let pending = mem.GpuJob.start_typed((*value.storage()).buffer, kernel, mem.gpu_size[I](), mem.gpu_size[T]())
-    let job = match pending {
-        Ok(job) => job,
-        Err(code) => return .Err(runtime_error(code)),
-    }
-    let result: Resident[B, T] = completed(job)?
-    tensor.Tensor.from_storage(result, value.dimensions())
+    let compiled = compile_pointwise(body)?
+    compiled.run(value)
 }
 
 /// Map each input and reduce in the ordinary device reduction order.
@@ -594,17 +648,42 @@ pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UI
     map: fn(value: I) -> T where carries(),
     combine: fn(left: T, right: T) -> T where carries(),
 ) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
+    let compiled = compile_map_reduce[I, T](map, combine)?
+    compiled.run(value, initial)
+}
+
+/// A reusable admitted map and reduction with no tensor or seed bound.
+@(opaque, copyable)
+struct CompiledMapReduce[phantom I: Element, phantom T: Element] {
+    kernel: mem.GpuKernel,
+}
+
+/// Compile a map and reduction as one kernel in the ordinary reduction order.
+pub fn compile_map_reduce[I: Element, T: Element](
+    map: fn(value: I) -> T where carries(),
+    combine: fn(left: T, right: T) -> T where carries(),
+) -> Result[CompiledMapReduce[I, T], GpuError] {
     let kernel = mem.gpu_map_reduce_typed(map, combine)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let pending = mem.GpuJob.reduce_typed((*value.storage()).buffer, kernel, mem.gpu_bits(initial), mem.gpu_size[I](), mem.gpu_size[T]())
-    let job = match pending {
-        Ok(job) => job,
-        Err(code) => return .Err(runtime_error(code)),
+    .Ok(.{ kernel })
+}
+
+impl[I: Element, T: Element] CompiledMapReduce[I, T] {
+    pub fn run[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        value: tensor.Tensor[I, rank, Resident[B, I]],
+        initial: T,
+    ) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
+        let pending = mem.GpuJob.reduce_typed((*value.storage()).buffer, self.kernel, mem.gpu_bits(initial), mem.gpu_size[I](), mem.gpu_size[T]())
+        let job = match pending {
+            Ok(job) => job,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        let result: Resident[B, T] = completed(job)?
+        tensor.Tensor.from_storage(result, [])
     }
-    let result: Resident[B, T] = completed(job)?
-    tensor.Tensor.from_storage(result, [])
 }
 
 fn product_shape[V: Element](left: [UInt64; 2], right: [UInt64; 2]) -> Option[[UInt64; 2]] {
@@ -613,6 +692,53 @@ fn product_shape[V: Element](left: [UInt64; 2], right: [UInt64; 2]) -> Option[[U
         .None
     } else {
         .Some(shape)
+    }
+}
+
+/// A reusable admitted matrix product and epilogue with no operands bound.
+@(opaque, copyable)
+struct CompiledMatmulMap[phantom I: Element, phantom T: Element] {
+    kernel: mem.GpuKernel,
+}
+
+/// Compile a matrix product that maps each rounded result in the same dispatch.
+pub fn compile_matmul_map[I: Element, T: Element](
+    body: fn(value: I) -> T where carries(),
+) -> Result[CompiledMatmulMap[I, T], GpuError] {
+    let kernel = mem.gpu_matmul_map_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
+impl[I: Element, T: Element] CompiledMatmulMap[I, T] {
+    pub fn run[B: mem.GpuResidentBuffer](
+        self: Self,
+        left: tensor.Matrix[I, Resident[B, I]],
+        right: tensor.Matrix[I, Resident[B, I]],
+    ) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: left) {
+        let left_shape = left.dimensions()
+        let shape = product_shape[T](left_shape, right.dimensions()) else {
+            return .Err(.Shape)
+        }
+        self.run_product(left, right, shape, left_shape[1])
+    }
+
+    fn run_product[B: mem.GpuResidentBuffer](
+        self: Self,
+        left: tensor.Matrix[I, Resident[B, I]],
+        right: tensor.Matrix[I, Resident[B, I]],
+        shape: [UInt64; 2],
+        inner: UInt64,
+    ) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: left) {
+        let pending = mem.GpuJob.matmul((*left.storage()).buffer, (*right.storage()).buffer, self.kernel, shape[0], inner, shape[1], mem.gpu_size[T]())
+        let job = match pending {
+            Ok(job) => job,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        let result: Resident[B, T] = completed(job)?
+        tensor.Tensor.from_storage(result, shape)
     }
 }
 
@@ -626,17 +752,8 @@ pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     let shape = product_shape[T](left_shape, right.dimensions()) else {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_matmul_map_typed(body)
-    if !kernel.is_available() {
-        return .Err(.UnsupportedFunction)
-    }
-    let pending = mem.GpuJob.matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, shape[0], left_shape[1], shape[1], mem.gpu_size[T]())
-    let job = match pending {
-        Ok(job) => job,
-        Err(code) => return .Err(runtime_error(code)),
-    }
-    let result: Resident[B, T] = completed(job)?
-    tensor.Tensor.from_storage(result, shape)
+    let compiled = compile_matmul_map[I, T](body)?
+    compiled.run_product(left, right, shape, left_shape[1])
 }
 
 /// Copy tensor elements into an independently owned, typed host vector.

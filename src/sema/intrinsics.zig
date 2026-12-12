@@ -420,6 +420,8 @@ pub const RawAccesses = struct {
     gpu_binary_typed: DeclId = .none,
     gpu_matmul_map_typed: DeclId = .none,
     gpu_map_reduce_typed: DeclId = .none,
+    gpu_map_chain_typed: DeclId = .none,
+    gpu_zip_map_typed: DeclId = .none,
     gpu_reduce_function_f64: DeclId = .none,
     gpu_matmul_function_f64: DeclId = .none,
     /// `task.prepare`, `task.prepare_in`, `task.start` and `task.start_in`,
@@ -630,6 +632,8 @@ pub const RawAccesses = struct {
             .gpu_binary_typed = rawAccessDecl(program, ast, "linea_gpu_binary_typed", 1),
             .gpu_matmul_map_typed = rawAccessDecl(program, ast, "linea_gpu_matmul_map_typed", 1),
             .gpu_map_reduce_typed = rawAccessDecl(program, ast, "linea_gpu_map_reduce_typed", 2),
+            .gpu_map_chain_typed = rawAccessDecl(program, ast, "linea_gpu_map_chain_typed", 2),
+            .gpu_zip_map_typed = rawAccessDecl(program, ast, "linea_gpu_zip_map_typed", 2),
             .gpu_reduce_function_f64 = rawAccessDecl(program, ast, "linea_gpu_reduce_function_f64", 1),
             .gpu_matmul_function_f64 = rawAccessDecl(program, ast, "linea_gpu_matmul_function_f64", 0),
             .task_unstarted = program.libraryDeclIn("task", "Unstarted") orelse .none,
@@ -851,6 +855,8 @@ pub const RawAccesses = struct {
         if (d == self.gpu_binary_typed) return .zip_typed;
         if (d == self.gpu_matmul_map_typed) return .matmul_map_typed;
         if (d == self.gpu_map_reduce_typed) return .map_reduce_typed;
+        if (d == self.gpu_map_chain_typed) return .map_chain_typed;
+        if (d == self.gpu_zip_map_typed) return .zip_map_typed;
         return null;
     }
 

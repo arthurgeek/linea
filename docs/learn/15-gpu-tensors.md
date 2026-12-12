@@ -157,6 +157,8 @@ Use `gpu.elementwise(body)` to select a callable once for several pairs of
 inputs. Its `prepare_zip` and `prepare_outer` methods create independent
 plans. Each plan observes the inputs supplied to that call, through its own
 completion or discard.
+Call `operation.run_zip(left, right)` to complete a pair immediately or
+use `then_zip_compiled(right, operation)` in a pending or deferred chain.
 
 ## Upload and compute over columnar rows
 
@@ -324,6 +326,108 @@ and check the result against `[68.0, 62.0, 149.0, 152.0]`. When the device is
 unavailable, the program verifies both CPU results and prints
 `GPU: unavailable`. Construction and observation select placement. The
 numerical functions use the same operations on every backend.
+
+## Reuse a compiled tensor operation
+
+Use `tensor.compile_pointwise_chain[I, M, T](first, second)` for two CPU conversions.
+Call the plan's `run(input)` to apply both functions per element and store
+only the final values, using the input's shape and allocator.
+
+For a reusable binary CPU expression, select the callable with
+`tensor.elementwise(body)` and apply the plan with `run_zip(left, right)`.
+Each call pairs equally shaped tensors and allocates the output in the
+left input's domain. The same plan accepts a different shape or rank on
+another call.
+
+Use `tensor.compile_zip_map[L, R, M, T](zip, map)` to compose a CPU binary
+expression with a scalar map. `run(left, right)` calls the map with each
+result of the zip and allocates only the final tensor in the left input's
+domain.
+
+Use `tensor.compile_map_reduce[I, T](map, combine)` to map and reduce a
+CPU tensor. Call `compiled.run(input, seed)` to obtain a scalar in the
+input's allocation domain. The reducer maps values as it visits them and
+allocates only that scalar. Reuse the same plan with another shape, rank,
+or seed.
+
+Use `tensor.compile_matmul_map[I, T](body)` to apply a CPU epilogue to
+each completed matrix product element. The contraction still uses type
+`I`. The epilogue can write type `T` directly into the output matrix
+allocated by the left operand.
+Use `run_batched(left, right)` on the same plan to multiply one pair of
+matrices per leading coordinate. The leading dimensions must match.
+Each rounded matrix element goes directly to the epilogue, with one
+allocation for the full output batch.
+
+Use `gpu.compile_pointwise(body)` when a single scalar function composes
+several admitted helpers. Values passed between those helpers stay inside
+each device invocation.
+
+For two resident inputs, pass a scalar function that calls both helpers to
+`gpu.elementwise`. A nonempty `run_zip(left, right)` allocates only the
+output and submits one dispatch. You can also bind the same inputs with
+`prepare_zip(left, right)` and run the prepared operation with `complete()`.
+
+Compile two pointwise functions together when the second only needs the
+first result for the same element. The intermediate stays inside the
+device invocation. Here the same compiled value accepts tensors of
+different ranks.
+
+On macOS with MoltenVK available, `nix develop --command zig build
+test-gpu-pointwise-fusion` checks the actual Vulkan calls for both forms.
+Each run requires one compute dispatch, one queue submission, and two
+device buffers and allocations, one each for the input and final output.
+
+<!-- guide: check requires an available GPU device -->
+```linea
+import std.gpu
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let operation = gpu.compile_pointwise_chain[Float32, Float32, Float32](double, shift)?
+    defer let device = gpu.Device.open()?
+    defer let vector = device.upload([Float32(3.0), 5.0].as_slice(), [UInt64(2)])?
+    defer let matrix = device.upload([Float32(3.0), 5.0].as_slice(), [UInt64(1), 2])?
+    defer let vector_result = operation.run(vector)?
+    defer let matrix_result = operation.run(matrix)?
+    defer let vector_values = gpu.download(vector_result)?
+    defer let matrix_values = gpu.download(matrix_result)?
+    let expected = [Float32(7.0), 11.0]
+    if vector_values.as_slice() != expected.as_slice() || matrix_values.as_slice() != expected.as_slice() {
+        return .Ok(1)
+    }
+    .Ok(0)
+}
+```
+
+`gpu.compile_zip_map[L, R, M, T](zip, map)` compiles a binary operation
+followed by a scalar map. Call `run_zip(left, right)` on equal-shaped inputs
+or `prepare_zip(left, right)` to defer submission. For nonempty inputs, both
+stages run in one dispatch and allocate only the final tensor in the left
+input's domain.
+
+`gpu.compile_map_reduce[I, T](map, combine)` admits a map and reduction once.
+Call `compiled.run(tensor, seed)` to supply the resident input and its seed.
+Use `then_reduce_compiled(seed, compiled)` to reuse the same kernel in a
+pending chain or deferred plan.
+For a Float32 or Float64 matrix product followed by a pointwise operation,
+use `gpu.compile_matmul_map[I, T](body)` and call `compiled.run(left, right)`.
+The matrix epilogue sees the rounded product elements and can write a
+different admitted element type. Use `then_matmul_compiled(right, compiled)`
+when the left matrix comes from a pending chain or deferred plan.
+
+Compilation selects a kernel without binding a device or allocating tensor
+storage. Running it validates the input shapes and allocates the result in
+the input allocation domain. The same compiled value accepts different
+compatible shapes. Both forms use the reduction and rounding rules of the
+corresponding eager operations.
 
 ## Bounded device arenas
 
@@ -570,10 +674,15 @@ through subsequent stages.
 shape and device. It queues the binary operation on both results and
 retains their observations until completion. Its result uses the left
 allocation domain.
+Use `gpu.zip_pending_compiled(left, right, plan)` to reuse a compiled
+elementwise plan at the join. A plan from `gpu.compile_zip_map` applies
+both callables in that dispatch.
 For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
 If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
 to queue the product without waiting for either input on the calling fiber.
+Use `gpu.matmul_pending_compiled(left, right, plan)` to reuse a compiled
+matrix epilogue at that join.
 `pending.then_reduce_map(initial, map, combine)` uses the same ordered
 reduction as `gpu.reduce_map` and returns a
 pending scalar tensor. Each call still submits its operation and can report
@@ -606,8 +715,12 @@ and `prepare_map_in` forms take a host allocator for the descriptions.
 It can be reclaimed after `submit()` returns.
 
 `gpu.zip_deferred(left, right, body)` joins two nonempty deferred plans of
-the same shape. Use `gpu.matmul_deferred(left, right, body)` for a product of
-two deferred matrices. Its callable receives each rounded dot product.
+the same shape. `gpu.zip_deferred_compiled(left, right, plan)` reuses an admitted
+elementwise plan at the join. Use `gpu.matmul_deferred(left, right, body)`
+for a product of two deferred matrices. Its callable receives each rounded
+dot product.
+`gpu.matmul_deferred_compiled(left, right, plan)` joins the same descriptions
+with a reusable compiled epilogue.
 `gpu.outer_deferred(columns, rows, body)` forms a row-major matrix from two
 deferred vectors. Its callable receives the column element first. Append
 operations to the joined plan or use it as a branch of another join. One call to `submit()` queues the branches and their

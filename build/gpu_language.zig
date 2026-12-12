@@ -1,5 +1,8 @@
 const std = @import("std");
 
+const compiled_pointwise = "runtime/tests/gpu_runtime/numerical_compiled_pointwise.lin";
+const pointwise_chain = "runtime/tests/gpu_runtime/numerical_pointwise_chain.lin";
+
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
@@ -38,6 +41,8 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_control_flow.lin",
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
     "runtime/tests/gpu_runtime/numerical_composition.lin",
+    compiled_pointwise,
+    pointwise_chain,
     "runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin",
     "runtime/tests/gpu_runtime/numerical_map_reduce.lin",
     "runtime/tests/gpu_runtime/numerical_entry_ranges.lin",
@@ -70,6 +75,12 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
+    const wide_chain = command(b, compiler, runtime, "run", pointwise_chain);
+    wide_chain.addArgs(&.{ "--", "--wide" });
+    checked_int64.dependOn(&wide_chain.step);
+    const wide_zip_map = command(b, compiler, runtime, "run", compiled_pointwise);
+    wide_zip_map.addArgs(&.{ "--", "--zip-wide" });
+    checked_int64.dependOn(&wide_zip_map.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -114,7 +125,48 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "GPU arena pipeline preserves the result across reset epochs",
     });
     step.dependOn(&pipeline.step);
+    if (b.graph.host.result.os.tag == .macos) {
+        const fusion = b.step("test-gpu-pointwise-fusion", "Require one compiled pointwise dispatch with only input and output allocations on MoltenVK");
+        for ([_][]const u8{ compiled_pointwise, pointwise_chain }) |path| {
+            const build = command(b, compiler, runtime, "build", path);
+            build.addArgs(&.{ "-O3", "-o" });
+            const name = std.fs.path.stem(path);
+            const binary = build.addOutputFileArg(name);
+            const trace = pointwiseFusionTrace(b, binary, name, "--one-dispatch", "2");
+            fusion.dependOn(&trace.step);
+            if (std.mem.eql(u8, path, compiled_pointwise)) {
+                const zip_trace = pointwiseFusionTrace(b, binary, name, "--zip-one-dispatch", "3");
+                fusion.dependOn(&zip_trace.step);
+            }
+        }
+    }
     return step;
+}
+
+fn pointwiseFusionTrace(b: *std.Build, binary: std.Build.LazyPath, name: []const u8, mode: []const u8, buffer_count: []const u8) *std.Build.Step.Run {
+    const verify = b.addSystemCommand(&.{
+        "/bin/sh", "-c",
+        \\trace=$("$1" "$2" 2>&1) || {
+        \\    printf '%s\n' "$trace" >&2
+        \\    exit 1
+        \\}
+        \\printf '%s\n' "$trace" | awk -v name="$0 $2" -v expected="$3" '
+        \\    /^\[mvk-trace\] vkCmdDispatch(Indirect)?\(/ { dispatches++ }
+        \\    /^\[mvk-trace\] vkQueueSubmit\(/ { submissions++ }
+        \\    /^\[mvk-trace\] vkAllocateMemory\(/ { allocations++ }
+        \\    /^\[mvk-trace\] vkCreateBuffer\(/ { buffers++ }
+        \\    END {
+        \\        printf "%s: %d dispatch, %d submission, %d allocations, %d buffers\n", name, dispatches, submissions, allocations, buffers
+        \\        exit !(dispatches == 1 && submissions == 1 && allocations == expected && buffers == expected)
+        \\    }'
+        ,
+        name,
+    });
+    verify.setEnvironmentVariable("MVK_CONFIG_TRACE_VULKAN_CALLS", "1");
+    verify.addFileArg(binary);
+    verify.addArgs(&.{ mode, buffer_count });
+    verify.has_side_effects = true;
+    return verify;
 }
 
 /// Build the same programs, including admitted device functions and embedded

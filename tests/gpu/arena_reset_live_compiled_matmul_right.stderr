@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/gpu/arena_reset_live_compiled_matmul_right.lin:15:5
+   |
+15 |     &right_arena.reset().unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^ keep this place available until the last use of its observation
+16 |     let pending = plan.submit().unwrap()
+   |                   ---- the observation is still used here
