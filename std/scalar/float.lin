@@ -406,20 +406,29 @@ impl Float64 {
 
 impl Float32 {
     pub fn ln(self: Self) -> Float32 {
+        // An all-ones exponent encodes infinity with a zero fraction.
+        // The highest fraction bit distinguishes a quiet NaN.
+        let quiet_nan_bits = UInt32(2143289344)
+        let negative_infinity_bits = UInt32(4286578688)
+        let positive_infinity_bits = UInt32(2139095040)
         if self.is_nan() || self < 0.0 {
-            return Float32.from_bits(2143289344)
+            return Float32.from_bits(quiet_nan_bits)
         }
         if self == 0.0 {
-            return Float32.from_bits(4286578688)
+            return Float32.from_bits(negative_infinity_bits)
         }
-        if self == Float32.from_bits(2139095040) {
+        if self == Float32.from_bits(positive_infinity_bits) {
             return self
         }
 
-        // Scaling lifts every nonzero subnormal into the normal range.
-        let subnormal = self < Float32.from_bits(8388608)
+        // The exponent starts above 23 fraction bits. Its lowest bit
+        // alone encodes the smallest normal. Scaling by 2^23 normalizes
+        // every positive subnormal and adds 23 to the usual bias of 127.
+        let exponent_unit = UInt32(8388608)
+        let one_bits = UInt32(1065353216)
+        let subnormal = self < Float32.from_bits(exponent_unit)
         let normalized = if subnormal {
-            self * 8388608.0
+            self * Float32(exponent_unit)
         } else {
             self
         }
@@ -429,12 +438,13 @@ impl Float32 {
             Float32(127.0)
         }
         let word = normalized.to_bits()
-        let exponent = Float32((word / UInt32(8388608)) % 256) - bias
-        let fraction = Float32.from_bits(1065353216 + word % UInt32(8388608))
+        let exponent = Float32((word / exponent_unit) % 256) - bias
+        let fraction = Float32.from_bits(one_bits + word % exponent_unit)
 
         // Keep the significand near one so the odd series in z converges
         // quickly and subtraction is exact at both neighbors of one.
-        let halve = fraction > 1.4142135623730951
+        let sqrt_two = Float32(1.4142135623730951)
+        let halve = fraction > sqrt_two
         let m = if halve {
             fraction * 0.5
         } else {
@@ -449,7 +459,11 @@ impl Float32 {
         let square = z * z
         let tail = 0.33333333333333333 + square * (0.2 + square * (0.14285714285714286 + square * (0.11111111111111111 + square * (0.090909090909090909 + square * 0.076923076923076923))))
         let log_m = (2.0 * z) + ((2.0 * z) * square) * tail
-        k * 0.693145751953125 + (log_m + k * 0.0000014286068203094172)
+        // The high part of ln(2) has enough trailing zeros for k times
+        // that part to be exact. Add the remainder to log_m first.
+        let ln_two_high = Float32(0.693145751953125)
+        let ln_two_low = Float32(0.0000014286068203094172)
+        k * ln_two_high + (log_m + k * ln_two_low)
     }
 }
 
