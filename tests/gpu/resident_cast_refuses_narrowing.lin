@@ -1,0 +1,10 @@
+import std.gpu
+import std.tensor
+
+pub fn narrow(input: tensor.Vector[UInt64, gpu.Storage[UInt64]]) -> Result[tensor.Vector[UInt32, gpu.Storage[UInt32]], gpu.GpuError] {
+    gpu.cast(input)
+}
+
+fn main() -> UInt8 {
+    0
+}
