@@ -288,17 +288,13 @@ impl[A: Allocator] FourierBuffers[A] {
     }
 }
 
-fn fourier_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
-    line / stride * width * stride + line % stride
-}
-
 fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
     let count = real.length()
     let stride = plan.stride
     defer var buffers: FourierBuffers[A] = FourierBuffers.new(allocator, width, plan.work)?
     for axis_line in UInt64(0)..(count / width) {
         // Read the entire line before writing its transform to the same cells.
-        let start = fourier_line_origin(axis_line, width, stride)
+        let start = axis_line_origin(axis_line, width, stride)
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
             &buffers.load(coordinate, real[at].fft_widen(), imaginary[at].fft_widen(), inverse)

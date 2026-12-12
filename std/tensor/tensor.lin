@@ -122,6 +122,12 @@ fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Opti
     .Some(.{ count, width = shape[axis], stride })
 }
 
+// Map a line number into checked row-major storage. A changed axis extent
+// may use a different width while keeping the same suffix stride.
+fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
+    line / stride * width * stride + line % stride
+}
+
 @opaque
 struct WindowPlan[let rank: UInt64] {
     input: [UInt64; rank],

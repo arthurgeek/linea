@@ -56,8 +56,8 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
             let stride = line.axis_stride()
             defer var buffers: FourierBuffers[S.Alloc] = FourierBuffers.new(allocator, width, work)?
             for row in UInt64(0)..(line.length() / width) {
-                let start = fourier_line_origin(row, width, stride)
-                let destination = fourier_line_origin(row, bins, stride)
+                let start = axis_line_origin(row, width, stride)
+                let destination = axis_line_origin(row, bins, stride)
                 for coordinate in UInt64(0)..width {
                     &buffers.load(coordinate, source[start + coordinate * stride].fft_widen(), 0.0, false)
                 }
@@ -100,8 +100,8 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
         defer var result = real_fourier_zeroes[S.Alloc, T](allocator, line.length())?
         defer var buffers: FourierBuffers[S.Alloc] = FourierBuffers.new(allocator, width, work)?
         for row in UInt64(0)..(line.length() / width) {
-            let start = fourier_line_origin(row, bins, stride)
-            let destination = fourier_line_origin(row, width, stride)
+            let start = axis_line_origin(row, bins, stride)
+            let destination = axis_line_origin(row, width, stride)
             for coordinate in UInt64(0)..width {
                 let mirrored = coordinate >= bins
                 let bin = if mirrored {

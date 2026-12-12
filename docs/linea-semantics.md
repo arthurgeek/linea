@@ -7723,9 +7723,10 @@ frequency. The omitted frequencies are the conjugates of the stored ones.
 `real.irfft(imaginary, axis, n)` takes that compact representation and
 returns a real tensor with extent `n`. It checks both spectrum shapes and
 the expected stored extent before allocating. It ignores the imaginary
-components at the two real-only frequencies. A singleton preserves the
-real component's bits. Both operations use the real input's allocator and
-the same arithmetic and normalization as the complex transforms.
+component at frequency zero and, for even lengths, at the Nyquist frequency.
+A singleton preserves the real component's bits. Both operations use the real
+input's allocator and the same arithmetic and normalization as the complex
+transforms.
 See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
