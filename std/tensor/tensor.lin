@@ -132,7 +132,7 @@ impl SortPlan {
     }
 
     fn line_origin(self: Self, index: UInt64) -> UInt64 {
-        (index / self.stride) * self.width * self.stride + index % self.stride
+        axis_line_origin(index, self.width, self.stride)
     }
 }
 
