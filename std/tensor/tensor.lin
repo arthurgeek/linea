@@ -61,6 +61,12 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
     }
 }
 
+test "broadcast plan distinguishes the source length from the expanded length" {
+    let plan = broadcast_plan([UInt64(3)], [UInt64(2), 3]).unwrap()
+    testing.assert_eq(plan.source_length(), UInt64(3), "source length included repeated values")?
+    testing.assert_eq(plan.length(), UInt64(6), "expanded length omitted repeated values")?
+}
+
 fn broadcast_extent(left: UInt64, right: UInt64) -> Option[UInt64] {
     if left == right || right == 1 {
         .Some(left)
@@ -519,6 +525,16 @@ impl[T, let rank: UInt64, S: BroadcastStorage[T]] Tensor[T, rank, S] {
         }
         Tensor.from_storage(data, shape)
     }
+}
+
+test "broadcast zip expands a vector on the left over matrix rows" {
+    defer let left = from_slice([Float32(1.0), 2.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let right = matrix([[Float32(10.0), 20.0], [30.0, 40.0], [50.0, 60.0]]).unwrap()
+    let result: Result[Matrix[Float32, Cpu], CpuError] = left.zip_broadcast(right, add_elements)
+    defer let output = result.unwrap()
+    let expected = [Float32(11.0), 22.0, 31.0, 42.0, 51.0, 62.0]
+    testing.assert_eq(output.dimensions(), [UInt64(3), 2], "broadcast zip lost the leading axis")?
+    testing.assert_eq(output.values(), expected.as_slice(), "broadcast zip repeated the wrong elements")?
 }
 
 test "broadcast zip places an equal-shape result in the left allocator without copies" {
