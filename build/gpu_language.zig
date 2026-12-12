@@ -62,6 +62,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
     native_f64.dependOn(&wide.step);
+    const wide_integer_float_cast = command(b, compiler, runtime, "run", cast_program);
+    wide_integer_float_cast.addArgs(&.{ "--", "--int64-float64" });
+    native_f64.dependOn(&wide_integer_float_cast.step);
     const direct_f64 = b.step("test-gpu-float64-direct", "Require strict Float64 execution without Int64 instructions");
     const direct = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
     direct.addArgs(&.{ "--", "--require-direct" });

@@ -63,10 +63,11 @@ input's allocation domain.
 
 For a resident tensor, use `gpu.cast(input)` and annotate the result with
 the destination tensor type. It supports conversions between Float32 and
-Float64, from Int32 and UInt32 to either float type or Int64, and from UInt32
-to UInt64. It keeps the original dimensions and allocates in the same
-device or arena. Float-width changes and conversion to Float32 use ordinary
-scalar rounding. Float64 and 64-bit integer conversions require the device
+Float64, from Int32, UInt32, Int64 and UInt64 to either float type, from Int32
+and UInt32 to Int64, and from UInt32 to UInt64. It keeps the original dimensions
+and allocates in the same device or arena. Float-width changes and
+integer-to-float conversions use ordinary scalar rounding. Float64 and
+64-bit integer conversions require the device
 capabilities used by the corresponding scalar operations.
 
 A CPU `zip_to` applies a typed binary function to tensors with equal

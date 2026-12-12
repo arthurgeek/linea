@@ -59,6 +59,67 @@ fn arena_cast_refusal(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(actual.length() == words.length() && actual[actual.length() - 1] == words[words.length() - 1])
 }
 
+fn wide_integers_to_float32(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let integer_extremes = [Int64.min, -16777219, -1, 0, 16777219, Int64.max]
+    defer let signed = device.upload(integer_extremes.as_slice(), [integer_extremes.length()])?
+    let signed_cast: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = gpu.cast(signed)
+    defer let signed_result = signed_cast?
+    defer let signed_host = gpu.download(signed_result)?
+    let signed_expected = [Float32(-9223372036854775808.0), -16777220.0, -1.0, 0.0, 16777220.0, 9223372036854775808.0]
+    if signed_host.as_slice() != signed_expected.as_slice() {
+        return .Ok(false)
+    }
+
+    var values: [UInt64; 242] = mem.filled(0)
+    var expected: [UInt32; 242] = mem.filled(0)
+    for exponent in UInt64(24)..64 {
+        let power = UInt64(1) << exponent
+        let half = UInt64(1) << (exponent - 24)
+        let float_bits = UInt32(exponent + 127) << 23
+        let index = (exponent - 24) * 6
+        values[index] = power + half - 1
+        values[index + 1] = power + half
+        values[index + 2] = power + half + 1
+        values[index + 3] = power + 3 * half - 1
+        values[index + 4] = power + 3 * half
+        values[index + 5] = power + 3 * half + 1
+        expected[index] = float_bits
+        expected[index + 1] = float_bits
+        expected[index + 2] = float_bits + 1
+        expected[index + 3] = float_bits + 1
+        expected[index + 4] = float_bits + 2
+        expected[index + 5] = float_bits + 2
+    }
+    values[240] = UInt64.max
+    expected[240] = 1602224128
+    defer let unsigned = device.upload(values.as_slice(), [values.length()])?
+    let unsigned_cast: Result[tensor.Vector[Float32, gpu.Storage], gpu.GpuError] = gpu.cast(unsigned)
+    defer let result = unsigned_cast?
+    defer let host = gpu.download(result)?
+    for index in UInt64(0)..values.length() {
+        if host[index].to_bits() != expected[index] {
+            return .Ok(false)
+        }
+    }
+    .Ok(result.dimensions() == [values.length()])
+}
+
+fn wide_integers_to_float64(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let signed_values = [Int64.min, -9007199254740995, 9007199254740993, Int64.max]
+    let unsigned_values = [UInt64(0), 9007199254740993, 9007199254740995, UInt64.max]
+    defer let signed = device.upload(signed_values.as_slice(), [signed_values.length()])?
+    defer let unsigned = device.upload(unsigned_values.as_slice(), [unsigned_values.length()])?
+    let signed_cast: Result[tensor.Vector[Float64, gpu.Storage[Float64]], gpu.GpuError] = gpu.cast(signed)
+    defer let signed_result = signed_cast?
+    let unsigned_cast: Result[tensor.Vector[Float64, gpu.Storage[Float64]], gpu.GpuError] = gpu.cast(unsigned)
+    defer let unsigned_result = unsigned_cast?
+    defer let signed_host = gpu.download(signed_result)?
+    defer let unsigned_host = gpu.download(unsigned_result)?
+    let signed_expected = [Float64(-9223372036854775808.0), -9007199254740996.0, 9007199254740992.0, 9223372036854775808.0]
+    let unsigned_expected = [Float64(0.0), 9007199254740992.0, 9007199254740996.0, 18446744073709551616.0]
+    .Ok(signed_host.as_slice() == signed_expected.as_slice() && unsigned_host.as_slice() == unsigned_expected.as_slice())
+}
+
 fn wide_float_casts(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let shape = [UInt64(4)]
     let values = [Float32(-0.0), Float32.from_bits(1), 1.5, Float32.from_bits(2139095040)]
@@ -108,14 +169,28 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             },
         )
     }
+    if mode == .Some("--int64-float64") {
+        return .Ok(
+            if wide_integers_to_float64(device)? {
+                0
+            } else {
+                6
+            },
+        )
+    }
     if !narrow_float_casts(device)? {
         return .Ok(1)
     }
     if !arena_cast_refusal(device)? {
         return .Ok(4)
     }
-    if mode == .Some("--int64") && !integer_casts(device)? {
-        return .Ok(2)
+    if mode == .Some("--int64") {
+        if !integer_casts(device)? {
+            return .Ok(2)
+        }
+        if !wide_integers_to_float32(device)? {
+            return .Ok(5)
+        }
     }
     .Ok(0)
 }

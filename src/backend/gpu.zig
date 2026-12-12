@@ -629,6 +629,7 @@ const Plan = struct {
     int64_storage: bool = false,
     native_integers: bool = false,
     integer_to_f32: bool = false,
+    wide_integer_to_f32: bool = false,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -799,9 +800,12 @@ const Plan = struct {
                         const input = f.unaryOf(inst);
                         const from = f.typeOf(input);
                         const to = f.typeOf(inst);
+                        const native_operand = native and wideInteger(from);
                         if (!valueOfType(f, input, from) or !valueOfType(f, inst, to) or !to.isFloat() or
-                            (from != .i32 and from != .u32 and (from != .u64 or indices.at(input, inst) == null))) return null;
+                            (from != .i32 and from != .u32 and !native_operand and
+                                (from != .u64 or indices.at(input, inst) == null))) return null;
                         self.integer_to_f32 = self.integer_to_f32 or to == .f32;
+                        self.wide_integer_to_f32 = self.wide_integer_to_f32 or (to == .f32 and native_operand);
                     },
                     .bit_cast => {
                         const input = f.unaryOf(inst);
@@ -1314,6 +1318,8 @@ fn wideCapabilities(strict_f64: bool, int64_storage: bool) []const u8 {
 fn writeIntegerConversionSupport(w: *std.Io.Writer, plan: *const Plan, profile: Profile) !void {
     if (profile == .software and plan.integer_to_f32)
         try w.writeAll(@embedFile("gpu/uint32_to_float32.mlir"));
+    if (profile == .software and plan.wide_integer_to_f32)
+        try w.writeAll(@embedFile("gpu/uint64_to_float32.mlir"));
 }
 
 fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
@@ -1935,7 +1941,23 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const from = f.typeOf(operand);
                     const to = f.typeOf(inst);
                     if (to == .f32 and profile == .software) {
-                        if (from == .i32) {
+                        if (native and from == .i64) {
+                            // Negation modulo 2^64 also represents the magnitude of Int64.min.
+                            try w.print(
+                                \\      %zero{0d} = arith.constant 0 : i64
+                                \\      %negative{0d} = arith.cmpi slt, %v{1d}, %zero{0d} : i64
+                                \\      %negated{0d} = arith.subi %zero{0d}, %v{1d} : i64
+                                \\      %magnitude{0d} = arith.select %negative{0d}, %negated{0d}, %v{1d} : i64
+                                \\      %rounded{0d} = spirv.FunctionCall @linea_u64_to_f32(%magnitude{0d}) : (i64) -> i32
+                                \\      %sign_mask{0d} = arith.constant -2147483648 : i32
+                                \\      %zero_word{0d} = arith.constant 0 : i32
+                                \\      %sign{0d} = arith.select %negative{0d}, %sign_mask{0d}, %zero_word{0d} : i32
+                                \\      %v{0d} = arith.ori %rounded{0d}, %sign{0d} : i32
+                                \\
+                            , .{ n, input });
+                        } else if (native and from == .u64) {
+                            try w.print("      %v{d} = spirv.FunctionCall @linea_u64_to_f32(%v{d}) : (i64) -> i32\n", .{ n, input });
+                        } else if (from == .i32) {
                             // Modular negation produces the unsigned magnitude even for Int32.min.
                             try w.print(
                                 \\      %zero{0d} = arith.constant 0 : i32
@@ -1949,12 +1971,10 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                                 \\
                             , .{ n, input });
                         } else {
-                            const narrow = native and from == .u64;
-                            if (narrow) try w.print("      %narrow{d} = arith.trunci %v{d} : i64 to i32\n", .{ n, input });
-                            try w.print("      %v{d} = spirv.FunctionCall @linea_u32_to_f32(%{s}{d}) : (i32) -> i32\n", .{ n, if (narrow) "narrow" else "v", if (narrow) n else input });
+                            try w.print("      %v{d} = spirv.FunctionCall @linea_u32_to_f32(%v{d}) : (i32) -> i32\n", .{ n, input });
                         }
                     } else {
-                        const operation = if (from == .i32) "sitofp" else "uitofp";
+                        const operation = if (signedInteger(from)) "sitofp" else "uitofp";
                         try w.print("      %v{d} = arith.{s} %v{d} : {s} to {s}\n", .{ n, operation, input, registerType(from, profile, native), registerType(to, profile, native) });
                     }
                 },

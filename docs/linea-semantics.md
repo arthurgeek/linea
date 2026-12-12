@@ -7729,9 +7729,10 @@ and accepts a Float64 NaN only when its bits are already canonical.
 `gpu.cast(input)` converts resident elements in their original shape and
 allocates its result in the input's device or arena. The expected result
 type can select the destination element type. It supports Float32 to Float64
-and Float64 to Float32, Int32 and UInt32 to either floating-point type or
-Int64, and UInt32 to UInt64. The ordinary scalar conversion supplies rounding
-and special-value behavior. Other pairs are rejected during type checking.
+and Float64 to Float32, Int32, UInt32, Int64 and UInt64 to either floating-point
+type, Int32 and UInt32 to Int64, and UInt32 to UInt64. The ordinary scalar
+conversion supplies rounding and special-value behavior. Other pairs are
+rejected during type checking.
 Submission on a device that lacks a required arithmetic profile reports
 `.Unavailable`.
 
