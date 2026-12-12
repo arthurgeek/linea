@@ -78,6 +78,10 @@ reconstructs the input up to rounding. It supports Float32 and Float64
 and allocates in the input's domain. The two triangles must agree.
 A nonpositive rounded diagonal update reports its zero-based index.
 At or near singularity, roundoff can change the sign of a diagonal update.
+Use `a.factor_cholesky()` to retain the decomposition for repeated solves.
+Call `factor.solve(b)` for one right-hand side per column or
+`factor.solve_vector(b)` for a single rank-one input. Each solution uses
+the factor's allocation domain and keeps the shape of the right-hand side.
 
 ## Upload, compute and download
 

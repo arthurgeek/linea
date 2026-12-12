@@ -7682,6 +7682,20 @@ step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
 results have distinct errors. Empty shapes preserve their checked dimensions.
 Even a matrix with zero columns needs a representable row permutation.
 
+`a.cholesky()` requires a finite, square, symmetric CPU Float32 or Float64
+matrix and returns a lower triangular factor `L` with `A = L Lᵀ` up to
+rounding. A nonpositive rounded pivot reports `NotPositiveDefinite` with
+its zero-based index. `a.factor_cholesky()` retains the same factor for
+repeated solves. `factor.solve(b)` solves each column and
+`factor.solve_vector(b)` solves a single rank-one right-hand side.
+Both operations perform forward substitution against `L` and backward
+substitution against its transpose. Each visits contributing terms in
+ascending index order and rounds in the factor's element type. The result
+retains the right-hand shape and uses the factor's allocator. Right-hand
+shape mismatches and nonfinite inputs are refused before allocation.
+Nonfinite substitution results report `NonFiniteResult`. Empty right-hand
+sides retain their checked dimensions.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

@@ -1,0 +1,113 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn rejects[T: Release](sink result: Result[T, tensor.LinearError], expected: tensor.LinearError) -> Bool {
+    match result {
+        Err(actual) => actual == expected,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn solves_known_system() -> Bool {
+    let entries = [Float64(4.0), 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
+    let known = [Float64(1.0), 2.0, 2.0, 0.0, -1.0, 1.0]
+    let answers = [Float64(44.0), -8.0, 129.0, -19.0, -200.0, 66.0]
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let factor = {
+        defer let source = tensor.from_slice_typed_in(allocator.handle(), entries.as_slice(), [UInt64(3), 3]).unwrap()
+        source.factor_cholesky().unwrap()
+    }
+    let before = allocator.attempts()
+    if before != 2 || allocator.outstanding() != 1 {
+        return false
+    }
+    defer let wrong_shape = tensor.from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(2), 1]).unwrap()
+    if !rejects(factor.solve(wrong_shape), .Shape) || allocator.attempts() != before {
+        return false
+    }
+    defer let solution = {
+        defer let other = testing.TestAllocator.open(mem.system()).unwrap()
+        defer let right = tensor.from_slice_typed_in(other.handle(), answers.as_slice(), [UInt64(3), 2]).unwrap()
+        let solved = factor.solve(right).unwrap()
+        if right.values() != answers.as_slice() || other.attempts() != 1 {
+            solved.release()
+            return false
+        }
+        solved
+    }
+    defer let vector = tensor.from_slice_typed([Float64(44.0), 129.0, -200.0].as_slice(), [UInt64(3)]).unwrap()
+    defer let solved_vector = factor.solve_vector(vector).unwrap()
+    if solution.dimensions() != [UInt64(3), 2] || solution.values() != known.as_slice() || solved_vector.values() != [Float64(1.0), 2.0, -1.0].as_slice() || allocator.attempts() != before + 2 {
+        return false
+    }
+    // Recompute B = A X without using either triangular substitution.
+    for row in UInt64(0)..3 {
+        for col in UInt64(0)..2 {
+            var reconstructed = Float64(0.0)
+            for k in UInt64(0)..3 {
+                reconstructed += entries[row * 3 + k] * solution.values()[k * 2 + col]
+            }
+            if reconstructed != answers[row * 2 + col] {
+                return false
+            }
+        }
+    }
+    allocator.fail_at(.Some(before + 3))
+    let live = allocator.outstanding()
+    if !rejects(factor.solve_vector(vector), .Allocation(.Exhausted)) || allocator.outstanding() != live {
+        return false
+    }
+    defer let retried = factor.solve_vector(vector).unwrap()
+    retried.values() == solved_vector.values()
+}
+
+fn rejects_nonfinite_and_preserves_empty() -> Bool {
+    let none: [Float32; 0] = []
+    defer let empty_matrix = tensor.from_slice(none.as_slice(), [UInt64(0), 0]).unwrap()
+    defer let empty_input = tensor.from_slice(none.as_slice(), [UInt64(0), UInt64.max]).unwrap()
+    defer let empty_factor = empty_matrix.factor_cholesky().unwrap()
+    defer let empty = empty_factor.solve(empty_input).unwrap()
+    if empty.dimensions() != [UInt64(0), UInt64.max] || empty.values().length() != 0 {
+        return false
+    }
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let tiny = tensor.matrix_in(allocator.handle(), [[Float32.from_bits(1)]]).unwrap()
+    defer let factor = tiny.factor_cholesky().unwrap()
+    let before = allocator.attempts()
+    let live = allocator.outstanding()
+    defer let invalid = tensor.from_slice([Float32.from_bits(2139095040)].as_slice(), [UInt64(1)]).unwrap()
+    defer let too_large = tensor.from_slice([Float32.from_bits(2139095039)].as_slice(), [UInt64(1)]).unwrap()
+    defer let one = tensor.from_slice([Float32(1.0)].as_slice(), [UInt64(1)]).unwrap()
+    if !rejects(factor.solve_vector(invalid), .NonFiniteInput) || allocator.attempts() != before {
+        return false
+    }
+    if !rejects(factor.solve_vector(too_large), .NonFiniteResult) || allocator.outstanding() != live {
+        return false
+    }
+    rejects(factor.solve_vector(one), .NonFiniteResult) && allocator.attempts() == before + 2 && allocator.outstanding() == live
+}
+
+fn solves_float32_system() -> Bool {
+    defer let source = tensor.matrix([[Float32(2.0), 1.0], [1.0, 2.0]]).unwrap()
+    defer let factor = source.factor_cholesky().unwrap()
+    defer let right = tensor.from_slice([Float32(4.0), 5.0].as_slice(), [UInt64(2)]).unwrap()
+    defer let solution = factor.solve_vector(right).unwrap()
+    (solution.values()[0] - 1.0).abs() <= 0.000001 && (solution.values()[1] - 2.0).abs() <= 0.000001
+}
+
+fn main() -> UInt8 {
+    if !solves_known_system() {
+        return 1
+    }
+    if !rejects_nonfinite_and_preserves_empty() {
+        return 2
+    }
+    if !solves_float32_system() {
+        return 3
+    }
+    0
+}
