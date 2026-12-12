@@ -3,6 +3,23 @@ import std.gpu
 import std.mem
 import std.tensor
 
+fn arena_indexing(device: gpu.Device) -> Bool {
+    let values = [Float32(2.0), 8.0, 9.0, 3.0, 5.0, 1.0, 0.0, 7.0]
+    let expected = [UInt64(1), 0, 0, 1]
+    defer var arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    for _epoch in UInt64(0)..2 {
+        let input = arena.handle().upload(values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+        let coordinates = input.argmax_keep_dims(1).unwrap()
+        defer let host = gpu.download(coordinates).unwrap()
+        if coordinates.dimensions() != [UInt64(2), 1, 2] || host.as_slice() != expected.as_slice() {
+            return false
+        }
+        &arena.reset().unwrap()
+    }
+
+    true
+}
+
 fn main() -> UInt8 {
     let required = env.args().at(1) == .Some("--require-device")
     defer let device = match gpu.Device.open() {
@@ -59,6 +76,9 @@ fn main() -> UInt8 {
     defer let no_lines = empty.argmax[1](1).unwrap()
     if no_lines.dimensions() != [UInt64(0)] {
         return 5
+    }
+    if !arena_indexing(device) {
+        return 7
     }
     0
 }
