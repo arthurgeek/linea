@@ -412,6 +412,22 @@ uses the ordered reduction's existing fold and tree, returning the initial
 value unchanged for empty input. The compiler selects the callable pair
 from reached direct calls.
 
+`Float32.exp()` computes the natural exponential on the host or inside a
+resident tensor map. A single ordinary numerical function works for both
+placements.
+
+<!-- guide: excerpt examples/float32_exp.lin -->
+```linea
+fn exponential(x: Float32) -> Float32 {
+    x.exp()
+}
+```
+
+The [runnable exponential example](../../examples/float32_exp.lin) compares
+host results with a high-precision reference and checks that the device
+returns the same bits. The check includes subnormal results and the
+boundaries for rounding to zero and infinity.
+
 ## Keep a matrix product on the device
 
 For rank-two tensors, `left.matmul(right)` checks that the left column count

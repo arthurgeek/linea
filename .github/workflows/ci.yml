@@ -98,12 +98,11 @@ jobs:
     # the library's and examples' own tests. Without the `slow:` tests the
     # Debug unit tests take about a quarter as long (12 minutes rather than 44
     # on a laptop), which is what a pull request now runs here.
-    # A cold toolchain stamp invalidates the recorded outcomes. In PR #227
-    # the checked corpus was still advancing after 5,624 cases when the
-    # old 180-minute job limit expired. Allow the rest of the corpus,
-    # generated properties, example tests, and outcome cache save to finish
-    # in the same job.
-    timeout-minutes: 240
+    # A cold toolchain stamp invalidates the recorded outcomes. On #229
+    # the checked corpus passed after 227 minutes of job time, but the
+    # independent example tests were still running at the 240-minute limit.
+    # Leave time for those tests and the outcome cache save.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
 

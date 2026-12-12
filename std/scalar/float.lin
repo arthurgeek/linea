@@ -420,6 +420,70 @@ test "a float32 nan is equal to nothing including itself" {
     .Ok(())
 }
 
+// Pack an adjusted exponent into the eight-bit binary32 exponent field.
+// Reducing both inputs before the sum bounds the checked arithmetic.
+fn exp_scale(word: UInt32, adjustment: UInt32) -> Float32 {
+    Float32.from_bits((((word % 256) + (adjustment % 256)) % 256) * 8388608)
+}
+
+impl Float32 {
+    // Shared scalar implementation for host and admitted device code.
+    pub fn exp(self: Self) -> Float32 {
+        if self.is_nan() {
+            return Float32.from_bits(2143289344)
+        }
+        // First binary32 inputs that round the exponential to infinity or zero.
+        if self >= Float32.from_bits(1118925336) {
+            return Float32.from_bits(2139095040)
+        }
+        if self <= Float32.from_bits(3268407733) {
+            return 0.0
+        }
+
+        // At this offset adjacent floats are exactly one apart. The addition
+        // rounds the binary32 approximation to x/log(2) to an integer. The low
+        // bits hold that integer + 256.
+        let offset = Float32(12583168.0)
+        let rounded = self * 1.4426950408889634 + offset
+        let exponent = rounded - offset
+        let word = rounded.to_bits()
+        let biased = word % UInt32(512)
+
+        // The high part has enough trailing zeros that exponent * high is
+        // exact. The second subtraction restores the low part of log(2).
+        let reduced = (self - exponent * 0.693145751953125) - exponent * 0.0000014286068203094172
+        let tail = 0.5 + reduced * (0.16666666666666667 + reduced * (0.041666666666666664 + reduced * (0.008333333333333333 + reduced * (0.001388888888888889 + reduced * 0.0001984126984126984))))
+        let value = 1.0 + (reduced + (reduced * reduced) * tail)
+
+        if biased < 130 {
+            // Scale into the normal range first, so the final multiply
+            // rounds directly to the subnormal representation.
+            // An adjustment of 253 subtracts 3 in the exponent field.
+            return (value * exp_scale(word, 253)) * Float32.from_bits(8388608)
+        }
+        if biased == 384 {
+            return (value * 2.0) * Float32.from_bits(2130706432)
+        }
+        // Add 127 modulo 256 to encode subtracting 129 from the low bits.
+        value * exp_scale(word, 127)
+    }
+}
+
+test "Float32 exponential preserves special values and endpoint rounding" {
+    let positive_infinity = UInt32(2139095040)
+    let negative_infinity = UInt32(4286578688)
+    let canonical_nan = UInt32(2143289344)
+    testing.assert_eq(Float32.exp(-0.0), Float32(1.0), "exp at negative zero differs from one")?
+    testing.assert_eq(Float32.from_bits(positive_infinity).exp().to_bits(), positive_infinity, "exp at infinity changed infinity")?
+    testing.assert_eq(Float32.from_bits(negative_infinity).exp().to_bits(), UInt32(0), "exp at negative infinity differs from positive zero")?
+    testing.assert_eq(Float32.from_bits(4288677121).exp().to_bits(), canonical_nan, "exp did not canonicalize a NaN")?
+    testing.assert_eq(Float32.from_bits(3268407732).exp().to_bits(), UInt32(1), "exp lost the least positive subnormal")?
+    testing.assert_eq(Float32.from_bits(3268407733).exp().to_bits(), UInt32(0), "exp did not round to zero")?
+    testing.assert(Float32.from_bits(1118925335).exp() < Float32.from_bits(positive_infinity), "exp overflowed before its rounding boundary")?
+    testing.assert_eq(Float32.from_bits(1118925336).exp().to_bits(), positive_infinity, "exp did not round to infinity")?
+    testing.assert((Float32.exp(1.0) - Float32(2.718281828459045)).abs() <= 0.000000476837158203125, "exp of one exceeds two ULPs of error")?
+}
+
 impl Float32 {
     // Negate negative values and return positive zero for either zero, so
     // the result never carries a sign. A NaN stays a NaN with its payload,

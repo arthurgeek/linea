@@ -1,0 +1,89 @@
+// Compute the remaining fraction after one time constant of exponential decay.
+import std.gpu
+import std.io
+import std.io.core
+import std.mem
+import std.testing
+
+fn exponential(x: Float32) -> Float32 {
+    x.exp()
+}
+
+fn matches_reference(value: Float32, expected: UInt32, tolerance: UInt32) -> Bool {
+    let word = value.to_bits()
+    let error = if word >= expected {
+        word - expected
+    } else {
+        expected - word
+    }
+    error <= tolerance
+}
+
+struct ExpCase {
+    input: UInt32,
+    expected: UInt32,
+    tolerance: UInt32,
+}
+
+fn reference_cases() -> [ExpCase; 18] {
+    // Finite input words were decoded exactly before a 100-digit decimal
+    // exponential, then the decimal result was rounded to binary32.
+    [
+        ExpCase { input = 0, expected = 1065353216, tolerance = 0 },
+        ExpCase { input = 2147483648, expected = 1065353216, tolerance = 0 },
+        ExpCase { input = 1, expected = 1065353216, tolerance = 0 },
+        ExpCase { input = 2147483649, expected = 1065353216, tolerance = 0 },
+        ExpCase { input = 2139095040, expected = 2139095040, tolerance = 0 },
+        ExpCase { input = 4286578688, expected = 0, tolerance = 0 },
+        ExpCase { input = 4288677121, expected = 2143289344, tolerance = 0 },
+        // Neighbors across the round-to-zero boundary.
+        ExpCase { input = 3268407733, expected = 0, tolerance = 0 },
+        ExpCase { input = 3268407732, expected = 1, tolerance = 0 },
+        ExpCase { input = 3267887104, expected = 27, tolerance = 0 },
+        ExpCase { input = 3266314240, expected = 4320708, tolerance = 2 },
+        ExpCase { input = 3240099840, expected = 943614926, tolerance = 2 },
+        ExpCase { input = 3212836864, expected = 1052531378, tolerance = 2 },
+        ExpCase { input = 3199300120, expected = 1060439283, tolerance = 2 },
+        ExpCase { input = 1051816472, expected = 1068827891, tolerance = 2 },
+        ExpCase { input = 1065353216, expected = 1076754516, tolerance = 2 },
+        // Neighbors across the round-to-infinity boundary.
+        ExpCase { input = 1118925335, expected = 2139094916, tolerance = 2 },
+        ExpCase { input = 1118925336, expected = 2139095040, tolerance = 0 },
+    ]
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let remaining = exponential(Float32(-1.0))
+    io.println("Fraction remaining after one time constant: {remaining}")?
+    .Ok(0)
+}
+
+test "resident Float32 exponential matches CPU bits and the reference" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => {
+            core.eprintln("could not open the GPU: {error}")
+            return testing.assert(false, "GPU opening failed")
+        },
+    }
+    let cases = reference_cases()
+    var values: [Float32; 18] = mem.filled(0.0)
+    for index in UInt64(0)..18 {
+        values[index] = Float32.from_bits(cases[index].input)
+    }
+    defer let input = device.upload(values.as_slice(), [UInt64(18)]).unwrap()
+    defer let result = match input.map(exponential) {
+        Ok(value) => value,
+        Err(error) => {
+            core.eprintln("could not map the exponential on the GPU: {error}")
+            return testing.assert(false, "GPU exponential map failed")
+        },
+    }
+    defer let actual = gpu.download(result).unwrap()
+    for index in UInt64(0)..18 {
+        let cpu = exponential(values[index])
+        testing.assert(matches_reference(cpu, cases[index].expected, cases[index].tolerance), "CPU exponential differs from the reference")?
+        testing.assert_eq(actual[index].to_bits(), cpu.to_bits(), "GPU exponential differs from CPU bits")?
+    }
+}
