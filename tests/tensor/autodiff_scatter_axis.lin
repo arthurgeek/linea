@@ -1,0 +1,91 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn strided_duplicate_updates() -> Bool {
+    let shape = [UInt64(2), 4, 2]
+    let output_shape = [UInt64(2), 3, 2]
+    let samples = [Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    let seeds = [Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    var ids = [UInt32(2), 0, 2, 1]
+    defer let input = tensor.from_slice_typed(samples.as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed(seeds.as_slice(), output_shape).unwrap()
+    defer let eager = input.scatter_add_axis(1, ids.as_slice(), 3).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 3] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    match &tape.scatter_add_axis(leaf, 1, [UInt32(0)].as_slice(), 3) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let _first = &tape.gather_axis(leaf, 1, [UInt32(1)].as_slice()).unwrap()
+    let result = &tape.scatter_add_axis(leaf, 1, ids.as_slice(), 3).unwrap()
+    ids[0] = 1
+    defer let value = tape.value(result).unwrap()
+    defer let adjoints = tape.backward_seeded(result, seed).unwrap()
+    defer let dx = adjoints.value(leaf).unwrap()
+    let expected = [Float64(3.0), 4.0, 7.0, 8.0, 6.0, 8.0, 11.0, 12.0, 15.0, 16.0, 22.0, 24.0]
+    let expected_dx = [Float64(5.0), 6.0, 1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 11.0, 12.0, 7.0, 8.0, 11.0, 12.0, 9.0, 10.0]
+    result == 2 && value.dimensions() == output_shape && eager.values() == expected.as_slice() && value.values() == expected.as_slice() && dx.dimensions() == shape && dx.values() == expected_dx.as_slice()
+}
+
+fn rejects[T: Release](sink result: Result[T, tensor.CpuError], expected: tensor.CpuError) -> Bool {
+    match result {
+        Err(actual) => actual == expected,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn typed_and_allocation_checks() -> Bool {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let input = tensor.from_slice_typed_in(allocator.handle(), [Int32(-5), 7, -3].as_slice(), [UInt64(3)]).unwrap()
+    let indices = [UInt32(0), 1, 0]
+    let before = allocator.attempts()
+    if !rejects(input.scatter_add_axis(0, indices.as_slice(), 1), .Shape) || allocator.attempts() != before {
+        return false
+    }
+    allocator.fail_at(.Some(before + 1))
+    if !rejects(input.scatter_add_axis(0, indices.as_slice(), 2), .Allocation(.Exhausted)) || allocator.outstanding() != 1 {
+        return false
+    }
+    defer let result = input.scatter_add_axis(0, indices.as_slice(), 3).unwrap()
+    input.release()
+    let no_updates: [Int32; 0] = []
+    let no_indices: [UInt32; 0] = []
+    defer let huge = tensor.from_slice_typed_in(allocator.handle(), no_updates.as_slice(), [UInt64(0), UInt64.max / 4 + 1]).unwrap()
+    defer let flags = tensor.from_slice_typed([true, false, false].as_slice(), [UInt64(3)]).unwrap()
+    defer let any = flags.scatter_add_axis(0, indices.as_slice(), 3).unwrap()
+    result.values() == [Int32(-8), 7, 0].as_slice() && any.values() == [true, false, false].as_slice() && rejects(huge.scatter_add_axis(0, no_indices.as_slice(), 1), .Shape) && allocator.attempts() == before + 2
+}
+
+fn rounded_order_and_zero_fill() -> Bool {
+    let data = [Float64(9007199254740992.0), 1.0, -9007199254740992.0]
+    defer let input = tensor.from_slice_typed(data.as_slice(), [UInt64(3)]).unwrap()
+    defer let eager = input.scatter_add_axis(0, [UInt32(0), 0, 0].as_slice(), 2).unwrap()
+    let empty: [Float64; 0] = []
+    let no_indices: [UInt32; 0] = []
+    defer let no_updates = tensor.from_slice_typed(empty.as_slice(), [UInt64(0)]).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 1] = tensor.GradientTape.new()
+    let leaf = &tape.input(no_updates).unwrap()
+    let scatter = &tape.scatter_add_axis(leaf, 0, no_indices.as_slice(), 2).unwrap()
+    let sum = &tape.sum(scatter).unwrap()
+    defer let value = tape.value(scatter).unwrap()
+    defer let gradients = tape.backward(sum).unwrap()
+    defer let dx = gradients.value(leaf).unwrap()
+    eager.values()[0].to_bits() == 0 && eager.values()[1].to_bits() == 0 && value.values() == [Float64(0.0), 0.0].as_slice() && dx.dimensions() == [UInt64(0)]
+}
+
+fn main() -> UInt8 {
+    if !strided_duplicate_updates() {
+        return 1
+    }
+    if !typed_and_allocation_checks() {
+        return 2
+    }
+    if !rounded_order_and_zero_fill() {
+        return 3
+    }
+    0
+}

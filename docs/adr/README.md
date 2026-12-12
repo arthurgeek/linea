@@ -162,7 +162,8 @@ true of a different implementation.
 | [0351](0351-convolution-contracts-reversed-windows.md) | Convolution contracts reversed windows | Accepted. Extends 0349 |
 | [0356](0356-cpu-mean-pooling-uses-the-element-type.md) | CPU mean pooling uses the element type | Accepted. Extends 0350 |
 | [0357](0357-cpu-maximum-selection-keeps-float64-precision.md) | CPU maximum selection keeps Float64 precision | Accepted. Extends 0346 and 0349 |
-| [0358](0358-axis-gather-copies-checked-index-selections.md) | Axis gather copies checked index selections | Accepted |
+| [0358](0358-axis-gather-copies-checked-index-selections.md) | Axis gather copies checked index selections | Accepted. Extended by 0359 |
+| [0359](0359-axis-scatter-adds-updates-in-input-order.md) | Axis scatter adds updates in input order | Accepted. Extends 0358 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |

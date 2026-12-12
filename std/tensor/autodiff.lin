@@ -192,6 +192,7 @@ enum GradientOp[let rank: UInt64] {
     MeanPool(([UInt64; rank], [UInt64; rank])),
     Convolve([UInt64; rank]),
     GatherAxis((UInt64, UInt64)),
+    ScatterAxis((UInt64, UInt64)),
     GatherRows([UInt64; 3]),
     ScatterAddRows([UInt64; 3]),
     Exp,
@@ -472,6 +473,34 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
             &self.values.push(value).unwrap()
         }
         .Ok(&self.record(plan.output, start, plan.count, input, right: 0, operation: .GatherAxis((axis, first))))
+    }
+
+    /// Scatter updates from zero. Backward reads a seed for every update,
+    /// including updates whose indices select the same destination.
+    pub fn scatter_add_axis(inout self: Self, input: UInt64, axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Result[UInt64, GradientError] {
+        if input >= self.nodes.length() {
+            return .Err(.UnknownNode)
+        }
+        let source = copy(self.nodes[input])
+        let (shape, plan) = scatter_axis_plan(source.shape, axis, ids, extent) else {
+            return .Err(.Shape)
+        }
+        let retained = if plan.count == 0 {
+            UInt64(0)
+        } else {
+            ids.length()
+        }
+        let start = self.values.length()
+        &self.reserve_node(plan.source_count)?
+        let first = &self.record_indices(ids, retained)?
+        for _ in UInt64(0)..plan.source_count {
+            &self.values.push(T.cpu_zero()).unwrap()
+        }
+        for index in UInt64(0)..plan.count {
+            let target = start + plan.source_index(ids, index)
+            self.values[target] = self.values[target].cpu_add(self.values[source.start + index])
+        }
+        .Ok(&self.record(shape, start, plan.source_count, input, right: 0, operation: .ScatterAxis((axis, first))))
     }
 
     /// Choose the first maximum of each complete window. Backward adds each
@@ -1082,6 +1111,21 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
                     for index in UInt64(0)..node.count {
                         let target = source.adjoint_start + plan.source_index(ids, index)
                         adjoints[target] = adjoints[target].cpu_add(adjoints[node.adjoint_start + index])
+                    }
+                },
+                ScatterAxis(saved) => {
+                    let source = copy(nodes[node.left])
+                    if source.count == 0 {
+                        continue
+                    }
+                    active[node.left] = true
+                    let (axis, first) = saved
+                    let ids = self.indices.as_slice().subspan(first, source.shape[axis]).unwrap()
+                    let plan = gather_axis_plan(node.shape, axis, ids).unwrap()
+                    for index in UInt64(0)..source.count {
+                        let incoming = node.adjoint_start + plan.source_index(ids, index)
+                        let target = source.adjoint_start + index
+                        adjoints[target] = adjoints[target].cpu_add(adjoints[incoming])
                     }
                 },
                 GatherRows(geometry) => {

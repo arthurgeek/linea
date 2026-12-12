@@ -7771,6 +7771,10 @@ contraction extent contributes zero to each output and has no input gradients.
 needed by backward. The reverse pass adds each seed to its input coordinate
 in row-major output order. Repeated indices each contribute, and unselected
 coordinates retain zero adjoints. Empty results have no input contributions.
+`scatter_add_axis(input, axis, ids, extent)` records the additive scatter
+and saves its indices. Backward sends each update the adjoint of its
+destination. Updates with the same destination each receive that adjoint.
+With no updates, the result is constant and backward does not visit the input.
 `gather_rows` takes a rank-two node and a slice of `UInt32` row indices. It
 validates the indices before recording and owns the indices needed by backward
 evaluation. Backward adds contributions from repeated indices in selection
@@ -7860,6 +7864,17 @@ before allocation, including index validation when other axes make the
 result empty. The owned output uses the source allocator and carries no
 dependency on the index slice.
 See [ADR 0358](adr/0358-axis-gather-copies-checked-index-selections.md).
+
+CPU `tensor.scatter_add_axis(axis, ids, extent)` requires one UInt32 index
+per input coordinate on the selected axis, with each index below `extent`.
+It replaces the selected output extent and starts with zeros. It passes each
+input element to its destination in row-major input order using the element
+type's CPU addition. Integer addition is checked, and Boolean addition is
+disjunction. Repeated destinations accumulate; unselected coordinates keep
+their initial zeros. Invalid geometry and unrepresentable output extents
+report `Shape` before allocation. The output uses the source allocator and
+carries no dependency on the index slice.
+See [ADR 0359](adr/0359-axis-scatter-adds-updates-in-input-order.md).
 
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected

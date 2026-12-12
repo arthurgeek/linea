@@ -441,6 +441,11 @@ selects coordinates along axis one in the order supplied by the UInt32 slice.
 For shape `[2, 3, 4]` and indices `[2, 0, 2, 1]`, the result has shape
 `[2, 4, 4]`. The corresponding tape operation is `&tape.gather_axis(node, 1, ids)`.
 The two selections of coordinate two both contribute to its gradient.
+Use `updates.scatter_add_axis(1, ids, extent)` to add each CPU update to its
+indexed destination along axis one. Repeated destinations add in input order,
+and destinations without updates start and stay at zero.
+`&tape.scatter_add_axis(node, 1, ids, extent)` gives each update the gradient
+of its destination, including when another update used that destination.
 `&tape.scatter_add_rows(updates, ids, row_count)` adds updates into a fresh output
 in source order. Backward gives each update the gradient of its destination row,
 even when several updates share that destination.

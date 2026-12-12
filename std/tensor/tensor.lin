@@ -611,6 +611,7 @@ internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Optio
 
 struct GatherAxisPlan[let rank: UInt64] {
     output: [UInt64; rank],
+    source_count: UInt64,
     source_width: UInt64,
     output_width: UInt64,
     stride: UInt64,
@@ -634,7 +635,17 @@ fn gather_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: 
     var output = copy(input)
     output[axis] = ids.length()
     let count = element_count(output)?
-    .Some(.{ output, source_width = source.width, output_width = ids.length(), stride = source.stride, count })
+    .Some(.{ output, source_count = source.count, source_width = source.width, output_width = ids.length(), stride = source.stride, count })
+}
+
+fn scatter_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Option[([UInt64; rank], GatherAxisPlan[rank])] {
+    if axis >= rank || ids.length() != input[axis] {
+        return .None
+    }
+    var output = copy(input)
+    output[axis] = extent
+    let plan = gather_axis_plan(output, axis, ids)?
+    .Some((output, plan))
 }
 
 @opaque

@@ -1,6 +1,7 @@
 # 358. Axis gather copies checked index selections
 
-Status: Accepted, 2026-12-12.
+Status: Accepted, 2026-12-12. Extended by
+[0359](0359-axis-scatter-adds-updates-in-input-order.md).
 
 ## Context
 

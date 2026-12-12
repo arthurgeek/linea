@@ -803,6 +803,27 @@ impl[T: CpuArithmetic + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank
         Tensor.from_storage(storage, plan.output)
     }
 
+    /// Add updates into a zero-filled result in row-major input order.
+    pub fn scatter_add_axis(self: Self, axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        let (shape, plan) = scatter_axis_plan(self.shape, axis, ids, extent) else {
+            return .Err(.Shape)
+        }
+        if plan.source_count > UInt64.max / T.cpu_bytes() {
+            return .Err(.Shape)
+        }
+        let source = self.data.cpu_values()
+        var values: mem.Vec[T, S.Alloc] = allocate_in(self.data.cpu_allocator(), plan.source_count)?
+        for _ in UInt64(0)..plan.source_count {
+            &values.push(T.cpu_zero()).unwrap()
+        }
+        for index in UInt64(0)..plan.count {
+            let target = plan.source_index(ids, index)
+            values[target] = values[target].cpu_add(source[index])
+        }
+        let storage: Cpu[S.Alloc, T] = .{ values }
+        Tensor.from_storage(storage, shape)
+    }
+
     /// Stably order each axis line using a strict weak comparison.
     pub fn sort_axis_by[F: inout fn(read left: T, read right: T) -> Bool](self: Self, axis: UInt64, inout less: F) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
         let plan = axis_line_plan(self.shape, axis) else {
