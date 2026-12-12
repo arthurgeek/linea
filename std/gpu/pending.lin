@@ -227,12 +227,28 @@ pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
     sink right: Pending[B, T, 2],
     body: fn(value: T) -> V where carries(),
 ) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    matmul_pending_kernel[B, T, V](left, right, mem.gpu_matmul_map_typed(body))
+}
+
+/// Queue a compiled product and epilogue after both pending operands.
+pub fn matmul_pending_compiled[B: mem.GpuResidentBuffer, T: Element, V: Element](
+    sink left: Pending[B, T, 2],
+    sink right: Pending[B, T, 2],
+    plan: CompiledMatmulMap[T, V],
+) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    matmul_pending_kernel[B, T, V](left, right, plan.kernel)
+}
+
+fn matmul_pending_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element](
+    sink left: Pending[B, T, 2],
+    sink right: Pending[B, T, 2],
+    kernel: mem.GpuKernel,
+) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
     let shape = product_shape[V](first.shape, second.shape) else {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }

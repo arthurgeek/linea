@@ -7926,6 +7926,8 @@ domain.
 `gpu.matmul_pending(left, right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
 product. Both operations require the inputs to use the same device.
+`gpu.matmul_pending_compiled(left, right, plan)` uses the same operation
+with an epilogue admitted by `gpu.compile_matmul_map`.
 The successor retains both dependencies through settlement and uses the
 left allocation domain. If its own dispatch succeeds, a failure in either
 input still prevents publication.
@@ -7956,9 +7958,11 @@ no operations can be released or extended and has no `submit` operation.
 of matching shapes and makes a deferred binary map of their results.
 `gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
 of matrices with compatible dimensions and applies the callable to each
-rounded dot product. `gpu.outer_deferred(columns, rows, body)` joins two
-nonempty vector descriptions into a rank-two Cartesian map. The body takes
-the column element first. Each join keeps its operands deferred. The
+rounded dot product. `gpu.matmul_deferred_compiled(left, right, plan)` uses
+the same join with an admitted epilogue.
+`gpu.outer_deferred(columns, rows, body)` joins two nonempty vector
+descriptions into a rank-two Cartesian map. The body takes the column
+element first. Each join keeps its operands deferred. The
 resulting description can take further stages or become either branch of
 another deferred join.
 At submission, the left description is queued before the right. The consumer

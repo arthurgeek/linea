@@ -306,17 +306,33 @@ pub fn matmul_deferred[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allo
     sink right: Deferred[B, T, 2, C, (), Right],
     body: fn(value: T) -> V where carries(),
 ) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    matmul_deferred_kernel[B, T, V, A, C, Left, Right](left, right, mem.gpu_matmul_map_typed(body))
+}
+
+/// Describe a compiled product without queuing either deferred input.
+pub fn matmul_deferred_compiled[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    plan: CompiledMatmulMap[T, V],
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    matmul_deferred_kernel[B, T, V, A, C, Left, Right](left, right, plan.kernel)
+}
+
+fn matmul_deferred_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    kernel: mem.GpuKernel,
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
     defer let first = left
     defer let second = right
     let shape = product_shape[V](first.shape, second.shape) else {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
     let operation: JoinedOperation = .Product(.{ rows = shape[0], inner = first.shape[1], columns = shape[1], output_bytes = mem.gpu_size[V]() })
-    join_deferred[B, T, T, V, 2, 2, A, C, Left, Right](first, second, shape, kernel, operation)
+    join_deferred[B, T, T, V, 2, 2, A, C, Left, Right](first, second, shape, copy(kernel), operation)
 }
 
 /// Form a row-major matrix from two deferred axes, evaluating both on the device.

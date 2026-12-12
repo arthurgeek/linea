@@ -681,6 +681,8 @@ For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
 If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
 to queue the product without waiting for either input on the calling fiber.
+Use `gpu.matmul_pending_compiled(left, right, plan)` to reuse a compiled
+matrix epilogue at that join.
 `pending.then_reduce_map(initial, map, combine)` uses the same ordered
 reduction as `gpu.reduce_map` and returns a
 pending scalar tensor. Each call still submits its operation and can report
@@ -715,6 +717,8 @@ It can be reclaimed after `submit()` returns.
 `gpu.zip_deferred(left, right, body)` joins two nonempty deferred plans of
 the same shape. Use `gpu.matmul_deferred(left, right, body)` for a product of
 two deferred matrices. Its callable receives each rounded dot product.
+`gpu.matmul_deferred_compiled(left, right, plan)` joins the same descriptions
+with a reusable compiled epilogue.
 `gpu.outer_deferred(columns, rows, body)` forms a row-major matrix from two
 deferred vectors. Its callable receives the column element first. Append
 operations to the joined plan or use it as a branch of another join. One call to `submit()` queues the branches and their
