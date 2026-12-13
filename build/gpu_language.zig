@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const pending_batched_matmul = "runtime/tests/gpu_runtime/pending_batched_matmul.lin";
+
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
@@ -87,6 +89,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     broadcast_zip.dependOn(&broadcast_tests.step);
     broadcast_zip.dependOn(&broadcast_shape.step);
     step.dependOn(&broadcast_shape.step);
+    const batched = command(b, compiler, runtime, "run", pending_batched_matmul);
+    batched.addArgs(&.{ "--", "--require-device" });
+    step.dependOn(&batched.step);
     const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
@@ -118,6 +123,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
+        "gpu.pending batched products preserve batch order and reject oversized results",
         "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.resident batched matmul isolates batch offsets and initializes empty contractions",
@@ -166,7 +172,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs ++ checked_wide_programs) |path| {
+    for (programs ++ checked_wide_programs ++ [_][]const u8{pending_batched_matmul}) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));
