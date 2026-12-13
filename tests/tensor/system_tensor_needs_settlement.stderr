@@ -1,4 +1,4 @@
-error[O-Leak]: `owned` (a linear `tensor.Tensor[Float32, 2, tensor.Cpu[mem.SystemAllocator]]`) is still owned when this path leaves
+error[O-Leak]: `owned` (a linear `tensor.Tensor[Float32, 2, tensor.Cpu[mem.SystemAllocator, Float32]]`) is still owned when this path leaves
  --> tests/tensor/system_tensor_needs_settlement.lin:4:9
   |
 4 |     let owned = tensor.matrix([[Float32(1.0)]]).unwrap()
