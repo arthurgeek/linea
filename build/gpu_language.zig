@@ -148,6 +148,14 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "GPU arena pipeline preserves the result across reset epochs",
     });
     step.dependOn(&pipeline.step);
+    const named_reductions = b.step("test-gpu-named-reductions", "Require resident named sum and max on a real GPU");
+    const axes = hardwareTests(b, compiler, runtime, "examples/tensor_axis_reduction.lin", "resident named reductions", &.{
+        "resident named reductions preserve strict sum order and maximum value bits",
+        "resident named reductions fold nonadjacent axes and seed empty groups",
+    });
+    axes.addArg("-O3");
+    named_reductions.dependOn(&axes.step);
+    step.dependOn(&axes.step);
     return step;
 }
 
