@@ -1,8 +1,9 @@
 GET /health answers ok, and POST /echo sends the text of a JSON message back
 as JSON. The server listens until the transcript stops it.
 
-  $ port=$((20000 + $$ % 20000)); linea run "$LINEA_ROOT"/examples/hello_http.lin -- $port > server.log 2>&1 & server=$!
-  $ for i in $(seq 2400); do curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$port/health" && break; kill -0 $server 2>/dev/null || break; sleep 0.05; done
+  $ : > server.log; linea run "$LINEA_ROOT"/examples/hello_http.lin -- 0 > server.log 2>&1 & server=$!
+  $ for i in $(seq 2400); do grep -q '^listening on http://127[.]0[.]0[.]1:[0-9][0-9]*$' server.log && break; kill -0 $server 2>/dev/null || break; sleep 0.05; done
+  $ port=$(sed -n 's!^listening on http://127[.]0[.]0[.]1:!!p' server.log); test -n "$port" && test "$port" -gt 0
   $ curl -s --max-time 30 -w ' %{http_code}\n' "http://127.0.0.1:$port/health"
   ok 200
   $ curl -s --max-time 30 -H 'Content-Type: application/json' -X POST --data '{"text":"hello"}' "http://127.0.0.1:$port/echo"

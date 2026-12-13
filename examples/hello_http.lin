@@ -140,14 +140,20 @@ fn serve(port: UInt16) -> UInt8 {
         io.eprintln("{error}")
         return 1
     }
-    io.eprintln("listening on http://127.0.0.1:{port}")
-    // `listen_and_serve` opens the listener and answers many requests at once
-    // until it fails. Each serving task builds its own router with
-    // `serving_router`, so no router is reached by two tasks, and a task
-    // whose router is refused ends serving before a connection is accepted.
-    // One `else` handles a failure to listen, a refused route and a failure
-    // while serving.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router, on: execution) else |error| {
+    // Port zero asks the OS to choose a free port. Keep the listener open
+    // from the moment it binds until the serving tasks finish.
+    let listener = net.listen(net.loopback(port), backlog: net.Backlog(1024)) else |error| {
+        io.eprintln("listening failed: {error}")
+        return 1
+    }
+    let bound = listener.local_address() else |error| {
+        match listener.close() { _ => {} }
+        io.eprintln("listening failed: {error}")
+        return 1
+    }
+    io.eprintln("listening on http://127.0.0.1:{bound.port}")
+    // Each serving task builds its own router before accepting requests.
+    let _ = http.serve(listener, serving_router, on: execution) else |error| {
         io.eprintln("{error}")
         return 1
     }
