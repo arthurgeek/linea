@@ -144,6 +144,17 @@ fn numerical_operations(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(product_host[0] == 5.0 && product_host[1] == 5.0 && product_host[2] == 11.0 && product_host[3] == 13.0)
 }
 
+fn wide_batches(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    // Narrowing to Float32 loses the unit in the first dot product.
+    let a = [Float64(16777217.0), -16777216.0, 3.0, 4.0]
+    let b = [Float64(1.0), 1.0, -2.0, 5.0]
+    defer let left = device.upload(a.as_slice(), [UInt64(2), 1, 2])?
+    defer let right = device.upload(b.as_slice(), [UInt64(2), 2, 1])?
+    defer let product = left.batched_matmul(right)?
+    defer let host = gpu.download(product)?
+    .Ok(host.length() == 2 && host[0] == 1.0 && host[1] == 14.0)
+}
+
 fn strict_arithmetic(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let operands = [
         Float64.from_bits(0), // positive zero
@@ -244,7 +255,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     }
     match numerical_operations(device) {
         Ok(correct) => .Ok(
-            if correct && strict_arithmetic(device)? && strict_division(device)? && exceptional_containers(device)? {
+            if correct && wide_batches(device)? && strict_arithmetic(device)? && strict_division(device)? && exceptional_containers(device)? {
                 0
             } else {
                 2

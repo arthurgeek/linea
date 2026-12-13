@@ -10225,7 +10225,10 @@ const Checker = struct {
         return helpTypeName(self.sink.arena, self.ast, self.program, self.res, &pool, self.current, t, missing);
     }
 
-    fn typeName(self: *const Checker, t: TypeId) std.mem.Allocator.Error![]const u8 {
+    // Keep the by-value type pool view in the diagnostic path. Inlining
+    // this into recursive expression checks reserves its stack space at
+    // every nesting level, even when the program needs no diagnostic.
+    noinline fn typeName(self: *const Checker, t: TypeId) std.mem.Allocator.Error![]const u8 {
         const pool = self.builder.view();
         return writtenTypeName(self.sink.arena, self.ast, self.program, self.res, &pool, self.current, t);
     }

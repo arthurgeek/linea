@@ -3469,8 +3469,8 @@ static const unsigned char broadcast_image[] __attribute__((aligned(4))) = {
 #include <gpu_broadcast.inc>
 };
 
-long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
-                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes) {
+long linea_gpu_copy_strided(unsigned long input, unsigned long output, unsigned long shape_at,
+                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes, unsigned long first) {
     struct gpu_buffer *source = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *target = (struct gpu_buffer *)(uintptr_t)output;
     if (!source || !target || source->device != target->device ||
@@ -3479,22 +3479,23 @@ long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned lon
     const unsigned long output_words = target->bytes / 4;
     if (output_words > UINT32_MAX || source->bytes / 4 > UINT32_MAX || rank > UINT32_MAX / 2)
         return -EOVERFLOW;
+    const unsigned long source_count = source->bytes / element_bytes;
+    if (output_words && first >= source_count) return -EINVAL;
     const struct gpu_kernel_selection image = {
         .image = broadcast_image, .bytes = sizeof(broadcast_image),
         .input_bytes = 4, .right_bytes = 4, .output_bytes = 4, .linear_grid = 1,
     };
-    const uint32_t push[4] = { (uint32_t)output_words, (uint32_t)rank, (uint32_t)(element_bytes / 4), 0 };
+    const uint32_t push[4] = { (uint32_t)output_words, (uint32_t)rank, (uint32_t)(element_bytes / 4), output_words ? (uint32_t)first : 0 };
     const unsigned long groups = ceil_div(output_words, gpu_workgroup_width);
     if (!output_words)
         return gpu_dispatch(input, input, output, image, "linea_broadcast", push, sizeof(push), 0, 0, NULL, NULL);
 
-    const unsigned long source_count = source->bytes / element_bytes;
     const unsigned long target_count = target->bytes / element_bytes;
-    if (!source_count || (rank && (!shape_at || !strides_at))) return -EINVAL;
+    if (rank && (!shape_at || !strides_at)) return -EINVAL;
     const uint64_t *dimensions = (const uint64_t *)(uintptr_t)shape_at;
     const uint64_t *strides = (const uint64_t *)(uintptr_t)strides_at;
     unsigned long count = 1;
-    uint64_t last = 0;
+    uint64_t last = first;
     for (unsigned long axis = 0; axis < rank; ++axis) {
         const uint64_t extent = dimensions[axis], stride = strides[axis];
         if (!extent || extent > target_count / count || stride > UINT32_MAX) return -EINVAL;
@@ -3629,6 +3630,62 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns) {
     return submit_matmul(left, right, output, kernel, rows, inner, columns, NULL, NULL);
+}
+
+static long submit_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns,
+                                  struct gpu_submission *prior, struct gpu_submission *right_prior) {
+    if (!left || !right || !output || !kernel) return -EINVAL;
+    /* When all three products have zero elements, no dimension reaches a shader. */
+    if (!batches || (!rows && !columns) || (!inner && (!rows || !columns))) {
+        batches = rows = inner = columns = 0;
+    }
+    struct gpu_matrix_geometry geometry;
+    if (!matrix_geometry(rows, inner, columns, &geometry) || batches > UINT32_MAX ||
+        (geometry.left && batches > UINT32_MAX / geometry.left) ||
+        (geometry.right && batches > UINT32_MAX / geometry.right) ||
+        (geometry.result && batches > UINT32_MAX / geometry.result)) return -EOVERFLOW;
+
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
+    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
+    struct gpu_kernel_selection image;
+    long status = kernel_image(a->device, kernel, 1u << 2, &image);
+    if (status < 0) return status;
+    const unsigned long count = batches * geometry.result;
+    if (batches * geometry.left > a->bytes / image.input_bytes ||
+        batches * geometry.right > b->bytes / image.right_bytes ||
+        count > c->bytes / image.output_bytes) return -EINVAL;
+
+    /* The tiled classifier addresses a single matrix. The strict entry
+     * computes its batch from the flat output row. */
+    image.matrix_minimum = 0;
+    const uint32_t push[4] = { (uint32_t)count, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
+    return gpu_dispatch(left, right, output, image, "linea_batched_matmul", push, sizeof(push),
+                        ceil_div(count, gpu_workgroup_width), 0, prior, right_prior);
+}
+
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                             unsigned long kernel, unsigned long batches, unsigned long rows,
+                             unsigned long inner, unsigned long columns) {
+    return submit_batched_matmul(left, right, output, kernel, batches, rows, inner, columns, NULL, NULL);
+}
+
+long linea_gpu_batched_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns) {
+    if (!left_pending || !right_pending) return -EINVAL;
+    struct gpu_submission *left_prior = (struct gpu_submission *)(uintptr_t)left_pending;
+    struct gpu_submission *right_prior = (struct gpu_submission *)(uintptr_t)right_pending;
+    long result = submit_batched_matmul(left, right, output, kernel, batches, rows, inner, columns,
+                                       left_prior, right_prior);
+    if (result >= 0) {
+        submission_release(left_prior);
+        submission_release(right_prior);
+    }
+    return result;
 }
 
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,

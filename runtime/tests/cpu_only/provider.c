@@ -17,6 +17,7 @@ int main(void) {
     assert(linea_gpu_buffer_like(0) == -ENODEV);
     assert(linea_gpu_buffer_sized_like(0, 0) == -ENODEV);
     assert(linea_gpu_result_buffer_sized_like(0, 0) == -ENODEV);
+    assert(linea_gpu_copy_strided(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_upload(0, 0, 0) == -ENODEV);
     assert(linea_gpu_download_owned(0, 0) == -ENODEV);
     assert(linea_gpu_download_into(0, 0, 0) == -ENODEV);
@@ -28,6 +29,7 @@ int main(void) {
     assert(output == 37);
     assert(linea_gpu_reduce(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_batched_matmul(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_uniform(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_zip(0, 0, 0, 0, 0) == -ENODEV);
@@ -36,6 +38,7 @@ int main(void) {
     assert(linea_gpu_reduce_after(0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul_after(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul_join(0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_batched_matmul_join(0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_outer_words(0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_outer_join(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     linea_gpu_close(0);

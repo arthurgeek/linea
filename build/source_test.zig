@@ -198,15 +198,18 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
 test "CI disables hosted crash collection before running fault tests" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
-    for ([_][]const u8{ "check", "optimised-unit", "optimised-corpus", "sanitize" }) |name| {
+    for ([_][]const u8{ "check", "optimised-unit", "optimised-corpus", "sanitize", "fibers" }) |name| {
         const job = try workflowJob(workflow, name);
         const setup = try stepText(job, "Disable runner core dumps");
         try testing.expectEqualStrings(
             "- name: Disable runner core dumps\n        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=",
             std.mem.trimStart(u8, setup, " "),
         );
-        const resources = try stepText(job, "Record runner resources");
-        try testing.expect(@intFromPtr(setup.ptr) < @intFromPtr(resources.ptr));
+        const before = try stepText(job, if (std.mem.eql(u8, name, "fibers"))
+            "Contexts, parks, kernel completions and fault recovery"
+        else
+            "Record runner resources");
+        try testing.expect(@intFromPtr(setup.ptr) < @intFromPtr(before.ptr));
     }
 }
 

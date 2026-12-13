@@ -1,6 +1,6 @@
 // One invocation computes one row-major output, visiting k in ascending
 // order. Each product and addition rounds separately through strict helpers.
-  spirv.func @linea_matmul() "None" {
+  spirv.func @$entry$() "None" {
     %acc = spirv.Variable : !spirv.ptr<$value_type$, Function>
     %position = spirv.Variable : !spirv.ptr<i32, Function>
     %z = spirv.Constant 0 : i32
@@ -25,7 +25,7 @@
       %row = spirv.UDiv %i, %columns : i32
       %column = spirv.UMod %i, %columns : i32
       %base = spirv.IMul %row, %inner : i32
-      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
+$right_base$      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
       %right = spirv.mlir.addressof @right : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
       %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[output_word]], stride=[[output_stride]]> [0])>, StorageBuffer>
 $initialize$
@@ -39,8 +39,7 @@ $initialize$
       ^body:
         %ai = spirv.IAdd %base, %k : i32
         %bbase = spirv.IMul %k, %columns : i32
-        %bi = spirv.IAdd %bbase, %column : i32
-        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
+$right_index$        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
         %bp = spirv.AccessChain %right[%z, %bi] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
         %a = spirv.Load "StorageBuffer" %ap : [[word]]
         %b = spirv.Load "StorageBuffer" %bp : [[word]]
@@ -64,5 +63,5 @@ $store$
     }
     spirv.Return
   }
-  spirv.EntryPoint "GLCompute" @linea_matmul, @global, @dispatch_groups
-  spirv.ExecutionMode @linea_matmul "LocalSize", 64, 1, 1
+  spirv.EntryPoint "GLCompute" @$entry$, @global, @dispatch_groups
+  spirv.ExecutionMode @$entry$ "LocalSize", 64, 1, 1
