@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2068 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2072 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -400,6 +400,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.resident Float32 logarithm matches CPU bits and a decimal oracle
+  GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
@@ -1804,6 +1805,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.axis reduction plan counts groups even when the selected axis is empty
+  ok    tensor.broadcast plan distinguishes the source length from the expanded length
+  ok    tensor.broadcast zip expands a vector on the left over matrix rows
+  ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
   ok    tensor.element count handles scalar empty and overflowing dimensions
   ok    tensor.permutation plan maps output coordinates to input strides
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
@@ -2073,4 +2077,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2054 passed, 0 failed
+  non-GPU: 2057 passed, 0 failed

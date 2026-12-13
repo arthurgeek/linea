@@ -7658,7 +7658,25 @@ allocating output storage. The result is owned, preserves element bits, and
 uses the input's allocation domain. Device broadcasting copies one or two
 32-bit words per element on the device and needs no 64-bit arithmetic profile.
 An incompatible or overflowing shape reports the storage's shape error.
+`BroadcastPlan.source_length()` reports the checked input element count.
+Built-in CPU and resident storage reject a forwarded plan if its source
+count differs from the buffer length, before allocating output storage.
 See [ADR 0337](adr/0337-tensor-reshape-and-broadcast-preserve-storage-placement.md).
+
+`left.zip_broadcast(right, combine)` aligns the input axes from the trailing
+end, treating absent leading axes as extent one. Aligned extents agree if
+they are equal or either is one. A one paired with another extent takes the
+other extent, including zero. The result rank must equal the larger input
+rank and can be supplied by the expected result type. Incompatible axes,
+a different output rank, and overflowing element counts report the
+storage's shape error before broadcast allocations or submissions.
+
+The operation combines aligned elements with `left` as the first operand
+and `right` as the second, using the existing zip arithmetic rules. Its
+owned result uses the left allocation domain. Expanded temporary storage
+uses the corresponding input's domain and is settled after use. Operands with
+the result's element count are read by the zip in their existing flat
+order. The existing `zip_with` requires identical input shapes.
 
 `tensor.permute_axes(axes)` is available to storage implementing
 `PermutationStorage[T]`. The fixed-length list maps each output axis to an input
