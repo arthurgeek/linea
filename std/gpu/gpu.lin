@@ -675,6 +675,17 @@ test "resident batched matmul rejects mismatched storage and overflowing output 
     defer let left = device.upload(empty.as_slice(), [UInt64(1), UInt64.max, 0]).unwrap()
     defer let right = device.upload(empty.as_slice(), [UInt64(1), 0, 1]).unwrap()
     testing.assert(batched_shape_error(left.batched_matmul(right)), "output byte overflow did not return Shape")?
+
+    let integers = [Int32(2), 3]
+    defer let batches = device.upload(integers.as_slice(), [UInt64(2), 1, 1]).unwrap()
+    let refused = match batches.batched_matmul(batches) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+    testing.assert(refused, "valid integer batches must report an unsupported resident product")?
 }
 
 @copyable
