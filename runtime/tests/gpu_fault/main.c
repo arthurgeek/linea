@@ -1811,27 +1811,48 @@ static void narrowing(void) {
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, UINT32_MAX, 2, 1) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 1, UINT32_MAX, 2) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, UINT32_MAX, 1, 2) == -EOVERFLOW);
+    const unsigned long batched = (uintptr_t)&kernel;
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, 0, 1, 1, 1, 1) == -EINVAL);
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, wide, 1, 1, 1) == -EOVERFLOW);
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, UINT32_MAX, 0, 1) == -EOVERFLOW);
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, 1, UINT32_MAX, 1) == -EOVERFLOW);
+    REQUIRE(linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 5, 2, 2, 2) == -EINVAL);
+    long product = linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, 2, 2, 2, 2);
+    REQUIRE(product > 0 && linea_gpu_wait((unsigned long)product) == 0);
+    linea_gpu_submission_drop((unsigned long)product);
+    long empty = linea_gpu_batched_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, batched, wide, 0, wide, 0);
+    REQUIRE(empty > 0 && linea_gpu_wait((unsigned long)empty) == 0);
+    linea_gpu_submission_drop((unsigned long)empty);
     owners(d, a, b, c); clean();
 }
 
-static void broadcast_checks_geometry_before_dispatch(void) {
+static void strided_copy_checks_geometry_before_dispatch(void) {
     reset();
     const long d = device(), input = buffer(d), output = buffer(d);
     const uint64_t extent[] = {4, 4}, strides[] = {4, 1};
     const uint64_t bad_stride[] = {8, 1}, short_extent[] = {1, 4}, zero_extent[] = {0, 4};
     const unsigned long at = (uintptr_t)extent, index = (uintptr_t)strides;
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, at, index, 2, 2) == -EINVAL);
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, (uintptr_t)short_extent, index, 2, 4) == -EINVAL);
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, (uintptr_t)zero_extent, index, 2, 4) == -EINVAL);
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, at, (uintptr_t)bad_stride, 2, 4) == -EINVAL);
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, at, index, UINT32_MAX, 4) == -EOVERFLOW);
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, 0, 0, 2, 4) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, 2, 2, 0) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, (uintptr_t)short_extent, index, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, (uintptr_t)zero_extent, index, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, (uintptr_t)bad_stride, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, UINT32_MAX, 4, 0) == -EOVERFLOW);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, 0, 0, 2, 4, 0) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, 2, 4, 1) == -EINVAL);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, 2, 4, 16) == -EINVAL);
     state.fail_cpu = state.cpu_calls + 1;
-    REQUIRE(linea_gpu_broadcast((unsigned long)input, (unsigned long)output, at, index, 2, 4) == -ENOMEM);
+    REQUIRE(linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, 2, 4, 0) == -ENOMEM);
     state.fail_cpu = 0;
-    const long job = linea_gpu_broadcast((unsigned long)input, (unsigned long)output, at, index, 2, 4);
+    const long job = linea_gpu_copy_strided((unsigned long)input, (unsigned long)output, at, index, 2, 4, 0);
     REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
+    const uint64_t slice_extent[] = {2, 2};
+    const long slice = linea_gpu_buffer_new((unsigned long)d, 16);
+    REQUIRE(slice > 0);
+    const long cropped = linea_gpu_copy_strided((unsigned long)input, (unsigned long)slice, (uintptr_t)slice_extent, index, 2, 4, 5);
+    REQUIRE(cropped > 0 && linea_gpu_wait((unsigned long)cropped) == 0);
+    linea_gpu_submission_drop((unsigned long)cropped);
+    linea_gpu_buffer_drop((unsigned long)slice);
     owners(d, input, output, 0);
     clean();
 }
@@ -4124,7 +4145,7 @@ static void long_dependent_chains(int report) {
     }
 }
 
-enum dependent_join_kind { dependent_zip_join, dependent_matmul_join, dependent_outer_join };
+enum dependent_join_kind { dependent_zip_join, dependent_matmul_join, dependent_batched_matmul_join, dependent_outer_join };
 
 static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, unsigned long b,
                                unsigned long left, unsigned long right, unsigned long output,
@@ -4132,6 +4153,7 @@ static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, u
     switch (kind) {
         case dependent_zip_join: return linea_gpu_zip_join(a, b, left, right, output, kernel, 1);
         case dependent_matmul_join: return linea_gpu_matmul_join(a, b, left, right, output, kernel, 1, 1, 1);
+        case dependent_batched_matmul_join: return linea_gpu_batched_matmul_join(a, b, left, right, output, kernel, 2, 1, 1, 1);
         case dependent_outer_join: return linea_gpu_outer_join(a, b, left, right, output, kernel, 1, 1);
     }
     abort();
@@ -4139,7 +4161,9 @@ static long submit_binary_join(enum dependent_join_kind kind, unsigned long a, u
 
 static void dependent_binary_join(enum dependent_join_kind kind) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
-    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), kind == dependent_matmul_join ? 2u : 1u};
+    const int matrix = kind == dependent_matmul_join || kind == dependent_batched_matmul_join;
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), matrix ? 2u : 1u};
+    const unsigned long count = kind == dependent_batched_matmul_join ? 2 : 1;
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         reset();
         state.selective_completion = 1;
@@ -4148,8 +4172,8 @@ static void dependent_binary_join(enum dependent_join_kind kind) {
         const unsigned long left = (unsigned long)buffer((long)d);
         const unsigned long right = (unsigned long)buffer((long)d);
         const unsigned long output = (unsigned long)buffer((long)d);
-        const long a = linea_gpu_map(input, left, (uintptr_t)&unary, 1);
-        const long b = linea_gpu_map(input, right, (uintptr_t)&unary, 1);
+        const long a = linea_gpu_map(input, left, (uintptr_t)&unary, count);
+        const long b = linea_gpu_map(input, right, (uintptr_t)&unary, count);
         REQUIRE(a > 0 && b > 0);
         const unsigned left_fence = ID(((struct gpu_submission *)(uintptr_t)a)->recording.fence);
         const unsigned right_fence = ID(((struct gpu_submission *)(uintptr_t)b)->recording.fence);
@@ -4193,6 +4217,49 @@ static void dependent_binary_join(enum dependent_join_kind kind) {
         owners((long)d, (long)input, (long)left, (long)right);
         clean();
     }
+}
+
+static void empty_batched_join_reports_predecessor_failure(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel matrix = {image_words, sizeof(image_words), 2};
+    reset();
+    state.selective_completion = 1;
+    const unsigned long d = (unsigned long)device();
+    const unsigned long input = (unsigned long)buffer((long)d);
+    const unsigned long left = (unsigned long)buffer((long)d);
+    const unsigned long right = (unsigned long)buffer((long)d);
+    const unsigned long output = (unsigned long)buffer((long)d);
+    const long a = linea_gpu_map(input, left, (uintptr_t)&unary, 2);
+    const long b = linea_gpu_map(input, right, (uintptr_t)&unary, 2);
+    REQUIRE(a > 0 && b > 0);
+    const unsigned left_fence = ID(((struct gpu_submission *)(uintptr_t)a)->recording.fence);
+    const unsigned right_fence = ID(((struct gpu_submission *)(uintptr_t)b)->recording.fence);
+    submission_retain((struct gpu_submission *)(uintptr_t)a);
+    const long joined = linea_gpu_batched_matmul_join((unsigned long)a, (unsigned long)b, left, right,
+        output, (uintptr_t)&matrix, 2, 1, 1, 0);
+    REQUIRE(joined > 0);
+    const struct gpu_submission *join = (struct gpu_submission *)(uintptr_t)joined;
+    REQUIRE(!join->recording.fence && join->right_predecessor == (struct gpu_submission *)(uintptr_t)b);
+    uint32_t word;
+    REQUIRE(linea_gpu_buffer_read(output, &word, sizeof(word)) == -EBUSY);
+    lock_state();
+    REQUIRE(state.queue_submits == 2);
+    state.fence_allowed[left_fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)a) == 0);
+    linea_gpu_submission_drop((unsigned long)a);
+    REQUIRE(linea_gpu_buffer_read(output, &word, sizeof(word)) == -EBUSY);
+    lock_state();
+    state.fence_results[right_fence] = VK_ERROR_DEVICE_LOST;
+    state.fence_allowed[right_fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)joined) == -EIO);
+    linea_gpu_submission_drop((unsigned long)joined);
+    linea_gpu_buffer_drop(output);
+    owners((long)d, (long)input, (long)left, (long)right);
+    clean();
 }
 
 static void dependent_zip(void) {
@@ -4731,6 +4798,8 @@ int main(int argc, char **argv) {
     dependent_zip();
     dependent_binary_join(dependent_zip_join);
     dependent_binary_join(dependent_matmul_join);
+    dependent_binary_join(dependent_batched_matmul_join);
+    empty_batched_join_reports_predecessor_failure();
     dependent_binary_join(dependent_outer_join);
     dependent_matrix_reduction();
     submission_credits_prevent_overtaking();
@@ -4778,7 +4847,7 @@ int main(int argc, char **argv) {
         system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown();
         arena_submission_paths(); arena_alias_pins(); loader_policy(); loader_api_version(); constructors(); dispatch_failures();
         transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing();
-        broadcast_checks_geometry_before_dispatch(); axis_reduce_checks_geometry_before_dispatch(); pending_and_aliases();
+        strided_copy_checks_geometry_before_dispatch(); axis_reduce_checks_geometry_before_dispatch(); pending_and_aliases();
         single_carrier();
     }
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;

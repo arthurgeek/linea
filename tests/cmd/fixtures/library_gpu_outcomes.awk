@@ -9,11 +9,14 @@ BEGIN {
     gpu["gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies"] = 1
     gpu["gpu.matrix dimensions follow nested array lengths"] = 1
     gpu["gpu.opening a device reports unavailable capability or owns a device"] = 1
+    gpu["gpu.pending batched products preserve batch order and reject oversized results"] = 1
     gpu["gpu.pending maps publish the final result after dependent dispatch"] = 1
     gpu["gpu.projected uploads hold device inputs through pending zip settlement"] = 1
     gpu["gpu.raw byte downloads preserve the complete device representation"] = 1
     gpu["gpu.upload preserves raw bits and checks zero dimensions before overflow"] = 1
     gpu["gpu.resident Float32 logarithm matches CPU bits and a decimal oracle"] = 1
+    gpu["gpu.resident batched matmul isolates batch offsets and initializes empty contractions"] = 1
+    gpu["gpu.resident batched matmul rejects mismatched storage and overflowing output bytes"] = 1
     gpu["gpu.resident broadcast zip aligns trailing axes and preserves operand order"] = 1
     for (name in gpu) named_gpu++
 }

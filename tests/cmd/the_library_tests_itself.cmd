@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2080 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2087 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -395,11 +395,14 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies
   GPU   gpu.matrix dimensions follow nested array lengths
   GPU   gpu.opening a device reports unavailable capability or owns a device
+  GPU   gpu.pending batched products preserve batch order and reject oversized results
   GPU   gpu.pending maps publish the final result after dependent dispatch
   GPU   gpu.projected uploads hold device inputs through pending zip settlement
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.resident Float32 logarithm matches CPU bits and a decimal oracle
+  GPU   gpu.resident batched matmul isolates batch offsets and initializes empty contractions
+  GPU   gpu.resident batched matmul rejects mismatched storage and overflowing output bytes
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
@@ -1805,6 +1808,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU constructors infer matrices and copy slices without borrowing their data
   ok    tensor.CPU outputs preserve allocator refusal and can outlive the input vector
   ok    tensor.axis reduction plan counts groups even when the selected axis is empty
+  ok    tensor.batched matmul keeps an empty result with huge preceding batch extents
+  ok    tensor.batched matmul preserves leading geometry and isolates groups
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
@@ -1814,6 +1819,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.named maximum reduces rows with negative and infinite values
   ok    tensor.named sum reduces selected axes in row-major order
   ok    tensor.permutation plan maps output coordinates to input strides
+  ok    tensor.slice plan uses source strides and a flat element offset
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
   ok    tensor.tensor axis reductions drop only selected dimensions and preserve seeded sums
   ok    tensor.tensor broadcast copies bit patterns across leading and interior singleton axes
@@ -1823,6 +1829,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.tensor permutation owns the transposed values after release
   ok    tensor.tensor reshape handles scalar and empty shapes without allocating element storage
   ok    tensor.tensor reshape moves the same values across ranks and returns the original on refusal
+  ok    tensor.tensor slice owns a window across source row boundaries
   ok    tensor.typed CPU Float64 tensors preserve precision across products and casts
   ok    tensor.typed CPU conversion settles the selected allocator on refusal
   ok    tensor.typed CPU integers retain exact bits through checked operations
@@ -2085,4 +2092,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2065 passed, 0 failed
+  non-GPU: 2069 passed, 0 failed

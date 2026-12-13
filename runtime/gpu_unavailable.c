@@ -155,6 +155,22 @@ long linea_gpu_reduce_after(unsigned long predecessor, unsigned long input, unsi
     return linea_gpu_reduce(input, output, kernel, count, initial_bits);
 }
 
+long linea_gpu_batched_matmul(unsigned long left, unsigned long right, unsigned long output,
+                              unsigned long kernel, unsigned long batches, unsigned long rows,
+                              unsigned long inner, unsigned long columns) {
+    (void)batches;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+
+long linea_gpu_batched_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                                  unsigned long left, unsigned long right, unsigned long output,
+                                  unsigned long kernel, unsigned long batches, unsigned long rows,
+                                  unsigned long inner, unsigned long columns) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_batched_matmul(left, right, output, kernel, batches, rows, inner, columns);
+}
+
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns) {
@@ -214,14 +230,15 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return -ENODEV;
 }
 
-long linea_gpu_broadcast(unsigned long input, unsigned long output, unsigned long shape_at,
-                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes) {
+long linea_gpu_copy_strided(unsigned long input, unsigned long output, unsigned long shape_at,
+                         unsigned long strides_at, unsigned long rank, unsigned long element_bytes, unsigned long first) {
     (void)input;
     (void)output;
     (void)shape_at;
     (void)strides_at;
     (void)rank;
     (void)element_bytes;
+    (void)first;
     return -ENODEV;
 }
 

@@ -11,6 +11,15 @@ X-axis workgroup limit.
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matmul.lin" -o matrix
   $ for image in matrix.gpu-*.spv; do spirv-dis "$image" || exit; done > matrix.dis
   $ grep -Eq 'OpEntryPoint GLCompute .* "linea_matmul" .* %dispatch_groups' matrix.dis
+  $ found_batched=
+  $ for image in matrix.gpu-*.spv; do
+  >   case "$image" in *_matmul_map*) continue;; esac
+  >   spirv-val --target-env vulkan1.1 "$image" || exit 1
+  >   spirv-dis "$image" > matrix-entry.dis || exit 1
+  >   grep -Eq 'OpEntryPoint GLCompute .* "linea_batched_matmul" .* %dispatch_groups' matrix-entry.dis || exit 1
+  >   found_batched=1
+  > done
+  $ test "$found_batched" = 1
   $ for image in matrix.gpu-*.guarded-fma.spv; do
   >   spirv-dis "$image" > matrix-native.dis || exit 1
   >   awk '$1 == "%linea_matmul" && $3 == "OpFunction" { body = 1 } body { print } /OpFunctionEnd/ { body = 0 }' matrix-native.dis > matrix-entry.dis || exit 1

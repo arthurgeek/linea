@@ -7709,6 +7709,26 @@ Admitted Float32 device combiners execute the fold on the device. Whole-tensor
 `reduce` keeps its existing tree reduction order.
 See [ADR 0339](adr/0339-tensor-axis-reductions-fold-in-row-major-order.md).
 
+`left.batched_matmul(right)` requires `BatchedMatmulStorage[T]` and two tensors
+of the same rank, at least two. The leading dimensions must agree. The last
+two axes have the ordinary matrix product contract. For dimensions
+`[..., rows, inner]` and `[..., inner, columns]`, the result has dimensions
+`[..., rows, columns]`. Each matrix reads only its corresponding batch.
+Each output starts at the additive identity and folds separate products in
+increasing inner-axis order. An inner extent of zero leaves that identity
+in every output element. Floating-point products start at positive zero.
+CPU integer products use checked arithmetic. Boolean products start at
+`false` and accumulate the disjunction of pairwise conjunctions.
+Resident products use Float32 or device-supported Float64. A valid integer
+product on resident storage returns `UnsupportedFunction`.
+Incompatible shapes and overflowing element counts return a shape error
+before allocation.
+The result belongs to the left input's allocation domain.
+An empty product with empty input storage preserves its result shape even if
+the leading dimensions have an unrepresentable product. The storage method
+receives four zero dimensions in this case and the actual geometry otherwise.
+See [ADR 0342](adr/0342-batched-matrix-products-share-strict-contraction.md).
+
 Float32 `sum(axes)` and `max(axes)` drop the selected axes, while
 `sum_keep_dims(axes)` and `max_keep_dims(axes)` keep them at extent one.
 They follow the same row-major fold on each group. Sum starts from positive
@@ -7716,6 +7736,16 @@ zero and rounds each addition separately. Maximum starts from negative
 infinity, produces the canonical positive quiet NaN if any element is NaN,
 and prefers positive zero when both signs of zero occur at the maximum.
 Empty groups return the corresponding starting value.
+
+`tensor.slice(origin, extent)` is available to storage implementing
+`SliceStorage[T]`. Both arrays have the tensor's rank. The result has the same
+rank and the requested extents. Each origin and extent must describe a range
+inside the corresponding axis. A zero extent may start at the end of an axis.
+An invalid range reports the storage's shape error before output allocation.
+A rank-zero slice uses two empty arrays and copies the scalar. The result is
+owned in the input's allocation domain and preserves element bits. A device
+slice uses the same word-copy kernel as broadcasting and remains resident.
+See [ADR 0343](adr/0343-tensor-slices-copy-a-checked-window.md).
 
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
@@ -7896,7 +7926,9 @@ Each operation retains its own queue-acceptance boundary.
 matching shape and queues a binary map on their results.
 `gpu.matmul_pending(left, right, body)` consumes two pending matrices of
 compatible dimensions and applies the callable to each completed dot
-product. Both operations require the inputs to use the same device.
+product. `gpu.batched_matmul_pending(left, right)` consumes two pending
+tensors according to the ordinary batched matrix shape and contraction
+rules. Each join requires the inputs to use the same device.
 The successor retains both dependencies through settlement and uses the
 left allocation domain. If its own dispatch succeeds, a failure in either
 input still prevents publication.

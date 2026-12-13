@@ -142,6 +142,32 @@ shapes. For example, a comparison between Float32 and Float64 elements
 can produce a Bool mask. The result uses the left allocator. A Boolean
 matrix product uses conjunction for products and disjunction for sums.
 
+## Copy a tensor window
+
+`slice(origin, extent)` copies a rectangular window and keeps the input rank.
+Origins start at zero. A zero extent can begin at the end of its axis.
+The result owns its storage, so you can release the input before reading
+the window. When the input is resident on a device, the result stays there.
+
+```linea
+import std.io
+import std.tensor
+
+fn main() -> UInt8 {
+    let input = tensor.matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    let window = input.slice([UInt64(0), 1], [UInt64(2), 2])
+    input.release()
+    defer let answer = window.unwrap()
+    let values = answer.values()
+    io.println("[{values[0]}, {values[1]}, {values[2]}, {values[3]}]").unwrap()
+    0
+}
+```
+
+```text
+[2.0, 3.0, 5.0, 6.0]
+```
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
@@ -528,6 +554,35 @@ dimension in order, rounding each product and sum separately. A zero shared
 dimension produces positive zeros; zero output rows or columns produce an empty
 matrix.
 
+Use `batched_matmul` to multiply independent pairs of matrices. Both operands
+must have the same leading dimensions. For attention, dimensions such as
+`[batch, heads, time, width]` and `[batch, heads, width, time]` produce one
+`[time, time]` matrix for each batch and head. One device dispatch computes
+a nonempty resident product for Float32 or for Float64 on devices that
+support it. Resident integer tensors return `UnsupportedFunction`.
+
+```linea
+import std.io
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let a = [Float32(1.0), 2.0, 3.0, 4.0]
+    let b = [Float32(2.0), 3.0, 4.0, 5.0]
+    defer let left = tensor.from_slice(a.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = tensor.from_slice(b.as_slice(), [UInt64(2), 2, 1]).unwrap()
+    defer let result = left.batched_matmul(right).unwrap()
+    io.println("Products: {result.values()[0]}, {result.values()[1]}.").unwrap()
+    0
+}
+```
+
+```text
+Products: 8.0, 32.0.
+```
+
 Use `gpu.matmul_map(left, right, body)` when every completed dot product
 immediately feeds the same ordinary unary function. Each dot product rounds
 as in `matmul` and then becomes the function's argument. The function's
@@ -666,6 +721,9 @@ For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product with a resident right operand and maps each rounded result.
 If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
 to queue the product without waiting for either input on the calling fiber.
+Use `gpu.batched_matmul_pending(left, right)` for independent matrix products
+on pending tensors with matching leading dimensions. The result can feed the
+next pending operation before either input completes.
 `pending.then_reduce_map(initial, map, combine)` uses the same ordered
 reduction as `gpu.reduce_map` and returns a
 pending scalar tensor. Each call still submits its operation and can report

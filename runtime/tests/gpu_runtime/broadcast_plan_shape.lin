@@ -4,6 +4,7 @@ import std.testing
 
 use tensor.AllocationDomain
 use tensor.BroadcastStorage
+use tensor.SliceStorage
 
 @(linear, derive(Release))
 struct MismatchedBroadcastStorage {
@@ -66,6 +67,22 @@ fn apply[S: tensor.BroadcastStorage[Float32], let rank: UInt64](storage: S, plan
     storage.broadcast(plan)
 }
 
+impl tensor.SliceStorage[Float32] for MismatchedBroadcastStorage {
+    fn slice[let rank: UInt64](self: Self, plan: tensor.SlicePlan[rank]) -> Result[Self, Self.Error] {
+        match apply_slice(self.backing, plan) {
+            Err(error) => .Err(error),
+            Ok(unexpected) => {
+                unexpected.release()
+                .Err(.Runtime(0))
+            },
+        }
+    }
+}
+
+fn apply_slice[S: tensor.SliceStorage[Float32], let rank: UInt64](storage: S, plan: tensor.SlicePlan[rank]) -> Result[S, S.Error] where carries(.Ok: storage) {
+    storage.slice(plan)
+}
+
 test "resident broadcasting refuses a forwarded plan for a larger buffer" {
     defer let device = match gpu.Device.open() {
         Ok(value) => value,
@@ -84,4 +101,15 @@ test "resident broadcasting refuses a forwarded plan for a larger buffer" {
         },
     }
     testing.assert(rejected, "resident broadcast did not return Shape for the mismatched source length")?
+
+    // The window fits both lengths. Only the plan's source extent differs.
+    let refused = match input.slice([UInt64(1)], [UInt64(2)]) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    testing.assert(refused, "resident slice accepted a plan for a different source length")?
 }

@@ -162,13 +162,13 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
         allocate_in(self.values.allocator(), count)
     }
 
-    fn copy_indexed[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+    fn copy_strided[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank], first: UInt64) -> Result[Self, CpuError] where carries(.Ok: self) {
         if plan.source_length() != self.values.length() {
             return .Err(.Shape)
         }
         var values = self.allocate(plan.length())?
         for index in UInt64(0)..plan.length() {
-            &values.push(copy(self.values[plan.source_index(index)])).unwrap()
+            &values.push(copy(self.values[first + plan.source_index(index)])).unwrap()
         }
         .Ok(.{ values })
     }
@@ -176,13 +176,13 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
 
 impl[A: Allocator, T: CpuArithmetic + Owned] BroadcastStorage[T] for Cpu[A, T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        self.copy_indexed(plan)
+        self.copy_strided(plan, 0)
     }
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] PermutationStorage[T] for Cpu[A, T] {
     fn permute[let rank: UInt64](self: Self, plan: PermutationPlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
-        self.copy_indexed(plan.indexing)
+        self.copy_strided(plan.indexing, 0)
     }
 }
 
@@ -203,6 +203,12 @@ impl[A: Allocator, T: CpuArithmetic + Owned] AxisReductionStorage[T] for Cpu[A, 
             values[output] = body.call(values[output], self.values[index])
         }
         .Ok(.{ values })
+    }
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] SliceStorage[T] for Cpu[A, T] {
+    fn slice[let rank: UInt64](self: Self, plan: SlicePlan[rank]) -> Result[Self, CpuError] where carries(.Ok: self) {
+        self.copy_strided(plan.relative, plan.source_offset())
     }
 }
 
@@ -282,29 +288,47 @@ impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
-        let left_count = element_count([rows, inner]) else {
+        self.matrix_product(right, 1, rows, inner, columns)
+    }
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] BatchedMatmulStorage[T] for Cpu[A, T] {
+    fn batched_matmul(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] {
+        self.matrix_product(right, batches, rows, inner, columns)
+    }
+}
+
+impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {
+    fn matrix_product(self: Self, right: Self, batches: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, CpuError] where carries(.Ok: self) {
+        let left_count = element_count([batches, rows, inner]) else {
             return .Err(.Shape)
         }
-        let right_count = element_count([inner, columns]) else {
+        let right_count = element_count([batches, inner, columns]) else {
             return .Err(.Shape)
         }
-        let output_count = element_count([rows, columns]) else {
+        let output_count = element_count([batches, rows, columns]) else {
             return .Err(.Shape)
         }
         if left_count != self.values.length() || right_count != right.values.length() {
             return .Err(.Shape)
         }
         var values = self.allocate(output_count)?
-        if rows == 0 || columns == 0 {
+        if output_count == 0 {
             return .Ok(.{ values })
         }
-        for row in UInt64(0)..rows {
-            for column in UInt64(0)..columns {
-                var value = T.cpu_zero()
-                for k in UInt64(0)..inner {
-                    value = value.cpu_add(self.values[row * inner + k].cpu_multiply(right.values[k * columns + column]))
+        let left_stride = rows * inner
+        let right_stride = inner * columns
+        for batch in UInt64(0)..batches {
+            let left_base = batch * left_stride
+            let right_base = batch * right_stride
+            for row in UInt64(0)..rows {
+                for column in UInt64(0)..columns {
+                    var value = T.cpu_zero()
+                    for k in UInt64(0)..inner {
+                        value = value.cpu_add(self.values[left_base + row * inner + k].cpu_multiply(right.values[right_base + k * columns + column]))
+                    }
+                    &values.push(value).unwrap()
                 }
-                &values.push(value).unwrap()
             }
         }
         .Ok(.{ values })
@@ -588,6 +612,11 @@ test "typed CPU Float64 tensors preserve precision across products and casts" {
     defer let product = left.matmul(right).unwrap()
     testing.assert_eq(product.dimensions(), [UInt64(1), 1], "typed CPU product changed shape")?
     testing.assert_eq(product.values()[0], Float64(16777219.0), "typed CPU product lost Float64 precision")?
+    defer let batches = from_slice_typed([wide, 1.0, -1.0, wide].as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let factors = from_slice_typed([Float64(1.0), 2.0, 3.0, -1.0].as_slice(), [UInt64(2), 2, 1]).unwrap()
+    defer let products = batches.batched_matmul(factors).unwrap()
+    testing.assert_eq(products.dimensions(), [UInt64(2), 1, 1], "batched product lost a leading axis")?
+    testing.assert_eq(products.values(), [Float64(16777219.0), -16777220.0].as_slice(), "batched product narrowed or mixed the inputs")?
     defer let narrowed = product.to_float32().unwrap()
     testing.assert_eq(narrowed.values()[0], Float32(16777220.0), "Float32 cast rounded incorrectly")?
     defer let widened = narrowed.to_float64().unwrap()
