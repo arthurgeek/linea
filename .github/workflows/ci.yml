@@ -984,6 +984,11 @@ jobs:
 
       - uses: ./.github/actions/setup-nix
 
+      # The foreign-owner watchdog deliberately aborts a child. As in check,
+      # keep the hosted crash collector out of the child's exit deadline.
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
+
       - name: Contexts, parks, kernel completions and fault recovery
         run: nix develop --command zig build test-native-task test-native-fiber-scale test-native-net test-native-process test-native-clock test-fiber-completion-backend -Drelease
 

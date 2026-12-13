@@ -346,24 +346,15 @@ impl[B: mem.GpuResidentBuffer, T: Element] Resident[B, T] {
         self.buffer.resident_bytes() / mem.gpu_size[T]()
     }
 
-    fn copy_indexed[let rank: UInt64](self: Self, shape: [UInt64; rank], strides: [UInt64; rank], count: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
+    fn copy_strided[let rank: UInt64](self: Self, shape: [UInt64; rank], strides: [UInt64; rank], count: UInt64, first: UInt64) -> Result[Self, GpuError] where carries(.Ok: self) {
         let element_bytes = mem.gpu_size[T]()
         if count > UInt64.max / element_bytes {
             return .Err(.Shape)
         }
-        match mem.GpuJob.broadcast(self.buffer, shape, strides, count * element_bytes, element_bytes) {
+        match mem.GpuJob.copy_strided(self.buffer, shape, strides, count * element_bytes, element_bytes, first) {
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
-    }
-}
-
-impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Resident[B, T] {
-    fn broadcast[let output_rank: UInt64](self: Self, plan: tensor.BroadcastPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
-        if plan.source_length() != self.element_count() {
-            return .Err(.Shape)
-        }
-        self.copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
     }
 }
 
@@ -372,7 +363,7 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.PermutationStorage[T] for Resi
         if plan.length() != self.element_count() {
             return .Err(.Shape)
         }
-        self.copy_indexed(plan.dimensions(), plan.source_strides(), plan.length())
+        self.copy_strided(plan.dimensions(), plan.source_strides(), plan.length(), 0)
     }
 }
 
@@ -432,6 +423,26 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.AxisReductionStorage[T] for Re
             Ok(job) => completed(job),
             Err(code) => .Err(runtime_error(code)),
         }
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element] tensor.BroadcastStorage[T] for Resident[B, T] {
+    fn broadcast[let output_rank: UInt64](self: Self, plan: tensor.BroadcastPlan[output_rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        if plan.source_length() != self.element_count() {
+            return .Err(.Shape)
+        }
+        self.copy_strided(plan.dimensions(), plan.source_strides(), plan.length(), 0)
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element] tensor.SliceStorage[T] for Resident[B, T] {
+    fn slice[let rank: UInt64](self: Self, plan: tensor.SlicePlan[rank]) -> Result[Self, GpuError] where carries(.Ok: self) {
+        let bytes = self.buffer.resident_bytes()
+        let element_bytes = mem.gpu_size[T]()
+        if bytes % element_bytes != 0 || bytes / element_bytes != plan.source_length() {
+            return .Err(.Shape)
+        }
+        self.copy_strided(plan.dimensions(), plan.source_strides(), plan.length(), plan.source_offset())
     }
 }
 
