@@ -419,12 +419,18 @@ fn embeddedGpuShader(b: *std.Build, name: []const u8, shader_source: std.Build.L
 fn gpuShaderDirectory(b: *std.Build) std.Build.LazyPath {
     const files = b.addWriteFiles();
     const first = files.addCopyFile(embeddedGpuShader(b, "gpu_broadcast", b.path("runtime/gpu_broadcast.mlir")), "gpu_broadcast.inc");
-    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_argmax", b.path("runtime/gpu_argmax.mlir")), "gpu_argmax.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_concat", b.path("runtime/gpu_concat.mlir")), "gpu_concat.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_pad", b.path("runtime/gpu_pad.mlir")), "gpu_pad.inc");
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_gather_rows", b.path("runtime/gpu_gather_rows.mlir")), "gpu_gather_rows.inc");
     const scatter = std.mem.trimEnd(u8, @embedFile("runtime/gpu_scatter_add_rows.mlir"), "\r\n \t");
     const software = @embedFile("src/backend/gpu/float32.mlir");
+    const maximum = @embedFile("runtime/gpu_maximum.mlir");
+    const marker = "  // Strict Float32 functions";
+    const start = std.mem.indexOf(u8, maximum, marker) orelse @panic("missing window shader arithmetic marker");
+    const maximum_source = b.addWriteFiles().add("gpu_maximum.mlir", b.fmt("{s}{s}{s}{s}", .{
+        maximum[0..start], software, @embedFile("src/backend/gpu/uint32_to_float32.mlir"), maximum[start + marker.len ..],
+    }));
+    _ = files.addCopyFile(embeddedGpuShader(b, "gpu_maximum", maximum_source), "gpu_maximum.inc");
     const scatter_source = b.addWriteFiles().add("gpu_scatter_add_rows.mlir", b.fmt("{s}{s}\n}}\n", .{ scatter[0 .. scatter.len - 1], software }));
     _ = files.addCopyFile(embeddedGpuShader(b, "gpu_scatter_add_rows", scatter_source), "gpu_scatter_add_rows.inc");
     return first.dirname();

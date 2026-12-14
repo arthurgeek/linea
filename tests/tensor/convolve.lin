@@ -1,0 +1,92 @@
+import std.tensor
+
+fn shape_error[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let samples = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let weights = [Float32(1.0), 2.0, 3.0, 4.0]
+    defer let source = tensor.from_slice(samples.as_slice(), [UInt64(3), 4]).unwrap()
+    defer let kernel = tensor.from_slice(weights.as_slice(), [UInt64(2), 2]).unwrap()
+    if !shape_error(source.convolve(kernel, [UInt64(0), 1])) {
+        return 1
+    }
+    defer let convolved = source.convolve(kernel, [UInt64(1), 2]).unwrap()
+    let expected = [Float32(26.0), 46.0, 66.0, 86.0]
+    if convolved.dimensions() != [UInt64(2), 2] || convolved.values() != expected.as_slice() {
+        return 2
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty_kernel = tensor.from_slice(no_values.as_slice(), [UInt64(0), 2]).unwrap()
+    if !shape_error(source.convolve(empty_kernel, [UInt64(1), 1])) {
+        return 3
+    }
+
+    let above_one = Float32.from_bits(1065353217)
+    let below_one = Float32.from_bits(1065353214)
+    let precision_input = [above_one, Float32(-1.0)]
+    let precision_weights = [Float32(1.0), below_one]
+    defer let precision_source = tensor.from_slice(precision_input.as_slice(), [UInt64(2)]).unwrap()
+    defer let precision_kernel = tensor.from_slice(precision_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let strict = precision_source.convolve(precision_kernel, [UInt64(1)]).unwrap()
+    if strict.values()[0].to_bits() != 0 {
+        return 4
+    }
+    let order_input = [Float32(16777216.0), 1.0, -16777216.0, 4.0]
+    let order_weights = [Float32(1.0), 1.0, 1.0, 1.0]
+    defer let order_source = tensor.from_slice(order_input.as_slice(), [UInt64(4)]).unwrap()
+    defer let order_kernel = tensor.from_slice(order_weights.as_slice(), [UInt64(4)]).unwrap()
+    defer let order = order_source.convolve(order_kernel, [UInt64(1)]).unwrap()
+    if order.values()[0] != 5.0 {
+        return 9
+    }
+
+    let signed_values = [Int32(2), -3, 4]
+    let signed_weights = [Int32(5), -1]
+    defer let signed_source = tensor.from_slice_typed(signed_values.as_slice(), [UInt64(3)]).unwrap()
+    defer let signed_kernel = tensor.from_slice_typed(signed_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let signed_result = signed_source.convolve(signed_kernel, [UInt64(1)]).unwrap()
+    let signed_expected = [Int32(-17), 23]
+    if signed_result.values() != signed_expected.as_slice() {
+        return 10
+    }
+
+    let unsigned_values = [UInt64(2), 3, 4]
+    let unsigned_weights = [UInt64(5), 1]
+    defer let unsigned_source = tensor.from_slice_typed(unsigned_values.as_slice(), [UInt64(3)]).unwrap()
+    defer let unsigned_kernel = tensor.from_slice_typed(unsigned_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let unsigned_result = unsigned_source.convolve(unsigned_kernel, [UInt64(1)]).unwrap()
+    let unsigned_expected = [UInt64(17), 23]
+    if unsigned_result.values() != unsigned_expected.as_slice() {
+        return 11
+    }
+
+    let boolean_values = [true, false, true]
+    let boolean_weights = [true, false]
+    defer let boolean_source = tensor.from_slice_typed(boolean_values.as_slice(), [UInt64(3)]).unwrap()
+    defer let boolean_kernel = tensor.from_slice_typed(boolean_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let boolean_result = boolean_source.convolve(boolean_kernel, [UInt64(1)]).unwrap()
+    let boolean_expected = [false, true]
+    if boolean_result.values() != boolean_expected.as_slice() {
+        return 12
+    }
+
+    let double_values = [Float64(0.25), -0.5, 1.0]
+    let double_weights = [Float64(2.0), 0.5]
+    defer let double_source = tensor.from_slice_typed(double_values.as_slice(), [UInt64(3)]).unwrap()
+    defer let double_kernel = tensor.from_slice_typed(double_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let double_result = double_source.convolve(double_kernel, [UInt64(1)]).unwrap()
+    let double_expected = [Float64(-0.875), 1.75]
+    if double_result.values() != double_expected.as_slice() {
+        return 13
+    }
+    0
+}
