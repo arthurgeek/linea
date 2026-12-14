@@ -6919,7 +6919,7 @@ fn holdToBounds(
             .what = "costs one doubling per doubling of its input",
             .expected = try std.fmt.allocPrint(
                 gpa,
-                "n^{d:.2} at most.\nThe {d} dimensions this run timed read n^{d:.2} between" ++
+                "n^{d:.6} at most.\nThe {d} dimensions this run timed read n^{d:.6} between" ++
                     " them, which is what one doubling costs on this machine, and a" ++
                     " dimension carrying no term of its own reads that plus at most" ++
                     " {d:.2}.\nAbove n^{d:.2} a dimension is refused whatever the rest of the" ++
@@ -6935,7 +6935,7 @@ fn holdToBounds(
             ),
             .actual = try std.fmt.allocPrint(
                 gpa,
-                "n^{d:.2} -- {d:.2}x then {d:.2}x per doubling, from the fastest" ++
+                "n^{d:.6} -- {d:.2}x then {d:.2}x per doubling, from the fastest" ++
                     " reading of each size over {d} balanced forward/reverse curve samples.\nThe measured slope" ++
                     " exceeds the bound. Inspect the dimension's compiler work and" ++
                     " measurement conditions to establish the cause.",
@@ -6983,6 +6983,20 @@ test "a slowdown every dimension shares is still a slowdown" {
     var failures: std.ArrayList(Failure) = .empty;
     try holdToBounds(gpa, &failures, &measured);
     try testing.expectEqual(@as(usize, 10), failures.items.len);
+}
+
+test "sweep failure distinguishes slopes that round to the same hundredth" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var measured: [10]Measured = undefined;
+    for (&measured) |*m| m.* = dimensionAt("linear", 1.02);
+    measured[3] = dimensionAt("steeper", 1.17075);
+
+    var failures: std.ArrayList(Failure) = .empty;
+    try holdToBounds(arena.allocator(), &failures, &measured);
+    try testing.expectEqual(@as(usize, 1), failures.items.len);
+    try testing.expect(std.mem.startsWith(u8, failures.items[0].expected, "n^1.1700"));
+    try testing.expect(std.mem.startsWith(u8, failures.items[0].actual, "n^1.1707"));
 }
 
 test "a dimension steeper than its siblings is refused under the ceiling" {

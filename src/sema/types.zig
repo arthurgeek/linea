@@ -13478,12 +13478,14 @@ pub const Typing = struct {
 
         /// How many values a variant carries, writing the parts of an
         /// instantiation that has not had them written.
-        pub fn variantFieldCount(self: *Builder, t: TypeId, i: u32) std.mem.Allocator.Error!u32 {
+        /// Keep the temporary Typing view in the accessor's frame so that it
+        /// expires before pattern checking descends into the payload.
+        pub noinline fn variantFieldCount(self: *Builder, t: TypeId, i: u32) std.mem.Allocator.Error!u32 {
             try self.ensureFilled(t);
             return self.view().variantFieldCount(t, i);
         }
 
-        pub fn variantFieldType(self: *Builder, t: TypeId, i: u32, f: u32) std.mem.Allocator.Error!TypeId {
+        pub noinline fn variantFieldType(self: *Builder, t: TypeId, i: u32, f: u32) std.mem.Allocator.Error!TypeId {
             try self.ensureFilled(t);
             return self.view().variantFieldType(t, i, f);
         }
