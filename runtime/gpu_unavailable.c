@@ -294,6 +294,15 @@ long linea_gpu_scan_axis(unsigned long input, unsigned long output, unsigned lon
     return -ENODEV;
 }
 
+long linea_gpu_argmax(unsigned long input, unsigned long output, unsigned long width, unsigned long stride, unsigned long order) {
+    (void)input;
+    (void)output;
+    (void)width;
+    (void)stride;
+    (void)order;
+    return -ENODEV;
+}
+
 long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
                           unsigned long columns, unsigned long rows, unsigned long output,
                           unsigned long kernel, unsigned long width, unsigned long height) {

@@ -236,6 +236,14 @@ fn main() -> UInt8 {
 [1.0, 5.0, 6.0, 9.0, 0.0, 0.0]
 ```
 
+`argmax(axis)` returns the first maximal coordinate in each line as UInt64.
+It accepts Float32, Float64, Int32, UInt32, Int64, UInt64, and Bool on CPU,
+and Float32, Int32, and UInt32 on a device. For Bool, `true` is greater
+than `false`. `argmax_keep_dims(axis)` keeps the selected axis at
+length one. When a line contains a NaN, its first NaN wins. A line of length
+zero has no coordinate and reports `Shape`. Device results stay resident and
+can be downloaded as UInt64 values.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

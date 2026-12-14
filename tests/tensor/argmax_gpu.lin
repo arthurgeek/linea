@@ -1,0 +1,190 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+use tensor.AllocationDomain
+use tensor.ArgmaxStorage
+
+fn arena_indexing(device: gpu.Device) -> Bool {
+    let values = [Float32(2.0), 8.0, 9.0, 3.0, 5.0, 1.0, 0.0, 7.0]
+    let expected = [UInt64(1), 0, 0, 1]
+    defer var arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    for _epoch in UInt64(0)..2 {
+        let input = arena.handle().upload(values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+        let coordinates = input.argmax_keep_dims(1).unwrap()
+        defer let host = gpu.download(coordinates).unwrap()
+        if coordinates.dimensions() != [UInt64(2), 1, 2] || host.as_slice() != expected.as_slice() {
+            return false
+        }
+        &arena.reset().unwrap()
+    }
+
+    true
+}
+
+fn main() -> UInt8 {
+    let signed = [Int32.min, Int32(7), -2, 7, -2, -1, -2, 7]
+    let integer_shape = [UInt64(1), 4, 2]
+    defer let signed_cpu = tensor.from_slice_typed(signed.as_slice(), integer_shape).unwrap()
+    defer let signed_cpu_indices = signed_cpu.argmax[2](1).unwrap()
+    let signed_expected = [UInt64(1), 0]
+    let unsigned = [UInt32(2147483648), 1, 4294967295, 2147483647, 4294967295, 2147483648, 0, 4294967295]
+    defer let unsigned_cpu = tensor.from_slice_typed(unsigned.as_slice(), integer_shape).unwrap()
+    defer let unsigned_cpu_indices = unsigned_cpu.argmax_keep_dims(1).unwrap()
+    let unsigned_expected = [UInt64(1), 3]
+    if signed_cpu_indices.values() != signed_expected.as_slice() || unsigned_cpu_indices.values() != unsigned_expected.as_slice() {
+        return 11
+    }
+
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            6
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    let smallest = Float32.from_bits(1)
+    let negative_smallest = Float32.from_bits(2147483649)
+    let nan = Float32.from_bits(2143289345)
+    let negative_nan = Float32.from_bits(4290772994)
+    let positive_infinity = Float32.from_bits(2139095040)
+    let negative_infinity = Float32.from_bits(4286578688)
+    let ordered = [negative_smallest, -0.0, 0.0, smallest, negative_infinity, negative_smallest]
+    var values: [Float32; 420] = mem.filled(0.0)
+    for i in UInt64(0)..420 {
+        values[i] = ordered[i % 6]
+    }
+    values[8] = negative_nan
+    values[10] = nan
+    values[12] = positive_infinity
+    values[13] = positive_infinity
+    values[18] = -0.0
+    values[19] = 0.0
+    values[20] = negative_smallest
+    values[21] = negative_infinity
+    values[418] = positive_infinity
+
+    let shape = [UInt64(70), 6]
+    defer let cpu = tensor.from_slice(values.as_slice(), shape).unwrap()
+    let resident = device.upload(values.as_slice(), shape).unwrap()
+    defer let columns = resident.argmax_keep_dims(0).unwrap()
+    defer let rows = resident.argmax[1](1).unwrap()
+    resident.release()
+    defer let cpu_columns = cpu.argmax_keep_dims(0).unwrap()
+    defer let cpu_rows = cpu.argmax[1](1).unwrap()
+    defer let row_indices = gpu.download(rows).unwrap()
+    defer let column_indices = gpu.download(columns).unwrap()
+    if rows.dimensions() != [UInt64(70)] || row_indices.as_slice() != cpu_rows.values() {
+        return 2
+    }
+    let expected_columns = [UInt64(2), 2, 1, 0, 1, 0]
+    if columns.dimensions() != [UInt64(1), 6] || column_indices.as_slice() != expected_columns.as_slice() || cpu_columns.values() != expected_columns.as_slice() {
+        return 3
+    }
+    if row_indices[0] != 3 || row_indices[1] != 2 || row_indices[2] != 0 || row_indices[3] != 0 || row_indices[69] != 4 {
+        return 4
+    }
+    let no_values: [Float32; 0] = []
+    defer let empty = device.upload(no_values.as_slice(), [UInt64(0), 6]).unwrap()
+    defer let no_lines = empty.argmax[1](1).unwrap()
+    if no_lines.dimensions() != [UInt64(0)] {
+        return 5
+    }
+    if !arena_indexing(device) {
+        return 7
+    }
+    let signed_gpu = device.upload(signed.as_slice(), integer_shape).unwrap()
+    defer let signed_gpu_indices = signed_gpu.argmax[2](1).unwrap()
+    signed_gpu.release()
+    defer let signed_actual = gpu.download(signed_gpu_indices).unwrap()
+    if signed_gpu_indices.dimensions() != [UInt64(1), 2] || signed_actual.as_slice() != signed_expected.as_slice() {
+        return 8
+    }
+
+    let unsigned_gpu = device.upload(unsigned.as_slice(), integer_shape).unwrap()
+    defer let unsigned_gpu_indices = unsigned_gpu.argmax_keep_dims(1).unwrap()
+    unsigned_gpu.release()
+    defer let unsigned_actual = gpu.download(unsigned_gpu_indices).unwrap()
+    if unsigned_gpu_indices.dimensions() != [UInt64(1), 1, 2] || unsigned_actual.as_slice() != unsigned_expected.as_slice() {
+        return 9
+    }
+    if !rejects_mismatched_plan(device) {
+        return 10
+    }
+    0
+}
+
+@(linear, derive(Release))
+struct MismatchedArgmaxStorage {
+    backing: gpu.Storage,
+}
+
+impl tensor.Storage[Float32] for MismatchedArgmaxStorage {
+    type Error = gpu.GpuError
+
+    fn shape_error() -> Self.Error {
+        .Shape
+    }
+
+    fn length(self: Self) -> UInt64 {
+        let _ = borrow self
+        4
+    }
+
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, Self.Error] where B.Element == Float32 {
+        let _ = borrow self
+        let _ = initial
+        let _ = borrow body
+        .Err(.Shape)
+    }
+
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Self.Error] {
+        let _ = borrow self
+        let _ = borrow right
+        let _ = (rows, inner, columns)
+        .Err(.Shape)
+    }
+}
+
+impl tensor.ArgmaxStorage[Float32] for MismatchedArgmaxStorage {
+    type Indices = gpu.Storage[UInt64]
+
+    fn argmax_coordinates[let rank: UInt64](self: Self, plan: tensor.ArgmaxPlan[rank]) -> Result[Self.Indices, Self.Error] where carries(.Ok: self) {
+        forward_argmax(self.backing, plan)
+    }
+}
+
+fn forward_argmax[S: tensor.ArgmaxStorage[Float32], let rank: UInt64](storage: S, plan: tensor.ArgmaxPlan[rank]) -> Result[S.Indices, S.Error] where carries(.Ok: storage) {
+    storage.argmax_coordinates(plan)
+}
+
+fn rejects_mismatched_plan(device: gpu.Device) -> Bool {
+    let backing = device.copy_slice([Float32(1.0), 2.0].as_slice()).unwrap()
+    let created: Result[tensor.Tensor[Float32, 2, MismatchedArgmaxStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedArgmaxStorage { backing }, [UInt64(2), 2])
+    defer let input = created.unwrap()
+    match input.argmax[1](1) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(coordinates) => {
+            coordinates.release()
+            false
+        },
+    }
+}
