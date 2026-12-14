@@ -17622,7 +17622,10 @@ const Checker = struct {
     /// and this takes every field's value out, so the same three mistakes --
     /// an unknown field, a repeated one, a missing one -- are the same three
     /// diagnostics.
-    fn checkStructPattern(
+    ///
+    /// Keep the field lookup's Typing views out of the recursive dispatcher.
+    /// Otherwise even a chain of enum patterns reserves them at every level.
+    noinline fn checkStructPattern(
         self: *Checker,
         pattern: ExprId,
         of: TypeId,
