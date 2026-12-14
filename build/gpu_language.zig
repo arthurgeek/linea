@@ -1,13 +1,15 @@
 const std = @import("std");
 
-const pending_batched_matmul = "runtime/tests/gpu_runtime/pending_batched_matmul.lin";
-
-const owned_slice_program = "tests/tensor/owned_slice.lin";
-
 const checked_wide_programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
     "runtime/tests/gpu_runtime/numerical_wide_words.lin",
+};
+
+const required_device_programs = [_][]const u8{
+    "runtime/tests/gpu_runtime/pending_batched_matmul.lin",
+    "tests/tensor/owned_slice.lin",
+    "tests/tensor/gather_rows.lin",
 };
 
 const programs = [_][]const u8{
@@ -91,9 +93,6 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     broadcast_zip.dependOn(&broadcast_tests.step);
     broadcast_zip.dependOn(&broadcast_shape.step);
     step.dependOn(&broadcast_shape.step);
-    const batched = command(b, compiler, runtime, "run", pending_batched_matmul);
-    batched.addArgs(&.{ "--", "--require-device" });
-    step.dependOn(&batched.step);
     const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
@@ -109,9 +108,11 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
     for (checked_wide_programs) |path|
         checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
-    const owned_slice = command(b, compiler, runtime, "run", owned_slice_program);
-    owned_slice.addArgs(&.{ "--", "--require-device" });
-    step.dependOn(&owned_slice.step);
+    for (required_device_programs) |path| {
+        const run = command(b, compiler, runtime, "run", path);
+        run.addArgs(&.{ "--", "--require-device" });
+        step.dependOn(&run.step);
+    }
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -130,6 +131,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.opening a device reports unavailable capability or owns a device",
         "gpu.pending batched products preserve batch order and reject oversized results",
         "gpu.pending maps publish the final result after dependent dispatch",
+        "gpu.pending row gather stages host indices before a dependent map",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.resident batched matmul isolates batch offsets and initializes empty contractions",
         "gpu.resident batched matmul rejects mismatched storage and overflowing output bytes",
@@ -177,7 +179,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs ++ checked_wide_programs ++ [_][]const u8{ pending_batched_matmul, owned_slice_program }) |path| {
+    for (programs ++ checked_wide_programs ++ required_device_programs) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));

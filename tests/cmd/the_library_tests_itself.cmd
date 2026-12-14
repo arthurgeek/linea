@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2087 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2090 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -397,6 +397,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.opening a device reports unavailable capability or owns a device
   GPU   gpu.pending batched products preserve batch order and reject oversized results
   GPU   gpu.pending maps publish the final result after dependent dispatch
+  GPU   gpu.pending row gather stages host indices before a dependent map
   GPU   gpu.projected uploads hold device inputs through pending zip settlement
   GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
@@ -1819,6 +1820,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.named maximum reduces rows with negative and infinite values
   ok    tensor.named sum reduces selected axes in row-major order
   ok    tensor.permutation plan maps output coordinates to input strides
+  ok    tensor.row gather checks every index even with zero columns
+  ok    tensor.row gather plan keeps repeated indices and distinguishes source and result lengths
   ok    tensor.slice plan uses source strides and a flat element offset
   ok    tensor.tensor adoption checks storage length and accessors retain the shape
   ok    tensor.tensor axis reductions drop only selected dimensions and preserve seeded sums
@@ -2092,4 +2095,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2069 passed, 0 failed
+  non-GPU: 2071 passed, 0 failed
