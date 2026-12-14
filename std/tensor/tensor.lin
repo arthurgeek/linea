@@ -347,6 +347,65 @@ fn slice_plan[let rank: UInt64](input: [UInt64; rank], origin: [UInt64; rank], e
     .Some(.{ relative = .{ shape = copy(extent), strides, source_count, count }, first })
 }
 
+pub trait RowGatherStorage[T]: Storage[T] {
+    fn gather_rows(self: Self, plan: RowGatherPlan) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct RowGatherPlan {
+    ids: mem.Slice[UInt32],
+    input: [UInt64; 2],
+    input_count: UInt64,
+    output_count: UInt64,
+}
+
+impl RowGatherPlan {
+    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
+        copy(self.ids)
+    }
+
+    pub fn source_dimensions(self: Self) -> [UInt64; 2] {
+        copy(self.input)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        [self.ids.length(), self.input[1]]
+    }
+}
+
+test "row gather plan keeps repeated indices and distinguishes source and result lengths" {
+    let ids = [UInt32(1), 0, 1]
+    let plan = row_gather_plan([UInt64(2), 4], ids.as_slice()).unwrap()
+    testing.assert_eq(plan.indices(), ids.as_slice(), "the plan changed the row order")?
+    testing.assert_eq(plan.source_dimensions(), [UInt64(2), 4], "the plan changed the source shape")?
+    testing.assert_eq(plan.source_length(), UInt64(8), "the source length included repeated rows")?
+    testing.assert_eq(plan.dimensions(), [UInt64(3), 4], "the result lost a repeated row")?
+    testing.assert_eq(plan.length(), UInt64(12), "the result length missed a repeated row")?
+    let wide = UInt64(9007199254740993)
+    defer let input = from_slice_typed([UInt64(1), 2, wide, 4].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let rows = input.gather_rows(ids.as_slice()).unwrap()
+    testing.assert_eq(rows.values(), [wide, UInt64(4), 1, 2, wide, 4].as_slice(), "gather changed wide values or duplicate rows")?
+}
+
+internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
+    let input_count = element_count(input)?
+    let output_count = element_count([ids.length(), input[1]])?
+    for row in UInt64(0)..ids.length() {
+        if UInt64(ids[row]) >= input[0] {
+            return .None
+        }
+    }
+    .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
+}
+
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
 pub trait MapBody: DeviceMapBody {
@@ -798,6 +857,32 @@ test "tensor slice owns a window across source row boundaries" {
     let other = slice_plan([UInt64(3), 2], [UInt64(0), 1], [UInt64(2), 1]).unwrap()
     let attempted = typed.data.copy_strided(other.relative, other.source_offset())
     testing.assert(broadcast_failed_with(attempted, .Shape), "slice accepted a plan for longer storage")?
+}
+
+impl[T, S: RowGatherStorage[T]] Tensor[T, 2, S] {
+    pub fn gather_rows(self: Self, ids: mem.Slice[UInt32]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = row_gather_plan(self.shape, ids) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.gather_rows(plan)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
+}
+
+test "row gather checks every index even with zero columns" {
+    let empty: [Float32; 0] = []
+    defer let input = from_slice(empty.as_slice(), [UInt64(2), 0]).unwrap()
+    defer let valid = input.gather_rows([UInt32(1)].as_slice()).unwrap()
+    testing.assert_eq(valid.dimensions(), [UInt64(1), 0], "the result lost its empty row")?
+    let rejected = match input.gather_rows([UInt32(0), 2].as_slice()) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    testing.assert(rejected, "an out-of-range index must report a shape error")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {

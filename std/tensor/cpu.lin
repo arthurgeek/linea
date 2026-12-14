@@ -212,6 +212,27 @@ impl[A: Allocator, T: CpuArithmetic + Owned] SliceStorage[T] for Cpu[A, T] {
     }
 }
 
+impl[A: Allocator, T: CpuArithmetic + Owned] RowGatherStorage[T] for Cpu[A, T] {
+    fn gather_rows(self: Self, plan: RowGatherPlan) -> Result[Self, CpuError] where carries(.Ok: self) {
+        if self.values.length() != plan.source_length() {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(plan.length())?
+        let input = plan.source_dimensions()
+        let columns = input[1]
+        if columns != 0 {
+            let ids = plan.indices()
+            for row in UInt64(0)..ids.length() {
+                let first = UInt64(ids[row]) * columns
+                for column in UInt64(0)..columns {
+                    &values.push(copy(self.values[first + column])).unwrap()
+                }
+            }
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator, T: CpuArithmetic + Owned] Storage[T] for Cpu[A, T] {
     type Error = CpuError
 
