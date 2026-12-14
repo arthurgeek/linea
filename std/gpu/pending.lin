@@ -124,6 +124,47 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
     }
 }
 
+impl[R: mem.GpuResidentBuffer] Pending[R, Float32, 2] {
+    /// Queue a source-ordered scatter into a zero-initialized result.
+    pub fn then_scatter_add_rows(sink self: Self, indices: mem.Slice[UInt32], rows: UInt64) -> Result[Self, GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
+        let plan = tensor.row_scatter_plan(shape, indices, rows) else {
+            job.release()
+            return .Err(.Shape)
+        }
+        let bytes = scatter_output_bytes(plan) else {
+            job.release()
+            return .Err(.Shape)
+        }
+        let output = plan.dimensions()
+        match job.then_scatter_add_rows(plan.indices(), output[0], output[1], bytes) {
+            Ok(next) => .Ok(.{ job = next, shape = output, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
+test "pending row scatter stages indices and accumulates in source order" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU opening failed"),
+    }
+    let large = Float32(100000000000000000000.0)
+    let updates = device.upload([large, 1.0, -large, 3.0].as_slice(), [UInt64(4), 1]).unwrap()
+    let mapped = submit_map(updates, double).unwrap()
+    updates.release()
+    let pending = {
+        defer let ids = mem.Vec.filled(4, UInt32(1)).unwrap()
+        mapped.then_scatter_add_rows(ids.as_slice(), 2).unwrap()
+    }
+    defer let result = pending.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(result.dimensions(), [UInt64(2), 1], "pending scatter returned the wrong shape")?
+    testing.assert_eq(actual[0].to_bits(), UInt32(0), "an untouched destination must start at positive zero")?
+    testing.assert_eq(actual[1], Float32(6.0), "scatter lost a mapped update or changed the addition order")?
+}
+
 impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending[R, T, rank] {
     fn release(sink self: Self) {
         let Pending { job, shape: _, inputs: _ } = self

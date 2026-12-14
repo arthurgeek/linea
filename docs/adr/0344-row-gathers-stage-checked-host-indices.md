@@ -3,6 +3,7 @@
 Status: Accepted, 2026-12-10. Extends
 [0309](0309-tensors-separate-storage-from-numerical-operations.md) and
 [0329](0329-device-tensors-preserve-their-element-type.md).
+Extended by [0345](0345-row-scatter-retains-source-order.md).
 
 ## Context
 
