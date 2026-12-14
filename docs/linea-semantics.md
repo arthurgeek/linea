@@ -7788,6 +7788,22 @@ An empty source leaves every result cell at positive zero.
 updates. Its index metadata is copied before the call returns.
 See [ADR 0345](adr/0345-row-scatter-retains-source-order.md).
 
+`argmax(axis)` returns an owned UInt64 tensor of coordinates within the
+selected axis. It accepts Float32, Float64, Int32, UInt32, Int64, UInt64,
+and Bool on CPU, with false preceding true. Resident device support
+covers Float32, Int32, and UInt32. The output removes the selected axis.
+`argmax_keep_dims(axis)` keeps the axis at extent one. Each line chooses its
+first NaN if present, otherwise its first greatest value. Signed zeros compare
+equal. An out-of-range axis or a zero-width line with a required output
+reports a shape error. An empty set of lines produces an empty result.
+Storage rejects a plan for a different input length before allocating.
+The result uses the input's allocation domain. Device execution compares Float32
+encodings to preserve subnormal ordering and compares integers in numerical
+order. It stores each index in two 32-bit words. It requires no shader Int64 capability. Device indexing supports at
+most 4,294,967,295 input elements and 2,147,483,647 output coordinates,
+subject to device allocation limits.
+See [ADR 0346](adr/0346-argmax-returns-first-axis-coordinates.md).
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.

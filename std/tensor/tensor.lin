@@ -28,6 +28,73 @@ pub trait BroadcastStorage[T]: Storage[T] {
     fn broadcast[let output_rank: UInt64](self: Self, plan: BroadcastPlan[output_rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
 }
 
+pub trait ArgmaxStorage[T]: Storage[T] {
+    type Indices: Storage[UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: ArgmaxPlan[output_rank]) -> Result[Self.Indices, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct ArgmaxPlan[let output_rank: UInt64] {
+    shape: [UInt64; output_rank],
+    input_count: UInt64,
+    count: UInt64,
+    width: UInt64,
+    stride: UInt64,
+}
+
+impl[let output_rank: UInt64] ArgmaxPlan[output_rank] {
+    pub fn input_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn axis_width(self: Self) -> UInt64 {
+        self.width
+    }
+
+    pub fn axis_stride(self: Self) -> UInt64 {
+        self.stride
+    }
+}
+
+test "argmax plan counts strided lines across an interior axis" {
+    let plan = argmax_plan[3, 2]([UInt64(2), 3, 4], 1, false).unwrap()
+    testing.assert_eq(plan.input_length(), UInt64(24), "incorrect input length")?
+    testing.assert_eq(plan.length(), UInt64(8), "incorrect line count")?
+    testing.assert_eq(plan.axis_width(), UInt64(3), "incorrect line width")?
+    testing.assert_eq(plan.axis_stride(), UInt64(4), "incorrect stride between candidates")?
+    testing.assert(argmax_plan[2, 1]([UInt64.max, 2], 1, false).is_none(), "overflowing input length was accepted")?
+    testing.assert(argmax_plan[3, 2]([UInt64.max, 0, 2], 1, false).is_none(), "overflowing output length was accepted")?
+}
+
+fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
+    let lines = axis_line_plan(input, axis) else {
+        return .None
+    }
+    if (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
+        return .None
+    }
+    var shape: [UInt64; output_rank] = mem.filled(1)
+    for index in UInt64(0)..output_rank {
+        if index < axis || (keep_dims && index > axis) {
+            shape[index] = input[index]
+        } else if !keep_dims {
+            shape[index] = input[index + 1]
+        }
+    }
+    let count = element_count(shape) else {
+        return .None
+    }
+    if count != 0 && lines.width() == 0 {
+        return .None
+    }
+    .Some(.{ shape, input_count = lines.length(), count, width = lines.width(), stride = lines.stride() })
+}
+
 @opaque
 struct BroadcastPlan[let rank: UInt64] {
     shape: [UInt64; rank],
@@ -489,13 +556,13 @@ impl AxisScanPlan {
 }
 
 test "axis scan plan preserves line geometry across an interior axis" {
-    let plan = axis_scan_plan([UInt64(2), 3, 5], 1).unwrap()
+    let plan = axis_line_plan([UInt64(2), 3, 5], 1).unwrap()
     testing.assert_eq(plan.length(), UInt64(30), "scan lost input elements")?
     testing.assert_eq(plan.width(), UInt64(3), "scan used the wrong axis width")?
     testing.assert_eq(plan.stride(), UInt64(5), "scan lost the stride between line elements")?
 }
 
-fn axis_scan_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
+fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[AxisScanPlan] {
     if axis >= rank {
         return .None
     }
@@ -1010,6 +1077,39 @@ test "row scatter adds duplicate destinations in source order from positive zero
     testing.assert_eq(result.values()[1], Float32(3.0), "scatter changed the addition order")?
 }
 
+impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
+    /// Return the first maximal coordinate of each line along axis.
+    pub fn argmax[let output_rank: UInt64](self: Self, axis: UInt64) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
+        self.argmax_lines[output_rank](axis, false)
+    }
+
+    /// Return the same coordinates with the reduced axis at extent one.
+    pub fn argmax_keep_dims(self: Self, axis: UInt64) -> Result[Tensor[UInt64, rank, S.Indices], S.Error] where carries(.Ok: self) {
+        self.argmax_lines[rank](axis, true)
+    }
+
+    fn argmax_lines[let output_rank: UInt64](self: Self, axis: UInt64, keep_dims: Bool) -> Result[Tensor[UInt64, output_rank, S.Indices], S.Error] where carries(.Ok: self) {
+        let selected: Option[ArgmaxPlan[output_rank]] = argmax_plan(self.shape, axis, keep_dims)
+        let plan = selected else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.argmax_coordinates(plan)?
+        Tensor.from_storage(data, plan.shape)
+    }
+}
+
+test "tensor argmax keeps the first maximum and optionally retains the axis" {
+    let input = matrix([[Float32(5.0), 5.0, 1.0], [-3.0, -2.0, -1.0]]).unwrap()
+    defer let indices = input.argmax[1](1).unwrap()
+    defer let kept = input.argmax_keep_dims(1).unwrap()
+    input.release()
+    let expected = [UInt64(0), 2]
+    testing.assert_eq(indices.dimensions(), [UInt64(2)], "argmax did not drop the axis")?
+    testing.assert_eq(kept.dimensions(), [UInt64(2), 1], "kept argmax lost the axis")?
+    testing.assert_eq(indices.values(), expected.as_slice(), "argmax did not return the first maximum")?
+    testing.assert_eq(kept.values(), expected.as_slice(), "keeping the axis changed coordinates")?
+}
+
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
     // Adopt storage only when its length matches the entire checked shape.
     pub fn from_storage(sink data: S, shape: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: data) {
@@ -1208,7 +1308,7 @@ test "element count handles scalar empty and overflowing dimensions" {
 impl[T, let rank: UInt64, S: AxisScanStorage[T]] Tensor[T, rank, S] {
     /// Keep the shape and replace each element by the seeded prefix fold along its axis.
     pub fn scan_axis[B: BinaryBody](self: Self, axis: UInt64, initial: T, body: B, exclusive: Bool = false) -> Result[Self, S.Error] where B.Element == T, carries(.Ok: self, initial, body) {
-        let plan = axis_scan_plan(self.shape, axis) else {
+        let plan = axis_line_plan(self.shape, axis) else {
             return .Err(S.shape_error())
         }
         let result = self.data.scan_axis(plan, initial, body, exclusive)?

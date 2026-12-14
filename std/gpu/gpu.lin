@@ -512,6 +512,43 @@ impl[B: mem.GpuResidentBuffer, T: Element] tensor.AxisScanStorage[T] for Residen
     }
 }
 
+internal trait ArgmaxElement: Element {
+    fn argmax_order() -> UInt64
+}
+
+// These modes select the comparison in the resident argmax shader.
+impl ArgmaxElement for Float32 {
+    fn argmax_order() -> UInt64 {
+        0
+    }
+}
+
+impl ArgmaxElement for Int32 {
+    fn argmax_order() -> UInt64 {
+        1
+    }
+}
+
+impl ArgmaxElement for UInt32 {
+    fn argmax_order() -> UInt64 {
+        2
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: ArgmaxElement] tensor.ArgmaxStorage[T] for Resident[B, T] {
+    type Indices = Resident[B, UInt64]
+
+    fn argmax_coordinates[let output_rank: UInt64](self: Self, plan: tensor.ArgmaxPlan[output_rank]) -> Result[Self.Indices, GpuError] where carries(.Ok: self) {
+        if self.element_count() != plan.input_length() {
+            return .Err(.Shape)
+        }
+        match mem.GpuJob.argmax(self.buffer, plan.length(), plan.axis_width(), plan.axis_stride(), T.argmax_order()) {
+            Ok(job) => completed(job),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+}
+
 test "resident tensor broadcast preserves wide bits across an interior axis" {
     defer let device = match Device.open() {
         Ok(value) => value,
