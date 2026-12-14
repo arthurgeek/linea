@@ -7729,6 +7729,23 @@ the leading dimensions have an unrepresentable product. The storage method
 receives four zero dimensions in this case and the actual geometry otherwise.
 See [ADR 0342](adr/0342-batched-matrix-products-share-strict-contraction.md).
 
+`tensor.scan_axis(axis, seed, combine)` retains the input shape and requires
+`AxisScanStorage[T]`. It folds each independent line in increasing order
+along the selected axis and publishes each inclusive prefix by default.
+Pass `exclusive: true` to publish the seed at the first coordinate and omit
+the current value from each prefix. The combiner does not receive the final
+input of an exclusive line. An out-of-range axis reports the storage's shape
+error before allocation. Empty input
+produces empty output, and the result uses the input's allocation domain.
+Float32 `cumulative_sum(axis)` uses the seed and combiner of `sum`, while
+`cumulative_max(axis)` uses those of `max`. Both accept `exclusive: true`.
+Device scans require an admitted
+Float32 combiner. Missing device support reports `GpuError.UnsupportedFunction`.
+
+Float32 `mean(axes)` and `mean_keep_dims(axes)` use the axis and shape
+rules of `sum` and `sum_keep_dims`, respectively. Each row-major Float32 sum is divided by the group width
+converted to Float32. Empty groups yield canonical positive quiet NaN.
+
 Float32 `sum(axes)` and `max(axes)` drop the selected axes, while
 `sum_keep_dims(axes)` and `max_keep_dims(axes)` keep them at extent one.
 They follow the same row-major fold on each group. Sum starts from positive

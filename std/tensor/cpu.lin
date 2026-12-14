@@ -186,6 +186,35 @@ impl[A: Allocator, T: CpuArithmetic + Owned] PermutationStorage[T] for Cpu[A, T]
     }
 }
 
+impl[A: Allocator, T: CpuArithmetic + Owned] AxisScanStorage[T] for Cpu[A, T] {
+    fn scan_axis[B: BinaryBody](self: Self, plan: AxisScanPlan, initial: T, body: B, exclusive: Bool) -> Result[Self, CpuError] where B.Element == T {
+        let count = plan.length()
+        if count != self.values.length() {
+            return .Err(.Shape)
+        }
+        var values = self.allocate(count)?
+        let stride = plan.stride()
+        let width = plan.width()
+        for index in UInt64(0)..count {
+            let starts_line = (index / stride) % width == 0
+            let prior = if starts_line {
+                copy(initial)
+            } else {
+                copy(values[index - stride])
+            }
+            let prefix = if !exclusive {
+                body.call(prior, self.values[index])
+            } else if starts_line {
+                copy(initial)
+            } else {
+                body.call(prior, self.values[index - stride])
+            }
+            &values.push(prefix).unwrap()
+        }
+        .Ok(.{ values })
+    }
+}
+
 impl[A: Allocator, T: CpuArithmetic + Owned] AxisReductionStorage[T] for Cpu[A, T] {
     fn reduce_axes[let rank: UInt64, B: BinaryBody](self: Self, plan: AxisReductionPlan[rank], initial: T, body: B) -> Result[Self, CpuError] where B.Element == T {
         let input_count = element_count(plan.input_dimensions()) else {
@@ -652,6 +681,10 @@ test "typed CPU conversion settles the selected allocator on refusal" {
 test "typed CPU Float64 tensors preserve precision across products and casts" {
     let wide = Float64(16777217.0)
     defer let left = from_slice_typed([wide, 1.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let inclusive = left.scan_axis(1, 2.0, add_wide_cpu_value).unwrap()
+    defer let exclusive = left.scan_axis(1, 2.0, add_wide_cpu_value, exclusive: true).unwrap()
+    testing.assert_eq(inclusive.values(), [Float64(16777219.0), 16777220.0].as_slice(), "inclusive scan narrowed a prefix")?
+    testing.assert_eq(exclusive.values(), [Float64(2.0), 16777219.0].as_slice(), "exclusive scan lost the seed or narrowed a prefix")?
     defer let right = from_slice_typed([Float64(1.0), 2.0].as_slice(), [UInt64(2), 1]).unwrap()
     defer let product = left.matmul(right).unwrap()
     testing.assert_eq(product.dimensions(), [UInt64(1), 1], "typed CPU product changed shape")?
