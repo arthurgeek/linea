@@ -395,15 +395,72 @@ test "row gather plan keeps repeated indices and distinguishes source and result
     testing.assert_eq(rows.values(), [wide, UInt64(4), 1, 2, wide, 4].as_slice(), "gather changed wide values or duplicate rows")?
 }
 
+fn row_ids_in_bounds(ids: mem.Slice[UInt32], rows: UInt64) -> Bool {
+    for row in UInt64(0)..ids.length() {
+        if UInt64(ids[row]) >= rows {
+            return false
+        }
+    }
+    true
+}
+
 internal fn row_gather_plan(input: [UInt64; 2], ids: mem.Slice[UInt32]) -> Option[RowGatherPlan] where carries(.Some: ids) {
     let input_count = element_count(input)?
     let output_count = element_count([ids.length(), input[1]])?
-    for row in UInt64(0)..ids.length() {
-        if UInt64(ids[row]) >= input[0] {
-            return .None
-        }
+    if !row_ids_in_bounds(ids, input[0]) {
+        return .None
     }
     .Some(.{ ids = copy(ids), input = copy(input), input_count, output_count })
+}
+
+pub trait RowScatterStorage[T]: Storage[T] {
+    fn scatter_add_rows(self: Self, plan: RowScatterPlan) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+@opaque
+struct RowScatterPlan {
+    ids: mem.Slice[UInt32],
+    output: [UInt64; 2],
+    input_count: UInt64,
+    output_count: UInt64,
+}
+
+impl RowScatterPlan {
+    pub fn indices(self: Self) -> mem.Slice[UInt32] where carries(self) {
+        copy(self.ids)
+    }
+
+    pub fn source_length(self: Self) -> UInt64 {
+        self.input_count
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.output_count
+    }
+
+    pub fn dimensions(self: Self) -> [UInt64; 2] {
+        copy(self.output)
+    }
+}
+
+test "row scatter plan checks destination indices and counts source and result elements" {
+    let ids = [UInt32(1), 0, 1]
+    let plan = row_scatter_plan([UInt64(3), 2], ids.as_slice(), 2).unwrap()
+    testing.assert_eq(plan.indices(), ids.as_slice(), "the plan reordered the source rows")?
+    testing.assert_eq(plan.source_length(), UInt64(6), "the plan lost a repeated update")?
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 2], "the plan changed the result shape")?
+    testing.assert_eq(plan.length(), UInt64(4), "the plan counted updates instead of destinations")?
+    testing.assert(row_scatter_plan([UInt64(3), 0], ids.as_slice(), 1).is_none(), "zero columns hid an invalid destination")?
+}
+
+internal fn row_scatter_plan(input: [UInt64; 2], ids: mem.Slice[UInt32], rows: UInt64) -> Option[RowScatterPlan] where carries(.Some: ids) {
+    if ids.length() != input[0] || !row_ids_in_bounds(ids, rows) {
+        return .None
+    }
+    let output = [rows, input[1]]
+    let output_count = element_count(output)?
+    let input_count = element_count(input)?
+    .Some(.{ ids = copy(ids), output, input_count, output_count })
 }
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
@@ -883,6 +940,26 @@ test "row gather checks every index even with zero columns" {
         },
     }
     testing.assert(rejected, "an out-of-range index must report a shape error")?
+}
+
+impl[S: RowScatterStorage[Float32]] Tensor[Float32, 2, S] {
+    pub fn scatter_add_rows(self: Self, ids: mem.Slice[UInt32], rows: UInt64) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = row_scatter_plan(self.shape, ids, rows) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.scatter_add_rows(plan)?
+        Tensor.from_storage(data, plan.dimensions())
+    }
+}
+
+test "row scatter adds duplicate destinations in source order from positive zero" {
+    let large = Float32(100000000000000000000.0)
+    let updates = from_slice([large, 1.0, -large, 3.0].as_slice(), [UInt64(4), 1]).unwrap()
+    defer let result = updates.scatter_add_rows([UInt32(1), 1, 1, 1].as_slice(), 2).unwrap()
+    updates.release()
+    testing.assert_eq(result.dimensions(), [UInt64(2), 1], "scatter returned the wrong shape")?
+    testing.assert_eq(result.values()[0].to_bits(), UInt32(0), "an untouched destination must start at positive zero")?
+    testing.assert_eq(result.values()[1], Float32(3.0), "scatter changed the addition order")?
 }
 
 impl[T, let rank: UInt64, S: Storage[T]] Tensor[T, rank, S] {
