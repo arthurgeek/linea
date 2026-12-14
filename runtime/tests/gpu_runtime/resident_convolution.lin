@@ -1,0 +1,67 @@
+import std.env
+import std.gpu
+import std.mem
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
+        Err(_) => return 5,
+    }
+    var grid: [Float32; 140] = mem.filled(0.0)
+    for i in UInt64(0)..140 {
+        grid[i] = Float32(i)
+    }
+    let gpu_weights = [Float32(-1.0), 2.0, 3.0, 4.0]
+    let gpu_input = device.upload(grid.as_slice(), [UInt64(2), 70]).unwrap()
+    let gpu_kernel = device.upload(gpu_weights.as_slice(), [UInt64(2), 2]).unwrap()
+    defer let resident = gpu_input.convolve(gpu_kernel, [UInt64(1), 1]).unwrap()
+    defer let strided = gpu_input.convolve(gpu_kernel, [UInt64(1), 2]).unwrap()
+    defer let none = gpu_kernel.convolve(gpu_input, [UInt64(1), 1]).unwrap()
+    gpu_input.release()
+    gpu_kernel.release()
+    defer let actual = gpu.download(resident).unwrap()
+    if resident.dimensions() != [UInt64(1), 69] || none.dimensions() != [UInt64(1), 0] {
+        return 6
+    }
+    for i in UInt64(0)..69 {
+        if actual[i] != Float32(72 + 8 * i) {
+            return 7
+        }
+    }
+    defer let strided_values = gpu.download(strided).unwrap()
+    if strided.dimensions() != [UInt64(1), 35] {
+        return 11
+    }
+    for i in UInt64(0)..35 {
+        if strided_values[i] != Float32(72 + 16 * i) {
+            return 12
+        }
+    }
+    let above_one = Float32.from_bits(1065353217)
+    let below_one = Float32.from_bits(1065353214)
+    let precision_input = [above_one, Float32(-1.0)]
+    let precision_weights = [Float32(1.0), below_one]
+    defer let device_precise = device.upload(precision_input.as_slice(), [UInt64(2)]).unwrap()
+    defer let device_weights = device.upload(precision_weights.as_slice(), [UInt64(2)]).unwrap()
+    defer let device_strict = device_precise.convolve(device_weights, [UInt64(1)]).unwrap()
+    defer let strict_values = gpu.download(device_strict).unwrap()
+    if strict_values[0].to_bits() != 0 {
+        return 8
+    }
+    let order_input = [Float32(16777216.0), 1.0, -16777216.0, 4.0]
+    let order_weights = [Float32(1.0), 1.0, 1.0, 1.0]
+    defer let gpu_order_input = device.upload(order_input.as_slice(), [UInt64(4)]).unwrap()
+    defer let gpu_order_weights = device.upload(order_weights.as_slice(), [UInt64(4)]).unwrap()
+    defer let gpu_order = gpu_order_input.convolve(gpu_order_weights, [UInt64(1)]).unwrap()
+    defer let gpu_order_values = gpu.download(gpu_order).unwrap()
+    if gpu_order_values[0] != 5.0 {
+        return 10
+    }
+    0
+}

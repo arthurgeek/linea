@@ -1,0 +1,65 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn shape_error[T: Release](sink result: Result[T, tensor.CpuError]) -> Bool {
+    match result {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    let nan = Float32.from_bits(2143289349)
+    let other_nan = Float32.from_bits(4290772995)
+    let values = [Float32(-0.0), 0.0, 2.0, 3.0, -1.0, -2.0, nan, other_nan, 4.0, 5.0, 6.0, 7.0]
+    defer let input = tensor.from_slice(values.as_slice(), [UInt64(3), 4]).unwrap()
+    if !shape_error(input.max_pool([UInt64(0), 2], [UInt64(1), 2])) || !shape_error(input.max_pool([UInt64(2), 2], [UInt64(0), 2])) {
+        return 1
+    }
+    defer let no_windows = input.max_pool([UInt64(4), 2], [UInt64(1), 2]).unwrap()
+    if no_windows.dimensions() != [UInt64(0), 2] || no_windows.values().length() != 0 {
+        return 2
+    }
+    defer let pooled = input.max_pool([UInt64(2), 2], [UInt64(1), 2]).unwrap()
+    defer let padded = input.pad([UInt64(1), 0], [UInt64(0), 0], Float32(8.0)).unwrap()
+    input.release()
+    let expected = [Float32(-0.0), nan, 5.0, nan]
+    if pooled.dimensions() != [UInt64(2), 2] {
+        return 3
+    }
+    for i in UInt64(0)..4 {
+        if pooled.values()[i].to_bits() != expected[i].to_bits() {
+            return 4
+        }
+    }
+    defer let at_edge = padded.max_pool([UInt64(2), 2], [UInt64(1), 2]).unwrap()
+    if at_edge.dimensions() != [UInt64(3), 2] || at_edge.values()[0] != 8.0 || at_edge.values()[1] != 8.0 {
+        return 9
+    }
+    let scalar_values = [Float32(-0.0)]
+    defer let scalar = tensor.from_slice(scalar_values.as_slice(), []).unwrap()
+    defer let same = scalar.max_pool([], []).unwrap()
+    if same.values()[0].to_bits() != scalar_values[0].to_bits() {
+        return 5
+    }
+    defer let arena = mem.Arena.open(mem.system(), 32)
+    defer let limited = tensor.from_slice_in(arena.handle(), scalar_values.as_slice(), [UInt64(1)]).unwrap()
+    match limited.max_pool([UInt64(1)], [UInt64(1)]) {
+        Err(Allocation(Exhausted)) => {},
+        Err(_) => return 6,
+        Ok(value) => {
+            value.release()
+            return 7
+        },
+    }
+    if limited.values()[0].to_bits() != scalar_values[0].to_bits() {
+        return 8
+    }
+    0
+}

@@ -36,6 +36,152 @@ pub trait PadStorage[T]: Storage[T] {
     fn pad_edges[let rank: UInt64](self: Self, plan: PadPlan[rank], value: T) -> Result[Self, Self.Error] where carries(.Ok: self, value)
 }
 
+pub trait MaxPoolStorage[T]: Storage[T] {
+    fn max_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+pub trait MeanPoolStorage[T]: Storage[T] {
+    fn mean_pool_windows[let rank: UInt64](self: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+pub trait ConvolutionStorage[T]: Storage[T] {
+    fn convolve_windows[let rank: UInt64](self: Self, kernel: Self, plan: WindowPlan[rank]) -> Result[Self, Self.Error] where carries(.Ok: self)
+}
+
+// Callers check the full nonempty shape before computing its strides.
+fn row_major_strides[let rank: UInt64](shape: [UInt64; rank]) -> [UInt64; rank] {
+    var strides: [UInt64; rank] = mem.filled(0)
+    var stride = UInt64(1)
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        strides[axis] = stride
+        stride *= shape[axis]
+    }
+    strides
+}
+
+// Only called for an index within the checked shape.
+fn strided_index[let rank: UInt64](shape: [UInt64; rank], strides: [UInt64; rank], index: UInt64) -> UInt64 {
+    var remaining = index
+    var result = UInt64(0)
+    for offset in UInt64(0)..rank {
+        let axis = rank - 1 - offset
+        result += (remaining % shape[axis]) * strides[axis]
+        remaining /= shape[axis]
+    }
+    result
+}
+
+@opaque
+struct WindowPlan[let rank: UInt64] {
+    input: [UInt64; rank],
+    output: [UInt64; rank],
+    window: [UInt64; rank],
+    steps: [UInt64; rank],
+    source_strides: [UInt64; rank],
+    source_count: UInt64,
+    count: UInt64,
+    taps: UInt64,
+}
+
+impl[let rank: UInt64] WindowPlan[rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.output)
+    }
+
+    pub fn input_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.input)
+    }
+
+    pub fn window_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.window)
+    }
+
+    pub fn stride_dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.steps)
+    }
+
+    /// Number of taps per complete window, or zero for an empty output.
+    pub fn taps_per_window(self: Self) -> UInt64 {
+        self.taps
+    }
+
+    internal fn matches_source(self: Self, length: UInt64) -> Bool {
+        self.source_count == length
+    }
+
+    internal fn matches_kernel(self: Self, length: UInt64) -> Bool {
+        // Empty output skips the tap calculation, but a convolution still
+        // supplies a kernel with the full window shape.
+        if self.count == 0 {
+            element_count(self.window) == .Some(length)
+        } else {
+            self.taps == length
+        }
+    }
+
+    pub fn length(self: Self) -> UInt64 {
+        self.count
+    }
+
+    fn source_origin(self: Self, index: UInt64) -> UInt64 {
+        var remaining = index
+        var origin = UInt64(0)
+        for offset in UInt64(0)..rank {
+            let axis = rank - 1 - offset
+            let coordinate = remaining % self.output[axis]
+            origin += coordinate * self.steps[axis] * self.source_strides[axis]
+            remaining /= self.output[axis]
+        }
+        origin
+    }
+
+    fn source_offset(self: Self, tap: UInt64) -> UInt64 {
+        strided_index(self.window, self.source_strides, tap)
+    }
+}
+
+test "window plan counts only complete windows at the requested strides" {
+    let plan = window_plan([UInt64(5), 8], [UInt64(2), 3], [UInt64(2), 1]).unwrap()
+    testing.assert_eq(plan.input_dimensions(), [UInt64(5), 8], "plan changed the input")?
+    testing.assert_eq(plan.window_dimensions(), [UInt64(2), 3], "plan changed the taps")?
+    testing.assert_eq(plan.stride_dimensions(), [UInt64(2), 1], "plan changed the steps")?
+    testing.assert_eq(plan.dimensions(), [UInt64(2), 6], "plan included an incomplete window")?
+    testing.assert_eq(plan.taps_per_window(), UInt64(6), "wrong tap count")?
+    testing.assert_eq(plan.length(), UInt64(12), "wrong window count")?
+    let empty = window_plan([UInt64(1), 4], [UInt64(2), 2], [UInt64(1), 1]).unwrap()
+    testing.assert_eq(empty.taps_per_window(), UInt64(0), "empty output needs no taps")?
+    testing.assert(empty.matches_kernel(4), "empty output refused a full kernel")?
+    testing.assert(!empty.matches_kernel(2), "empty output accepted a short kernel")?
+    testing.assert(!empty.matches_kernel(0), "tap count replaced the kernel length")?
+}
+
+fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], steps: [UInt64; rank]) -> Option[WindowPlan[rank]] {
+    var output: [UInt64; rank] = mem.filled(0)
+    for axis in UInt64(0)..rank {
+        if window[axis] == 0 || steps[axis] == 0 {
+            return .None
+        }
+        if input[axis] >= window[axis] {
+            output[axis] = (input[axis] - window[axis]) / steps[axis] + 1
+        }
+    }
+    let source_count = element_count(input) else {
+        return .None
+    }
+    let count = element_count(output) else {
+        return .None
+    }
+    var source_strides: [UInt64; rank] = mem.filled(0)
+    var taps = UInt64(0)
+    if count != 0 {
+        // Every live window fits within the checked input on every axis.
+        source_strides = row_major_strides(input)
+        taps = element_count(window).unwrap()
+    }
+    .Some(.{ input = copy(input), output, window = copy(window), steps = copy(steps), source_strides, source_count, count, taps })
+}
+
 @opaque
 struct PadPlan[let rank: UInt64] {
     input: [UInt64; rank],
@@ -271,15 +417,7 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
     }
 
     fn source_index(self: Self, index: UInt64) -> UInt64 {
-        var remaining = index
-        var source = UInt64(0)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            let extent = self.shape[axis]
-            source += (remaining % extent) * self.strides[axis]
-            remaining /= extent
-        }
-        source
+        strided_index(self.shape, self.strides, index)
     }
 }
 
@@ -401,13 +539,7 @@ fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank
     }
     var strides: [UInt64; rank] = mem.filled(0)
     if count != 0 {
-        var input_strides: [UInt64; rank] = mem.filled(0)
-        var stride = UInt64(1)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            input_strides[axis] = stride
-            stride *= input[axis]
-        }
+        let input_strides = row_major_strides(input)
         for axis in UInt64(0)..rank {
             strides[axis] = input_strides[axes[axis]]
         }
@@ -454,15 +586,7 @@ impl[let rank: UInt64] AxisReductionPlan[rank] {
     }
 
     fn output_index(self: Self, index: UInt64) -> UInt64 {
-        var remaining = index
-        var output = UInt64(0)
-        for offset in UInt64(0)..rank {
-            let axis = rank - 1 - offset
-            let extent = self.input[axis]
-            output += (remaining % extent) * self.strides[axis]
-            remaining /= extent
-        }
-        output
+        strided_index(self.input, self.strides, index)
     }
 }
 
@@ -1268,6 +1392,67 @@ test "tensor pad fills asymmetric edges around the source" {
     let expected = [Float32(-1.0), 2.0, 3.0, -1.0, -1.0, -1.0]
     testing.assert_eq(result.dimensions(), [UInt64(2), 3], "pad changed the output dimensions")?
     testing.assert_eq(result.values(), expected.as_slice(), "pad misplaced the source")?
+}
+
+impl[T, let rank: UInt64, S: MaxPoolStorage[T]] Tensor[T, rank, S] {
+    /// Take the maximum of each complete window, stepping along every axis.
+    pub fn max_pool(self: Self, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, window, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.max_pool_windows(plan)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+test "tensor max pool keeps the first maximum in overlapping windows" {
+    defer let input = matrix([[Float32(-0.0), 0.0, 2.0]]).unwrap()
+    defer let pooled = input.max_pool([UInt64(1), 2], [UInt64(1), 1]).unwrap()
+    testing.assert_eq(pooled.dimensions(), [UInt64(1), 2], "missing overlapping window")?
+    testing.assert_eq(pooled.values()[0].to_bits(), Float32(-0.0).to_bits(), "lost the first zero")?
+    testing.assert_eq(pooled.values()[1], Float32(2.0), "wrong second maximum")?
+}
+
+impl[T, let rank: UInt64, S: MeanPoolStorage[T]] Tensor[T, rank, S] {
+    /// Average each complete window in row-major tap order.
+    pub fn mean_pool(self: Self, window: [UInt64; rank], strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, window, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.mean_pool_windows(plan)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+test "tensor mean pool divides the ordered Float32 sum by the tap count" {
+    defer let input = matrix([[Float32(16777216.0), 1.0, -16777216.0], [2.0, 4.0, 6.0]]).unwrap()
+    defer let pooled = input.mean_pool([UInt64(1), 3], [UInt64(1), 1]).unwrap()
+    let expected = [Float32(0.0), 4.0]
+    testing.assert_eq(pooled.values(), expected.as_slice(), "mean changed the fold order or divisor")?
+}
+
+impl[T, let rank: UInt64, S: ConvolutionStorage[T]] Tensor[T, rank, S] {
+    /// Walk kernel taps in order and read the opposite coordinate in each input window.
+    pub fn convolve(self: Self, kernel: Self, strides: [UInt64; rank]) -> Result[Self, S.Error] where carries(.Ok: self) {
+        let plan = window_plan(self.shape, kernel.shape, strides) else {
+            return .Err(S.shape_error())
+        }
+        let data = self.data.convolve_windows(kernel.data, plan)?
+        Tensor.from_storage(data, plan.output)
+    }
+}
+
+test "tensor convolution reverses each window along both axes" {
+    defer let input = matrix([[Float32(1.0), 2.0, 3.0], [4.0, 5.0, 6.0]]).unwrap()
+    defer let kernel = matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let result = input.convolve(kernel, [UInt64(1), 1]).unwrap()
+    let expected = [Float32(23.0), 33.0]
+    testing.assert_eq(result.dimensions(), [UInt64(1), 2], "wrong convolution shape")?
+    testing.assert_eq(result.values(), expected.as_slice(), "kernel orientation changed")?
+    defer let row = matrix([[Float32(1.0), 2.0, 3.0, 4.0]]).unwrap()
+    defer let empty = row.convolve(kernel, [UInt64(1), 1]).unwrap()
+    testing.assert_eq(empty.dimensions(), [UInt64(0), 3], "oversized kernel changed the output shape")?
+    testing.assert_eq(empty.values().length(), UInt64(0), "oversized kernel produced values")?
 }
 
 impl[T, let rank: UInt64, S: ArgmaxStorage[T]] Tensor[T, rank, S] where S.Indices.Error == S.Error {
