@@ -1485,7 +1485,7 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
         }
     }
     if (launch and chain) {
-        try writePointwiseChain(plan, w, root, projection, mapper, combine, first_bindings, second_bindings, bindings);
+        try writePointwiseChain(plan, w, root, projection, profile, mapper, combine, first_bindings, second_bindings, bindings);
     } else if (launch) {
         var map_name: std.Io.Writer.Allocating = .init(gpa);
         defer map_name.deinit();
@@ -1511,9 +1511,9 @@ fn emitPair(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projec
     return true;
 }
 
-fn writePointwiseChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, first: ElementwiseSignature, second: ElementwiseSignature, first_bindings: Bindings, second_bindings: Bindings, bindings: Bindings) !void {
-    try writeNamedMixedEntry(w, root.function, projection, first, first_bindings, "@linea_chain_first");
-    try writeNamedMixedEntry(w, root.other, projection, second, second_bindings, "@linea_chain_second");
+fn writePointwiseChain(plan: *const Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, profile: Profile, first: ElementwiseSignature, second: ElementwiseSignature, first_bindings: Bindings, second_bindings: Bindings, bindings: Bindings) !void {
+    try writeNamedMixedEntry(w, root.function, projection, first, first_bindings, profile, plan.native_integers, "@linea_chain_first");
+    try writeNamedMixedEntry(w, root.other, projection, second, second_bindings, profile, plan.native_integers, "@linea_chain_second");
     const input = bindings.input.ty();
     const middle = first_bindings.output.ty();
     const output = bindings.output.ty();
