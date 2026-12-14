@@ -1,0 +1,69 @@
+import std.mem
+import std.tensor
+
+fn magnitude(left: Float32, right: Float32) -> Bool {
+    left.abs() < right.abs()
+}
+
+fn main() -> UInt8 {
+    let values = [Float32(3.0), -2.0, -1.0, 2.0, 1.0, -3.0]
+    defer let input = tensor.from_slice(values.as_slice(), [UInt64(3), 2]).unwrap()
+    defer let ordered = input.sort_axis_by(0, magnitude).unwrap()
+    if ordered.dimensions() != [UInt64(3), 2] || ordered.values() != [Float32(-1.0), -2.0, 1.0, 2.0, 3.0, -3.0].as_slice() {
+        return 1
+    }
+    if input.values() != values.as_slice() {
+        return 2
+    }
+    let none: [Float32; 0] = []
+    defer let empty = tensor.from_slice(none.as_slice(), [UInt64(0), UInt64.max, 2]).unwrap()
+    defer let sorted = empty.sort_axis_by(0, Float32.total_less).unwrap()
+    if sorted.dimensions() != [UInt64(0), UInt64.max, 2] || sorted.values().length() != 0 {
+        return 3
+    }
+    if !named_order() || !allocation_preserves_input() {
+        return 6
+    }
+    match input.sort_axis_by(2, Float32.total_less) {
+        Err(Shape) => 0,
+        Err(_) => 4,
+        Ok(output) => {
+            output.release()
+            5
+        },
+    }
+}
+
+fn named_order() -> Bool {
+    let bits = [UInt32(2143289345), 2147483648, 1, 4290772994, 0]
+    let samples = [Float32.from_bits(bits[0]), Float32.from_bits(bits[1]), Float32.from_bits(bits[2]), Float32.from_bits(bits[3]), Float32.from_bits(bits[4])]
+    defer let input = tensor.from_slice(samples.as_slice(), [UInt64(5)]).unwrap()
+    defer let ordered = input.sort_axis(0).unwrap()
+    let expected = [bits[3], bits[1], bits[4], bits[2], bits[0]]
+    for index in UInt64(0)..5 {
+        if ordered.values()[index].to_bits() != expected[index] {
+            return false
+        }
+    }
+    defer let integers = tensor.from_slice_typed([Int32(3), -2, 5, 3].as_slice(), [UInt64(4)]).unwrap()
+    defer let descending = integers.sort_axis(0, descending: true).unwrap()
+    descending.values() == [Int32(5), 3, 3, -2].as_slice()
+}
+
+fn allocation_preserves_input() -> Bool {
+    defer let log = mem.TestAllocator.open(mem.system()).unwrap()
+    let samples = [Float32(3.0), 1.0, 2.0]
+    let source = tensor.from_slice_typed_in(log.handle(), samples.as_slice(), [UInt64(3)]).unwrap()
+    log.fail_at(.Some(log.attempts() + 2))
+    let refused = match source.sort_axis(0) {
+        Err(Allocation(_)) => true,
+        Err(_) => false,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    let original = source.values() == samples.as_slice() && log.outstanding() == 1
+    source.release()
+    refused && original && log.all_disposed()
+}
