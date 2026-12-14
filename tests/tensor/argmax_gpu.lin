@@ -5,6 +5,8 @@ import std.tensor
 
 use tensor.AllocationDomain
 use tensor.ArgmaxStorage
+use tensor.ConcatStorage
+use tensor.PadStorage
 
 fn arena_indexing(device: gpu.Device) -> Bool {
     let values = [Float32(2.0), 8.0, 9.0, 3.0, 5.0, 1.0, 0.0, 7.0]
@@ -112,18 +114,15 @@ fn main() -> UInt8 {
     if unsigned_gpu_indices.dimensions() != [UInt64(1), 1, 2] || unsigned_actual.as_slice() != unsigned_expected.as_slice() {
         return 9
     }
-    if !rejects_mismatched_plan(device) {
-        return 10
-    }
-    0
+    check_forwarded_plans(device)
 }
 
 @(linear, derive(Release))
-struct MismatchedArgmaxStorage {
+struct MismatchedStorage {
     backing: gpu.Storage,
 }
 
-impl tensor.Storage[Float32] for MismatchedArgmaxStorage {
+impl tensor.Storage[Float32] for MismatchedStorage {
     type Error = gpu.GpuError
 
     fn shape_error() -> Self.Error {
@@ -163,7 +162,7 @@ impl tensor.Storage[Float32] for MismatchedArgmaxStorage {
     }
 }
 
-impl tensor.ArgmaxStorage[Float32] for MismatchedArgmaxStorage {
+impl tensor.ArgmaxStorage[Float32] for MismatchedStorage {
     type Indices = gpu.Storage[UInt64]
 
     fn argmax_coordinates[let rank: UInt64](self: Self, plan: tensor.ArgmaxPlan[rank]) -> Result[Self.Indices, Self.Error] where carries(.Ok: self) {
@@ -175,11 +174,39 @@ fn forward_argmax[S: tensor.ArgmaxStorage[Float32], let rank: UInt64](storage: S
     storage.argmax_coordinates(plan)
 }
 
-fn rejects_mismatched_plan(device: gpu.Device) -> Bool {
-    let backing = device.copy_slice([Float32(1.0), 2.0].as_slice()).unwrap()
-    let created: Result[tensor.Tensor[Float32, 2, MismatchedArgmaxStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedArgmaxStorage { backing }, [UInt64(2), 2])
-    defer let input = created.unwrap()
-    match input.argmax[1](1) {
+impl tensor.ConcatStorage[Float32] for MismatchedStorage {
+    fn concatenate[let rank: UInt64](self: Self, right: Self, plan: tensor.ConcatPlan[rank]) -> Result[Self, Self.Error] {
+        refusal(forward_concat(self.backing, right.backing, plan))
+    }
+}
+
+impl tensor.PadStorage[Float32] for MismatchedStorage {
+    fn pad_edges[let rank: UInt64](self: Self, plan: tensor.PadPlan[rank], value: Float32) -> Result[Self, Self.Error] {
+        refusal(forward_pad(self.backing, plan, value))
+    }
+}
+
+fn forward_concat[S: tensor.ConcatStorage[Float32], let rank: UInt64](left: S, right: S, plan: tensor.ConcatPlan[rank]) -> Result[S, S.Error] where carries(.Ok: left) {
+    left.concatenate(right, plan)
+}
+
+fn forward_pad[S: tensor.PadStorage[Float32], let rank: UInt64](input: S, plan: tensor.PadPlan[rank], value: Float32) -> Result[S, S.Error] where carries(.Ok: input) {
+    input.pad_edges(plan, value)
+}
+
+// Rewrapping a successful result would let tensor adoption mask the error.
+fn refusal(sink result: Result[gpu.Storage, gpu.GpuError]) -> Result[MismatchedStorage, gpu.GpuError] {
+    match result {
+        Err(error) => .Err(error),
+        Ok(output) => {
+            output.release()
+            .Err(.UnsupportedFunction)
+        },
+    }
+}
+
+fn shape_error[T: Release](sink result: Result[T, gpu.GpuError]) -> Bool {
+    match result {
         Err(Shape) => true,
         Err(_) => false,
         Ok(coordinates) => {
@@ -187,4 +214,27 @@ fn rejects_mismatched_plan(device: gpu.Device) -> Bool {
             false
         },
     }
+}
+
+fn check_forwarded_plans(device: gpu.Device) -> UInt8 {
+    let backing = device.copy_slice([Float32(1.0), 2.0].as_slice()).unwrap()
+    let created: Result[tensor.Tensor[Float32, 2, MismatchedStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedStorage { backing }, [UInt64(2), 2])
+    defer let input = created.unwrap()
+    if !shape_error(input.argmax[1](1)) {
+        return 10
+    }
+    let full = device.copy_slice([Float32(1.0), 2.0, 3.0, 4.0].as_slice()).unwrap()
+    let valid: Result[tensor.Tensor[Float32, 2, MismatchedStorage], gpu.GpuError] = tensor.Tensor.from_storage(MismatchedStorage { backing = full }, [UInt64(2), 2])
+    defer let other = valid.unwrap()
+    var failures = UInt8(0)
+    if !shape_error(input.concat(other, 1)) {
+        failures += 16
+    }
+    if !shape_error(other.concat(input, 1)) {
+        failures += 32
+    }
+    if !shape_error(input.pad([UInt64(1), 0], [UInt64(0), 1], 0.0)) {
+        failures += 64
+    }
+    failures
 }

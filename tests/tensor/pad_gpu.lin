@@ -1,0 +1,80 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn main() -> UInt8 {
+    let required = env.args().at(1) == .Some("--require-device")
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return if required {
+            20
+        } else {
+            0
+        },
+        Err(_) => return 1,
+    }
+    var values: [UInt64; 66] = mem.filled(0)
+    for i in UInt64(0)..66 {
+        values[i] = UInt64.max - i
+    }
+    let shape = [UInt64(2), 33]
+    let low = [UInt64(1), 2]
+    let high = [UInt64(0), 3]
+    let fill = UInt64(9223372036854775807) + 7
+    defer let cpu = tensor.from_slice_typed(values.as_slice(), shape).unwrap()
+    defer let expected = cpu.pad(low, high, fill).unwrap()
+    let resident = device.upload(values.as_slice(), shape).unwrap()
+    defer let result = resident.pad(low, high, fill).unwrap()
+    resident.release()
+    defer let actual = gpu.download(result).unwrap()
+    if result.dimensions() != [UInt64(3), 38] || actual.as_slice() != expected.values() {
+        return 2
+    }
+    if actual[0] != fill || actual[40] != values[0] || actual[110] != values[65] || actual[113] != fill {
+        return 3
+    }
+
+    let empty_values: [Float32; 0] = []
+    let pattern = Float32.from_bits(2143289353)
+    defer let empty = device.upload(empty_values.as_slice(), [UInt64(0), 2]).unwrap()
+    defer let filled = empty.pad([UInt64(1), 1], [UInt64(1), 0], pattern).unwrap()
+    defer let filled_values = gpu.download(filled).unwrap()
+    if filled.dimensions() != [UInt64(2), 3] || filled_values.length() != 6 {
+        return 4
+    }
+    for i in UInt64(0)..6 {
+        if filled_values[i].to_bits() != pattern.to_bits() {
+            return 5
+        }
+    }
+    defer let still_empty = empty.pad([UInt64(0), 1], [UInt64(0), 0], pattern).unwrap()
+    if still_empty.dimensions() != [UInt64(0), 3] {
+        return 6
+    }
+    let scalar_data = [Float32(-0.0)]
+    defer let scalar = device.upload(scalar_data.as_slice(), []).unwrap()
+    defer let copied_scalar = scalar.pad([], [], pattern).unwrap()
+    defer let scalar_values = gpu.download(copied_scalar).unwrap()
+    if scalar_values[0].to_bits() != scalar_data[0].to_bits() {
+        return 7
+    }
+    defer var arena = gpu.Arena.open(device, byte_limit: 65536).unwrap()
+    let zero = arena.handle().upload(empty_values.as_slice(), [UInt64(0), 2]).unwrap()
+    match zero.pad([UInt64(1), 0], [UInt64(0), 32767], pattern) {
+        Err(Allocation) => (),
+        _ => return 8,
+    }
+    let filled_in_arena = zero.pad([UInt64(2), 0], [UInt64(0), 0], pattern).unwrap()
+    defer let arena_values = gpu.download(filled_in_arena).unwrap()
+    &arena.reset().unwrap()
+    if arena_values.length() != 4 {
+        return 9
+    }
+    for i in UInt64(0)..4 {
+        if arena_values[i].to_bits() != pattern.to_bits() {
+            return 10
+        }
+    }
+    0
+}
