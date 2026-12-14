@@ -51,6 +51,39 @@ fn main() -> UInt8 {
     if !allocation_preserves_input() {
         return 8
     }
+
+    // Both children compete during heap repair. Equal values retain source order.
+    let unsigned = [UInt64(9), 8, 1, UInt64.max, 9]
+    defer let wide = tensor.from_slice_typed(unsigned.as_slice(), [UInt64(5)]).unwrap()
+    let (selected, selected_ids) = wide.top_k(0, 3).unwrap()
+    defer let winners = selected
+    defer let winner_ids = selected_ids
+    let best = [UInt64.max, 9, 9]
+    let best_ids = [UInt64(3), 0, 4]
+    if winners.values() != best.as_slice() || winner_ids.values() != best_ids.as_slice() {
+        return 9
+    }
+
+    let flags = [false, true, true, false]
+    defer let mask = tensor.from_slice_typed(flags.as_slice(), [UInt64(4)]).unwrap()
+    let (chosen, chosen_ids) = mask.top_k(0, 3).unwrap()
+    defer let booleans = chosen
+    defer let flag_ids = chosen_ids
+    let sorted_flags = [true, true, false]
+    let sorted_ids = [UInt64(1), 2, 0]
+    if booleans.values() != sorted_flags.as_slice() || flag_ids.values() != sorted_ids.as_slice() {
+        return 10
+    }
+
+    // These two values would tie if compared at Float32 precision.
+    let precise = [Float64(1.0), Float64.from_bits(4607182418800017409)]
+    defer let doubles = tensor.from_slice_typed(precise.as_slice(), [UInt64(2)]).unwrap()
+    let (greater, greater_id) = doubles.top_k(0, 1).unwrap()
+    defer let maximum = greater
+    defer let coordinate = greater_id
+    if maximum.values()[0].to_bits() != precise[1].to_bits() || coordinate.values()[0] != 1 {
+        return 11
+    }
     0
 }
 
