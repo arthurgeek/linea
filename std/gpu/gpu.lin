@@ -1674,6 +1674,10 @@ test "typed resident Boolean masks preserve logical values and device words" {
     defer let packed_host = download(packed_tensor).unwrap()
     let mask_words = [UInt32(1), 0, 0, 1]
     testing.assert(packed_host.as_slice() == mask_words.as_slice(), "pending mask differs")?
+    let plan = compile_zip_map[Float32, Float32, Bool, UInt32](mask_less, mask_word).unwrap()
+    defer let fused = plan.run_zip(a, b).unwrap()
+    defer let fused_host = download(fused).unwrap()
+    testing.assert(fused_host.as_slice() == mask_words.as_slice(), "fused comparison changed the Boolean intermediate")?
     defer let any = reduce_map(uploaded, false, mask_identity, mask_or).unwrap()
     defer let host_any = download(any).unwrap()
     testing.assert(host_any[0], "Boolean reduction lost a true value")?
