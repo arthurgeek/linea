@@ -1400,7 +1400,7 @@ impl[T: GradientFloat + Owned, let rank: UInt64] GradientTape[T, rank] {
         }
         let a = copy(self.nodes[left])
         let b = copy(self.nodes[right])
-        let plan = matrix_product_plan(a.shape, b.shape) else {
+        let plan = batched_product(a.shape, b.shape) else {
             return .Err(.Shape)
         }
         let rows = plan.rows
