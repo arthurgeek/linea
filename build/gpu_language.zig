@@ -19,6 +19,7 @@ const required_device_programs = [_][]const u8{
     "tests/tensor/mean_pool.lin",
     "tests/tensor/sort_axis_resident.lin",
     "tests/tensor/top_k_resident.lin",
+    "tests/tensor/random_uniform_resident.lin",
     "runtime/tests/gpu_runtime/resident_convolution.lin",
 };
 

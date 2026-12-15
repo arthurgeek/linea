@@ -181,6 +181,7 @@ long linea_gpu_axis_sort(unsigned long input, unsigned long output, unsigned lon
                          unsigned long stride, unsigned long descending);
 long linea_gpu_top_k(unsigned long input, unsigned long output, unsigned long coordinates,
                      unsigned long width, unsigned long stride, unsigned long selected);
+long linea_gpu_random_uniform(unsigned long output, unsigned long seed, unsigned long stream);
 long linea_gpu_window(unsigned long input, unsigned long output, unsigned long shape_at,
                            unsigned long window_at, unsigned long strides_at, unsigned long rank,
                            unsigned long operation);

@@ -7826,6 +7826,59 @@ allocation domain, and Float32 device selection keeps both results resident.
 The resident sort and selection paths admit up to 1,073,741,823 Float32
 input elements, subject to device allocation limits.
 
+`tensor.random_uniform(key, shape)` generates an owned Float32 tensor in
+row-major order. `RandomKey.from_seed(seed)` selects a UInt64 seed and
+stream zero. `key.with_stream(stream)` selects a UInt32 stream with the
+same seed. Philox4x32-10 uses the low and high 32 bits of the seed as key
+words zero and one. The counter holds the low and high 32 bits of the
+block number, the stream, and zero, in that order. Each block contributes
+its four words in order. Each output takes the upper 24 bits of one word
+and scales them by 2⁻²⁴ to produce a value in
+`[0, 1)`. Equal keys produce equal row-major prefixes regardless of shape.
+`random_uniform_in(domain, key, shape)` stores the result in the requested
+domain. CPU and resident device results have the same bits. A zero extent
+gives no samples. Rank zero gives one. An unsupported extent reports the
+domain's shape error.
+Resident generation admits up to 4,294,967,295 values, subject to device
+allocation limits.
+See the [Random123 known-answer vectors](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors).
+
+On CPU Float32 and Float64 tensors, `real.fft(imaginary, axis)` and
+`real.ifft(imaginary, axis)` transform the equal-shaped real and imaginary
+components of each line along the selected axis. Both results retain the
+input shape and use the real input's allocator. The forward transform uses
+`exp(-2π i j k / n)` with no normalization. The inverse uses the opposite
+sign and divides by `n`. Both work in Float64 internally and round to the
+input dtype when storing results. The implementation uses radix two for
+powers of two and Bluestein's algorithm for other lengths. Empty lines
+produce empty results, and singleton lines preserve their bits. A shape
+mismatch, invalid axis, or unrepresentable workspace reports `CpuError.Shape`.
+Extreme finite lines are scaled by a power of two before the first rotation.
+The scale is removed together with any inverse normalization, independently
+for each line. This limits intermediate overflow and underflow. It cannot
+prevent rounding or cancellation, preserve every tiny component alongside
+a much larger one, or represent results outside the output dtype's range.
+The `fft_axes(imaginary, axes)` and `ifft_axes(imaginary, axes)` forms
+transform distinct axes in the supplied order. They round to the input
+dtype after each axis, as a sequence of the one-axis forms does. Duplicate
+or out-of-range axes and unrepresentable workspace are refused before
+allocation. The two owned component buffers are reused between axes.
+An empty axis list returns owned copies in the real input's domain.
+
+`real.rfft(axis)` takes real CPU samples and returns real and imaginary
+spectra with frequencies from zero through `floor(n / 2)` along the selected
+axis. An empty axis yields an empty spectrum. The imaginary component is
+positive zero at frequency zero and, for even lengths, at the Nyquist
+frequency. The omitted frequencies are the conjugates of the stored ones.
+`real.irfft(imaginary, axis, n)` takes that compact representation and
+returns a real tensor with extent `n`. It checks both spectrum shapes and
+the expected stored extent before allocating. It ignores the imaginary
+component at frequency zero and, for even lengths, at the Nyquist frequency.
+A singleton preserves the real component's bits. Both operations use the real
+input's allocator and the same arithmetic and normalization as the complex
+transforms.
+See the [rocFFT Bluestein design](https://rocm.docs.amd.com/projects/rocFFT/en/docs-6.4.3/design/bluestein.html).
+
 `tensor.concat(right, axis)` joins two tensors of the same rank, element type,
 and storage type. Axes other than the selected axis must agree. The selected
 extent is the checked sum of both inputs. Each output block holds the left

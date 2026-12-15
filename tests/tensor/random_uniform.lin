@@ -1,0 +1,55 @@
+import std.mem
+import std.tensor
+
+fn main() -> UInt8 {
+    // The first four seed-zero words come from Random123's Philox4x32-10
+    // known-answer tests. These are the corresponding scaled Float32 bits.
+    let expected = [UInt32(1053577168), 1063348677, 1060919212, 1058734299, 1064887500, 1052337152]
+    let alternate = [UInt32(1057244437), 1064340846, 1030855680, 1057224821, 1061846262, 1062848381]
+    let maximal = [UInt32(1041573896), 1058789847, 1055891930, 1064736346, 1056321550, 1060378467]
+    let key = tensor.RandomKey.from_seed(0)
+    defer let matrix = tensor.random_uniform(key, [UInt64(2), 3]).unwrap()
+    defer let vector = tensor.random_uniform(key, [UInt64(6)]).unwrap()
+    defer let other = tensor.random_uniform(key.with_stream(1), [UInt64(6)]).unwrap()
+    let high_key = tensor.RandomKey.from_seed(UInt64.max).with_stream(UInt32.max)
+    defer let high = tensor.random_uniform(high_key, [UInt64(6)]).unwrap()
+    if matrix.dimensions() != [UInt64(2), 3] {
+        return 1
+    }
+    for i in UInt64(0)..6 {
+        if matrix.values()[i].to_bits() != expected[i] || vector.values()[i].to_bits() != expected[i] || other.values()[i].to_bits() != alternate[i] || high.values()[i].to_bits() != maximal[i] {
+            return 2
+        }
+    }
+    defer let scalar = tensor.random_uniform(key, []).unwrap()
+    if scalar.values().length() != 1 || scalar.values()[0].to_bits() != expected[0] {
+        return 3
+    }
+
+    defer let log = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let empty = tensor.random_uniform_in(log.handle(), key, [UInt64.max, 2, 0]).unwrap()
+    if empty.values().length() != 0 || log.attempts() != 0 {
+        return 4
+    }
+    match tensor.random_uniform_in(log.handle(), key, [UInt64.max, 2]) {
+        Err(Shape) => {},
+        Err(_) => return 5,
+        Ok(output) => {
+            output.release()
+            return 6
+        },
+    }
+    log.fail_at(.Some(1))
+    match tensor.random_uniform_in(log.handle(), key, [UInt64(1)]) {
+        Err(Allocation(_)) => {},
+        Err(_) => return 7,
+        Ok(output) => {
+            output.release()
+            return 8
+        },
+    }
+    if log.attempts() != 1 || !log.all_disposed() {
+        return 9
+    }
+    0
+}
