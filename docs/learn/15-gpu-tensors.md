@@ -304,6 +304,17 @@ coordinate in the input window. Pad the source first when a window
 should include values outside the original extent. CPU and device Float32
 convolution preserve the same multiplication and addition order.
 
+## Solve linear systems
+
+CPU Float32 and Float64 matrices support `a.solve(b)` for the system
+`A X = B`. Each column of `b` is a right-hand side. If you need to solve
+several systems with the same matrix, compute `a.lu()` once and reuse
+`factor.solve(b)`. The factor also provides `lower()`, `upper()`, and the
+original row coordinates in `row_permutation()`.
+Call `factor.solve(b, transposed: true)` to solve `Aᵀ X = B` with the
+same factor. For a rank-one right-hand side, use
+`factor.solve_vector(b, transposed: true)`.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result
