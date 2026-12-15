@@ -1,0 +1,162 @@
+import std.mem
+import std.tensor
+
+use mem.Lender
+
+fn main() -> UInt8 {
+    let real = [Float64(1.0), 2.0, 3.0, 4.0, 5.0]
+    let imag = [Float64(0.0), 1.0, -1.0, 2.0, -2.0]
+    defer let left = tensor.from_slice_typed(real.as_slice(), [UInt64(5)]).unwrap()
+    let arena = mem.Arena.open(mem.system(), 4096)
+    let right = tensor.from_slice_typed_in(arena.handle(), imag.as_slice(), [UInt64(5)]).unwrap()
+    let (transformed_real, transformed_imag) = left.fft(right, 0).unwrap()
+    defer let fr = transformed_real
+    defer let fi = transformed_imag
+    arena.release()
+    let expected_real = [Float64(15.0), -1.4101862079919592, 2.116525305762879, -7.116525305762881, -3.5898137920080364]
+    let expected_imag = [Float64(0.0), 2.3229208124280385, 1.93033322933216, 0.3057347481676258, -4.558988789927831]
+    if !close(fr.values(), expected_real.as_slice(), 1e-12) || !close(fi.values(), expected_imag.as_slice(), 1e-12) {
+        return 1
+    }
+    let (returned_real, returned_imag) = fr.ifft(fi, 0).unwrap()
+    defer let rr = returned_real
+    defer let ri = returned_imag
+    if !close(rr.values(), real.as_slice(), 1e-12) || !close(ri.values(), imag.as_slice(), 1e-12) {
+        return 2
+    }
+
+    let re = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let im: [Float32; 8] = mem.filled(0.0)
+    defer let columns = tensor.from_slice(re.as_slice(), [UInt64(4), 2]).unwrap()
+    defer let imaginary = tensor.from_slice(im.as_slice(), [UInt64(4), 2]).unwrap()
+    let (column_real, column_imag) = columns.fft(imaginary, 0).unwrap()
+    defer let cr = column_real
+    defer let ci = column_imag
+    if cr.dimensions() != [UInt64(4), 2] || ci.dimensions() != [UInt64(4), 2] {
+        return 3
+    }
+    let re_expected = [Float32(16.0), 20.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0]
+    let im_expected = [Float32(0.0), 0.0, 4.0, 4.0, 0.0, 0.0, -4.0, -4.0]
+    for i in UInt64(0)..8 {
+        if !((cr.values()[i] - re_expected[i]).abs() <= 1e-6) || !((ci.values()[i] - im_expected[i]).abs() <= 1e-6) {
+            return 4
+        }
+    }
+    if !checks_shapes() || !checks_singleton() || !checks_allocation_refusals() || !checks_strided_prime() {
+        return 5
+    }
+    if !checks_intermediate_precision() {
+        return 6
+    }
+    0
+}
+
+fn close(left: mem.Slice[Float64], right: mem.Slice[Float64], tolerance: Float64) -> Bool {
+    if left.length() != right.length() {
+        return false
+    }
+    for i in UInt64(0)..left.length() {
+        if !((left[i] - right[i]).abs() <= tolerance) {
+            return false
+        }
+    }
+    true
+}
+
+fn checks_strided_prime() -> Bool {
+    let real = [Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let imag = [Float64(-2.0), -4.0, -6.0, -8.0, -10.0, -12.0, -14.0, -16.0, -18.0, -20.0, -22.0, -24.0]
+    let shape = [UInt64(2), 3, 2]
+    defer let source_real = tensor.from_slice_typed(real.as_slice(), shape).unwrap()
+    defer let source_imag = tensor.from_slice_typed(imag.as_slice(), shape).unwrap()
+    let (result_real, result_imag) = source_real.fft(source_imag, 1).unwrap()
+    defer let r = result_real
+    defer let i = result_imag
+    // Each real line increases by two, so its non-DC bins are
+    // -3 ± sqrt(3)i. The complex input multiplies those bins by 1 - 2i.
+    let root = Float64(3.0).sqrt()
+    let upper_real = -3.0 + 2.0 * root
+    let lower_real = -3.0 - 2.0 * root
+    let upper_imag = 6.0 + root
+    let lower_imag = 6.0 - root
+    let expected_real = [Float64(9.0), 12.0, upper_real, upper_real, lower_real, lower_real, 27.0, 30.0, upper_real, upper_real, lower_real, lower_real]
+    let expected_imag = [Float64(-18.0), -24.0, upper_imag, upper_imag, lower_imag, lower_imag, -54.0, -60.0, upper_imag, upper_imag, lower_imag, lower_imag]
+    r.dimensions() == shape && i.dimensions() == shape && close(r.values(), expected_real.as_slice(), 1e-12) && close(i.values(), expected_imag.as_slice(), 1e-12)
+}
+
+fn checks_intermediate_precision() -> Bool {
+    let samples = [Float32(16777216.0), -16777216.0, 1.0, 0.0]
+    let zeros = [Float32(0.0), 0.0, 0.0, 0.0]
+    defer let source_real = tensor.from_slice(samples.as_slice(), [UInt64(4)]).unwrap()
+    defer let source_imag = tensor.from_slice(zeros.as_slice(), [UInt64(4)]).unwrap()
+    let (result_real, result_imag) = source_real.fft(source_imag, 0).unwrap()
+    defer let real = result_real
+    defer let imag = result_imag
+    // The first butterfly would lose the one if rounded to Float32.
+    real.values()[0].to_bits() == Float32(1.0).to_bits() && imag.values()[0].to_bits() == 0
+}
+
+fn checks_shapes() -> Bool {
+    let none: [Float32; 0] = []
+    let shape = [UInt64(0), UInt64.max, 2]
+    defer let empty = tensor.from_slice(none.as_slice(), shape).unwrap()
+    let (empty_real, empty_imag) = empty.fft(empty, 1).unwrap()
+    defer let a = empty_real
+    defer let b = empty_imag
+    if a.dimensions() != shape || b.dimensions() != shape || a.values().length() != 0 {
+        return false
+    }
+    defer let other = tensor.from_slice(none.as_slice(), [UInt64(0), 3, 2]).unwrap()
+    let incompatible = match empty.fft(other, 1) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok((r, i)) => {
+            r.release()
+            i.release()
+            false
+        },
+    }
+    let invalid_axis = match empty.fft(empty, 3) {
+        Err(Shape) => true,
+        Err(_) => false,
+        Ok((r, i)) => {
+            r.release()
+            i.release()
+            false
+        },
+    }
+    incompatible && invalid_axis
+}
+
+fn checks_singleton() -> Bool {
+    let re = [Float32.from_bits(2147483648)]
+    let im = [Float32.from_bits(4290772994)]
+    defer let real = tensor.from_slice(re.as_slice(), [UInt64(1)]).unwrap()
+    defer let imag = tensor.from_slice(im.as_slice(), [UInt64(1)]).unwrap()
+    let (first, second) = real.ifft(imag, 0).unwrap()
+    defer let a = first
+    defer let b = second
+    a.values()[0].to_bits() == 2147483648 && b.values()[0].to_bits() == 4290772994
+}
+
+fn checks_allocation_refusals() -> Bool {
+    defer let log = mem.TestAllocator.open(mem.system()).unwrap()
+    let samples = [Float32(4.0), -2.0, 1.0]
+    let source = tensor.from_slice_typed_in(log.handle(), samples.as_slice(), [UInt64(3)]).unwrap()
+    var passed = true
+    for refusal in UInt64(1)..=6 {
+        log.fail_at(.Some(log.attempts() + refusal))
+        match source.fft(source, 0) {
+            Err(Allocation(_)) => {},
+            Err(_) => passed = false,
+            Ok((r, i)) => {
+                r.release()
+                i.release()
+                passed = false
+            },
+        }
+        passed = passed && log.outstanding() == 1 && source.values() == samples.as_slice()
+    }
+    source.release()
+    passed && log.all_disposed()
+}

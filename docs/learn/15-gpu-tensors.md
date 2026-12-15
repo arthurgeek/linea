@@ -262,6 +262,24 @@ give different computations separate streams. With
 `tensor.random_uniform_in(device, key, shape)`, the generator runs on the
 device and produces the same Float32 bits.
 
+CPU Float32 and Float64 tensors use separate real and imaginary components
+for Fourier transforms. Call `real.fft(imaginary, axis)` to get the two
+spectral components with the same shape. Call `spectrum_real.ifft(spectrum_imaginary, axis)`
+to return to the original domain. Prime and composite lengths are supported.
+Use `real.fft_axes(imaginary, [UInt64(0), 1])` for a two-dimensional
+transform. The same two result buffers hold the intermediate values
+between axes. `ifft_axes` applies the inverse along the selected axes.
+The transforms rescale very large or tiny lines internally. Each line has
+its own scale, so a large signal in one row cannot drown out a small
+signal in another. Within a line, widely different magnitudes can still
+lose precision, and the final values must fit the chosen element type.
+
+For a real signal, `samples.rfft(axis)` returns the real and imaginary
+parts of the nonnegative frequencies. A line of length five stores three
+bins, as does a line of length four. Pass the original length to
+`spectrum_real.irfft(spectrum_imaginary, axis, length)` to recover
+the real samples.
+
 Use `left.concat(right, axis)` to join tensors whose other axes match.
 Joining two matrices along axis zero appends rows. Joining them along axis one
 appends columns in each row. The result uses the left allocation domain and
