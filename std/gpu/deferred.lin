@@ -1,5 +1,6 @@
 import std.mem
 import std.tensor
+import std.testing
 
 use mem.PushFailure
 
@@ -124,13 +125,43 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Stage
         right: tensor.Tensor[U, rank, Resident[B, U]],
         body: fn(left: T, right: U) -> V where carries(),
     ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let kernel = mem.gpu_binary_typed(body)
+        self.then_zip_kernel[U, V](right, kernel)
+    }
+
+    /// Append an already admitted binary callable with a resident tensor.
+    pub fn then_zip_compiled[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        operation: Elementwise[T, U, V],
+    ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        self.then_zip_kernel[U, V](right, operation.kernel)
+    }
+
+    test "deferred compiled zip maps the difference after its predecessor" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(1), 2]).unwrap()
+        let operation = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
+        let first = prepare_map(left, increment).unwrap()
+        let joined = first.then_zip_compiled(right, operation).unwrap()
+        defer let result = joined.submit().unwrap().wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(actual[0], Float32(1.0), "wrong first difference")?
+        testing.assert_eq(actual[1], Float32(-1.0), "wrong second difference")
+    }
+
+    fn then_zip_kernel[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
         let Deferred { source, shape, stages, root } = self
         defer let retained_root = root
         if shape != right.dimensions() {
             stages.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
             stages.release()
             return .Err(.UnsupportedFunction)
@@ -146,15 +177,47 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Stage
         map: fn(value: T) -> V where carries(),
         combine: fn(left: V, right: V) -> V where carries(),
     ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
-        let Deferred { source, shape: _, stages, root } = self
-        defer let retained_root = root
         let kernel = mem.gpu_map_reduce_typed(map, combine)
         let mapper = mem.gpu_unary_typed(map)
         let reducer = mem.gpu_map_reduce_typed(reduction_identity[V], combine)
         if !kernel.is_available() && (!mapper.is_available() || !reducer.is_available()) {
-            stages.release()
+            self.release()
             return .Err(.UnsupportedFunction)
         }
+        self.append_reduction(initial, kernel, mapper, reducer)
+    }
+
+    /// Append an already compiled mapped reduction to this description.
+    pub fn then_reduce_compiled[V: Element](
+        sink self: Self,
+        initial: V,
+        compiled: CompiledMapReduce[T, V],
+    ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let no_fallback = mem.GpuKernel.none()
+        self.append_reduction(initial, compiled.kernel, no_fallback, no_fallback)
+    }
+
+    test "deferred compiled reduction applies the seed to mapped values" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        let operation = compile_map_reduce[Float32, Float32](half, zip_difference).unwrap()
+        let first = prepare_map(left, increment).unwrap()
+        let joined = first.then_reduce_compiled(13.0, operation).unwrap()
+        defer let result = joined.submit().unwrap().wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(result.dimensions(), [], "wrong output shape")?
+        testing.assert_eq(actual[0], Float32(14.0), "wrong seeded result")
+    }
+
+    fn append_reduction[V: Element](
+        sink self: Self,
+        initial: V,
+        kernel: mem.GpuKernel,
+        mapper: mem.GpuKernel,
+        reducer: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let Deferred { source, shape: _, stages, root } = self
+        defer let retained_root = root
         let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T]())
         .Ok(.{ source, shape = [], stages = append_piece(stages, stage)?, root = retained_root })
     }
@@ -177,13 +240,43 @@ impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState, Root: Defer
         right: tensor.Matrix[T, Resident[B, T]],
         body: fn(value: T) -> V where carries(),
     ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let kernel = mem.gpu_matmul_map_typed(body)
+        self.then_matmul_kernel[V](right, kernel)
+    }
+
+    /// Append a matrix product with a reusable compiled epilogue.
+    pub fn then_matmul_compiled[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        compiled: CompiledMatmulMap[T, V],
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        self.then_matmul_kernel[V](right, compiled.kernel)
+    }
+
+    test "deferred compiled matrix epilogue runs after the complete dot product" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(2), 1]).unwrap()
+        let operation = compile_matmul_map[Float32, Float32](increment).unwrap()
+        let first = prepare_map(left, increment).unwrap()
+        let joined = first.then_matmul_compiled(right, operation).unwrap()
+        defer let result = joined.submit().unwrap().wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(result.dimensions(), [UInt64(1), 1], "wrong output shape")?
+        testing.assert_eq(actual[0], Float32(39.0), "wrong mapped dot product")
+    }
+
+    fn then_matmul_kernel[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
         let Deferred { source, shape: left_shape, stages, root } = self
         defer let retained_root = root
         let shape = product_shape[V](left_shape, right.dimensions()) else {
             stages.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_matmul_map_typed(body)
         if !kernel.is_available() {
             stages.release()
             return .Err(.UnsupportedFunction)
@@ -233,17 +326,47 @@ pub fn zip_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element
     sink right: Deferred[B, R, rank, C, (), Right],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    zip_deferred_kernel[B, L, R, T, rank, A, C, Left, Right](left, right, mem.gpu_binary_typed(body))
+}
+
+/// Join two deferred plans with a reusable admitted elementwise kernel.
+pub fn zip_deferred_compiled[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    plan: Elementwise[L, R, T],
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    zip_deferred_kernel[B, L, R, T, rank, A, C, Left, Right](left, right, plan.kernel)
+}
+
+test "deferred compiled zip joins both mapped branches in operand order" {
+    defer let device = compiled_test_device()?
+    defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let operation = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
+    let first = prepare_map(left, increment).unwrap()
+    let second = prepare_map(right, double).unwrap()
+    let joined = zip_deferred_compiled(first, second, operation).unwrap()
+    defer let result = joined.submit().unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(actual[0], Float32(0.5), "wrong first difference")?
+    testing.assert_eq(actual[1], Float32(-4.5), "wrong second difference")
+}
+
+fn zip_deferred_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    kernel: mem.GpuKernel,
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
     defer let first = left
     defer let second = right
     if first.shape != second.shape {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
     let shape = copy(first.shape)
-    join_deferred[B, L, R, T, rank, rank, A, C, Left, Right](first, second, shape, kernel, .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
+    join_deferred[B, L, R, T, rank, rank, A, C, Left, Right](first, second, shape, copy(kernel), .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
 }
 
 /// Queue neither input until submission, then form the product and map each rounded result.
@@ -252,17 +375,47 @@ pub fn matmul_deferred[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allo
     sink right: Deferred[B, T, 2, C, (), Right],
     body: fn(value: T) -> V where carries(),
 ) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    matmul_deferred_kernel[B, T, V, A, C, Left, Right](left, right, mem.gpu_matmul_map_typed(body))
+}
+
+/// Describe a compiled product without queuing either deferred input.
+pub fn matmul_deferred_compiled[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    plan: CompiledMatmulMap[T, V],
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    matmul_deferred_kernel[B, T, V, A, C, Left, Right](left, right, plan.kernel)
+}
+
+test "deferred compiled matrix join applies its epilogue to both mapped inputs" {
+    defer let device = compiled_test_device()?
+    defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(2), 1]).unwrap()
+    let operation = compile_matmul_map[Float32, Float32](increment).unwrap()
+    let first = prepare_map(left, increment).unwrap()
+    let second = prepare_map(right, double).unwrap()
+    let joined = matmul_deferred_compiled(first, second, operation).unwrap()
+    defer let result = joined.submit().unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(result.dimensions(), [UInt64(1), 1], "wrong output shape")?
+    testing.assert_eq(actual[0], Float32(77.0), "wrong mapped dot product")
+}
+
+fn matmul_deferred_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    kernel: mem.GpuKernel,
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
     defer let first = left
     defer let second = right
     let shape = product_shape[V](first.shape, second.shape) else {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
     let operation: JoinedOperation = .Product(.{ rows = shape[0], inner = first.shape[1], columns = shape[1], output_bytes = mem.gpu_size[V]() })
-    join_deferred[B, T, T, V, 2, 2, A, C, Left, Right](first, second, shape, kernel, operation)
+    join_deferred[B, T, T, V, 2, 2, A, C, Left, Right](first, second, shape, copy(kernel), operation)
 }
 
 /// Form a row-major matrix from two deferred axes, evaluating both on the device.

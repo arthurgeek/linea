@@ -1,5 +1,6 @@
 import std.mem
 import std.tensor
+import std.testing
 
 @(opaque, copyable)
 struct Elementwise[phantom L: Element, phantom R: Element, phantom T: Element] {
@@ -15,6 +16,18 @@ pub fn elementwise[L: Element, R: Element, T: Element](body: fn(left: L, right: 
     .Ok(.{ kernel })
 }
 
+/// Compile a binary operation and scalar epilogue into one device kernel.
+pub fn compile_zip_map[L: Element, R: Element, M: Element, T: Element](
+    zip: fn(left: L, right: R) -> M where carries(),
+    map: fn(value: M) -> T where carries(),
+) -> Result[Elementwise[L, R, T], GpuError] {
+    let kernel = mem.gpu_zip_map_typed(zip, map)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
 impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
     fn bind[B: mem.GpuResidentBuffer, let rank: UInt64](
         self: Self,
@@ -24,6 +37,15 @@ impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
         layout: ElementwiseLayout,
     ) -> Pipeline[B, L, R, T, rank] where carries(.left: left), carries(.right: right) {
         .{ left = copy(left), right = copy(right), shape = copy(shape), layout, kernel = copy(self.kernel) }
+    }
+
+    /// Run the admitted callable over a pair of equal-shaped resident tensors.
+    pub fn run_zip[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        left: tensor.Tensor[L, rank, Resident[B, L]],
+        right: tensor.Tensor[R, rank, Resident[B, R]],
+    ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
+        run_zip_kernel[B, L, R, T, rank](left, right, self.kernel)
     }
 
     /// Bind a fresh pair of equal-shaped tensors for one completion.
@@ -48,4 +70,36 @@ impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
         let shape = [rows.dimensions()[0], columns.dimensions()[0]]
         .Ok(self.bind(columns.storage(), rows.storage(), shape, .Outer))
     }
+}
+
+fn zip_difference(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+test "compiled zip maps the ordered difference and refuses unequal shapes" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = [Float32(6.0), 1.0]
+    let other = [Float32(2.0), 7.0]
+    defer let left = device.upload(values.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = device.upload(other.as_slice(), [UInt64(1), 2]).unwrap()
+    defer let wrong = device.upload(other.as_slice(), [UInt64(2), 1]).unwrap()
+    let plan = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
+    let refused = match plan.run_zip(left, wrong) {
+        Err(error) => error == .Shape,
+        Ok(output) => {
+            output.release()
+            false
+        },
+    }
+    testing.assert_eq(refused, true, "equal counts hid incompatible axes")?
+    defer let result = plan.run_zip(left, right).unwrap()
+    defer let host = download(result).unwrap()
+    testing.assert_eq(host[0], Float32(2.0), "map ran before subtraction")?
+    testing.assert_eq(host[1], Float32(-3.0), "operand order changed")
 }

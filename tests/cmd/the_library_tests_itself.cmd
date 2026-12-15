@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2129 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2145 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -392,10 +392,22 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits
   GPU   gpu.an arena handle copies rows directly without changing their bits
   GPU   gpu.an arena opens without committing bytes and rejects a zero budget reservation
+  GPU   gpu.compiled maps preserve composition reduction and product order
+  GPU   gpu.compiled zip maps the ordered difference and refuses unequal shapes
   GPU   gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies
+  GPU   gpu.deferred compiled matrix epilogue runs after the complete dot product
+  GPU   gpu.deferred compiled matrix join applies its epilogue to both mapped inputs
+  GPU   gpu.deferred compiled reduction applies the seed to mapped values
+  GPU   gpu.deferred compiled zip joins both mapped branches in operand order
+  GPU   gpu.deferred compiled zip maps the difference after its predecessor
   GPU   gpu.matrix dimensions follow nested array lengths
   GPU   gpu.opening a device reports unavailable capability or owns a device
   GPU   gpu.pending batched products preserve batch order and reject oversized results
+  GPU   gpu.pending compiled matrix epilogue runs after the complete dot product
+  GPU   gpu.pending compiled matrix join applies its epilogue to both mapped inputs
+  GPU   gpu.pending compiled reduction applies the seed to mapped values
+  GPU   gpu.pending compiled zip joins both mapped branches in operand order
+  GPU   gpu.pending compiled zip maps the difference after its predecessor
   GPU   gpu.pending maps publish the final result after dependent dispatch
   GPU   gpu.pending row gather stages host indices before a dependent map
   GPU   gpu.pending row scatter stages indices and accumulates in source order
@@ -1829,6 +1841,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.broadcast plan distinguishes the source length from the expanded length
   ok    tensor.broadcast zip expands a vector on the left over matrix rows
   ok    tensor.broadcast zip places an equal-shape result in the left allocator without copies
+  ok    tensor.compiled CPU map reduction takes a fresh seed on every run
+  ok    tensor.compiled CPU matrix products apply the epilogue once per output
+  ok    tensor.compiled CPU pointwise chains round at the intermediate type
+  ok    tensor.compiled CPU zip and map preserve operand order and require equal shapes
   ok    tensor.concat plan includes trailing dimensions in both block lengths
   ok    tensor.element count handles scalar empty and overflowing dimensions
   ok    tensor.keyed random allocation checks byte extent before reserving storage
@@ -2134,4 +2150,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2109 passed, 0 failed
+  non-GPU: 2113 passed, 0 failed

@@ -2,6 +2,16 @@ import std.mem
 import std.tensor
 import std.testing
 
+fn compiled_test_device() -> Result[Device, testing.Failure] where carries() {
+    match Device.open() {
+        Ok(device) => .Ok(device),
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+}
+
 internal trait PendingMapBody {
     type Input
     type Output
@@ -57,12 +67,42 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         right: tensor.Tensor[U, rank, Resident[R, U]],
         body: fn(left: T, right: U) -> V where carries(),
     ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let kernel = mem.gpu_binary_typed(body)
+        self.then_zip_kernel[U, V](right, kernel)
+    }
+
+    /// Queue an already admitted binary callable with this result and a resident tensor.
+    pub fn then_zip_compiled[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[R, U]],
+        operation: Elementwise[T, U, V],
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.then_zip_kernel[U, V](right, operation.kernel)
+    }
+
+    test "pending compiled zip maps the difference after its predecessor" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(1), 2]).unwrap()
+        let operation = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
+        let first = submit_map(left, double).unwrap()
+        let joined = first.then_zip_compiled(right, operation).unwrap()
+        defer let result = joined.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(actual[0], Float32(1.5), "wrong first difference")?
+        testing.assert_eq(actual[1], Float32(0.5), "wrong second difference")
+    }
+
+    fn then_zip_kernel[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[R, U]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
         let Pending { job, shape, inputs } = self
         if shape != right.dimensions() {
             job.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
@@ -80,8 +120,37 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         map: fn(value: T) -> V where carries(),
         combine: fn(left: V, right: V) -> V where carries(),
     ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
-        let Pending { job, shape: _, inputs } = self
         let kernel = mem.gpu_map_reduce_typed(map, combine)
+        self.then_reduce_kernel(initial, kernel)
+    }
+
+    /// Queue an already compiled mapped reduction after this result.
+    pub fn then_reduce_compiled[V: Element](
+        sink self: Self,
+        initial: V,
+        compiled: CompiledMapReduce[T, V],
+    ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        self.then_reduce_kernel(initial, compiled.kernel)
+    }
+
+    test "pending compiled reduction applies the seed to mapped values" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        let operation = compile_map_reduce[Float32, Float32](half, zip_difference).unwrap()
+        let first = submit_map(left, double).unwrap()
+        let joined = first.then_reduce_compiled(13.0, operation).unwrap()
+        defer let result = joined.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(result.dimensions(), [], "wrong output shape")?
+        testing.assert_eq(actual[0], Float32(15.0), "wrong seeded result")
+    }
+
+    fn then_reduce_kernel[V: Element](
+        sink self: Self,
+        initial: V,
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape: _, inputs } = self
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
@@ -107,12 +176,42 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
         right: tensor.Matrix[T, Resident[R, T]],
         body: fn(value: T) -> V where carries(),
     ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let kernel = mem.gpu_matmul_map_typed(body)
+        self.then_matmul_kernel[V](right, kernel)
+    }
+
+    /// Queue a matrix product with a reusable compiled epilogue.
+    pub fn then_matmul_compiled[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[R, T]],
+        compiled: CompiledMatmulMap[T, V],
+    ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        self.then_matmul_kernel[V](right, compiled.kernel)
+    }
+
+    test "pending compiled matrix epilogue runs after the complete dot product" {
+        defer let device = compiled_test_device()?
+        defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+        defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(2), 1]).unwrap()
+        let operation = compile_matmul_map[Float32, Float32](increment).unwrap()
+        let first = submit_map(left, double).unwrap()
+        let joined = first.then_matmul_compiled(right, operation).unwrap()
+        defer let result = joined.wait().unwrap()
+        defer let actual = download(result).unwrap()
+        testing.assert_eq(result.dimensions(), [UInt64(1), 1], "wrong output shape")?
+        testing.assert_eq(actual[0], Float32(61.0), "wrong mapped dot product")
+    }
+
+    fn then_matmul_kernel[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[R, T]],
+        kernel: mem.GpuKernel,
+    ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
         let Pending { job, shape: left_shape, inputs } = self
         let shape = product_shape[V](left_shape, right.dimensions()) else {
             job.release()
             return .Err(.Shape)
         }
-        let kernel = mem.gpu_matmul_map_typed(body)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
@@ -178,12 +277,42 @@ pub fn zip_pending[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
     sink right: Pending[B, R, rank],
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    zip_pending_kernel[B, L, R, T, rank](left, right, mem.gpu_binary_typed(body))
+}
+
+/// Queue an admitted binary plan after both pending inputs.
+pub fn zip_pending_compiled[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    sink left: Pending[B, L, rank],
+    sink right: Pending[B, R, rank],
+    operation: Elementwise[L, R, T],
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    zip_pending_kernel[B, L, R, T, rank](left, right, operation.kernel)
+}
+
+test "pending compiled zip joins both mapped branches in operand order" {
+    defer let device = compiled_test_device()?
+    defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(1), 2]).unwrap()
+    let operation = compile_zip_map[Float32, Float32, Float32, Float32](zip_difference, half).unwrap()
+    let first = submit_map(left, double).unwrap()
+    let second = submit_map(right, increment).unwrap()
+    let joined = zip_pending_compiled(first, second, operation).unwrap()
+    defer let result = joined.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(actual[0], Float32(1.0), "wrong first difference")?
+    testing.assert_eq(actual[1], Float32(0.0), "wrong second difference")
+}
+
+fn zip_pending_kernel[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    sink left: Pending[B, L, rank],
+    sink right: Pending[B, R, rank],
+    kernel: mem.GpuKernel,
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
     if first.shape != second.shape {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
@@ -201,12 +330,42 @@ pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
     sink right: Pending[B, T, 2],
     body: fn(value: T) -> V where carries(),
 ) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    matmul_pending_kernel[B, T, V](left, right, mem.gpu_matmul_map_typed(body))
+}
+
+/// Queue a compiled product and epilogue after both pending operands.
+pub fn matmul_pending_compiled[B: mem.GpuResidentBuffer, T: Element, V: Element](
+    sink left: Pending[B, T, 2],
+    sink right: Pending[B, T, 2],
+    plan: CompiledMatmulMap[T, V],
+) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    matmul_pending_kernel[B, T, V](left, right, plan.kernel)
+}
+
+test "pending compiled matrix join applies its epilogue to both mapped inputs" {
+    defer let device = compiled_test_device()?
+    defer let left = device.upload([Float32(2.0), 4.0].as_slice(), [UInt64(1), 2]).unwrap()
+    defer let right = device.upload([Float32(1.0), 7.0].as_slice(), [UInt64(2), 1]).unwrap()
+    let operation = compile_matmul_map[Float32, Float32](increment).unwrap()
+    let first = submit_map(left, double).unwrap()
+    let second = submit_map(right, increment).unwrap()
+    let joined = matmul_pending_compiled(first, second, operation).unwrap()
+    defer let result = joined.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(result.dimensions(), [UInt64(1), 1], "wrong output shape")?
+    testing.assert_eq(actual[0], Float32(73.0), "wrong mapped dot product")
+}
+
+fn matmul_pending_kernel[B: mem.GpuResidentBuffer, T: Element, V: Element](
+    sink left: Pending[B, T, 2],
+    sink right: Pending[B, T, 2],
+    kernel: mem.GpuKernel,
+) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
     defer let first = left
     defer let second = right
     let shape = product_shape[V](first.shape, second.shape) else {
         return .Err(.Shape)
     }
-    let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
