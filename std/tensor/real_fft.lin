@@ -1,0 +1,154 @@
+import std.mem
+import std.testing
+
+fn half_spectrum_width(width: UInt64) -> UInt64 {
+    if width == 0 {
+        UInt64(0)
+    } else {
+        width / 2 + 1
+    }
+}
+
+fn real_fourier_zeroes[A: Allocator, T: FftFloat + Owned](allocator: A, count: UInt64) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+    var values: mem.Vec[T, A] = allocate_in(allocator, count)?
+    for _ in UInt64(0)..count {
+        &values.push(T.cpu_zero()).unwrap()
+    }
+    .Ok(.{ values })
+}
+
+fn real_frequency_bin(coordinate: UInt64, width: UInt64) -> Bool {
+    coordinate == 0 || (width % 2 == 0 && coordinate == width / 2)
+}
+
+test "Fourier inverse normalizes large and subnormal lines before rounding" {
+    let large = Float64(1e308)
+    let small = Float64.from_bits(1)
+    let shape = [UInt64(2), 2]
+    defer let real = from_slice_typed([large, small, large, small].as_slice(), shape).unwrap()
+    let zero: [Float64; 4] = mem.filled(0.0)
+    defer let imag = from_slice_typed(zero.as_slice(), shape).unwrap()
+    let (first, second) = real.ifft(imag, 0).unwrap()
+    defer let re = first
+    defer let im = second
+    defer let restored = real.irfft(imag, 0, 2).unwrap()
+    let expected = [large, small, 0.0, 0.0]
+    testing.assert_eq(re.values(), expected.as_slice(), "complex inverse lost the normalized magnitude")?
+    testing.assert_eq(im.values(), zero.as_slice(), "complex inverse introduced imaginary values")?
+    testing.assert_eq(restored.values(), expected.as_slice(), "real inverse lost the normalized magnitude")
+}
+
+test "Fourier real transforms retain the last imaginary bin for odd lengths" {
+    let values = [Float64(0.0), 1.0, -1.0]
+    defer let input = from_slice_typed(values.as_slice(), [UInt64(3)]).unwrap()
+    let (first, second) = input.rfft(0).unwrap()
+    defer let re = first
+    defer let im = second
+    testing.assert_eq(re.dimensions(), [UInt64(2)], "wrong compact spectrum width")?
+    testing.assert_eq(im.values()[0].to_bits(), UInt64(0), "DC imaginary part must be positive zero")?
+    testing.assert((im.values()[1] + Float64(3.0).sqrt()).abs() < 1e-14, "removed an odd frequency as Nyquist")?
+    defer let restored = re.irfft(im, 0, 3).unwrap()
+    testing.assert_eq(restored.dimensions(), input.dimensions(), "odd inverse lost a sample")?
+    for i in UInt64(0)..3 {
+        testing.assert((restored.values()[i] - values[i]).abs() < 1e-14, "wrong conjugate reflection")?
+    }
+    .Ok(())
+}
+
+impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+    /// Transform real samples, returning just the nonnegative frequencies.
+    pub fn rfft(self: Self, axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
+        var shape = self.dimensions()
+        let line = axis_line_plan(shape, axis) else {
+            return .Err(.Shape)
+        }
+        let width = line.width()
+        let bins = half_spectrum_width(width)
+        shape[axis] = bins
+        let count = element_count(shape) else {
+            return .Err(.Shape)
+        }
+        let work = fourier_work(line.length(), width)?
+        let allocator = self.data.cpu_allocator()
+        let source = self.data.cpu_values()
+        defer var real = if work == 1 {
+            copy_cpu_slice(allocator, source)?
+        } else {
+            real_fourier_zeroes[S.Alloc, T](allocator, count)?
+        }
+        defer var imaginary = real_fourier_zeroes[S.Alloc, T](allocator, count)?
+        if work > 1 {
+            let stride = line.stride()
+            defer var buffers: FourierBuffers[S.Alloc] = FourierBuffers.new(allocator, width, work)?
+            for row in UInt64(0)..(line.length() / width) {
+                let start = axis_line_origin(row, width, stride)
+                let destination = axis_line_origin(row, bins, stride)
+                for coordinate in UInt64(0)..width {
+                    &buffers.load(coordinate, source[start + coordinate * stride].fft_widen(), 0.0, false)
+                }
+                &buffers.transform(width)
+                for coordinate in UInt64(0)..bins {
+                    let index = destination + coordinate * stride
+                    let value = buffers.sample(coordinate, width, false)
+                    real.values[index] = T.fft_narrow(value.0)
+                    if !real_frequency_bin(coordinate, width) {
+                        imaginary.values[index] = T.fft_narrow(value.1)
+                    }
+                }
+            }
+        }
+        defer let first: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(real, shape)?
+        let second: Tensor[T, rank, Cpu[S.Alloc, T]] = Tensor.from_storage(imaginary, shape)?
+        .Ok((first, second))
+    }
+
+    /// Invert a half-spectrum with an explicit original axis extent.
+    pub fn irfft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64, width: UInt64) -> Result[Tensor[T, rank, Cpu[S.Alloc, T]], CpuError] where carries(.Ok: self) {
+        var shape = self.dimensions()
+        let bins = half_spectrum_width(width)
+        if axis >= rank || shape != imaginary.dimensions() || shape[axis] != bins {
+            return .Err(.Shape)
+        }
+        shape[axis] = width
+        let line = axis_line_plan(shape, axis) else {
+            return .Err(.Shape)
+        }
+        let work = fourier_work(line.length(), width)?
+        let allocator = self.data.cpu_allocator()
+        let real_values = self.data.cpu_values()
+        if work <= 1 {
+            let values = copy_cpu_slice(allocator, real_values)?
+            return Tensor.from_storage(values, shape)
+        }
+        let imaginary_values = imaginary.data.cpu_values()
+        let stride = line.stride()
+        defer var result = real_fourier_zeroes[S.Alloc, T](allocator, line.length())?
+        defer var buffers: FourierBuffers[S.Alloc] = FourierBuffers.new(allocator, width, work)?
+        for row in UInt64(0)..(line.length() / width) {
+            let start = axis_line_origin(row, bins, stride)
+            let destination = axis_line_origin(row, width, stride)
+            for coordinate in UInt64(0)..width {
+                let mirrored = coordinate >= bins
+                let bin = if mirrored {
+                    width - coordinate
+                } else {
+                    coordinate
+                }
+                let index = start + bin * stride
+                let imaginary_part = if real_frequency_bin(bin, width) {
+                    Float64(0.0)
+                } else if mirrored {
+                    -imaginary_values[index].fft_widen()
+                } else {
+                    imaginary_values[index].fft_widen()
+                }
+                &buffers.load(coordinate, real_values[index].fft_widen(), imaginary_part, true)
+            }
+            &buffers.transform(width)
+            for coordinate in UInt64(0)..width {
+                result.values[destination + coordinate * stride] = T.fft_narrow(buffers.sample(coordinate, width, true).0)
+            }
+        }
+        Tensor.from_storage(result, shape)
+    }
+}

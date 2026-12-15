@@ -1,0 +1,157 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn agrees_with_dft(values: mem.Slice[Float64], width: UInt64) -> Bool {
+    let bins = width / 2 + 1
+    defer let input = tensor.from_slice_typed(values, [width, UInt64(2)]).unwrap()
+    let (real, imaginary) = input.rfft(0).unwrap()
+    defer let re = real
+    defer let im = imaginary
+    let expected_shape = [bins, UInt64(2)]
+    if re.dimensions() != expected_shape || im.dimensions() != expected_shape {
+        return false
+    }
+    for bin in UInt64(0)..bins {
+        for col in UInt64(0)..2 {
+            var expected_re = Float64(0.0)
+            var expected_im = Float64(0.0)
+            for sample in UInt64(0)..width {
+                let phase = -6.283185307179586 * Float64(bin * sample) / Float64(width)
+                expected_re += values[sample * 2 + col] * phase.cos()
+                expected_im += values[sample * 2 + col] * phase.sin()
+            }
+            let index = bin * 2 + col
+            if !((re.values()[index] - expected_re).abs() <= 0.000000000001) || !((im.values()[index] - expected_im).abs() <= 0.000000000001) {
+                return false
+            }
+        }
+    }
+    defer let round_trip = re.irfft(im, 0, width).unwrap()
+    for index in UInt64(0)..values.length() {
+        if !((round_trip.values()[index] - values[index]).abs() <= 0.000000000001) {
+            return false
+        }
+    }
+    im.values()[0].to_bits() == 0 && im.values()[1].to_bits() == 0 && (width % 2 != 0 || (im.values()[(bins - 1) * 2].to_bits() == 0 && im.values()[bins * 2 - 1].to_bits() == 0))
+}
+
+fn zero_and_singleton() -> Bool {
+    let none: [Float32; 0] = []
+    defer let empty = tensor.from_slice(none.as_slice(), [UInt64.max, 0]).unwrap()
+    let (empty_real, empty_imaginary) = empty.rfft(1).unwrap()
+    defer let empty_re = empty_real
+    defer let empty_im = empty_imaginary
+    defer let restored = empty_re.irfft(empty_im, 1, 0).unwrap()
+    if restored.dimensions() != empty.dimensions() || restored.values().length() != 0 {
+        return false
+    }
+    let input = [Float32(-0.0), Float32.from_bits(2143294004)]
+    let shape = [UInt64(2), 1]
+    defer let single = tensor.from_slice(input.as_slice(), shape).unwrap()
+    let (single_real, single_imaginary) = single.rfft(1).unwrap()
+    defer let re = single_real
+    defer let im = single_imaginary
+    defer let invalid_im = tensor.from_slice([Float32.from_bits(2139095040), Float32.from_bits(2143294004)].as_slice(), shape).unwrap()
+    defer let recovered = re.irfft(invalid_im, 1, 1).unwrap()
+    re.values()[0].to_bits() == input[0].to_bits() && re.values()[1].to_bits() == input[1].to_bits() && recovered.values()[0].to_bits() == input[0].to_bits() && recovered.values()[1].to_bits() == input[1].to_bits() && im.values()[0].to_bits() == 0 && im.values()[1].to_bits() == 0
+}
+
+fn verify_nyquist() -> Bool {
+    let shape = [UInt64(3)]
+    let infinity = Float32.from_bits(2139095040)
+    defer let re = tensor.from_slice([Float32(3.0), 0.0, 1.0].as_slice(), shape).unwrap()
+    defer let im = tensor.from_slice([infinity, 2.0, infinity].as_slice(), shape).unwrap()
+    defer let even = re.irfft(im, 0, 4).unwrap()
+    defer let odd_input = tensor.from_slice([infinity, 0.0, 0.0].as_slice(), shape).unwrap()
+    defer let odd = re.irfft(odd_input, 0, 5).unwrap()
+    if even.values() != [Float32(1.0), -0.5, 1.0, 1.5].as_slice() {
+        return false
+    }
+    for i in UInt64(0)..5 {
+        let phase = 6.283185307179586 * Float64(2 * i) / 5.0
+        if !((Float64(odd.values()[i]) - (3.0 + 2.0 * phase.cos()) / 5.0).abs() <= 0.000001) {
+            return false
+        }
+    }
+    true
+}
+
+fn rejects_pair[R: Release, I: Release](sink result: Result[(R, I), tensor.CpuError], expected: tensor.CpuError) -> Bool {
+    match result {
+        Err(actual) => actual == expected,
+        Ok((real, imaginary)) => {
+            real.release()
+            imaginary.release()
+            false
+        },
+    }
+}
+
+fn allocation_and_shape() -> Bool {
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let input = [Float32(1.0), 2.0, 3.0, 4.0, 5.0]
+    defer let source = tensor.from_slice_in(allocator.handle(), input.as_slice(), [input.length()]).unwrap()
+    let before = allocator.attempts()
+    if !rejects_pair(source.rfft(1), .Shape) || allocator.attempts() != before {
+        return false
+    }
+    for failure in UInt64(1)..7 {
+        allocator.fail_at(.Some(allocator.attempts() + failure))
+        if !rejects_pair(source.rfft(0), .Allocation(.Exhausted)) || allocator.outstanding() != 1 || source.values() != input.as_slice() {
+            return false
+        }
+    }
+    let (spectrum_real, spectrum_imaginary) = source.rfft(0).unwrap()
+    defer let re = spectrum_real
+    defer let im = spectrum_imaginary
+    source.release()
+    let attempts = allocator.attempts()
+    match re.irfft(im, 0, 6) {
+        Err(Shape) => (),
+        Err(_) => return false,
+        Ok(value) => {
+            value.release()
+            return false
+        },
+    }
+    if allocator.attempts() != attempts || allocator.outstanding() != 2 {
+        return false
+    }
+    for failure in UInt64(1)..6 {
+        allocator.fail_at(.Some(allocator.attempts() + failure))
+        match re.irfft(im, 0, 5) {
+            Err(Allocation(Exhausted)) => (),
+            Err(_) => return false,
+            Ok(value) => {
+                value.release()
+                return false
+            },
+        }
+        if allocator.outstanding() != 2 {
+            return false
+        }
+    }
+    let before_inverse = allocator.attempts()
+    defer let result = re.irfft(im, 0, 5).unwrap()
+    allocator.attempts() == before_inverse + 5 && allocator.outstanding() == 3 && result.dimensions() == [UInt64(5)]
+}
+
+fn main() -> UInt8 {
+    if !agrees_with_dft([Float64(1.0), -2.0, 2.0, 3.0, 4.0, -1.0, -5.0, 2.0].as_slice(), 4) {
+        return 1
+    }
+    if !agrees_with_dft([Float64(1.0), -2.0, 2.0, 3.0, 4.0, -1.0, -5.0, 2.0, 4.0, 1.0].as_slice(), 5) {
+        return 2
+    }
+    if !zero_and_singleton() {
+        return 3
+    }
+    if !verify_nyquist() {
+        return 4
+    }
+    if !allocation_and_shape() {
+        return 5
+    }
+    0
+}
