@@ -1,7 +1,8 @@
 # 350. Mean pooling folds in window order
 
 Status: Accepted, 2026-12-11. Extends
-[0349](0349-pooling-reduces-complete-windows.md).
+[0349](0349-pooling-reduces-complete-windows.md). Extended by
+[0356](0356-cpu-mean-pooling-uses-the-element-type.md).
 
 ## Context
 

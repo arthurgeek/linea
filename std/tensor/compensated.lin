@@ -1,0 +1,14 @@
+// Add one term using the compensation carried by the previous addition.
+fn compensated_add[T: Release](
+    total: T,
+    correction: T,
+    value: T,
+    add: fn(left: T, right: T) -> T where carries(),
+    subtract: fn(left: T, right: T) -> T where carries(),
+) -> (T, T) where carries() {
+    defer let adjusted = subtract(value, correction)
+    let next = add(total, adjusted)
+    defer let increment = subtract(next, total)
+    let lost = subtract(increment, adjusted)
+    (next, lost)
+}
