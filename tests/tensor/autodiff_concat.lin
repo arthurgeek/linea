@@ -1,0 +1,78 @@
+import std.tensor
+
+fn interior_axis() -> Bool {
+    let left_values = [Float64(-0.0), 2.0, 3.0, 4.0]
+    let right_values = [Float64(5.0), 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let shape = [UInt64(2), 3, 2]
+    defer let left = tensor.from_slice_typed(left_values.as_slice(), [UInt64(2), 1, 2]).unwrap()
+    defer let right = tensor.from_slice_typed(right_values.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0].as_slice(), shape).unwrap()
+    defer let eager = left.concat(right, axis: 1).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 3] = tensor.GradientTape.new()
+    let a = &tape.input(left).unwrap()
+    let b = &tape.input(right).unwrap()
+    match &tape.concat(a, 2, axis: 1) {
+        Err(UnknownNode) => (),
+        _ => return false,
+    }
+    match &tape.concat(a, b, axis: 0) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    match &tape.concat(a, b, axis: 3) {
+        Err(Shape) => (),
+        _ => return false,
+    }
+    let joint = &tape.concat(a, b, axis: 1).unwrap()
+    defer let output = tape.value(joint).unwrap()
+    defer let gradients = tape.backward_seeded(joint, seed).unwrap()
+    defer let dx = gradients.value(a).unwrap()
+    defer let dy = gradients.value(b).unwrap()
+    let expected = [Float64(-0.0), 2.0, 5.0, 6.0, 7.0, 8.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0]
+    joint == 2 && output.dimensions() == shape && output.values() == expected.as_slice() && output.values() == eager.values() && output.values()[0].to_bits() == 9223372036854775808 && dx.dimensions() == left.dimensions() && dx.values() == [Float64(1.0), 2.0, 7.0, 8.0].as_slice() && dy.dimensions() == right.dimensions() && dy.values() == [Float64(3.0), 4.0, 5.0, 6.0, 9.0, 10.0, 11.0, 12.0].as_slice()
+}
+
+fn shared_operand() -> Bool {
+    defer let input = tensor.from_slice_typed([Float32(10.0), 20.0].as_slice(), [UInt64(2), 1]).unwrap()
+    let none: [Float32; 0] = []
+    defer let empty = tensor.from_slice_typed(none.as_slice(), [UInt64(2), 0]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let x = &tape.input(input).unwrap()
+    let z = &tape.input(empty).unwrap()
+    let appended = &tape.concat(x, z, axis: 1).unwrap()
+    let repeated = &tape.concat(appended, appended, axis: 1).unwrap()
+    defer let seed = tensor.from_slice_typed([Float32(1.0), 2.0, 3.0, 4.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let output = tape.value(repeated).unwrap()
+    defer let gradients = tape.backward_seeded(repeated, seed).unwrap()
+    defer let dx = gradients.value(x).unwrap()
+    defer let dz = gradients.value(z).unwrap()
+    output.values() == [Float32(10.0), 10.0, 20.0, 20.0].as_slice() && dx.values() == [Float32(3.0), 7.0].as_slice() && dz.dimensions() == empty.dimensions() && dz.values().length() == 0
+}
+
+fn empty_blocks() -> Bool {
+    let none: [Float32; 0] = []
+    let shape = [UInt64.max, UInt64(2), 0]
+    let doubled = [UInt64.max, UInt64(4), 0]
+    defer let input = tensor.from_slice_typed(none.as_slice(), shape).unwrap()
+    defer let seed = tensor.from_slice_typed(none.as_slice(), doubled).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 3] = tensor.GradientTape.new()
+    let x = &tape.input(input).unwrap()
+    let output = &tape.concat(x, x, axis: 1).unwrap()
+    defer let value = tape.value(output).unwrap()
+    defer let gradients = tape.backward_seeded(output, seed).unwrap()
+    defer let dx = gradients.value(x).unwrap()
+    value.dimensions() == doubled && value.values().length() == 0 && dx.dimensions() == shape && dx.values().length() == 0
+}
+
+fn main() -> UInt8 {
+    if !interior_axis() {
+        return 1
+    }
+    if !shared_operand() {
+        return 2
+    }
+    if !empty_blocks() {
+        return 3
+    }
+    0
+}

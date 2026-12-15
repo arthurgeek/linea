@@ -224,6 +224,10 @@ impl[let rank: UInt64] WindowPlan[rank] {
     fn source_offset(self: Self, tap: UInt64) -> UInt64 {
         strided_index(self.window, self.source_strides, tap)
     }
+
+    fn convolution_offset(self: Self, tap: UInt64) -> UInt64 {
+        self.source_offset(self.taps - 1 - tap)
+    }
 }
 
 test "window plan counts only complete windows at the requested strides" {
@@ -503,6 +507,16 @@ impl[let rank: UInt64] BroadcastPlan[rank] {
 
     fn source_index(self: Self, index: UInt64) -> UInt64 {
         strided_index(self.shape, self.strides, index)
+    }
+
+    // Broadcast-only shortcut. Permutations also carry a BroadcastPlan but
+    // change the order while preserving the number of elements.
+    fn broadcast_index(self: Self, index: UInt64) -> UInt64 {
+        if self.source_count == self.count {
+            index
+        } else {
+            self.source_index(index)
+        }
     }
 }
 
@@ -912,6 +926,10 @@ impl AxisScanPlan {
     pub fn stride(self: Self) -> UInt64 {
         self.axis_stride
     }
+
+    fn line_origin(self: Self, index: UInt64) -> UInt64 {
+        axis_line_origin(index, self.width(), self.stride())
+    }
 }
 
 test "axis scan plan preserves line geometry across an interior axis" {
@@ -940,6 +958,83 @@ fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Opti
 // The first element of a live line, in row-major order with the axis removed.
 fn axis_line_origin(line: UInt64, width: UInt64, stride: UInt64) -> UInt64 {
     line / stride * width * stride + line % stride
+}
+
+fn axis_ids_in_bounds(ids: mem.Slice[UInt32], extent: UInt64) -> Bool {
+    for index in UInt64(0)..ids.length() {
+        if UInt64(ids[index]) >= extent {
+            return false
+        }
+    }
+    true
+}
+
+struct GatherAxisPlan[let rank: UInt64] {
+    output: [UInt64; rank],
+    source_count: UInt64,
+    source_width: UInt64,
+    output_width: UInt64,
+    stride: UInt64,
+    count: UInt64,
+}
+
+impl[let rank: UInt64] GatherAxisPlan[rank] {
+    fn source_index(self: Self, ids: mem.Slice[UInt32], index: UInt64) -> UInt64 {
+        let coordinate = index / self.stride
+        let line = (coordinate / self.output_width) * self.stride + index % self.stride
+        let origin = axis_line_origin(line, self.source_width, self.stride)
+        origin + UInt64(ids[coordinate % self.output_width]) * self.stride
+    }
+}
+
+fn gather_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32]) -> Option[GatherAxisPlan[rank]] {
+    let source = axis_line_plan(input, axis)?
+    if !axis_ids_in_bounds(ids, source.width()) {
+        return .None
+    }
+    var output = copy(input)
+    output[axis] = ids.length()
+    let count = element_count(output)?
+    .Some(.{ output, source_count = source.length(), source_width = source.width(), output_width = ids.length(), stride = source.stride(), count })
+}
+
+fn scatter_axis_plan[let rank: UInt64](input: [UInt64; rank], axis: UInt64, ids: mem.Slice[UInt32], extent: UInt64) -> Option[([UInt64; rank], GatherAxisPlan[rank])] {
+    if axis >= rank || ids.length() != input[axis] {
+        return .None
+    }
+    var output = copy(input)
+    output[axis] = extent
+    let plan = gather_axis_plan(output, axis, ids)?
+    .Some((output, plan))
+}
+
+test "gradient plans preserve both source and output geometry" {
+    let shape = [UInt64(2), 3]
+    let permutation = permutation_plan(shape, [UInt64(1), 0]).unwrap()
+    testing.assert_eq(permutation.dimensions(), [UInt64(3), 2], "transposed shape")?
+    testing.assert_eq(permutation.source_strides(), [UInt64(1), 3], "transposed strides")?
+    testing.assert_eq(permutation.length(), UInt64(6), "transposed length")?
+    let ids = [UInt32(1), 0, 1]
+    let gather = gather_axis_plan(shape, 0, ids.as_slice()).unwrap()
+    testing.assert_eq(gather.source_width, shape[0], "gather source rows")?
+    testing.assert_eq(gather.stride, shape[1], "gather row width")?
+    testing.assert_eq(gather.source_count, UInt64(6), "gather source count")?
+    testing.assert_eq(gather.output, [UInt64(3), 3], "gather result shape")?
+    testing.assert_eq(gather.count, UInt64(9), "gather output count")?
+    let (restored, scatter) = scatter_axis_plan(gather.output, 0, ids.as_slice(), 2).unwrap()
+    testing.assert_eq(scatter.count, UInt64(9), "scatter source count")?
+    testing.assert_eq(restored, shape, "scatter result shape")?
+    testing.assert_eq(scatter.source_count, UInt64(6), "scatter output count")?
+    let expected = [UInt64(3), 4, 5, 0, 1, 2, 3, 4, 5]
+    for index in UInt64(0)..9 {
+        testing.assert_eq(gather.source_index(ids.as_slice(), index), expected[index], "gather index order")?
+        testing.assert_eq(scatter.source_index(ids.as_slice(), index), expected[index], "scatter index order")?
+    }
+    testing.assert(gather_axis_plan([UInt64(1), 0], 0, ids.as_slice()).is_none(), "empty gather accepted an invalid row")?
+    testing.assert(scatter_axis_plan([UInt64(3), 0], 0, ids.as_slice(), 1).is_none(), "empty scatter accepted an invalid row")?
+    let reduction = axis_reduction_plan(shape, [UInt64(1)]).unwrap()
+    testing.assert_eq(reduction.dimensions(), [UInt64(2), 1], "reduced shape")?
+    testing.assert_eq(reduction.length(), UInt64(2), "reduced length")
 }
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
@@ -1698,21 +1793,16 @@ test "tensor reshape handles scalar and empty shapes without allocating element 
 
 impl[T, S: Storage[T]] Tensor[T, 2, S] {
     pub fn matmul(self: Self, right: Self) -> Result[Self, S.Error] where carries(.Ok: self, right) {
-        let rows = self.shape[0]
-        let inner = self.shape[1]
-        let columns = right.shape[1]
-        if inner != right.shape[0] {
+        let plan = batched_product(self.shape, right.shape) else {
             return .Err(S.shape_error())
         }
-        if element_count([rows, columns]).is_none() {
-            return .Err(S.shape_error())
-        }
-        let data = self.data.matmul(right.data, rows, inner, columns)?
-        Tensor.from_storage(data, [rows, columns])
+        let data = self.data.matmul(right.data, plan.rows, plan.inner, plan.columns)?
+        Tensor.from_storage(data, plan.shape)
     }
 }
 
 internal struct BatchedProduct[let rank: UInt64] {
+    count: UInt64,
     shape: [UInt64; rank],
     batches: UInt64,
     rows: UInt64,
@@ -1744,11 +1834,11 @@ internal fn batched_product[let rank: UInt64](left: [UInt64; rank], right: [UInt
     let batches = element_count(prefix) else {
         // A wholly empty product needs no batch index, even if its prefix overflows.
         if output_count == 0 && element_count(left) == .Some(0) && element_count(right) == .Some(0) {
-            return .Some(.{ shape, batches = 0, rows = 0, inner = 0, columns = 0 })
+            return .Some(.{ shape, count = 0, batches = 0, rows = 0, inner = 0, columns = 0 })
         }
         return .None
     }
-    .Some(.{ shape, batches, rows = left[rows_axis], inner, columns = right[columns_axis] })
+    .Some(.{ shape, count = output_count, batches, rows = left[rows_axis], inner, columns = right[columns_axis] })
 }
 
 impl[T, let rank: UInt64, S: BatchedMatmulStorage[T]] Tensor[T, rank, S] {

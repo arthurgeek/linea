@@ -1,0 +1,105 @@
+import std.tensor
+
+fn weighted_max(values: [Float64; 8]) -> Float64 {
+    var first = values[0]
+    var second = values[2]
+    for index in [UInt64(1), 4, 5] {
+        if values[index] > first {
+            first = values[index]
+        }
+    }
+    for index in [UInt64(3), 6, 7] {
+        if values[index] > second {
+            second = values[index]
+        }
+    }
+    2.0 * first - second
+}
+
+fn multi_axis_gradient() -> Bool {
+    let data = [Float64(1.0), -2.0, 4.0, 8.0, 3.0, 2.0, 6.0, 7.0]
+    defer let input = tensor.from_slice_typed(data.as_slice(), [UInt64(2), 2, 2]).unwrap()
+    defer let seed = tensor.from_slice_typed([Float64(2.0), -1.0].as_slice(), [UInt64(1), 2, 1]).unwrap()
+    defer var tape: tensor.GradientTape[Float64, 3] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    let maximum = &tape.max_axes_keep_dims(leaf, [UInt64(2), 0]).unwrap()
+    defer let value = tape.value(maximum).unwrap()
+    defer let derivatives = tape.backward_seeded(maximum, seed).unwrap()
+    defer let gradient = derivatives.value(leaf).unwrap()
+    let expected = [Float64(0.0), 0.0, 0.0, -1.0, 2.0, 0.0, 0.0, 0.0]
+    if value.dimensions() != [UInt64(1), 2, 1] || value.values() != [Float64(3.0), 8.0].as_slice() || gradient.values() != expected.as_slice() {
+        return false
+    }
+    let step = Float64(0.0001)
+    for index in UInt64(0)..8 {
+        var upper = copy(data)
+        var lower = copy(data)
+        upper[index] += step
+        lower[index] -= step
+        let estimate = (weighted_max(upper) - weighted_max(lower)) / (2.0 * step)
+        if !((estimate - gradient.values()[index]).abs() <= 0.000001) {
+            return false
+        }
+    }
+    match &tape.max_axes_keep_dims(leaf, [UInt64(0), 0]) {
+        Err(Shape) => true,
+        _ => false,
+    }
+}
+
+fn ties_and_empty_groups() -> Bool {
+    let negative_zero = Float32.from_bits(2147483648)
+    defer let input = tensor.from_slice([negative_zero, 0.0, 5.0, 5.0].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let seed = tensor.from_slice([Float32(2.0), 3.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    let maximum = &tape.max_axes_keep_dims(leaf, [UInt64(1)]).unwrap()
+    defer let value = tape.value(maximum).unwrap()
+    defer let derivatives = tape.backward_seeded(maximum, seed).unwrap()
+    defer let gradient = derivatives.value(leaf).unwrap()
+    if value.values()[0].to_bits() != 0 || value.values()[1] != 5.0 || gradient.values() != [Float32(2.0), 0.0, 3.0, 0.0].as_slice() {
+        return false
+    }
+    let none: [Float32; 0] = []
+    defer let empty = tensor.from_slice(none.as_slice(), [UInt64(2), 0]).unwrap()
+    let empty_leaf = &tape.input(empty).unwrap()
+    let empty_max = &tape.max_axes_keep_dims(empty_leaf, [UInt64(1)]).unwrap()
+    defer let identities = tape.value(empty_max).unwrap()
+    defer let empty_derivatives = tape.backward_seeded(empty_max, seed).unwrap()
+    defer let empty_gradient = empty_derivatives.value(empty_leaf).unwrap()
+    identities.values()[0].to_bits() == 4286578688 && identities.values()[1].to_bits() == 4286578688 && empty_gradient.dimensions() == [UInt64(2), 0] && empty_gradient.values().length() == 0
+}
+
+fn rejects_nonfinite(first: Float32, bits: UInt32, expected: UInt32) -> Bool {
+    defer let input = tensor.from_slice([Float32(2.0), 3.0, first, Float32.from_bits(bits)].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let seed = tensor.from_slice([Float32(1.0), 0.0].as_slice(), [UInt64(2), 1]).unwrap()
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let leaf = &tape.input(input).unwrap()
+    let maximum = &tape.max_axes_keep_dims(leaf, [UInt64(1)]).unwrap()
+    defer let value = tape.value(maximum).unwrap()
+    if value.values()[0] != 3.0 || value.values()[1].to_bits() != expected {
+        return false
+    }
+    match tape.backward_seeded(maximum, seed) {
+        Err(UnsupportedDerivative) => true,
+        Err(_) => false,
+        Ok(unexpected) => {
+            unexpected.release()
+            false
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    if !multi_axis_gradient() {
+        return 1
+    }
+    if !ties_and_empty_groups() {
+        return 2
+    }
+    let negative_infinity = Float32.from_bits(4286578688)
+    if !rejects_nonfinite(4.0, 2143289345, 2143289344) || !rejects_nonfinite(4.0, 2139095040, 2139095040) || !rejects_nonfinite(negative_infinity, 4286578688, 4286578688) {
+        return 3
+    }
+    0
+}

@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2145 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2156 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1847,6 +1847,17 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.compiled CPU zip and map preserve operand order and require equal shapes
   ok    tensor.concat plan includes trailing dimensions in both block lengths
   ok    tensor.element count handles scalar empty and overflowing dimensions
+  ok    tensor.gather and additive scatter preserve column order and zero untouched coordinates
+  ok    tensor.gradient plans preserve both source and output geometry
+  ok    tensor.gradient tape accumulates matrix products with shared operands
+  ok    tensor.gradient tape accumulates repeated inputs across broadcast axes
+  ok    tensor.gradient tape differentiates stable equal logits at a large offset
+  ok    tensor.gradient tape differentiates the scalar elementary chain
+  ok    tensor.gradient tape preserves zero divisor gradients across overflow
+  ok    tensor.gradient tape rejects missing rules only on the selected path
+  ok    tensor.gradient tape restores coordinates through padding and permutation
+  ok    tensor.gradient tape routes pooling and reduction adjoints
+  ok    tensor.gradient tape sums duplicate axis and row coordinates
   ok    tensor.keyed random allocation checks byte extent before reserving storage
   ok    tensor.keyed random prefixes agree across shapes and partial blocks
   ok    tensor.keyed random seed zero matches the Philox known answer
@@ -2150,4 +2161,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2113 passed, 0 failed
+  non-GPU: 2124 passed, 0 failed
