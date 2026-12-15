@@ -1,0 +1,19 @@
+import std.gpu
+
+fn negative_bits(value: Float32) -> UInt32 {
+    (-value).to_bits()
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer let left_arena = gpu.Arena.open(device, 65536).unwrap()
+    defer var right_arena = gpu.Arena.open(device, 65536).unwrap()
+    let left = left_arena.handle().matrix([[Float32(2.0)]]).unwrap()
+    let right = right_arena.handle().matrix([[Float32(3.0)]]).unwrap()
+    let compiled = gpu.compile_matmul_map[Float32, UInt32](negative_bits).unwrap()
+    let plan = gpu.prepare_pipeline(left).then_matmul_compiled(right, compiled).unwrap()
+    &right_arena.reset().unwrap()
+    let pending = plan.submit().unwrap()
+    pending.release()
+    0
+}

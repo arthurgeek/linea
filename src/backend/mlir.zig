@@ -5572,7 +5572,7 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         else
             0;
         const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
-        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.other != .none) 0 else 1024;
+        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.kind == .map_reduce_typed) 0 else 1024;
         const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
             @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.bindingTag(module, image);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
@@ -5610,12 +5610,13 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
     const matrix = kind.arity() == null;
-    const pair = kind == .map_reduce_typed;
+    const pair = kind.isPair();
     try w.writeAll(if (matrix) "() -> i64 {\n" else if (pair) "(%function: !llvm.ptr, %combine: !llvm.ptr) -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
         if (kind.isTyped()) {
             if (!kind.acceptsImageOf(image.kind) or
-                !gpu.typedSelectorMatches(module, selector, image.function)) continue;
+                !gpu.typedSelectorMatches(module, selector, image.function, 0)) continue;
+            if (pair and !gpu.typedSelectorMatches(module, selector, image.other, 1)) continue;
         } else if (image.kind != kind) continue;
         if (!matrix) {
             try w.print("    %function{d} = func.constant @", .{i});

@@ -30,7 +30,8 @@ fn run(device: gpu.Device, count: UInt64) -> Result[Bool, gpu.GpuError] {
     .Ok(output.length() == count && (count == 0 || (output[0] == Float32(6.0).to_bits() && output[1] == Float32(15.0).to_bits() && output[2] == Float32(24.0).to_bits())))
 }
 
-fn product(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+fn product(device: gpu.Device, compiled: Bool) -> Result[Bool, gpu.GpuError] {
+    let plan = gpu.compile_matmul_map[Float32, UInt32](encode)?
     defer var left_arena = gpu.Arena.open(device, 65536)?
     defer var right_arena = gpu.Arena.open(device, 65536)?
     let values = [Float32(1.0), 2.0]
@@ -38,7 +39,11 @@ fn product(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let right = right_arena.handle().upload(values.as_slice(), [UInt64(2), 1])?
     defer let first = gpu.submit_map(left, shift)?
     let second = gpu.submit_map(right, shift)?
-    let pending = gpu.matmul_pending(first, second, encode)?
+    let pending = if compiled {
+        gpu.matmul_pending_compiled(first, second, plan)?
+    } else {
+        gpu.matmul_pending(first, second, encode)?
+    }
     let result = pending.wait()?
     &right_arena.reset()?
     let shape_ok = result.dimensions() == [UInt64(1), 1]
@@ -123,7 +128,7 @@ fn refused_deferred_join(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     .Ok(
-        if run(device, 3)? && run(device, 0)? && product(device)? && incompatible_shapes(device)? && deferred_branches(device, 3)? && deferred_branches(device, 0)? && refused_deferred_join(device)? {
+        if run(device, 3)? && run(device, 0)? && product(device, false)? && product(device, true)? && incompatible_shapes(device)? && deferred_branches(device, 3)? && deferred_branches(device, 0)? && refused_deferred_join(device)? {
             0
         } else {
             1
