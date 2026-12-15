@@ -7931,6 +7931,29 @@ window packing.
 The temporary window matrix must fit the device's checked storage limits.
 See [ADR 0351](adr/0351-convolution-contracts-reversed-windows.md).
 
+CPU Float32 and Float64 matrices offer `lu()` with partial row pivoting.
+At each step the first remaining row with greatest pivot magnitude wins.
+The factorization exposes `lower()`, `upper()`, and `row_permutation()`,
+with `P A = L U` up to floating-point rounding. Entry `i` of the permutation
+gives the original index of row `i` of `P A`. For an `m × n` input and
+`r = min(m, n)`,
+the unit-lower factor has shape `m × r` and the upper factor has shape
+`r × n`. The packed view stores lower multipliers below the diagonal and
+the upper factor on and above it. The diagonal of the lower factor is one.
+
+`a.solve(b)` factors a square matrix and solves `A X = B`. Every
+column of `B` is a right-hand side. Call `factor.solve(b)` to reuse an
+existing factorization or `factor.solve_vector(b)` for a rank-one right-hand
+side. Pass `transposed: true` to either factor method to solve against the
+transpose of the original matrix. It substitutes first against the
+transposed upper factor and then against the transposed unit-lower factor,
+applying the inverse row permutation to return the original coordinates.
+The solution has the shape of the right-hand side and uses the
+coefficient matrix's allocation domain. A zero pivot reports its zero-based
+step as `LinearError.Singular`. Non-finite inputs and non-finite intermediate
+results have distinct errors. Empty shapes preserve their checked dimensions.
+Even a matrix with zero columns needs a representable row permutation.
+
 `tensor.from_slice(values, shape)` and `tensor.matrix(rows)` copy to system CPU
 storage. Their `_in` forms take an allocation domain as the first argument.
 `tensor.AllocationDomain` selects a Float32 storage type through `Store`.
