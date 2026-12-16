@@ -23,9 +23,12 @@ fn qr_zeroes[A: Allocator, T: FactorFloat + Owned](allocator: A, count: UInt64) 
     .Ok(values)
 }
 
-fn qr_column_scale[T: FactorFloat + Owned](values: mem.Slice[T], width: UInt64, col: UInt64, pivot: UInt64, rows: UInt64) -> T {
+fn qr_column_scale[T: FactorFloat + Owned](values: mem.Slice[T], width: UInt64, col: UInt64, pivot: UInt64, rows: UInt64, support: Option[mem.Slice[T]]) -> T {
     var scale = T.cpu_zero()
     for row in pivot..rows {
+        if support.is_some() && copy(support).unwrap()[row] == T.cpu_zero() {
+            continue
+        }
         let magnitude = values[row * width + col].lu_magnitude()
         if magnitude > scale {
             scale = magnitude
@@ -34,20 +37,20 @@ fn qr_column_scale[T: FactorFloat + Owned](values: mem.Slice[T], width: UInt64, 
     scale
 }
 
-// Scaling bounds each term, but a long column can still lose every small
-// contribution. Neumaier summation also handles cancellation in a dot product.
-fn qr_accumulate[T: FactorFloat + Owned](inout total: T, inout residual: T, term: T) {
-    let next = total.cpu_add(term)
-    let lost = if total.lu_magnitude() >= term.lu_magnitude() {
-        total.lu_subtract(next).cpu_add(term)
+// A Float32 residual can itself lose small terms on tall columns.
+// Widen before scaling, then compensate cancellation in dot products.
+fn qr_accumulate(inout total: Float64, inout residual: Float64, term: Float64) {
+    let next = total + term
+    let lost = if total.abs() >= term.abs() {
+        (total - next) + term
     } else {
-        term.lu_subtract(next).cpu_add(total)
+        (term - next) + total
     }
-    residual = residual.cpu_add(lost)
+    residual += lost
     total = next
 }
 
-fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
+fn apply_qr_reflector[A: Allocator, T: FactorFloat + CpuFloat + Owned](
     inout values: mem.Vec[T, A],
     reflector: mem.Slice[T],
     tau: T,
@@ -56,29 +59,38 @@ fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
     pivot: UInt64,
 ) -> Result[(), LinearError] {
     let rows = reflector.length()
-    let scale = qr_column_scale(values.as_slice(), width, col, pivot, rows)
+    // Entries outside the reflector's support must not dictate the scale.
+    // A huge untouched component could underflow every contributing term.
+    let scale = qr_column_scale(values.as_slice(), width, col, pivot, rows, .Some(copy(reflector)))
     if scale == T.cpu_zero() {
         return .Ok(())
     }
-    var dot = T.cpu_zero()
-    var residual = T.cpu_zero()
+    let wide_scale = scale.cpu_widen()
+    var dot = Float64(0.0)
+    var residual = Float64(0.0)
     for row in pivot..rows {
-        let normalized = values[row * width + col].lu_divide(scale)
-        qr_accumulate(&dot, &residual, reflector[row].cpu_multiply(normalized))
-    }
-    let correction = dot.cpu_add(residual).cpu_multiply(tau)
-    for row in pivot..rows {
-        let index = row * width + col
-        let normalized_delta = reflector[row].cpu_multiply(correction)
-        let delta = normalized_delta.cpu_multiply(scale)
-        let current = copy(values[index])
-        let value = if delta.lu_finite() {
-            current.lu_subtract(delta)
-        } else {
-            // Scaling the subtraction can keep the result finite when the
-            // update itself is outside the element type's range.
-            current.lu_divide(scale).lu_subtract(normalized_delta).cpu_multiply(scale)
+        if reflector[row] == T.cpu_zero() {
+            continue
         }
+        let normalized = values[row * width + col].cpu_widen() / wide_scale
+        qr_accumulate(&dot, &residual, reflector[row].cpu_widen() * normalized)
+    }
+    let correction = (dot + residual) * tau.cpu_widen()
+    for row in pivot..rows {
+        if reflector[row] == T.cpu_zero() {
+            continue
+        }
+        let index = row * width + col
+        let normalized_delta = reflector[row].cpu_widen() * correction
+        let delta = normalized_delta * wide_scale
+        let current = values[index].cpu_widen()
+        let updated = if delta.lu_finite() {
+            current - delta
+        } else {
+            // The unscaled correction may overflow even for a finite result.
+            (current / wide_scale - normalized_delta) * wide_scale
+        }
+        let value = T.cpu_narrow(updated)
         if !value.lu_finite() {
             return .Err(.NonFiniteResult)
         }
@@ -87,7 +99,7 @@ fn apply_qr_reflector[A: Allocator, T: FactorFloat + Owned](
     .Ok(())
 }
 
-impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
+impl[T: FactorFloat + CpuFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
     /// Factor A as Q R with the smaller input extent as the inner dimension.
     pub fn qr(self: Self) -> Result[Qr[T, S.Alloc], LinearError] where carries(.Ok: self) {
         let shape = self.dimensions()
@@ -118,18 +130,18 @@ impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
         defer var reflector = qr_zeroes[S.Alloc, T](allocator, scratch_count)?
         defer var coefficients = qr_zeroes[S.Alloc, T](allocator, inner)?
         for pivot in UInt64(0)..inner {
-            let scale = qr_column_scale(work.as_slice(), columns, pivot, pivot, rows)
+            let scale = qr_column_scale(work.as_slice(), columns, pivot, pivot, rows, .None)
             if scale == T.cpu_zero() {
                 continue
             }
-            var squares = T.cpu_zero()
-            var residual = T.cpu_zero()
+            var squares = Float64(0.0)
+            var residual = Float64(0.0)
             for row in pivot..rows {
-                let normalized = work[row * columns + pivot].lu_divide(scale)
-                reflector[row] = copy(normalized)
-                qr_accumulate(&squares, &residual, normalized.cpu_multiply(normalized))
+                let normalized = work[row * columns + pivot].cpu_widen() / scale.cpu_widen()
+                reflector[row] = T.cpu_narrow(normalized)
+                qr_accumulate(&squares, &residual, normalized * normalized)
             }
-            let norm = squares.cpu_add(residual).factor_root()
+            let norm = T.cpu_narrow((squares + residual).sqrt())
             let leading = copy(reflector[pivot])
             // Opposite signs avoid cancellation in the reflector denominator.
             // Scaling a tiny negative pivot can round it to negative zero.

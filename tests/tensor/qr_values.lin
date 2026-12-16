@@ -148,7 +148,36 @@ fn tall_float32_columns() -> Bool {
     (norm - 1.0).abs() <= 0.000001 && squared_length_ok && cross_product_ok
 }
 
+fn mixed_precision_column() -> Bool {
+    // Two groups of squares smaller than an ulp at one. The second
+    // group can be lost even by a Float32 compensation term.
+    let group = UInt64(65536)
+    defer var column = mem.Vec.filled(1 + 2 * group, Float32(0.0000152587890625)).unwrap()
+    column[0] = 1.0
+    for i in UInt64(1)..(group + 1) {
+        column[i] = 0.000244140625
+    }
+    defer let input = tensor.from_slice_typed(column.as_slice(), [column.length(), 1]).unwrap()
+    defer let factors = input.qr().unwrap()
+    let diagonal = Float64(factors.r.values()[0])
+    // 1 + 2^16 * (2^-24 + 2^-32).
+    (diagonal * diagonal - 1.0039215087890625).abs() < 0.000001
+}
+
 fn main() -> UInt8 {
+    if !mixed_precision_column() {
+        return 7
+    }
+    defer let axis = tensor.from_slice_typed([Float32(1.0), 1e-10, 0.0, 1e38].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let qr = axis.qr().unwrap()
+    if qr.r.values()[1] != Float32(-1e-10) {
+        return 8
+    }
+    defer let axis64 = tensor.from_slice_typed([Float64(1.0), 1e-300, 0.0, 1e300].as_slice(), [UInt64(2), 2]).unwrap()
+    defer let qr64 = axis64.qr().unwrap()
+    if qr64.r.values()[1] != -1e-300 {
+        return 9
+    }
     if !tall_float32_columns() {
         return 6
     }
