@@ -19,6 +19,32 @@ internal trait CpuArithmetic: Copyable + Release {
     fn cpu_multiply(self: Self, right: Self) -> Self where carries()
 }
 
+internal trait CpuFloat: CpuArithmetic {
+    fn cpu_widen(self: Self) -> Float64
+
+    fn cpu_narrow(value: Float64) -> Self
+}
+
+impl CpuFloat for Float32 {
+    fn cpu_widen(self: Self) -> Float64 {
+        Float64(self)
+    }
+
+    fn cpu_narrow(value: Float64) -> Self {
+        Float32(value)
+    }
+}
+
+impl CpuFloat for Float64 {
+    fn cpu_widen(self: Self) -> Float64 {
+        self
+    }
+
+    fn cpu_narrow(value: Float64) -> Self {
+        value
+    }
+}
+
 impl CpuArithmetic for Float32 {
     fn cpu_bytes() -> UInt64 {
         4

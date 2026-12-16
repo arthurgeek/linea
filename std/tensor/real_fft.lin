@@ -9,7 +9,7 @@ fn half_spectrum_width(width: UInt64) -> UInt64 {
     }
 }
 
-fn real_fourier_zeroes[A: Allocator, T: FftFloat + Owned](allocator: A, count: UInt64) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
+fn real_fourier_zeroes[A: Allocator, T: CpuFloat + Owned](allocator: A, count: UInt64) -> Result[Cpu[A, T], CpuError] where carries(.Ok: allocator) {
     var values: mem.Vec[T, A] = allocate_in(allocator, count)?
     for _ in UInt64(0)..count {
         &values.push(T.cpu_zero()).unwrap()
@@ -55,7 +55,7 @@ test "Fourier real transforms retain the last imaginary bin for odd lengths" {
     .Ok(())
 }
 
-impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+impl[T: CpuFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     /// Transform real samples, returning just the nonnegative frequencies.
     pub fn rfft(self: Self, axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
         var shape = self.dimensions()
@@ -84,15 +84,15 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
                 let start = axis_line_origin(row, width, stride)
                 let destination = axis_line_origin(row, bins, stride)
                 for coordinate in UInt64(0)..width {
-                    &buffers.load(coordinate, source[start + coordinate * stride].fft_widen(), 0.0, false)
+                    &buffers.load(coordinate, source[start + coordinate * stride].cpu_widen(), 0.0, false)
                 }
                 &buffers.transform(width)
                 for coordinate in UInt64(0)..bins {
                     let index = destination + coordinate * stride
                     let value = buffers.sample(coordinate, width, false)
-                    real.values[index] = T.fft_narrow(value.0)
+                    real.values[index] = T.cpu_narrow(value.0)
                     if !real_frequency_bin(coordinate, width) {
-                        imaginary.values[index] = T.fft_narrow(value.1)
+                        imaginary.values[index] = T.cpu_narrow(value.1)
                     }
                 }
             }
@@ -138,15 +138,15 @@ impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] 
                 let imaginary_part = if real_frequency_bin(bin, width) {
                     Float64(0.0)
                 } else if mirrored {
-                    -imaginary_values[index].fft_widen()
+                    -imaginary_values[index].cpu_widen()
                 } else {
-                    imaginary_values[index].fft_widen()
+                    imaginary_values[index].cpu_widen()
                 }
-                &buffers.load(coordinate, real_values[index].fft_widen(), imaginary_part, true)
+                &buffers.load(coordinate, real_values[index].cpu_widen(), imaginary_part, true)
             }
             &buffers.transform(width)
             for coordinate in UInt64(0)..width {
-                result.values[destination + coordinate * stride] = T.fft_narrow(buffers.sample(coordinate, width, true).0)
+                result.values[destination + coordinate * stride] = T.cpu_narrow(buffers.sample(coordinate, width, true).0)
             }
         }
         Tensor.from_storage(result, shape)
