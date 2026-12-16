@@ -1,0 +1,28 @@
+import std.testing
+
+/// Install replacement and return the previous owned value without settling it.
+pub fn replace[T: Owned](inout slot: T, sink replacement: T) -> T {
+    let previous = slot
+    slot = replacement
+    previous
+}
+
+test "replace returns the previous owner and installs the new one" {
+    defer var slot: Vec[UInt32] = Vec.new()
+    &slot.push(17).unwrap()
+    for i in UInt32(0)..3 {
+        var next: Vec[UInt32] = Vec.new()
+        &next.push(i).unwrap()
+        defer let old = replace(&slot, next)
+        testing.assert_eq(
+            old[0],
+            if i == 0 {
+                UInt32(17)
+            } else {
+                i - 1
+            },
+            "previous value changed",
+        )?
+        testing.assert_eq(slot[0], i, "replacement was not installed")?
+    }
+}
