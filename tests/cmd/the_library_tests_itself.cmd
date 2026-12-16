@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2157 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2162 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -418,6 +418,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.resident batched matmul isolates batch offsets and initializes empty contractions
   GPU   gpu.resident batched matmul rejects mismatched storage and overflowing output bytes
   GPU   gpu.resident broadcast zip aligns trailing axes and preserves operand order
+  GPU   gpu.resident casts round integer ties to even and preserve shape
   GPU   gpu.resident tensor broadcast preserves arena allocation and empty scalar shapes
   GPU   gpu.resident tensor broadcast preserves wide bits across an interior axis
   GPU   gpu.typed resident Boolean masks preserve logical values and device words
@@ -1900,9 +1901,13 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.tensor reshape moves the same values across ranks and returns the original on refusal
   ok    tensor.tensor slice owns a window across source row boundaries
   ok    tensor.typed CPU Float64 tensors preserve precision across products and casts
+  ok    tensor.typed CPU broadcast promotes before combining different ranks
   ok    tensor.typed CPU conversion settles the selected allocator on refusal
+  ok    tensor.typed CPU exact integer casts check floating boundaries
+  ok    tensor.typed CPU exact integer casts check signedness and Float32 precision
   ok    tensor.typed CPU integers retain exact bits through checked operations
   ok    tensor.typed CPU mixed zip builds and computes Boolean masks
+  ok    tensor.typed CPU promotion checks integer and floating representability
   ok    tensor.uniform binds a runtime value and CPU closures keep their captures
   ok    tensor.window plan counts only complete windows at the requested strides
   ok    testing.a failure displays the caller's message
@@ -2162,4 +2167,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2124 passed, 0 failed
+  non-GPU: 2128 passed, 0 failed
