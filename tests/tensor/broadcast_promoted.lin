@@ -1,0 +1,93 @@
+import std.mem
+import std.tensor
+import std.testing
+
+fn subtract(left: Int64, right: Int64) -> Int64 where carries() {
+    left - right
+}
+
+fn mixed_ranks() -> Bool {
+    let operation: fn(left: Int64, right: Int64) -> Int64 where carries() = subtract
+    defer let left_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let right_allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    let left_values = [Int32(-1), 7]
+    let right_values = [UInt32(0), 4000000000, 2]
+    defer let left = tensor.from_slice_typed_in(left_allocator.handle(), left_values.as_slice(), [UInt64(2), 1]).unwrap()
+    defer let right = tensor.from_slice_typed_in(right_allocator.handle(), right_values.as_slice(), [UInt64(3)]).unwrap()
+    let left_before = left_allocator.attempts()
+    let right_before = right_allocator.attempts()
+    match left.zip_promoted_broadcast_to(right, [UInt64(2), 4], operation) {
+        Err(Storage(Shape)) => (),
+        Err(_) => return false,
+        Ok(output) => {
+            output.release()
+            return false
+        },
+    }
+    if left_allocator.attempts() != left_before || right_allocator.attempts() != right_before {
+        return false
+    }
+    let shape = [UInt64(2), 3]
+    defer let changed = left.zip_promoted_broadcast_to(right, shape, operation).unwrap()
+    let want = [Int64(-1), -4000000001, -3, 7, -3999999993, 5]
+    changed.dimensions() == shape && changed.values() == want.as_slice() && left_allocator.attempts() == left_before + 1 && right_allocator.attempts() == right_before && left.values() == left_values.as_slice() && right.values() == right_values.as_slice()
+}
+
+fn checked_failures() -> Bool {
+    let operation: fn(left: Int64, right: Int64) -> Int64 where carries() = subtract
+    defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+    defer let left = tensor.from_slice_typed_in(allocator.handle(), [Float64(1.0), 2.5].as_slice(), [UInt64(2), 1]).unwrap()
+    defer let right = tensor.from_slice_typed([Int32(2), 3, 4].as_slice(), [UInt64(3)]).unwrap()
+    let attempts = allocator.attempts()
+    let outstanding = allocator.outstanding()
+    let shape = [UInt64(2), 3]
+    match left.zip_promoted_broadcast_to(right, shape, operation) {
+        Err(Inexact(index)) => {
+            if index != 3 {
+                return false
+            }
+        },
+        Err(_) => return false,
+        Ok(output) => {
+            output.release()
+            return false
+        },
+    }
+    if allocator.attempts() != attempts + 1 || allocator.outstanding() != outstanding {
+        return false
+    }
+    allocator.fail_at(.Some(attempts + 2))
+    match left.zip_promoted_broadcast_to(right, shape, operation) {
+        Err(Storage(Allocation(Exhausted))) => (),
+        Err(_) => return false,
+        Ok(output) => {
+            output.release()
+            return false
+        },
+    }
+    let empty_input: [Int32; 0] = []
+    let before_empty = allocator.attempts()
+    defer let inexact_scalar = tensor.from_slice_typed_in(allocator.handle(), [Float64(0.5)].as_slice(), []).unwrap()
+    defer let empty = tensor.from_slice_typed(empty_input.as_slice(), [UInt64(0)]).unwrap()
+    defer let output = inexact_scalar.zip_promoted_broadcast_to(empty, [UInt64(0)], operation).unwrap()
+    defer let right_scalar = tensor.from_slice_typed([Int32(1)].as_slice(), []).unwrap()
+    match inexact_scalar.zip_promoted_broadcast_to(right_scalar, [UInt64.max], operation) {
+        Err(Storage(Shape)) => (),
+        Err(_) => return false,
+        Ok(unexpected) => {
+            unexpected.release()
+            return false
+        },
+    }
+    output.dimensions() == [UInt64(0)] && output.values().length() == 0 && allocator.attempts() == before_empty + 1 && left.values()[1] == 2.5
+}
+
+fn main() -> UInt8 {
+    if !mixed_ranks() {
+        return 1
+    }
+    if !checked_failures() {
+        return 2
+    }
+    0
+}

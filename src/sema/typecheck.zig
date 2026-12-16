@@ -16266,6 +16266,16 @@ const Checker = struct {
     fn editFor(self: *Checker, trait: node.DeclId, args: []const TypeId, held: TypeId, direct: bool, depth: u8) std.mem.Allocator.Error!Edit {
         const trait_name = try self.traitInstanceName(trait, args);
         const type_name = try self.typeName(held);
+        const trait_module = self.program.moduleOf(trait);
+        const reach = resolve_mod.reachForVisibility(self.ast.declVisibility(trait));
+        if (reach == .root and trait_module != .none and self.current != .none and
+            !resolve_mod.reachableFrom(self.program.source, reach, trait_module, self.current))
+        {
+            return .{ .refused = .{
+                .reason = try std.fmt.allocPrint(self.sink.arena, "`{s}` is internal to another root", .{trait_name}),
+                .instead = null,
+            } };
+        }
         if (self.builder.get(held) == .parameter) return self.boundsEdit(trait_name, held);
         // A closure releases what it captures, so the edit is the one its
         // first capture that does not release needs.
@@ -16292,7 +16302,6 @@ const Checker = struct {
         // The only modules that can own a side of the implementation are the
         // trait's and the type's, so the ownership rule is asked of each that
         // the program wrote.
-        const trait_module = self.program.moduleOf(trait);
         var writers: [2]ModuleId = undefined;
         var count: usize = 0;
         const candidates = [_]ModuleId{ trait_module, if (side == .declared) side.declared else .none };

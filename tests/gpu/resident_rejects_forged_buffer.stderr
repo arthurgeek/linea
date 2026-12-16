@@ -2,4 +2,4 @@ error[T-Bound]: `B` requires `GpuResidentBuffer`, and `Forged` does not implemen
   --> tests/gpu/resident_rejects_forged_buffer.lin:25:23
    |
 25 |     let _: Option[gpu.Resident[Forged]] = .None
-   |                       ^^^^^^^^ implement it for that type
+   |                       ^^^^^^^^ `GpuResidentBuffer` is internal to another root; pass a value whose type implements it
