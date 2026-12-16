@@ -352,6 +352,26 @@ Call `factor.solve(b, transposed: true)` to solve `Aᵀ X = B` with the
 same factor. For a rank-one right-hand side, use
 `factor.solve_vector(b, transposed: true)`.
 
+For a finite, symmetric positive-definite CPU matrix, `a.cholesky()`
+returns a lower-triangular matrix whose product with its transpose
+reconstructs the input up to rounding. It supports Float32 and Float64
+and allocates in the input's domain. The two triangles must agree.
+The shared `LinearError` enum adds `NotSymmetric` for unequal triangles
+and `NotPositiveDefinite(index)` for a nonpositive rounded diagonal update.
+The index is zero-based. Exhaustive matches on earlier versions of
+`LinearError` need both new cases, even when handling an LU result.
+At or near singularity, roundoff can change the sign of a diagonal update.
+Use `a.factor_cholesky()` to retain the decomposition for repeated solves.
+Call `factor.solve(b)` for one right-hand side per column or
+`factor.solve_vector(b)` for a single rank-one input. Each solution uses
+the factor's allocation domain and keeps the shape of the right-hand side.
+
+Use `a.qr()` to factor a rectangular CPU Float32 or Float64 matrix.
+The result has two matrices, `q` and `r`. For a `3 × 2` input, `q` has
+shape `3 × 2` and orthonormal columns, and `r` is upper triangular
+with shape `2 × 2`. Their product reconstructs the original matrix
+up to rounding. Both factors use the input's allocation domain.
+
 ## Upload, compute and download
 
 This program uploads four values, maps a function, reduces the resident result

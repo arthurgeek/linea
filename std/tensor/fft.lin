@@ -1,32 +1,6 @@
 import std.mem
 import std.testing
 
-internal trait FftFloat: CpuArithmetic {
-    fn fft_widen(self: Self) -> Float64
-
-    fn fft_narrow(value: Float64) -> Self
-}
-
-impl FftFloat for Float32 {
-    fn fft_widen(self: Self) -> Float64 {
-        Float64(self)
-    }
-
-    fn fft_narrow(value: Float64) -> Self {
-        Float32(value)
-    }
-}
-
-impl FftFloat for Float64 {
-    fn fft_widen(self: Self) -> Float64 {
-        self
-    }
-
-    fn fft_narrow(value: Float64) -> Self {
-        value
-    }
-}
-
 alias FftPair = (Float64, Float64)
 
 @copyable
@@ -161,7 +135,7 @@ fn prepare_chirp[A: Allocator](inout chirp: mem.Vec[FftPair, A], inout kernel: m
     radix_two_fft(&kernel, roots, false)
 }
 
-impl[T: FftFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
+impl[T: CpuFloat + Owned, let rank: UInt64, S: CpuValues[T]] Tensor[T, rank, S] {
     /// Transform equal-shaped real and imaginary components along one axis.
     pub fn fft[R: CpuValues[T]](self: Self, imaginary: Tensor[T, rank, R], axis: UInt64) -> Result[(Tensor[T, rank, Cpu[S.Alloc, T]], Tensor[T, rank, Cpu[S.Alloc, T]]), CpuError] where carries(.Ok: self) {
         self.fft_axes(imaginary, [axis])
@@ -401,7 +375,7 @@ impl[A: Allocator] FourierBuffers[A] {
     }
 }
 
-fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
+fn fourier_lines[T: CpuFloat + Owned, A: Allocator](allocator: A, inout real: mem.Vec[T, A], inout imaginary: mem.Vec[T, A], width: UInt64, plan: FourierAxis, inverse: Bool) -> Result[(), CpuError] {
     let count = real.length()
     let stride = plan.stride
     defer var buffers: FourierBuffers[A] = FourierBuffers.new(allocator, width, plan.work)?
@@ -410,14 +384,14 @@ fn fourier_lines[T: FftFloat + Owned, A: Allocator](allocator: A, inout real: me
         let start = axis_line_origin(axis_line, width, stride)
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
-            &buffers.load(coordinate, real[at].fft_widen(), imaginary[at].fft_widen(), inverse)
+            &buffers.load(coordinate, real[at].cpu_widen(), imaginary[at].cpu_widen(), inverse)
         }
         &buffers.transform(width)
         for coordinate in UInt64(0)..width {
             let at = start + coordinate * stride
             let sample = buffers.sample(coordinate, width, inverse)
-            real[at] = T.fft_narrow(sample.0)
-            imaginary[at] = T.fft_narrow(sample.1)
+            real[at] = T.cpu_narrow(sample.0)
+            imaginary[at] = T.cpu_narrow(sample.1)
         }
     }
     .Ok(())
