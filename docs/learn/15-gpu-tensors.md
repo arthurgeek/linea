@@ -356,7 +356,10 @@ For a finite, symmetric positive-definite CPU matrix, `a.cholesky()`
 returns a lower-triangular matrix whose product with its transpose
 reconstructs the input up to rounding. It supports Float32 and Float64
 and allocates in the input's domain. The two triangles must agree.
-A nonpositive rounded diagonal update reports its zero-based index.
+The shared `LinearError` enum adds `NotSymmetric` for unequal triangles
+and `NotPositiveDefinite(index)` for a nonpositive rounded diagonal update.
+The index is zero-based. Exhaustive matches on earlier versions of
+`LinearError` need both new cases, even when handling an LU result.
 At or near singularity, roundoff can change the sign of a diagonal update.
 Use `a.factor_cholesky()` to retain the decomposition for repeated solves.
 Call `factor.solve(b)` for one right-hand side per column or

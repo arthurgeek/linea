@@ -61,6 +61,27 @@ fn main() -> UInt8 {
         return 13
     }
 
+    // Overflow can arise either when squaring a large lower entry or
+    // when dividing by the root of a subnormal diagonal.
+    let pivots = [Float32(1.0), Float32.from_bits(1)]
+    let largest = Float32.from_bits(2139095039)
+    for i in UInt64(0)..2 {
+        let entries = [pivots[i], largest, largest, Float32(1.0)]
+        defer let matrix = tensor.from_slice_typed_in(allocator.handle(), entries.as_slice(), [UInt64(2), 2]).unwrap()
+        let before = allocator.outstanding()
+        match matrix.cholesky() {
+            Err(NonFiniteResult) => (),
+            Err(_) => return 17,
+            Ok(result) => {
+                result.release()
+                return 18
+            },
+        }
+        if allocator.outstanding() != before || matrix.values() != entries.as_slice() {
+            return 19
+        }
+    }
+
     defer let failing = testing.TestAllocator.open(mem.system(), fail_at: .Some(2)).unwrap()
     defer let input = tensor.from_slice_typed_in(failing.handle(), values.as_slice(), [UInt64(2), 2]).unwrap()
     match input.cholesky() {
