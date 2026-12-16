@@ -23,6 +23,9 @@ int main(void) {
     assert(linea_gpu_upload(0, 0, 0) == -ENODEV);
     assert(linea_gpu_download_owned(0, 0) == -ENODEV);
     assert(linea_gpu_download_into(0, 0, 0) == -ENODEV);
+    assert(linea_gpu_upload_bool(0, 0, 0) == -ENODEV);
+    assert(linea_gpu_download_bool_owned(0, 0) == -ENODEV);
+    assert(linea_gpu_download_bool_into(0, 0, 0) == -ENODEV);
     assert(linea_gpu_map(0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_random_uniform(0, 0, 0) == -ENODEV);
     unsigned long output = 37;
