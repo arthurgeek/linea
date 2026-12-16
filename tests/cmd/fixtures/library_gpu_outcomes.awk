@@ -27,6 +27,7 @@ BEGIN {
     gpu["gpu.pending row scatter stages indices and accumulates in source order"] = 1
     gpu["gpu.projected uploads hold device inputs through pending zip settlement"] = 1
     gpu["gpu.raw byte downloads preserve the complete device representation"] = 1
+    gpu["gpu.typed resident Boolean masks preserve logical values and device words"] = 1
     gpu["gpu.upload preserves raw bits and checks zero dimensions before overflow"] = 1
     gpu["gpu.resident Float32 logarithm matches CPU bits and a decimal oracle"] = 1
     gpu["gpu.resident batched matmul isolates batch offsets and initializes empty contractions"] = 1
