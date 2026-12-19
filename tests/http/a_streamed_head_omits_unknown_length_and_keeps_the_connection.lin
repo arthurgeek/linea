@@ -25,7 +25,7 @@ fn handler() -> Handler {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let wire = "HEAD / HTTP/1.1\r\nHost: loopback\r\n\r\nGET / HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"
     let _ = io.write_all(&client, wire.as_bytes()).unwrap()

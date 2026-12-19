@@ -478,7 +478,7 @@ fn main() -> UInt8 {
     // task while serving, joins every serving task and closes the listener
     // when it stops. It returns the `App`, so `main` reads what the routes
     // changed and releases it.
-    let finished = http.listen_and_serve_with(net.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }

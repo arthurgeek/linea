@@ -68,7 +68,7 @@ fn exchange(inout client: net.Connection, inout server: net.Connection) -> Resul
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -113,9 +113,9 @@ client received: pong
 
 ### What the program does
 
-- `net.listen(net.loopback(0))` listens on 127.0.0.1. Port 0 asks the
+- `net.listen(net.Address.loopback(0))` listens on 127.0.0.1. Port 0 asks the
   operating system for any free port, and `local_address()` says which one it
-  chose. `net.any(port)` listens on every interface instead, and
+  chose. `net.Address.any(port)` listens on every interface instead, and
   `net.Address.parse("10.0.0.5:80")` reads an address from text.
 - `net.connect(address)` connects. The operating system holds the new
   connection in a queue until the listener accepts it, which is why one
@@ -183,7 +183,7 @@ import std.io
 import std.net
 
 fn main() -> UInt8 {
-    let address = net.loopback(0)
+    let address = net.Address.loopback(0)
     let listener = net.listen(address) else |error| {
         io.eprintln("cannot listen on {address}: {error}")
         return 1
@@ -283,7 +283,7 @@ fn welcome(sink connection: net.Connection, peer: net.Address) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -377,7 +377,7 @@ fn hang_up(sink connection: net.Connection, _: net.Address) {
 }
 
 test "serve stops after the connections it was given" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     // Both clients connect first; the kernel holds them until `serve` accepts.
     let first = net.connect(address).unwrap()
@@ -512,7 +512,7 @@ fn main() -> UInt8 {
 fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -574,7 +574,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
 }
 
 fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -763,7 +763,7 @@ use io.Reader
 use net.Accepted
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
 
     // Nobody has connected yet, so this accept gives up once its deadline,
@@ -823,7 +823,7 @@ import std.time
 
 fn main() -> Result[UInt8, io.IoError] {
     // Listen on a free port and close it, so nothing listens there.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     listener.close()?
 
@@ -903,8 +903,8 @@ test "a silent client is given up on after thirty seconds" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (arrived, waited) = &sim.run(
         |inout _| {
-            var listener = net.listen(net.loopback(80)).unwrap()
-            let client = net.connect(net.loopback(80)).unwrap()
+            var listener = net.listen(net.Address.loopback(80)).unwrap()
+            let client = net.connect(net.Address.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
             let started = time.Instant.now()
@@ -1072,7 +1072,7 @@ fn serve(port: UInt16) -> UInt8 {
     // whose router is refused ends serving before a connection is accepted.
     // One `else` handles a failure to listen, a refused route and a failure
     // while serving.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1186,7 +1186,7 @@ fn main() -> UInt8 {
     // at once until it fails, then joins every serving task and closes the
     // listener, whichever way it stopped. One `else` handles a failure to
     // listen, a refused route and a failure to serve.
-    let _ = http.listen_and_serve(net.loopback(8080), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(8080), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1695,7 +1695,7 @@ fn main() -> UInt8 {
     }
     // `listen_and_serve_with` keeps `App` in an owning task while serving and
     // hands it back when serving ends.
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -2377,7 +2377,7 @@ standard ones, so struct update changes only what you write. In
 <!-- guide: edit stations.lin 162 let finished =… -->
 ```linea
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
 ```
 
 Each request is served from an arena carved from the system allocator. To
@@ -2421,7 +2421,7 @@ fn stock(request: http.Request, inout incoming: http.RequestBody) -> Result[http
     let _ = borrow incoming
     let half_second = time.Deadline.after(time.Duration.from_milliseconds(500))
     let deadline = request.deadline().earlier(half_second)
-    match net.connect(net.loopback(7000), deadline: deadline) {
+    match net.connect(net.Address.loopback(7000), deadline: deadline) {
         Ok(connection) => {
             match connection.close() { _ => () }
             http.text(request, "the inventory service is up\n")
@@ -2572,7 +2572,7 @@ fn fetch(address: net.Address) -> String {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let client = task.start(
@@ -2664,7 +2664,7 @@ use tls.OpenFailure
 fn main() -> UInt8 {
     // The listener's queue completes the TCP connection, but nothing reads
     // the client's hello, so the server never answers it.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let connection = net.connect(listener.local_address().unwrap()).unwrap()
     let client = tls.ClientConfig.open().unwrap()
     let opened = tls.Stream.connect(client, connection, server_name: "localhost", deadline: time.Deadline.after(time.Duration.from_milliseconds(100)))
@@ -2743,7 +2743,7 @@ fn main() -> UInt8 {
         return 1
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(8443), routed, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(8443), routed, tls: .Some(borrow config))
     config.close()
     let _ = served else |error| {
         io.eprintln("{error}")
@@ -3004,7 +3004,7 @@ fn ask(port: UInt16) -> Result[(), http.ClientError] {
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    let listener = net.listen(net.loopback(0)) else |error| {
+    let listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -3224,7 +3224,7 @@ fn ask(port: UInt16) -> Result[String, http.ClientError] {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let asking = task.start(

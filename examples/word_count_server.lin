@@ -153,7 +153,7 @@ fn serving_router() -> Result[http.Router[()], http.RouteError] {
 
 fn serve(port: UInt16) -> UInt8 {
     io.eprintln("listening on http://127.0.0.1:{port}")
-    let _ = http.listen_and_serve(net.loopback(port), serving_router, limits: service_limits()) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router, limits: service_limits()) else |error| {
         io.eprintln("{error}")
         return 1
     }

@@ -11,7 +11,7 @@ use session.Chan
 use session.End
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let owner = owner_resource.open(listener.local_address().unwrap())
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     var peer = connection

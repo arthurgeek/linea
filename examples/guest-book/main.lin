@@ -578,7 +578,7 @@ fn main() -> UInt8 {
             },
         )
     }
-    let _ = http.listen_and_serve(net.loopback(port), serving, limits: limits(), on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving, limits: limits(), on: execution) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
         return 1

@@ -1574,10 +1574,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    net.an address refuses what is not ipv4
   ok    net.an address survives the runtime packing
   ok    net.an operation bound of zero or too far ahead is never
-  ok    net.any names every interface
+  ok    net.Address.any names every interface
   ok    net.finish closes the listener and reports the accept failure before the close failure
   ok    net.listen queues the default backlog or the one given
-  ok    net.loopback names this host
+  ok    net.Address.loopback names this host
   ok    net.next asks the listener nothing until a retry has waited its pause
   ok    net.on_tasks answers what every task answered
   ok    net.only a timed_out accept is timed_out

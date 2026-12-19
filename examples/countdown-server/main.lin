@@ -152,7 +152,7 @@ fn main() -> UInt8 {
     // chose.
     // Countdown timers suspend their fibers so other requests can use the
     // carriers. Eligible ready fibers can resume on an idle carrier.
-    let _ = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }

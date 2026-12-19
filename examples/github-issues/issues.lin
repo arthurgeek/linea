@@ -342,7 +342,7 @@ let test_root = embed("fixtures/test_ca.pem")
 // true, while a client on another task fetches every open issue from it with
 // `token`, and answer what it fetched.
 fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, FetchError] {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let secret = match read token {
         Some(text) => text.to_owned().unwrap(),

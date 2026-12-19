@@ -28,7 +28,7 @@ pub enum Shutdown {
 }
 
 test "pipelined requests keep their order on a sequential dispatcher" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\n\r\nGET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Sequential, shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -982,7 +982,7 @@ fn dispatch_open_for[L, E, F](sink listener: L, _: DispatchFree[E, F]) -> Dispat
 
 // A threaded dispatcher preserves pipelining with a single serving task too.
 test "pipelined requests keep their order with one worker" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\n\r\nGET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Threads(1), shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -1015,7 +1015,7 @@ fn dispatch_read_known(inout client: net.Connection, expected: Str) -> Bool {
 }
 
 test "more idle connections than workers can all make another request" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let body = sink [sink listener] |sink me: session.Chan[session.Send[Result[(), ServeError], session.End]]| {
         me.send(serve(listener, health_router, limits: serving(3), policy: .Threads(1), shutdown: .Manual)).close()
@@ -1047,7 +1047,7 @@ test "more idle connections than workers can all make another request" {
 }
 
 test "a newcomer at capacity closes the connection idle longest and keeps the rest" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let limits = Limits { open_connections = 2, ..serving(3) }
     let body = sink [sink listener, limits] |sink me: session.Chan[session.Send[Result[(), ServeError], session.End]]| {
@@ -1077,7 +1077,7 @@ test "a newcomer at capacity closes the connection idle longest and keeps the re
 }
 
 test "a close token in a second connection header closes after the response" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Sequential, shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -1087,7 +1087,7 @@ test "a close token in a second connection header closes after the response" {
 }
 
 test "an idle keepalive connection expires without another response" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), dispatch_keepalive_request)
     let limits = Limits { idle_timeout_ms = 5, ..serving(1) }
     let served = serve(listener, health_router, limits, policy: .Sequential, shutdown: .Manual)

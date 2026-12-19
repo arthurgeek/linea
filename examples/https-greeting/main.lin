@@ -59,7 +59,7 @@ fn fetch(address: net.Address, request: Str) -> String {
 // it. `tls: .Some(borrow config)` lends the configuration to serving, which
 // wraps every connection it accepts in a TLS stream.
 test "a greeting is served over TLS" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(embed("localhost.pem"), embed("localhost_key.pem")).unwrap()
     let client = task.start(
@@ -95,7 +95,7 @@ fn main() -> UInt8 {
         routed().map([sink logger = copy(logger)] |sink router: http.Router[()]| http.logged(copy(logger), router))
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
     config.close()
     options.release()
     let _ = served else |error| {

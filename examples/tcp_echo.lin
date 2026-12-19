@@ -77,7 +77,7 @@ fn main() -> UInt8 {
 fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -139,7 +139,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
 }
 
 fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -188,7 +188,7 @@ fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
 // `echo_text` connects a client to a fresh listener, sends `text`, echoes it
 // with `echo`, and returns what the client reads back.
 fn echo_text(text: Str) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, text.as_bytes()).unwrap()
     &client.shutdown_write().unwrap()

@@ -229,7 +229,7 @@ fn main() -> UInt8 {
     // reports a failure to listen or to serve through `error`. Port 0 asks the
     // operating system for any free port, and `http.logged` logs the one it
     // chose.
-    let _ = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }

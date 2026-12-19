@@ -92,7 +92,7 @@ fn main() -> UInt8 {
 fn run_serve(options: ServeOptions) -> UInt8 {
     // The server's logger writes lines at `Info` and above to standard error.
     let logger = log.to_stderr(minimum: .Info)
-    let address = net.loopback(options.port)
+    let address = net.Address.loopback(options.port)
     // A port another program holds makes `listen` fail; the error is logged
     // with the address and the server stops.
     var listener = net.listen(address) else |error| {
@@ -181,7 +181,7 @@ fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: l
 }
 
 fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    let target = net.loopback(port)
+    let target = net.Address.loopback(port)
     // One deadline covers the whole exchange: the connect, sending the lines
     // and reading them back share ten seconds, however that time divides
     // between them.
@@ -267,7 +267,7 @@ let standard_bounds: Bounds = .{ session_ms = 10000, max_echo_bytes = 65536 }
 // the client reads back once the server has closed the connection. A client
 // that is `silent` never stops writing, so the server waits for it.
 fn serve_one(bounds: Bounds, lines: Str, silent: Bool) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, lines.as_bytes()).unwrap()
     if !silent {

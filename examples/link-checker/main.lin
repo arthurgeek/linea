@@ -126,7 +126,7 @@ fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.Syste
 }
 
 test "every link is reported once as fine moved or broken" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let checking = task.prepare(
         sink [port] |sink me: session.Chan[session.Send[String, session.End]]| {

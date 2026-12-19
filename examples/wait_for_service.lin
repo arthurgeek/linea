@@ -50,8 +50,8 @@ test "a service that is listening is ready at the first attempt" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let waited = &sim.run(
         |inout _| {
-            let listener = net.listen(net.loopback(5432)).unwrap()
-            let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
+            let listener = net.listen(net.Address.loopback(5432)).unwrap()
+            let waited = wait_for(net.Address.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             listener.close().unwrap()
             waited
         },
@@ -67,7 +67,7 @@ test "a service that never listens is given up on before the deadline" {
     let (waited, took) = &sim.run(
         |inout _| {
             let started = time.Instant.now()
-            let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
+            let waited = wait_for(net.Address.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             (waited, started.elapsed())
         },
     )
@@ -107,7 +107,7 @@ fn main() -> UInt8 {
         io.eprintln("usage: wait_for_service PORT [SECONDS]")
         return 64
     }
-    let address = net.loopback(port)
+    let address = net.Address.loopback(port)
     match wait_for(address, time.Deadline.after(time.Duration.from_seconds(seconds))) {
         Ready(attempts) => {
             io.eprintln("{address} is accepting connections (attempt {attempts})")

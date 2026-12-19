@@ -320,7 +320,7 @@ test "an identified request keeps the rest of the request" {
 // Ids given outside `logged` are in the line the exchange logs, and the router
 // inside answers as it does alone.
 test "an identified exchange is logged with its id" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let found = send(bound, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\nX-Request-Id: health-1\r\n\r\n")
     let missing = send(bound, "GET /nowhere HTTP/1.1\r\nHost: loopback\r\nX-Request-Id: missing-2\r\n\r\n")
@@ -374,7 +374,7 @@ test "each allocation failure covers every buffer identifying grows" -> Result[(
 // client sends is never logged without the middleware, and a malformed one is
 // never logged with it.
 test "a malformed or unread client id is never logged" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let forged = send(bound, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\nX-Request-Id: 1 status=200\r\n\r\n")
     let file = log.capture()
@@ -382,7 +382,7 @@ test "a malformed or unread client id is never logged" {
     let serving1 = serve(listener, plain, limits: serving(1), policy: .Sequential)
     defer let first = read_to_end(forged)
     defer let plain_lines = file.finish()
-    let listener2 = net.listen(net.loopback(0)).unwrap()
+    let listener2 = net.listen(net.Address.loopback(0)).unwrap()
     let bound2 = listener2.local_address().unwrap()
     let wrong = send(bound2, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\nx-request-id: 42\r\n\r\n")
     let file2 = log.capture()
@@ -395,7 +395,7 @@ test "a malformed or unread client id is never logged" {
     testing.assert(plain_lines.view().find("request_id").is_none(), "a client's header was logged")?
     testing.assert(misordered_lines.view().find("request_id").is_none(), "a client's header was logged inside the middleware")?
     testing.assert(second.view().find("X-Request-Id: 42").is_some(), "the response lacked its id")?
-    let listener3 = net.listen(net.loopback(0)).unwrap()
+    let listener3 = net.listen(net.Address.loopback(0)).unwrap()
     let bound3 = listener3.local_address().unwrap()
     let injected = send(bound3, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\nX-Request-Id: 1 status=500\r\n\r\n")
     let file3 = log.capture()
@@ -456,7 +456,7 @@ test "a handlers own id is replaced" {
 // A request the server answers without calling the handler is logged without
 // an id, not with the previous request's.
 test "a request the handler never saw is logged without an id" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let first = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\nX-Request-Id: seen\r\n\r\n")
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     var request = String.new()

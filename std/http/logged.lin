@@ -177,7 +177,7 @@ test "a retried accept is logged as a warning" {
 test "the bound address is logged as listening" {
     let file = log.capture()
     var served = logged(file.logger(minimum: .Info), Counting { observed = 0 })
-    let event: Event = .Listening(net.loopback(8080))
+    let event: Event = .Listening(net.Address.loopback(8080))
     &served.observe(event)
     let Logged { handler, logger } = served
     logger.release()
@@ -190,7 +190,7 @@ test "the bound address is logged as listening" {
 // A logged router answers as the router does, and each exchange is one line
 // with the time the handler took to answer.
 test "a logged router logs each exchange it serves" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let found = send(bound, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let missing = send(bound, "GET /nowhere HTTP/1.1\r\nHost: loopback\r\n\r\n")

@@ -13,7 +13,7 @@ fn routes() -> http.Router[()] {
 }
 
 fn main() -> Result[UInt8, http.ServeError] {
-    let listener = net.listen(net.loopback(0)).map_err(|sink error| http.ServeError.Accept(error))?
+    let listener = net.listen(net.Address.loopback(0)).map_err(|sink error| http.ServeError.Accept(error))?
     match listener.local_address() {
         Ok(_) => {},
         Err(_) => return .Ok(1),

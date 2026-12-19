@@ -111,7 +111,7 @@ pub fn accept_attempt[L: Acceptor](inout listener: L, inout backoff: time.Backof
 }
 
 test "an accept_attempt retries failures with a growing pause that a connection resets" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let client = connect(listener.local_address().unwrap()).unwrap()
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
@@ -150,7 +150,7 @@ pub fn finish[L: io.Close](sink listener: L, sink stopped: Option[NetError]) -> 
 test "finish closes the listener and reports the accept failure before the close failure" {
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     let broken = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }
-    let healthy = listen(loopback(0)).unwrap()
+    let healthy = listen(Address.loopback(0)).unwrap()
     let bound = healthy.local_address().unwrap()
     let clean = finish(healthy, .None)
     let refused = match connect(bound) {
@@ -160,9 +160,9 @@ test "finish closes the listener and reports the accept failure before the close
         },
         Err(_) => true,
     }
-    let failing = scripted(listen(loopback(0)).unwrap(), [.None, .None, .None, .None], .Some(copy(broken)))
+    let failing = scripted(listen(Address.loopback(0)).unwrap(), [.None, .None, .None, .None], .Some(copy(broken)))
     let close_failed = finish(failing, .None)
-    let failing_too = scripted(listen(loopback(0)).unwrap(), [.None, .None, .None, .None], .Some(copy(broken)))
+    let failing_too = scripted(listen(Address.loopback(0)).unwrap(), [.None, .None, .None, .None], .Some(copy(broken)))
     let accept_failed = finish(failing_too, .Some(.Io(copy(invalid))))
     testing.assert_eq(clean, .Ok(()), "a clean stop reported a failure")?
     testing.assert(refused, "finish left the listener open")?
@@ -203,7 +203,7 @@ pub fn serve[L: Acceptor + io.Close, H: inout fn(sink connection: Connection, pe
 }
 
 test "serve runs the handler once for each connection and returns" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let first = connect(bound).unwrap()
     let second = connect(bound).unwrap()
@@ -221,13 +221,13 @@ test "serve runs the handler once for each connection and returns" {
 }
 
 test "the handler reads from each connection and names its peer" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     var client = connect(bound).unwrap()
     let sent = io.write_all(&client, "ping".as_bytes()).is_ok()
     let client_closed = client.close().is_ok()
     var handler = inout [sink received = false, sink from_loopback = false] |sink connection: Connection, peer: Address| {
-        from_loopback = peer == loopback(peer.port)
+        from_loopback = peer == Address.loopback(peer.port)
         var reader = io.BufferedReader.open(capacity: 16, reader: connection) else |_| {
             panic("the reader was refused its buffer")
         }
@@ -248,7 +248,7 @@ test "the handler reads from each connection and names its peer" {
 }
 
 test "serving no connections returns at once and closes the listener" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _: Address| {
         match connection.close() { _ => {} }
@@ -270,7 +270,7 @@ test "serving no connections returns at once and closes the listener" {
 }
 
 test "transient accept failures are retried until a connection is served" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let client = connect(listener.local_address().unwrap()).unwrap()
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let reset = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
@@ -288,7 +288,7 @@ test "transient accept failures are retried until a connection is served" {
 }
 
 test "a fatal accept failure ends serving and closes the listener" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = scripted(listener, [.Some(.Io(copy(invalid))), .None, .None, .None], .None)
@@ -309,7 +309,7 @@ test "a fatal accept failure ends serving and closes the listener" {
 }
 
 test "a failed listener close ends serving with close" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let failure = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = scripted(listener, [.None, .None, .None, .None], .Some(copy(failure)))
     var handler = |sink connection: Connection, _: Address| {
@@ -349,7 +349,7 @@ pub fn serve_workers[L: Acceptor + io.Close + Owned + Shareable + Isolated, H: O
 }
 
 test "serve_workers handles connections concurrently" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = connect(bound).unwrap()
     let client2 = connect(bound).unwrap()
@@ -389,7 +389,7 @@ test "serve_workers handles connections concurrently" {
 // tasks serve: one holds the first client, so the other must serve both the
 // second and the third.
 test "a client that holds its task holds up no other" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let clients = task.prepare(
         sink [bound] |sink me: session.Chan[session.Send[Bool, session.End]]| {
@@ -410,7 +410,7 @@ test "a client that holds its task holds up no other" {
 }
 
 test "zero workers closes the listener and returns" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let handler = |sink connection: Connection, _: Address| {
         match connection.close() { _ => {} }
@@ -423,7 +423,7 @@ test "zero workers closes the listener and returns" {
 }
 
 test "serve_workers sequential policy" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = connect(bound).unwrap()
     let handler = |sink connection: Connection, _: Address| {
@@ -554,7 +554,7 @@ impl[L: Acceptor] Accepting[L] {
     // Two clients wait, so a listener asked too early accepts one and the
     // test fails at `early` instead of blocking at `later`.
     test "next asks the listener nothing until a retry has waited its pause" {
-        let listener = listen(loopback(0)).unwrap()
+        let listener = listen(Address.loopback(0)).unwrap()
         let client = connect(listener.local_address().unwrap()).unwrap()
         let other = connect(listener.local_address().unwrap()).unwrap()
         let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
@@ -639,7 +639,7 @@ fn add_tickets(sink first: UInt64, sink second: UInt64) -> UInt64 {
 // Each of four tasks takes a ticket and answers it, so the answers summed are
 // 1 + 2 + 3 + 4 whichever task took which.
 test "on_tasks answers what every task answered" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let owner = match task.own(Accepting.open(listener, limit: .None)) {
         Ok(owner) => owner,
         Err(Unowned { state, reason: _ }) => {
@@ -675,7 +675,7 @@ fn either_served(sink first: Bool, sink second: Bool) -> Bool {
 // No task can be made with a stack of 2^62 bytes, so of the four tasks asked
 // for only the calling thread's runs, and it is handed the waiting client.
 test "tasks that cannot be made do not hold up the one that runs" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let client = connect(listener.local_address().unwrap()).unwrap()
     let owner = match task.own(Accepting.open(listener, limit: .Some(1))) {
         Ok(owner) => owner,
