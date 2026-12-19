@@ -67,6 +67,7 @@ pub enum Attempt {
     Connected(Accepted),
     Retry(AcceptRetry),
     Failed(NetError),
+    Done,
 }
 
 // What a test saw of an `Attempt`, after settling it.
@@ -75,6 +76,7 @@ enum Seen {
     Retried(UInt64),
     Connected,
     Failed(NetError),
+    Done,
 }
 
 // Settle `attempt` and describe it.
@@ -86,27 +88,51 @@ fn seen(sink attempt: Attempt) -> Seen {
         },
         Retry(retry) => .Retried(retry.pause.nanoseconds() / 1000000),
         Failed(error) => .Failed(error),
+        Done => .Done,
     }
 }
 
-// Try once to accept the next connection from `listener`. `backoff` spaces
-// the retries: it starts again when a connection arrives and its pause grows
-// while a failure that `retryable` repeats. Serving has no deadline, so every
-// such failure is retried. The caller waits the retry's pause, so it can
-// report the retry first.
-pub fn accept_attempt[L: Acceptor](inout listener: L, inout backoff: time.Backoff) -> Attempt {
-    match &listener.accept() {
-        Ok(accepted) => {
-            &backoff.reset()
-            .Connected(accepted)
-        },
-        Err(error) => {
-            if !retryable(error) {
-                return .Failed(error)
-            }
-            let pause = &backoff.next_pause(time.never).unwrap()
-            .Retry(.{ error, pause })
-        },
+// The connection limit, accepted count and retry schedule shared by TCP
+// serving and HTTP dispatch. The caller owns the listener and waits the retry.
+@(opaque, copyable)
+struct AcceptSchedule {
+    accepted: UInt64,
+    limit: Option[UInt64],
+    backoff: time.Backoff,
+}
+
+impl AcceptSchedule {
+    pub fn new(limit: Option[UInt64] = .None) -> Self {
+        .{ accepted = 0, limit = copy(limit), backoff = accept_backoff() }
+    }
+
+    pub fn reached(self: Self) -> Bool {
+        match read self.limit {
+            Some(limit) => self.accepted >= limit,
+            None => false,
+        }
+    }
+
+    // A successful accept consumes one place in the limit and resets the
+    // pauses. A transient failure grows the pause without consuming a place.
+    pub fn attempt[L: Acceptor](inout self: Self, inout listener: L) -> Attempt {
+        if self.reached() {
+            return .Done
+        }
+        match &listener.accept() {
+            Ok(accepted) => {
+                self.accepted += 1
+                &self.backoff.reset()
+                .Connected(accepted)
+            },
+            Err(error) => {
+                if !retryable(error) {
+                    return .Failed(error)
+                }
+                let pause = &self.backoff.next_pause(time.never).unwrap()
+                .Retry(.{ error, pause })
+            },
+        }
     }
 }
 
@@ -116,12 +142,12 @@ test "an accept_attempt retries failures with a growing pause that a connection 
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     var script = scripted(listener, [.Some(.Io(copy(exhausted))), .Some(.Io(exhausted)), .None, .Some(.Io(copy(invalid)))], .None)
-    var backoff = accept_backoff()
-    let first = seen(accept_attempt(&script, &backoff))
-    let second = seen(accept_attempt(&script, &backoff))
-    let third = seen(accept_attempt(&script, &backoff))
-    let reset = copy(backoff)
-    let fourth = seen(accept_attempt(&script, &backoff))
+    var schedule = AcceptSchedule.new()
+    let first = seen(&schedule.attempt(&script))
+    let second = seen(&schedule.attempt(&script))
+    let third = seen(&schedule.attempt(&script))
+    let reset = copy(schedule.backoff)
+    let fourth = seen(&schedule.attempt(&script))
     script.close().unwrap()
     client.close().unwrap()
     testing.assert_eq(first, Seen.Retried(5), "the first retry did not wait 5 ms")?
@@ -136,7 +162,7 @@ test "an accept_attempt retries failures with a growing pause that a connection 
 // it, if there was one, else the failure to close the listener, else success.
 // The accept failure is the one reported, since the listener is closed
 // regardless.
-pub fn finish[L: io.Close](sink listener: L, sink stopped: Option[NetError]) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
+fn finish[L: io.Close](sink listener: L, sink stopped: Option[NetError]) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
     let closed = listener.close()
     match stopped {
         Some(error) => .Err(.Accept(error)),
@@ -186,17 +212,14 @@ test "finish closes the listener and reports the accept failure before the close
 // every exit.
 pub fn serve[L: Acceptor + io.Close, H: inout fn(sink connection: Connection, peer: Address)](sink listener: L, inout handler: H, connections: Option[UInt64] = .None) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
     var accepting = listener
-    var served: UInt64 = 0
-    var backoff = accept_backoff()
+    var schedule = AcceptSchedule.new(connections)
     var stopped: Option[NetError] = .None
-    while stopped.is_none() && !reached(connections, served) {
-        match accept_attempt(&accepting, &backoff) {
-            Connected(Accepted { connection, address }) => {
-                &handler(connection, address)
-                served += 1
-            },
+    while stopped.is_none() {
+        match &schedule.attempt(&accepting) {
+            Connected(Accepted { connection, address }) => &handler(connection, address),
             Retry(retry) => time.sleep(retry.pause),
             Failed(error) => stopped = .Some(error),
+            Done => break,
         }
     }
     finish(accepting, stopped)
@@ -473,9 +496,7 @@ fn serve_connections[L: Acceptor + Owned + Shareable + Isolated, H: Owned + Shar
 // listener is not asked again, and the failure that ended accepting.
 internal struct Accepting[L] {
     listener: L,
-    served: UInt64,
-    limit: Option[UInt64],
-    backoff: time.Backoff,
+    schedule: AcceptSchedule,
     resume: Option[time.Deadline],
     stopped: Option[NetError],
 }
@@ -517,13 +538,13 @@ impl[L: Acceptor] Accepting[L] {
     // Keep `listener`, to hand out at most `limit` connections, or any number
     // when that is `.None`.
     internal fn open(sink listener: L, limit: Option[UInt64]) -> Accepting[L] where carries(listener) {
-        .{ listener, served = 0, limit = copy(limit), backoff = accept_backoff(), resume = .None, stopped = .None }
+        .{ listener, schedule = AcceptSchedule.new(limit), resume = .None, stopped = .None }
     }
 
     // Accept the next connection, unless accepting has stopped, handed out
     // the most it may, or is waiting out the pause after a failed accept.
     internal fn next(inout self: Self) -> Next {
-        if self.stopped.is_some() || reached(self.limit, self.served) {
+        if self.stopped.is_some() || self.schedule.reached() {
             return .Stop
         }
         match read self.resume {
@@ -535,11 +556,9 @@ impl[L: Acceptor] Accepting[L] {
             None => {},
         }
         self.resume = .None
-        match accept_attempt(&self.listener, &self.backoff) {
-            Connected(accepted) => {
-                self.served += 1
-                .Connection(accepted)
-            },
+        match &self.schedule.attempt(&self.listener) {
+            Connected(accepted) => .Connection(accepted),
+            Done => .Stop,
             Retry(retry) => {
                 self.resume = .Some(time.Deadline.after(retry.pause))
                 .Retried(retry)
@@ -575,7 +594,7 @@ impl[L: Acceptor] Accepting[L] {
     // The listener, for a thread that serves it alone because its owning
     // task could not be made.
     internal fn close_alone(sink self: Self) -> L where carries(self.listener) {
-        let Accepting { listener, served: _, limit: _, backoff: _, resume: _, stopped: _ } = self
+        let Accepting { listener, schedule: _, resume: _, stopped: _ } = self
         listener
     }
 }
@@ -584,7 +603,7 @@ impl[L: Acceptor + io.Close] Accepting[L] {
     // Close the listener and report the accept failure that ended serving,
     // or the failure to close it.
     internal fn finish(sink self: Self) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
-        let Accepting { listener, served: _, limit: _, backoff: _, resume: _, stopped } = self
+        let Accepting { listener, schedule: _, resume: _, stopped } = self
         finish(listener, stopped)
     }
 }
@@ -626,8 +645,8 @@ internal fn on_tasks[L: Acceptor + Owned + Shareable + Isolated, C: Shareable + 
 fn take_ticket[L: Acceptor + Owned + Shareable + Isolated](_: (), acceptor: task.Client[Accepting[L]]) -> UInt64 {
     acceptor.call(
         |inout accepting: Accepting[L]| {
-            accepting.served += 1
-            accepting.served
+            accepting.schedule.accepted += 1
+            accepting.schedule.accepted
         },
     )
 }
@@ -731,19 +750,29 @@ fn asked(sink connection: Connection) -> Bool {
     answered
 }
 
-// `reached` says whether `served` connections reach the limit `connections`.
-// `http.serve` counts its connections the same way.
-pub fn reached(connections: Option[UInt64], served: UInt64) -> Bool {
-    match read connections {
-        Some(limit) => served >= limit,
-        None => false,
-    }
+test "a limit is reached at its count and none is never reached" {
+    var limited = AcceptSchedule.new(.Some(2))
+    limited.accepted = 1
+    testing.assert_eq(limited.reached(), false, "a limit was reached early")?
+    limited.accepted = 2
+    testing.assert_eq(limited.reached(), true, "a limit was not reached at its count")?
+    var unlimited = AcceptSchedule.new()
+    unlimited.accepted = 1000
+    testing.assert_eq(unlimited.reached(), false, "no limit was reached")?
+    .Ok(())
 }
 
-test "a limit is reached at its count and none is never reached" {
-    testing.assert_eq(reached(.Some(2), 1), false, "a limit was reached early")?
-    testing.assert_eq(reached(.Some(2), 2), true, "a limit was not reached at its count")?
-    testing.assert_eq(reached(.None, 1000), false, "no limit was reached")?
+test "an accept schedule stops at its limit before trying the listener" {
+    let listener = listen(Address.loopback(0)).unwrap()
+    let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
+    var script = scripted(listener, [.Some(.Io(copy(invalid)))], .None)
+    var stopped = AcceptSchedule.new(.Some(0))
+    let limit = seen(&stopped.attempt(&script))
+    var active = AcceptSchedule.new()
+    let failure = seen(&active.attempt(&script))
+    script.close().unwrap()
+    testing.assert_eq(limit, Seen.Done, "a zero limit tried accepting")?
+    testing.assert_eq(failure, Seen.Failed(.Io(invalid)), "the stopped schedule consumed a scripted failure")?
     .Ok(())
 }
 
@@ -751,7 +780,7 @@ test "a limit is reached at its count and none is never reached" {
 // connection the peer reset before it was accepted, or the process running out
 // of descriptors or memory, which closing other connections relieves.
 // `http.serve` retries the same failures.
-pub fn retryable(error: NetError) -> Bool {
+fn retryable(error: NetError) -> Bool {
     match read error {
         Io(reason) => match read reason.category {
             ConnectionReset => true,
@@ -776,7 +805,7 @@ test "a reset or exhausted accept is retried" {
 // `accept_backoff` spaces the retries of a transient accept failure: the
 // first waits 5 ms and each further one doubles the wait, up to one second.
 // `http.serve` shares the schedule.
-pub fn accept_backoff() -> time.Backoff {
+fn accept_backoff() -> time.Backoff {
     time.Backoff.new(first: time.Duration.from_milliseconds(5), longest: time.Duration.from_seconds(1))
 }
 
