@@ -486,9 +486,15 @@ impl Database {
     /// Prepare, bind and decode each row into an owned value. A decoder can
     /// retain application-specific validation errors through From[Error].
     pub fn query[T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, mem.SystemAllocator], E] where carries() {
+        self.query_in(mem.system(), sql, parameters, decode)
+    }
+
+    /// Collect rows in the supplied allocator; the decoder owns each row's
+    /// fields independently of the vector.
+    pub fn query_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
         defer var statement = self.prepare(sql)?
         &statement.bind(parameters)?
-        defer var rows: Vec[T] = Vec.new()
+        defer var rows: Vec[T, A] = Vec.new_in(allocator)
         while &statement.step()? {
             let row = decode(statement)?
             &rows.push(row).settled()?
