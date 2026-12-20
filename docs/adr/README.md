@@ -208,7 +208,7 @@ true of a different implementation.
 | [0109](0109-text-io-and-formatting-have-separate-modules.md) | Text, I/O and formatting have separate modules | Accepted |
 | [0110](0110-a-trait-reference-may-be-qualified.md) | A trait reference may be qualified | Accepted; supersedes ADR 0080's bare trait-slot clause |
 | [0112](0112-comparable-carries-equality-compatible-order.md) | Comparable carries an equality-compatible order | Accepted; extends 0082 |
-| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209 and 0258; partially superseded by 0142 and 0274 |
+| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274 |
 | [0258](0258-a-template-decides-what-its-descriptors-settle.md) | A template decides what its descriptors settle | Accepted; extends 0113 |
 | [0261](0261-an-owning-task-holds-nothing-that-waits.md) | An owning task holds nothing that waits | Accepted; supersedes the owning-task clause of 0250 §9 and the `Owned` job clause of 0253 §4; extends 0250 §5 |
 | [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303 |
@@ -265,7 +265,8 @@ true of a different implementation.
 | [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
-| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303 |
+| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303 |
+| [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
 | [0146](0146-payload-free-variants-are-constant-expressions.md) | Payload-free variants are constant expressions | Accepted; extends 0020, 0059 and 0127; refines 0033 and 0077 |
 | [0157](0157-a-newtype-built-from-a-constant-is-a-constant-expression.md) | A newtype built from a constant is a constant expression | Accepted; extends 0020, 0127 and 0140 |

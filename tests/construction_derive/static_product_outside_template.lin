@@ -1,0 +1,4 @@
+fn main() -> UInt8 {
+    for _component in reflect.product.components {}
+    0
+}

@@ -1,0 +1,11 @@
+import schema
+
+pub struct Wrapped[T] {
+    value: T,
+}
+
+impl[T: schema.Kind] schema.Kind for Wrapped[T] {
+    fn code() -> UInt64 {
+        T.code() + 6
+    }
+}

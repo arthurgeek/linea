@@ -32,6 +32,7 @@ pub const ComponentLoopPlan = struct {
     binder: BindingId,
     body: ExprId,
     reversed: bool,
+    product: bool = false,
 };
 
 pub const ComponentPlacePlan = struct {
@@ -804,7 +805,10 @@ const Renderer = struct {
     }
 
     fn renderLoop(self: *Renderer, plan: ComponentLoopPlan, state: RenderState) RenderError!void {
-        const case = state.case orelse return error.ComponentPlaceOutsideLoop;
+        const case: CaseOrdinal = if (plan.product) blk: {
+            if (self.ast.declTag(self.target) != .struct_) return error.UnsupportedReflectionTarget;
+            break :blk @enumFromInt(0);
+        } else state.case orelse return error.ComponentPlaceOutsideLoop;
         std.debug.assert(state.component == null);
         const body = self.ast.exprSpan(plan.body);
         const count = try self.componentCount(case);

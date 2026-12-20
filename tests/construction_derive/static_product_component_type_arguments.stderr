@@ -1,0 +1,5 @@
+error[T-Reflection]: write `component.Type` without arguments
+ --> tests/construction_derive/static_product_component_type_arguments.lin:8:25
+  |
+8 |             let _value: _component[UInt64].Type = 1
+  |                         ^^^^^^^^^^ this is not a product component type

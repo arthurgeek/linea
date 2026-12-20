@@ -14,6 +14,8 @@ Extended by [0209](0209-a-from-derive-converts-the-variant-the-source-names.md)
 for a template that wraps a parameter in the enum variant its type names.
 Extended by [0258](0258-a-template-decides-what-its-descriptors-settle.md)
 for literals and conditions a template's descriptors settle.
+Extended by [0419](0419-type-only-product-components-expand-without-a-subject.md)
+for type-only traversal of a struct product, reusing written component types.
 
 ## Context
 
