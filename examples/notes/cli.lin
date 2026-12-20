@@ -143,9 +143,8 @@ impl CliParser {
     }
 
     pub fn parse(args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: args), carries(.Err: args) {
-        var cursor = cli.ArgCursor.new(args)
         defer var cmd = build_cli()
-        defer let matches = cmd.parse(&cursor)?
+        defer let matches = cmd.parse_args(args)?
 
         if matches.is_help() {
             let help_text = cmd.format_help(borrow matches)?

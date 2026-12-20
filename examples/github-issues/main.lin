@@ -71,40 +71,26 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     &cmd.positional("repo", "the repository, as owner/name")
     &cmd.option("api", "--api", "the API's address (default https://api.github.com)")
     &cmd.option("pages", "--pages", "the most pages of 100 issues to fetch (default 10)")
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return .Err(report(cmd, args, error))
+    defer let matches = cmd.parse_args(args) else |error| {
+        return .Err(cmd.report(args, error))
     }
     if matches.is_help() {
-        let help = cmd.format_help(borrow matches) else |_| {
-            return .Err(1)
-        }
-        match io.print(help.view()) { _ => () }
-        help.release()
-        return .Err(0)
+        return .Err(cmd.print_help(borrow matches))
     }
     let repo = matches.required_positional("repo") else |error| {
-        return .Err(report(cmd, args, error))
+        return .Err(cmd.report(args, error))
     }
     let pages: Option[UInt64] = matches.get_optional("pages") else |error| {
-        return .Err(report(cmd, args, error))
+        return .Err(cmd.report(args, error))
     }
     let api = matches.option("api").unwrap_or("https://api.github.com")
-    .Ok(.{ repo = repo.to_owned().unwrap(), api = api.trim_ascii().to_owned().unwrap(), pages = pages.unwrap_or(10) })
-}
-
-// Print `error` and the command's usage to standard error, and answer 64, the
-// conventional status for a usage mistake, or 1 when memory ran out.
-fn report(cmd: cli.Command, args: env.Args, error: cli.CliError) -> UInt8 {
-    io.eprintln("error: {error}")
-    if match read error { Allocation(_) => true, _ => false } {
-        return 1
+    defer let owned_repo = repo.to_owned() else |_| {
+        io.eprintln("github-issues: cannot allocate repository")
+        return .Err(1)
     }
-    var cursor = cli.ArgCursor.new(args)
-    let help = cmd.help_for_arguments(&cursor, error) else |_| {
-        return 1
+    let owned_api = api.trim_ascii().to_owned() else |_| {
+        io.eprintln("github-issues: cannot allocate API address")
+        return .Err(1)
     }
-    io.eprint(help.view())
-    help.release()
-    64
+    .Ok(.{ repo = owned_repo, api = owned_api, pages = pages.unwrap_or(10) })
 }

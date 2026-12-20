@@ -11,18 +11,21 @@ use text.Parse
 // Process arguments start at index 1, after the executable path; a slice
 // starts at index 0.
 @derive(Release)
+enum ArgSource {
+    Process(env.Args),
+    Slice(mem.Slice[Str]),
+}
+
+@derive(Release)
 pub struct ArgCursor {
-    args: Option[env.Args],
-    slice: Option[mem.Slice[Str]],
-    count: UInt64,
+    source: ArgSource,
     index: UInt64,
 }
 
 impl ArgCursor {
     // Construct an argument cursor from process arguments (skipping executable name at index 0).
     pub fn new(args: env.Args) -> Self {
-        let count = args.count()
-        .{ args = .Some(copy(args)), slice = .None, count, index = 1 }
+        .{ source = .Process(copy(args)), index = 1 }
     }
 
     test "new creates cursor from args" {
@@ -34,21 +37,27 @@ impl ArgCursor {
 
     // Construct an argument cursor from a slice of borrowed string slices.
     pub fn from_slice(slice: mem.Slice[Str]) -> Self where carries(slice) {
-        let count = slice.length()
-        .{ args = .None, slice = .Some(copy(slice)), count, index = 0 }
+        .{ source = .Slice(copy(slice)), index = 0 }
     }
 
     test "from_slice creates a cursor from a slice" {
         let input = ["alpha", "beta"]
         let cursor = ArgCursor.from_slice(input.as_slice())
-        testing.assert_eq(cursor.count, UInt64(2), "cursor count differed")?
+        testing.assert_eq(cursor.count(), UInt64(2), "cursor count differed")?
         testing.assert_eq(cursor.index, UInt64(0), "slice cursor index should start at 0")?
         .Ok(())
     }
 
+    fn count(self: Self) -> UInt64 {
+        match read self.source {
+            Process(args) => args.count(),
+            Slice(slice) => slice.length(),
+        }
+    }
+
     // Return whether any unconsumed tokens remain in the cursor.
     pub fn has_next(self: Self) -> Bool {
-        self.index < self.count
+        self.index < self.count()
     }
 
     test "has_next reports available tokens" {
@@ -63,17 +72,14 @@ impl ArgCursor {
     // Return the argument at `index` as text, `.None` past the end, or
     // `NotText` naming the index when the argument is not UTF-8.
     fn token(self: Self, index: UInt64) -> Result[Option[Str], CliError] where carries(.Ok: self) {
-        if index >= self.count {
+        if index >= self.count() {
             return .Ok(.None)
         }
-        match read self.slice {
-            Some(s) => .Ok(.Some(copy(s[index]))),
-            None => match read self.args {
-                Some(a) => match a.at(index) {
-                    Some(text) => .Ok(.Some(text)),
-                    None => .Err(.NotText(index)),
-                },
-                None => .Ok(.None),
+        match read self.source {
+            Slice(slice) => .Ok(.Some(copy(slice[index]))),
+            Process(args) => match args.at(index) {
+                Some(text) => .Ok(.Some(text)),
+                None => .Err(.NotText(index)),
             },
         }
     }
@@ -96,7 +102,7 @@ impl ArgCursor {
     // or `NotText` when that argument is not UTF-8.
     pub fn next(inout self: Self) -> Result[Option[Str], CliError] where carries(.Ok: self) {
         let current = self.token(self.index)
-        if self.index < self.count {
+        if self.index < self.count() {
             self.index += 1
         }
         current
@@ -335,12 +341,10 @@ impl[A: Allocator] Matches[A] {
 
     // Return whether an option was explicitly provided by the user.
     pub fn is_supplied(self: Self, name: Str) -> Bool {
-        for read opt in self.options {
-            if opt.name == name {
-                return opt.supplied
-            }
+        match self.option_record(name) {
+            Some(record) => record.supplied,
+            None => false,
         }
-        false
     }
 
     test "is_supplied distinguishes user options from defaults" {
@@ -526,10 +530,7 @@ impl[A: Allocator] Matches[A] {
 
     // Retrieve and parse a required positional argument by name.
     pub fn get_positional[T: Parse](self: Self, name: Str) -> Result[T, CliError] where carries(.Err: self, name) {
-        let val = match self.positional(name) {
-            Some(v) => v,
-            None => return .Err(.MissingArgument(copy(name))),
-        }
+        let val = self.required_positional(name)?
         let parsed = val.parse[T]() else |_| {
             return .Err(.InvalidArgumentValue(copy(name), val))
         }
@@ -552,7 +553,19 @@ impl[A: Allocator] Matches[A] {
         testing.assert_eq(c, UInt64(5), "parsed positional count differed")?
         let bad: Result[UInt64, CliError] = m.get_positional("id")
         testing.assert_eq(bad, .Err(CliError.InvalidArgumentValue("id", "abc")), "an unparsed positional did not name itself")?
+        testing.assert_eq(m.get_optional_positional[UInt64]("count"), .Ok(.Some(UInt64(5))), "present positional")?
+        testing.assert_eq(m.get_optional_positional[UInt64]("missing"), .Ok(.None), "omitted positional")?
+        testing.assert_eq(m.get_optional_positional[UInt64]("id"), .Err(CliError.InvalidArgumentValue("id", "abc")), "malformed positional is not omission")?
         .Ok(())
+    }
+
+    // Parse a positional if supplied. Only omission returns None.
+    pub fn get_optional_positional[T: Parse](self: Self, name: Str) -> Result[Option[T], CliError] where carries(.Err: self, name) {
+        match self.get_positional[T](name) {
+            Ok(value) => .Ok(.Some(value)),
+            Err(MissingArgument(_)) => .Ok(.None),
+            Err(error) => .Err(error),
+        }
     }
 
     // Retrieve a required positional argument value as a borrowed string slice.

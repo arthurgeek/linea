@@ -1,1 +1,4 @@
-usage: wait_for_service PORT [SECONDS]
+error: missing required argument 'PORT'
+usage: wait_for_service <PORT> [SECONDS]
+
+Wait for a local service to accept connections (default wait: 30 seconds).

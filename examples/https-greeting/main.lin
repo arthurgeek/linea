@@ -121,10 +121,12 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     &cmd.option("requests", "--requests", "number of requests to serve")
     &cmd.option("certificate", "--certificate", "PEM certificate chain", required: true)
     &cmd.option("key", "--key", "PEM private key", required: true)
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
+    defer let matches = cmd.parse_args(args) else |error| {
         io.eprintln("error: {error}")
         return .Err(64)
+    }
+    if matches.is_help() {
+        return .Err(cmd.print_help(borrow matches))
     }
     let port: UInt16 = matches.get("port") else |error| {
         io.eprintln("error: {error}")
@@ -142,5 +144,13 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
         io.eprintln("error: {error}")
         return .Err(64)
     }
-    .Ok(.{ port, requests, certificate = certificate.to_owned().unwrap(), key = key.to_owned().unwrap() })
+    defer let owned_certificate = certificate.to_owned() else |_| {
+        io.eprintln("https-greeting: cannot allocate certificate path")
+        return .Err(1)
+    }
+    let owned_key = key.to_owned() else |_| {
+        io.eprintln("https-greeting: cannot allocate key path")
+        return .Err(1)
+    }
+    .Ok(.{ port, requests, certificate = owned_certificate, key = owned_key })
 }

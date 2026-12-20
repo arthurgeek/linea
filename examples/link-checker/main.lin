@@ -190,10 +190,12 @@ fn main() -> UInt8 {
     &cmd.positional("file", "a file listing one URL per line")
     &cmd.option("jobs", "--jobs", "the most links fetched at once (automatic by default)")
     let args = env.args()
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
+    defer let matches = cmd.parse_args(args) else |error| {
         io.eprintln("error: {error}")
         return 64
+    }
+    if matches.is_help() {
+        return cmd.print_help(borrow matches)
     }
     let file = matches.required_positional("file") else |error| {
         io.eprintln("error: {error}")
