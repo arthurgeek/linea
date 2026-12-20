@@ -89,11 +89,11 @@ fn main() -> UInt8 {
             }
             match format {
                 Table => {
-                    defer let rendered = TableFormatter.render_filtered_table(store.notes.as_slice(), list_status, tag_filter)
+                    defer let rendered = TableFormatter.render_table(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter)
                     io.print(rendered.view()).unwrap()
                 },
                 Json => {
-                    defer let rendered = TableFormatter.render_filtered_json(store.notes.as_slice(), list_status, tag_filter)
+                    defer let rendered = TableFormatter.render_json(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter)
                     io.println(rendered.view()).unwrap()
                 },
             }

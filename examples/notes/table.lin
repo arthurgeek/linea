@@ -76,7 +76,7 @@ impl TableFormatter {
     }
 
     // Render list of notes as aligned text table with optional filters.
-    pub fn render_filtered_table(notes: mem.Slice[Note], status_filter: Option[Status], tag_filter: Option[Str]) -> String {
+    pub fn render_table(notes: mem.Slice[Note], status_filter: Option[Status] = .None, tag_filter: Option[Str] = .None) -> String {
         var output = String.new()
 
         // Check if any matching notes exist and compute dynamic column widths
@@ -151,11 +151,6 @@ impl TableFormatter {
         output
     }
 
-    // Render list of notes as aligned text table.
-    pub fn render_table(notes: mem.Slice[Note]) -> String {
-        TableFormatter.render_filtered_table(notes, .None, .None)
-    }
-
     test "table formatter renders aligned rows" {
         var tags1: Vec[String] = Vec.new()
         &tags1.push("work".to_owned().unwrap()).unwrap()
@@ -175,11 +170,18 @@ impl TableFormatter {
 
         let expected = "ID  STATUS  PRIORITY  TITLE             TAGS\n1   [open]  high      Write design doc  work, spec\n2   [open]  low       Buy groceries     home, errands\n"
         testing.assert_eq(table.view(), expected, "table output differed from expected alignment")?
+        defer let status_table = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done))
+        testing.assert_eq(status_table.view(), "No notes found.\n", "unmatched status")?
+        defer let tag_table = TableFormatter.render_table(notes_vec.as_slice(), tag_filter: .Some("work"))
+        let work_expected = "ID  STATUS  PRIORITY  TITLE             TAGS\n1   [open]  high      Write design doc  work, spec\n"
+        testing.assert_eq(tag_table.view(), work_expected, "tag filter")?
+        defer let both = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done), tag_filter: .Some("work"))
+        testing.assert_eq(both.view(), "No notes found.\n", "combined filters")?
         .Ok(())
     }
 
     // Render list of notes as JSON array with optional filters.
-    pub fn render_filtered_json(sink notes: mem.Slice[Note], sink status_filter: Option[Status], sink tag_filter: Option[Str]) -> String {
+    pub fn render_json(sink notes: mem.Slice[Note], sink status_filter: Option[Status] = .None, sink tag_filter: Option[Str] = .None) -> String {
         var output = String.new()
         json.encode(&output, Matching { notes, status_filter, tag_filter }).unwrap()
         output
@@ -197,10 +199,10 @@ impl TableFormatter {
         &notes.push(report).unwrap()
         &notes.push(groceries).unwrap()
 
-        defer let home_json = TableFormatter.render_filtered_json(notes.as_slice(), .None, .Some("home"))
+        defer let home_json = TableFormatter.render_json(notes.as_slice(), tag_filter: .Some("home"))
         let expected = r#"[{"id":2,"title":"Buy groceries","status":"open","priority":"low","tags":["home"]}]"#
         testing.assert_eq(home_json.view(), expected, "the filter did not select the home note alone")?
-        defer let none_json = TableFormatter.render_filtered_json(notes.as_slice(), .Some(.Done), .None)
+        defer let none_json = TableFormatter.render_json(notes.as_slice(), status_filter: .Some(.Done))
         testing.assert_eq(none_json.view(), "[]", "notes that match no filter were written")?
         .Ok(())
     }
