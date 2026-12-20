@@ -1625,6 +1625,52 @@ decode, which the decoder allocated, so the `else` releases it with
 allocator. `fs.remove_file(path)` removes the file the program wrote, and
 reports a file that is not there as `NotFound`.
 
+### JSON record presence and defaults
+
+A derived decoder checks the names and types of fields. `json.Presence`
+records whether a member exists, including an explicit JSON `null`.
+`json.Defaulted[T]` uses `T.default()` for an absent member and decodes a
+present member through `T`. A record may explicitly implement
+`json.ObjectPolicy` to accept extra fields from an external API:
+
+```linea
+import std.io
+import std.json
+import std.mem
+
+@derive(Release, json.Decode[A])
+struct Event[A: Allocator = mem.SystemAllocator] {
+    label: String[A],
+    attempts: json.Defaulted[UInt8],
+    attachment: json.Presence,
+}
+
+impl[A: Allocator] json.ObjectPolicy for Event[A] {
+    fn unknown_fields() -> json.UnknownFields {
+        .Ignore
+    }
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let input = r#"{"label":"ready","attachment":null,"extra":true}"#
+    defer let event: Event = json.decode(input).unwrap()
+    io.println("{event.label.view()}: {event.attempts.value} attempts")?
+    io.println("attachment present: {event.attachment.is_present()}")?
+    .Ok(0)
+}
+```
+
+```
+ready: 0 attempts
+attachment present: true
+```
+
+Every decoded member still follows its own type's policy. `json.Defaulted`
+passes a supplied `null` through to its inner decoder, which may reject it.
+Records whose policy is `.Reject` refuse additional members. A newtype's
+handwritten codec can use its ordinary fallible constructor to check a
+refinement after decoding the underlying value.
+
 ## What you have seen
 
 | You want | Write |

@@ -1,0 +1,15 @@
+import std.json
+
+// A presence marker has no payload to encode. The caller must choose its
+// actual representation rather than deriving a value for a discarded payload.
+@derive(json.Encode)
+struct Event {
+    attachment: json.Presence,
+}
+
+fn main() -> UInt8 {
+    let event: Event = .{ attachment = .Present }
+    defer var output = String.new()
+    json.encode(&output, event).unwrap()
+    0
+}

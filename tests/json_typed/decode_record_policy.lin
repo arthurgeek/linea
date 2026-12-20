@@ -1,0 +1,101 @@
+import std.json
+import std.mem
+import std.testing
+
+@derive(Release, json.Decode[A])
+struct Detail[A: Allocator = mem.SystemAllocator] {
+    name: String[A],
+}
+
+@derive(Release, json.Decode[A])
+struct Event[A: Allocator = mem.SystemAllocator] {
+    label: String[A],
+    attempts: json.Defaulted[UInt8],
+    attachment: json.Presence,
+    detail: Option[Detail[A]],
+}
+
+impl[A: Allocator] json.ObjectPolicy for Event[A] {
+    fn unknown_fields() -> json.UnknownFields {
+        .Ignore
+    }
+}
+
+fn rejected_field(input: Str, reason: json.DecodeReason, path: [Str; 2], depth: UInt64) -> Bool {
+    let result: Result[Event, json.DecodeError] = json.decode(input)
+    match result {
+        Ok(event) => {
+            event.release()
+            false
+        },
+        Err(error) => {
+            defer error.release()
+            match read error {
+                Value(failure) => {
+                    if failure.reason() != reason || failure.path_length() != depth {
+                        return false
+                    }
+                    for index in UInt64(0)..depth {
+                        let matches = match read *failure.segment(index).unwrap() {
+                            Field(name) => name.view() == path[index],
+                            _ => false,
+                        }
+                        if !matches {
+                            return false
+                        }
+                    }
+                    true
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+fn rejected_document(input: Str, kind: json.ParseErrorKind) -> Bool {
+    let result: Result[Event, json.DecodeError] = json.decode(input)
+    match result {
+        Ok(event) => {
+            event.release()
+            false
+        },
+        Err(error) => {
+            defer error.release()
+            match read error { Parse(reason) => reason.kind == kind, _ => false }
+        },
+    }
+}
+
+fn main() -> UInt8 {
+    defer let event: Event = json.decode(r#"{"label":"ready","attachment":null,"extra":true}"#).unwrap()
+    if event.label.view() != "ready" || event.attempts.value != 0 || !event.attachment.is_present() {
+        return 1
+    }
+    if !rejected_field(r#"{"label":"ready","attempts":null}"#, .WrongKind, ["attempts", ""], 1) {
+        return 2
+    }
+    if !rejected_field(r#"{"label":"ready","detail":{"name":"leaf","extra":true}}"#, .UnknownField, ["detail", "extra"], 2) {
+        return 3
+    }
+    if !rejected_document(r#"{"label":"ready","extra":1,"extra":2}"#, .DuplicateKey) {
+        return 4
+    }
+    if !rejected_document(r#"{"label":"ready","attachment":[}"#, .Syntax) {
+        return 5
+    }
+    defer let document = json.parse(r#"{"attachment":null,"extra":true}"#).unwrap()
+    defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+    let allocator = log.handle()
+    {
+        defer var fields = json.ObjectDecoder.open_in(allocator, document, unknown: .Ignore).unwrap()
+        let present: json.Presence = &fields.field(document, "attachment").unwrap()
+        fields.finish(document).unwrap()
+        if !present.is_present() {
+            return 6
+        }
+    }
+    if log.attempts() != 0 || !log.all_disposed() {
+        return 7
+    }
+    0
+}
