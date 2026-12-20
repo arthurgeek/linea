@@ -15241,7 +15241,7 @@ const Resolver = struct {
         if (self.template_validation) |validation| {
             if (validation.reflection.active_loop) |active_loop| {
                 if (b == active_loop.binder and !validation.reflection.component_receiver) {
-                    try self.reportReflection(id, "use the descriptor as `component.of(subject)`", "a component descriptor is not a runtime value");
+                    try self.reportReflection(id, if (active_loop.product) "use product metadata `name`, `ordinal` or written `Type`" else "use the descriptor as `component.of(subject)`", "a component descriptor is not a runtime value");
                 }
             }
         }
