@@ -4,13 +4,12 @@ import std.io
 
 fn main() -> UInt8 {
     let args = env.args()
-    let parsed = CliParser.parse(args)
-    let invocation = match parsed {
-        Ok(inv) => inv,
-        Err(err) => {
-            defer var cmd = build_cli()
-            return cmd.report(args, err)
-        },
+    defer let schema = build_cli() else |error| {
+        let _ = io.eprintln("error: {error}")
+        return 1
+    }
+    let invocation = CliParser.parse(schema, args) else |error| {
+        return schema.command.report(args, error)
     }
 
     let { action, format: format_flag, config_path } = invocation
