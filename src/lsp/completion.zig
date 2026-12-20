@@ -845,6 +845,7 @@ fn spanContains(span: Span, offset: u32) bool {
 
 const ReflectionCompletionContext = struct {
     in_template: bool = false,
+    target_shape: ?node.TemplateRequirement.TargetShape = null,
     active_case: bool = false,
     component_binder: bool = false,
     recipe_binder: bool = false,
@@ -865,6 +866,9 @@ fn reflectionCompletionContext(
     while (chain.next()) |entry| switch (entry) {
         .decl => |decl| if (ast.declTag(decl) == .template_impl) {
             answer.in_template = true;
+            for (ast.templateRequirements(decl)) |requirement| {
+                if (requirement.kind == .target) answer.target_shape = requirement.target_shape;
+            }
         },
         .expr => |expression| switch (ast.exprTag(expression)) {
             .match_, .match_read => {
@@ -931,7 +935,8 @@ fn appendReflectionSelections(
         if (!context.in_template) return true;
         if (!context.in_components) {
             try appendReflectionItem(gpa, offered, "construct", .Function);
-            try appendReflectionItem(gpa, offered, "product", .Field);
+            if (context.target_shape == null or context.target_shape.? == .struct_) try appendReflectionItem(gpa, offered, "product", .Field);
+            if (context.target_shape == .newtype and !context.active_case) try appendReflectionItem(gpa, offered, "checked_newtype", .Field);
         }
         if (context.active_case) {
             try appendReflectionItem(gpa, offered, "same_case", .Field);
@@ -2527,6 +2532,7 @@ test "construction completion distinguishes recipes from observed components" {
     defer releaseAll(gpa, operations);
     try testing.expect(holds(operations, "construct"));
     try testing.expect(holds(operations, "product"));
+    try testing.expect(!holds(operations, "checked_newtype"));
 
     const metadata = std.mem.indexOf(u8, text, "component.ordinal").? + "component.".len;
     const fields = try offeredAt(gpa, text, metadata);
@@ -2534,6 +2540,32 @@ test "construction completion distinguishes recipes from observed components" {
     try testing.expect(holds(fields, "name"));
     try testing.expect(holds(fields, "ordinal"));
     try testing.expect(!holds(fields, "of"));
+}
+
+test "checked newtype completion offers the checked selector and recipe metadata" {
+    const gpa = testing.allocator;
+    const source =
+        \\trait Make { fn make() -> Option[Self] }
+        \\template impl Make where reflect.target: type {
+        \\    fn make() -> Option[Self] {
+        \\        reflect.construct(reflect.checked_newtype, |component| {
+        \\            let value: component.Type = 1
+        \\            value
+        \\        }, {})
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    const selector = std.mem.indexOf(u8, source, "reflect.checked_newtype").? + "reflect.".len;
+    const choices = try offeredAt(gpa, source, selector);
+    defer releaseAll(gpa, choices);
+    try testing.expect(holds(choices, "checked_newtype"));
+    try testing.expect(!holds(choices, "product"));
+
+    const annotation = std.mem.indexOf(u8, source, "component.Type").? + "component.".len;
+    const fields = try offeredAt(gpa, source, annotation);
+    defer releaseAll(gpa, fields);
+    try testing.expect(holds(fields, "Type"));
 }
 
 test "construction descriptor completion offers its written component type" {

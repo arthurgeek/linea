@@ -749,6 +749,39 @@ the signature, `text` names the `std.text` module. As a value, inside the
 body, `text` is the parameter, which shadows the module there: `text.split_once(":")`
 cuts the text being parsed.
 
+A nominal type can derive `text.Parse` from its base type. For a refinement,
+the derived implementation also checks the range before returning the
+nominal value. The base's grammar and its parsing errors are preserved;
+a value that parses successfully but fails the refinement yields
+`OutOfRange`.
+
+```linea
+import std.io
+import std.text
+
+@derive(text.Parse)
+type Percent = UInt8 where it in 0..=100
+
+fn main() -> Result[UInt8, io.IoError] {
+    for offered in ["15", "101", "1x"] {
+        match offered.parse[Percent]() {
+            Ok(rate) => {
+                let Percent(value) = rate
+                io.println("{offered}: {value}%")?
+            },
+            Err(error) => io.println("{offered}: {error:?}")?,
+        }
+    }
+    .Ok(0)
+}
+```
+
+```
+15: 15%
+101: OutOfRange
+1x: Syntax(1)
+```
+
 ## Raw literals: text exactly as written
 
 Routes, JSON and Windows paths are full of braces, quotes and backslashes. A

@@ -3,8 +3,9 @@ import std.testing
 // A ParseError says why text is not a value. Offsets count bytes, and a
 // missing digit is reported at the end of the input. Overflow reports a
 // decimal integer too large for its destination type. OutOfRange reports a
-// floating-point token whose magnitude has no finite representation, and
-// TokenLimit reports a token longer than parsing accepts.
+// floating-point token whose magnitude has no finite representation or a
+// parsed value outside a derived newtype's refinement. TokenLimit reports a
+// token longer than parsing accepts.
 @(copyable, derive(Equatable, Debug, Release))
 pub enum ParseError {
     Syntax(UInt64),
@@ -20,10 +21,33 @@ test "parse errors can be released explicitly" {
 }
 
 // Parse a value of `Self` from decimal text, or report why the text is not
-// one. Every integer type and Float64 implement Parse; a program's own type
-// can implement it too, as `Point` below does.
+// one. Every integer and floating-point type implements Parse. A nominal
+// type can derive Parse from its base; other user types can implement it,
+// as `Point` below does.
 pub trait Parse {
     fn parse(text: Str) -> Result[Self, ParseError] where carries()
+}
+
+// A nominal type uses its base's exact text grammar and then the ordinary
+// checked constructor. The base's parse errors retain their byte offsets.
+template impl Parse where
+    reflect.target: type,
+    reflect.components: Parse,
+{
+    fn parse(text: Str) -> Result[Self, ParseError] {
+        let checked: Option[Self] = reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let value: component.Type = Parse.parse(text)?
+                value
+            },
+            {},
+        )
+        match checked {
+            Some(value) => .Ok(value),
+            None => .Err(.OutOfRange),
+        }
+    }
 }
 
 // A Decimal is the magnitude of a parsed integer and whether it was negative.
@@ -348,5 +372,41 @@ test "a user type implements parse by splitting once" {
     testing.assert_eq(east, Point { x = 12, y = -7 }, "the coordinate's own Parse implementation misread its fields")?
     let missing_comma = "12".parse[Point]()
     testing.assert(missing_comma.is_err(), "a coordinate without a comma was accepted")?
+    .Ok(())
+}
+
+@(copyable, derive(Equatable, Debug, Parse))
+type ParsedPercent = UInt8 where it in 0..=100
+
+@(copyable, derive(Equatable, Debug, Parse))
+type ParsedTemperature = Int8 where it in -40..=40
+
+test "derived refined parsing checks bounds and retains native errors" {
+    testing.assert_eq("+001".parse[ParsedPercent](), .Ok(ParsedPercent(1)), "base decimal spelling changed")?
+    testing.assert_eq("0".parse[ParsedPercent](), .Ok(ParsedPercent(0)), "minimum was refused")?
+    testing.assert_eq("100".parse[ParsedPercent](), .Ok(ParsedPercent(100)), "maximum was refused")?
+    testing.assert_eq("101".parse[ParsedPercent](), .Err(.OutOfRange), "refinement was bypassed")?
+    testing.assert_eq("256".parse[ParsedPercent](), .Err(.Overflow(2)), "base overflow was changed")?
+    testing.assert_eq("1x".parse[ParsedPercent](), .Err(.Syntax(1)), "base syntax offset was changed")?
+    testing.assert_eq("-40".parse[ParsedTemperature](), .Ok(ParsedTemperature(-40)), "signed minimum was refused")?
+    testing.assert_eq("40".parse[ParsedTemperature](), .Ok(ParsedTemperature(40)), "signed maximum was refused")?
+    testing.assert_eq("-41".parse[ParsedTemperature](), .Err(.OutOfRange), "negative refinement was bypassed")?
+    .Ok(())
+}
+
+@derive(Parse)
+type ParsedFactor = Float32
+
+@derive(Parse)
+type ParsedBrand[phantom T] = UInt64
+
+struct ParseBrandMarker {}
+
+test "derived nominal parsing preserves the base value and generic identity" {
+    let ParsedFactor(factor) = "0.9".parse[ParsedFactor]().unwrap()
+    testing.assert_eq(factor.to_bits(), Float32(0.9).to_bits(), "float precision changed")?
+    let ParsedBrand(number) = "18446744073709551615".parse[ParsedBrand[ParseBrandMarker]]().unwrap()
+    testing.assert_eq(number, UInt64.max, "nominal integer value changed")?
+    testing.assert(match "NaN".parse[ParsedFactor]() { Err(_) => true, Ok(_) => false }, "base float grammar changed")?
     .Ok(())
 }

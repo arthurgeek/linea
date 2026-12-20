@@ -4013,9 +4013,15 @@ remains ordinary.
 `reflect.construct(selector, |component| { ...; local }, { ... })` constructs a
 target from declaration-ordered component recipes. The selector is
 `reflect.product` for a struct or the active `reflect.case` for a struct or enum
-variant. Newtypes are excluded, including active newtype cases, so construction
-cannot bypass a constrained newtype's ordinary constructor. An invalid selector
-or construction shape is [T-Reflection].
+variant. Both exclude newtypes, including active newtype cases. A template
+declaring `reflect.target: type` may select `reflect.checked_newtype` outside
+reflected cases and loops. This selector prepares the newtype's single base
+component and answers the prelude's `Option[Self]` through its ordinary
+constructor. A refined target uses its fallible constructor; an unrefined
+target constructs the nominal value and wraps it in `Option.Some`, using the
+prelude declaration even where a module shadows `Option`. The ordinary
+constructor checks apply, including type argument inference and visibility.
+An invalid selector or construction shape is [T-Reflection].
 
 The recipe has exactly one unannotated descriptor and a block body. It has no
 explicit captures, passing/callable convention, return annotation or contract.
@@ -4038,6 +4044,8 @@ each yielded local exactly once. It must fall through with unit under ordinary
 [T-Mismatch] checking and cannot refer to recipe locals. Empty products skip the
 recipe and still run finalization. Structs use contextual literals; an active
 enum case uses its exact ordinary variant constructor and payload order.
+Checked newtype construction also runs finalization before the constructor;
+a refinement refusal answers `None`.
 
 A recipe's `?`, `return` or panic leaves the enclosing generated function along
 ordinary paths; it is not a runtime callback. Written defers remain active

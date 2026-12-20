@@ -1,0 +1,24 @@
+import std.text
+
+// The derived constructor must use the prelude Option, even here.
+pub enum Option { Local }
+
+pub fn local_option() -> Option {
+    .Local
+}
+
+@(opaque, copyable, derive(text.Parse))
+type Part = UInt8 where it in 1..=7
+
+impl Part {
+    pub fn number(self: Self) -> UInt8 {
+        let read Part(value) = self
+        value
+    }
+}
+
+@derive(text.Parse)
+pub type Key[phantom T] = UInt64
+
+@derive(text.Parse)
+pub type Wrapped[T] = T

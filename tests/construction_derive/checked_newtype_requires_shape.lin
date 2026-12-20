@@ -1,0 +1,16 @@
+trait Build {
+    fn build() -> Option[Self]
+}
+
+template impl Build {
+    fn build() -> Option[Self] {
+        reflect.construct(reflect.checked_newtype, |component| {
+            let value: component.Type = 1
+            value
+        }, {})
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

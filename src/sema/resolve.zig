@@ -11677,7 +11677,7 @@ const Resolver = struct {
                 if (shape_matches) {
                     for (template_plan.reflection_members) |reflected_member| {
                         for (reflected_member.constructions) |construction| {
-                            if (target_tag == .newtype or (construction.product and target_tag != .struct_)) {
+                            if (!construction.selector.admits(target_tag)) {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
                                 shape_matches = false;
                                 break;
@@ -11778,8 +11778,12 @@ const Resolver = struct {
                 var component_offsets: std.ArrayList(u32) = .empty;
                 defer component_offsets.deinit(self.gpa);
                 var needs_component_types = false;
+                var checked_newtype = false;
                 for (template_plan.reflection_members) |reflected_member| {
                     if (reflected_member.component_types.len != 0) needs_component_types = true;
+                    for (reflected_member.constructions) |construction| {
+                        if (construction.selector == .checked_newtype) checked_newtype = true;
+                    }
                 }
                 if (needs_component_types) switch (target_tag) {
                     .struct_ => {
@@ -11789,6 +11793,10 @@ const Resolver = struct {
                     .enum_ => for (self.program.ast.declVariants(target)) |variant| {
                         try component_offsets.append(self.gpa, @intCast(component_fields.items.len));
                         try component_fields.appendSlice(self.gpa, self.program.ast.variantFields(variant));
+                    },
+                    .newtype => {
+                        try component_offsets.append(self.gpa, 0);
+                        try component_fields.append(self.gpa, .{ .written = self.program.ast.declReturnRef(target), .type_end = newtypeBaseEnd(&self.program.ast, target) });
                     },
                     else => {},
                 };
@@ -12066,6 +12074,31 @@ const Resolver = struct {
                     continue;
                 }
 
+                var checked_option_qualifier: ?[]const u8 = null;
+                if (checked_newtype and self.program.ast.newtypeRefinement(target) == null) {
+                    const option = preludeDeclIn(self.ast, self.prelude_decls, "Option") orelse {
+                        try self.refuseUnsupportedDeriveEntry(entry.ref.name, "checked newtype construction requires the prelude's Option type");
+                        continue;
+                    };
+                    const declaring = self.program.moduleOf(option);
+                    if (declaring != module) {
+                        checked_option_qualifier = try self.ensureGeneratedImport(
+                            module,
+                            declaring,
+                            &source_alias_ordinals,
+                            &source_alias_successors,
+                            &source_alias_skip_path,
+                            &occupied_names[module.index()],
+                            &generated_aliases,
+                            &next_generated_alias_ordinals[module.index()],
+                            &imports,
+                            &imports_by_target,
+                        ) orelse {
+                            try self.refuseUnsupportedDeriveEntry(entry.ref.name, "the prelude's Option has no canonical import route from the target module");
+                            continue;
+                        };
+                    }
+                }
                 if (!try self.wrappedSourcesSettled(template_plan.reflection_members, template_plan.template, target, derive_trait)) continue;
 
                 var text: std.ArrayList(u8) = .empty;
@@ -12147,6 +12180,7 @@ const Resolver = struct {
                         alias,
                         template_arguments,
                         .{ .offsets = component_offsets.items, .text = component_type_text.items },
+                        checked_option_qualifier,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
                             representable = false;
@@ -14943,15 +14977,31 @@ const Resolver = struct {
             return true;
         }
         const context = validation.?.reflection;
-        const product = self.isReflectionField(call.args[0], "product");
-        const active_case = self.isReflectedCase(call.args[0]) and context.active_case_depth != 0;
+        const selector: ?reflection.ConstructionSelector = if (self.isReflectionField(call.args[0], "product"))
+            .product
+        else if (self.isReflectedCase(call.args[0]) and context.active_case_depth != 0)
+            .case
+        else if (self.isReflectionField(call.args[0], "checked_newtype"))
+            .checked_newtype
+        else
+            null;
         if (context.active_loop != null) {
             try self.reportReflection(id, "finish the enclosing component recipe or reflected loop before constructing", "construction cannot nest inside a component recipe or reflected loop");
             return true;
         }
-        if (!product and !active_case) {
-            try self.reportReflection(call.args[0], "select `reflect.product` or the active `reflect.case`", "this expression does not select a construction target");
+        if (selector == null) {
+            try self.reportReflection(call.args[0], "select `reflect.product`, the active `reflect.case` or `reflect.checked_newtype`", "this expression does not select a construction target");
             return true;
+        }
+        if (selector.? == .checked_newtype) {
+            var newtype_target = false;
+            for (self.ast.templateRequirements(context.template)) |requirement| {
+                if (requirement.kind == .target and requirement.target_shape == .newtype) newtype_target = true;
+            }
+            if (!newtype_target or context.active_case_depth != 0) {
+                try self.reportReflection(call.args[0], "state `reflect.target: type` and construct outside a reflected case", "checked construction selects a newtype's single base");
+                return true;
+            }
         }
         if (self.ast.exprTag(call.args[1]) != .lambda or self.ast.exprTag(call.args[2]) != .block) {
             try self.reportReflection(id, "supply a descriptor recipe and a finalization block", "construction requires `|component| { ...; local }` followed by a block");
@@ -15055,7 +15105,7 @@ const Resolver = struct {
             } else if (!self.recipeRenamesBinding(rename.binding)) continue;
             try self.recordRecipeLocal(context, rename);
         }
-        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .product = product });
+        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .selector = selector.? });
         try self.expr(call.args[2]);
         return true;
     }

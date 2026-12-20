@@ -1,6 +1,6 @@
 # 142. Construction derives expand to ordinary source
 
-Status: Accepted — 2026-09-21
+Status: Accepted — 2026-09-21; extended by [0422](0422-checked-newtype-construction-supports-derived-parsing.md)
 
 Partially superseded by [0165](0165-an-attached-derive-requires-each-field-type.md):
 expansion of an attached request adds one predicate per field type naming a

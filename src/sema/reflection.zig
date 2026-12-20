@@ -226,12 +226,26 @@ pub const ParameterPlan = struct {
     references: []ParameterReference,
 };
 
+pub const ConstructionSelector = enum {
+    product,
+    case,
+    checked_newtype,
+
+    pub fn admits(self: ConstructionSelector, target: node.Decl.Tag) bool {
+        return switch (self) {
+            .product => target == .struct_,
+            .case => target == .struct_ or target == .enum_,
+            .checked_newtype => target == .newtype,
+        };
+    }
+};
+
 pub const ConstructionPlan = struct {
     call: ExprId,
     recipe: ExprId,
     finalization: ExprId,
     result: BindingId,
-    product: bool,
+    selector: ConstructionSelector,
 };
 
 pub const ComponentTypePlan = struct { tokens: token.TokenRange, selection_base: bool = false };
@@ -368,6 +382,7 @@ const Renderer = struct {
     source: []const u8,
     target: DeclId,
     component_types: ComponentTypes,
+    checked_option_qualifier: ?[]const u8,
     out: std.ArrayList(u8) = .empty,
     origins: std.ArrayList(OriginSegment) = .empty,
     /// The origins begun and not yet ended, innermost last.
@@ -851,9 +866,10 @@ const Renderer = struct {
     }
 
     fn renderConstruction(self: *Renderer, plan: ConstructionPlan, state: RenderState) RenderError!void {
-        const case: CaseOrdinal = if (plan.product) @enumFromInt(0) else state.case orelse return error.UnsupportedReflectionTarget;
-        if (self.ast.declTag(self.target) == .newtype or
-            (plan.product and self.ast.declTag(self.target) != .struct_)) return error.UnsupportedReflectionTarget;
+        const case: CaseOrdinal = if (plan.selector == .case) state.case orelse return error.UnsupportedReflectionTarget else @enumFromInt(0);
+        if (!plan.selector.admits(self.ast.declTag(self.target))) return error.UnsupportedReflectionTarget;
+        const checked_newtype = plan.selector == .checked_newtype;
+        const refined = checked_newtype and self.ast.newtypeRefinement(self.target) != null;
         const origin = try self.beginOrigin(plan.call, .{ .case = case });
         try self.append("{\n");
         const block = self.ast.blockOf(plan.recipe);
@@ -883,7 +899,20 @@ const Renderer = struct {
         const finalization = self.ast.exprSpan(plan.finalization);
         try self.renderRange(finalization.start, finalization.end, .{ .case = case });
         try self.append(";\n");
-        if (positional) {
+        if (checked_newtype) {
+            if (!refined) {
+                // Total nominal construction still answers the prelude's
+                // Option. The resolver supplies its declaring module's route
+                // when the generated member belongs to a different module.
+                if (self.checked_option_qualifier) |qualifier| {
+                    try self.append(qualifier);
+                    try self.append(".");
+                }
+                try self.append("Option.Some(");
+            }
+            try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+            try self.append(if (refined) "?(" else "(");
+        } else if (positional) {
             try self.append("(");
         } else if (struct_target) {
             try self.append(".{ ");
@@ -905,6 +934,7 @@ const Renderer = struct {
             try self.endOrigin(component_origin);
         }
         if (struct_target and !positional) try self.append(" }") else if (count != 0) try self.append(")");
+        if (checked_newtype and !refined) try self.append(")");
         try self.append("\n}");
         try self.endOrigin(origin);
     }
@@ -1220,6 +1250,7 @@ pub fn renderMember(
     qualifier: ?[]const u8,
     template_arguments: []const []const u8,
     component_types: ComponentTypes,
+    checked_option_qualifier: ?[]const u8,
 ) RenderError!RenderedMember {
     const existing_reflection_operations = try std.math.add(
         usize,
@@ -1366,6 +1397,7 @@ pub fn renderMember(
         .target = target,
         .spelled = spelled,
         .component_types = component_types,
+        .checked_option_qualifier = checked_option_qualifier,
         .operations = operations,
         .parameter_used = parameter_used,
         .member_type_names = member_type_names,
