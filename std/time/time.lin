@@ -111,6 +111,12 @@ impl Timestamp {
         .Ok(())
     }
 
+    /// The calendar date of this UTC timestamp.
+    pub fn date(self: Self) -> Date {
+        let parts = civil(self)
+        Date { year = parts.year, month = parts.month, day = parts.day }
+    }
+
     // `http_date` makes the `HttpDate` form of the timestamp.
     pub fn http_date(self: Self) -> HttpDate {
         .{ stamp = copy(self) }
@@ -126,6 +132,126 @@ impl Timestamp {
         http_date_is(253402300799, "Fri, 31 Dec 9999 23:59:59 GMT", "the last moment changed")?
         .Ok(())
     }
+}
+
+/// A valid proleptic Gregorian calendar date, with years from 0000 to 9999.
+@(opaque, copyable, derive(Equatable, Debug))
+struct Date {
+    year: UInt64,
+    month: UInt64,
+    day: UInt64,
+}
+
+pub fn is_leap_year(year: UInt64) -> Bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The month length for a Gregorian year, or None outside the supported range.
+pub fn days_in_month(year: UInt64, month: UInt64) -> Option[UInt64] {
+    if year > 9999 || month < 1 || month > 12 {
+        return .None
+    }
+    if month == 2 && is_leap_year(year) {
+        return .Some(29)
+    }
+    let days: [UInt64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    .Some(days[month - 1])
+}
+
+@(copyable, derive(Equatable, Debug))
+pub enum Weekday {
+    Sunday,
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+}
+
+impl Weekday {
+    pub fn name(self: Self) -> Str {
+        match self {
+            Sunday => "Sunday",
+            Monday => "Monday",
+            Tuesday => "Tuesday",
+            Wednesday => "Wednesday",
+            Thursday => "Thursday",
+            Friday => "Friday",
+            Saturday => "Saturday",
+        }
+    }
+}
+
+fn weekday_from_days(days: UInt64) -> Weekday {
+    match read (days + 6) % 7 {
+        0 => .Sunday,
+        1 => .Monday,
+        2 => .Tuesday,
+        3 => .Wednesday,
+        4 => .Thursday,
+        5 => .Friday,
+        _ => .Saturday,
+    }
+}
+
+impl Date {
+    pub fn new(year: UInt64, month: UInt64, day: UInt64) -> Option[Self] {
+        let last = days_in_month(year, month)?
+        if day < 1 || day > last {
+            return .None
+        }
+        .Some(.{ year, month, day })
+    }
+
+    pub fn year(self: Self) -> UInt64 {
+        self.year
+    }
+
+    pub fn month(self: Self) -> UInt64 {
+        self.month
+    }
+
+    pub fn day(self: Self) -> UInt64 {
+        self.day
+    }
+
+    pub fn day_of_year(self: Self) -> UInt64 {
+        let offsets: [UInt64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+        let leap = if self.month > 2 && is_leap_year(self.year) {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+        offsets[self.month - 1] + leap + self.day
+    }
+
+    pub fn weekday(self: Self) -> Weekday {
+        let year = self.year
+        let days = 365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400 + self.day_of_year() - 1
+        weekday_from_days(days)
+    }
+}
+
+impl Display for Date {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        "{self.year:04}-{self.month:02}-{self.day:02}".fmt(&w)
+    }
+}
+
+test "Gregorian dates validate leap days and agree with the epoch" {
+    testing.assert(Date.new(1900, 2, 29).is_none(), "1900 is not leap")?
+    testing.assert(Date.new(2000, 2, 29).is_some(), "2000 is leap")?
+    testing.assert(Date.new(10000, 1, 1).is_none(), "year out of range")?
+    testing.assert(Date.new(2026, 0, 1).is_none(), "month out of range")?
+    testing.assert(Date.new(2026, 1, 0).is_none(), "day out of range")?
+    testing.assert_eq(Date.new(1970, 1, 1).unwrap().weekday(), Weekday.Thursday, "Unix epoch")?
+    testing.assert_eq(Timestamp.from_unix(-1, 0).unwrap().date(), Date.new(1969, 12, 31).unwrap(), "negative timestamp date")?
+    testing.assert_eq(Date.new(0, 1, 1).unwrap().weekday(), Weekday.Saturday, "year zero")?
+    testing.assert_eq(Date.new(9999, 12, 31).unwrap().weekday(), Weekday.Friday, "last date")?
+    testing.assert_eq(Date.new(2000, 12, 31).unwrap().day_of_year(), UInt64(366), "leap ordinal")?
+    defer let text = fmt.render_owned(Date.new(987, 3, 7).unwrap()).unwrap()
+    testing.assert_eq(text.view(), "0987-03-07", "date display")
 }
 
 // A `Civil` date and time of day in UTC, as a calendar and a clock show it.
@@ -222,14 +348,14 @@ fn http_date_is(seconds: Int64, expected: Str, said: Str) -> Result[(), testing.
 // epoch fell on a Thursday, so `(day + 6) % 7` counts weekdays from Sunday.
 fn weekday_name(stamp: Timestamp) -> Str {
     let days = UInt64(stamp.seconds - earliest_unix_second) / seconds_per_day
-    match read (days + 6) % 7 {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        _ => "Sat",
+    match weekday_from_days(days) {
+        Sunday => "Sun",
+        Monday => "Mon",
+        Tuesday => "Tue",
+        Wednesday => "Wed",
+        Thursday => "Thu",
+        Friday => "Fri",
+        Saturday => "Sat",
     }
 }
 
