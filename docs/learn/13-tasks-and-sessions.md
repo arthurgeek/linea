@@ -1741,7 +1741,7 @@ fn main() -> Result[UInt8, io.IoError] {
 ```
 
 ```
-error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, <closure>, mem.SystemAllocator]` abandons it where the walk ends, and it is linear
+error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, task.StatelessWorker[<closure>], mem.SystemAllocator, ()]` abandons it where the walk ends, and it is linear
  --> abandoned_map.lin:5:20
   |
 5 |     for doubled in task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4)) {
