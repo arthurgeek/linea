@@ -1,0 +1,721 @@
+import std.env
+import std.io
+import std.mem
+import std.testing
+
+// A completion owns its candidate list. The spellings borrow the schema.
+@derive(Release)
+pub struct Completion[A: Allocator = mem.SystemAllocator] {
+    candidates: Vec[Str, A],
+    free_argument: Bool,
+}
+
+@(copyable, derive(Release, Debug, Equatable))
+pub enum CompletionShell { Fish, Bash, Zsh }
+
+@derive(Release)
+struct ArgumentDiagnostic[A: Allocator] {
+    help: String[A],
+    suggestion: Option[String[A]],
+}
+
+// A shell token is data, even when it contains shell syntax. The generated
+// registration quotes the command name; candidate names use a NUL protocol.
+fn shell_word[A: Allocator](inout out: String[A], word: Str, shell: CompletionShell) -> Result[(), mem.Oom] {
+    &out.append("'")?
+    var start = UInt64(0)
+    for at in 0..word.length() {
+        let byte = word.byte(at).unwrap()
+        if byte == 39 || (shell == .Fish && byte == 92) {
+            &out.append(word.slice(start, at).unwrap())?
+            if byte == 39 {
+                &out.append(
+                    if shell == .Fish {
+                        "\\'"
+                    } else {
+                        "'\\''"
+                    },
+                )?
+            } else {
+                &out.append("\\\\")?
+            }
+            start = at + 1
+        }
+    }
+    &out.append(word.slice(start, word.length()).unwrap())?
+    &out.append("'")
+}
+
+// True for one insertion, deletion, replacement or adjacent transposition.
+// Compare spellings as UTF-8 bytes; no allocation or unbounded edit matrix.
+fn close_spelling(left: Str, right: Str) -> Bool {
+    let a = left.as_bytes()
+    let b = right.as_bytes()
+    if a.length() < 5 || b.length() < 5 || a == b {
+        return false
+    }
+    if a.length() == b.length() {
+        var first = UInt64(0)
+        while first < a.length() && a[first] == b[first] {
+            first += 1
+        }
+        if first == a.length() {
+            return false
+        }
+        var next = first + 1
+        if next < a.length() && a[first] == b[next] && a[next] == b[first] {
+            next += 1
+        }
+        while next < a.length() {
+            if a[next] != b[next] {
+                return false
+            }
+            next += 1
+        }
+        return true
+    }
+    let longer = if a.length() > b.length() {
+        copy(a)
+    } else {
+        copy(b)
+    }
+    let shorter = if a.length() > b.length() {
+        b
+    } else {
+        a
+    }
+    if longer.length() - shorter.length() != 1 {
+        return false
+    }
+    var at = UInt64(0)
+    while at < shorter.length() && longer[at] == shorter[at] {
+        at += 1
+    }
+    while at < shorter.length() {
+        if longer[at + 1] != shorter[at] {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+struct Suggestion {
+    spelling: Option[Str],
+    ambiguous: Bool,
+}
+
+impl Suggestion {
+    fn consider(inout self: Self, given: Str, candidate: Str) where retains(self: candidate) {
+        if !long_spelling(candidate) || !close_spelling(given, candidate) {
+            return
+        }
+        match read self.spelling {
+            Some(previous) => {
+                if previous != candidate {
+                    self.ambiguous = true
+                }
+            },
+            None => self.spelling = .Some(copy(candidate)),
+        }
+    }
+}
+
+impl[A: Allocator] ParseState[A] {
+    fn suggest_option(self: Self, given: Str) -> Option[Str] where carries(.Some: self) {
+        let given = match given.split_once("=") { Some((name, _)) => name, None => copy(given) }
+        if !given.starts_with("--") {
+            return .None
+        }
+        var clue: Suggestion = .{ spelling = .None, ambiguous = false }
+        for read flag in self.flags {
+            &clue.consider(given, flag.def.long)
+        }
+        for read option in self.options {
+            &clue.consider(given, option.def.long)
+        }
+        if self.asks_for_help("--help") {
+            &clue.consider(given, "--help")
+        }
+        if clue.ambiguous {
+            .None
+        } else {
+            copy(clue.spelling)
+        }
+    }
+}
+
+fn long_spelling(name: Str) -> Bool {
+    name.length() > 2 && name.starts_with("--") && name.find("=").is_none()
+}
+
+fn short_spelling(name: Str) -> Bool {
+    name.length() > 1 && name.starts_with("-") && !name.starts_with("--") && character_end(name, 1) == name.length()
+}
+
+fn complete_candidate[A: Allocator](inout answer: Completion[A], prefix: Str, name: Str) -> Result[(), mem.Oom] where retains(answer: name) {
+    if name.length() == 0 || !name.starts_with(prefix) || name.find("\0").is_some() || answer.candidates.as_slice().any([name] |sink candidate| *candidate == name) {
+        return .Ok(())
+    }
+    &answer.candidates.push(copy(name)).settled()?
+    .Ok(())
+}
+
+// The parser retains the full tree of supplied matches, indexed by depth.
+fn supplied_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: Str) -> Bool {
+    if depth == 0 {
+        return matches.is_supplied(name)
+    }
+    match matches.subcommand() {
+        Some(child) => supplied_at(borrow child.matches, depth - 1, name),
+        None => false,
+    }
+}
+
+impl[A: Allocator] ParseState[A] {
+    fn attached_value(self: Self, matches: borrow Matches[A], prefix: Str) -> Bool {
+        if prefix.starts_with("--") {
+            let (name, _) = prefix.split_once("=") else {
+                return false
+            }
+            if self.long_flag(name).is_some() {
+                return false
+            }
+            let option = self.long_option(name) else {
+                return false
+            }
+            return option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)
+        }
+        if !self.option_word(prefix) {
+            return false
+        }
+        var start = UInt64(1)
+        while start < prefix.length() {
+            let end = character_end(prefix, start)
+            let letter = prefix.slice(start, end).unwrap()
+            if self.short_flag(letter).is_some() {
+                if prefix.slice(end, prefix.length()).unwrap().starts_with("=") {
+                    return false
+                }
+                start = end
+                continue
+            }
+            let option = self.short_option(letter) else {
+                return false
+            }
+            return end < prefix.length() && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name))
+        }
+        false
+    }
+
+    fn complete_switches(self: Self, matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
+        for read flag in self.flags {
+            if long_spelling(flag.def.long) {
+                complete_candidate(&answer, prefix, flag.def.long)?
+            }
+            match read flag.def.short {
+                Some(short) => {
+                    if short_spelling(short) {
+                        complete_candidate(&answer, prefix, short)?
+                    }
+                },
+                None => {},
+            }
+        }
+        for read option in self.options {
+            // Resolve the spelling the same way as a real parse. A shadowed
+            // ancestor must not restore a nonrepeatable descendant's option.
+            let long = copy(option.def.long)
+            if long_spelling(long) && self.long_flag(long).is_none() {
+                match self.long_option(long) {
+                    Some(scoped) => {
+                        if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) {
+                            complete_candidate(&answer, prefix, long)?
+                        }
+                    },
+                    None => {},
+                }
+            }
+            let short = copy(option.def.short)
+            if short.is_some() {
+                let short = short.unwrap()
+                let letter = short.slice(1, short.length()).unwrap_or("")
+                if short_spelling(short) && self.short_flag(letter).is_none() {
+                    match self.short_option(letter) {
+                        Some(scoped) => {
+                            if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) {
+                                complete_candidate(&answer, prefix, short)?
+                            }
+                        },
+                        None => {},
+                    }
+                }
+            }
+        }
+        if self.asks_for_help("--help") {
+            complete_candidate(&answer, prefix, "--help")?
+        }
+        if self.asks_for_help("-h") {
+            complete_candidate(&answer, prefix, "-h")?
+        }
+        .Ok(())
+    }
+}
+
+impl[A: Allocator] Command[A] {
+    // Walk the parsed command path, then offer only candidates admitted at
+    // that command. Positional and option values have no declared choices
+    // in the current schema, and are identified as free arguments instead.
+    fn complete_command(self: Self, matches: borrow Matches[A], prefix: Str, state: ParseState[A], inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
+        match matches.subcommand() {
+            Some(child) => match self.child_index(child.name) {
+                Some(index) => return self.subcommands[index].complete_command(borrow child.matches, prefix, state, &answer),
+                None => {},
+            },
+            None => {},
+        }
+        if !state.ended {
+            for read child in self.subcommands {
+                if state.help_path || (!state.asks_for_help(child.name) && !state.option_word(child.name)) {
+                    complete_candidate(&answer, prefix, child.name)?
+                }
+            }
+        }
+        if !state.help_path && (state.ended || !state.option_word(prefix)) {
+            let supplied = matches.positionals.length()
+            for index in 0..self.positionals.length() {
+                if index >= supplied || self.positionals[index].variadic {
+                    answer.free_argument = true
+                    break
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    // Complete the next argument after the tokens in cursor. No application
+    // callback runs: the ordinary parser handles already-entered tokens.
+    pub fn complete(self: Self, inout cursor: ArgCursor, prefix: Str) -> Result[Completion[A], CliError] where carries(.Ok: self, cursor), carries(.Err: self, cursor) {
+        match read self.refusal {
+            Some(reason) => return .Err(.Allocation(reason)),
+            None => {},
+        }
+        defer var state = parse_state(self.allocator, true)
+        state.completing = true
+        defer let matches = self.descend(0, &state, &cursor) else |refused| {
+            return match read refused {
+                Allocation(reason) => .Err(.Allocation(reason)),
+                NotText(index) => .Err(.NotText(index)),
+                _ => panic("a completion parse returned an unexpected error"),
+            }
+        }
+        defer var answer: Completion[A] = .{ candidates = Vec.new_in(self.allocator), free_argument = false }
+        if state.stopped.is_some() {
+            answer.free_argument = state.missing_value && !cursor.has_next() && !state.names_switch(prefix)
+            return .Ok(answer)
+        }
+        if !state.ended && !state.help_path {
+            if state.attached_value(borrow matches, prefix) {
+                answer.free_argument = true
+                return .Ok(answer)
+            }
+            state.complete_switches(borrow matches, prefix, &answer)?
+        }
+        self.complete_command(borrow matches, prefix, state, &answer)?
+        .Ok(answer)
+    }
+}
+
+// Shell adapters carry tokens in argv, and read NUL-delimited data rather
+// than evaluating any candidate as shell source. Each adapter can serve any
+// command that opts into this protocol.
+let fish_completion = [
+    r#"function __linea_complete"#,
+    r#"    set -l words (commandline -opc)"#,
+    r#"    set -l prefix (commandline -ct)"#,
+    r#"    set -l result (command $words[1] --complete "$prefix" $words[2..-1] 2>/dev/null | string split0)"#,
+    r#"    if test (count $result) -eq 0"#,
+    r#"        return"#,
+    r#"    end"#,
+    r#"    for candidate in $result[2..-1]"#,
+    r#"        # Fish's completion list uses line and tab separators."#,
+    r#"        if not string match -rq '[\x00-\x1f]' -- "$candidate""#,
+    r#"            printf '%s\n' "$candidate""#,
+    r#"        end"#,
+    r#"    end"#,
+    r#"    if test "$result[1]" = files"#,
+    r#"        __fish_complete_path "$prefix""#,
+    r#"    end"#,
+    r#"end"#,
+    r#"complete "#,
+]
+
+let bash_completion = [
+    r#"_linea_complete() {"#,
+    r#"    local -a words"#,
+    r#"    local cword cur mode item"#,
+    r#"    words=("${COMP_WORDS[@]}")"#,
+    r#"    cword=$COMP_CWORD"#,
+    r#"    cur=${words[cword]-}"#,
+    r#"    # Bash-completion can reconstruct words at attached '=' and ':' breaks."#,
+    r#"    if declare -F _get_comp_words_by_ref >/dev/null; then"#,
+    r#"        _get_comp_words_by_ref -n =: words cword cur"#,
+    r#"    fi"#,
+    r#"    COMPREPLY=()"#,
+    r#"    mode="#,
+    r#"    while IFS= read -r -d '' item; do"#,
+    r#"        if [[ -z $mode ]]; then"#,
+    r#"            mode=$item"#,
+    r#"        else"#,
+    r#"            COMPREPLY+=("$item")"#,
+    r#"        fi"#,
+    r#"    done < <(command "${words[0]}" --complete "$cur" "${words[@]:1:cword-1}" 2>/dev/null)"#,
+    r#"    if [[ $mode == files ]]; then"#,
+    r#"        if type compopt >/dev/null 2>&1; then"#,
+    r#"            compopt -o default 2>/dev/null || :"#,
+    r#"        else"#,
+    r#"            while IFS= read -r item; do COMPREPLY+=("$item"); done < <(compgen -f -- "$cur")"#,
+    r#"        fi"#,
+    r#"    else"#,
+    r#"        compopt +o default 2>/dev/null || :"#,
+    r#"    fi"#,
+    r#"}"#,
+    r#"complete -o filenames -F _linea_complete -- "#,
+]
+
+let zsh_completion = [
+    r#"_linea_complete() {"#,
+    r#"    local prefix=${words[CURRENT]}"#,
+    r#"    local mode item"#,
+    r#"    local -a candidates"#,
+    r#"    mode="#,
+    r#"    while IFS= read -r -d $'\0' item; do"#,
+    r#"        if [[ -z $mode ]]; then"#,
+    r#"            mode=$item"#,
+    r#"        else"#,
+    r#"            candidates+=("$item")"#,
+    r#"        fi"#,
+    r#"    done < <(command "${words[1]}" --complete "$prefix" "${(@)words[2,CURRENT-1]}" 2>/dev/null)"#,
+    r#"    if (( ${#candidates} )); then"#,
+    r#"        compadd -a candidates"#,
+    r#"    fi"#,
+    r#"    if [[ $mode == files ]]; then"#,
+    r#"        _files"#,
+    r#"    fi"#,
+    r#"    return 0"#,
+    r#"}"#,
+    r#"compdef _linea_complete "#,
+]
+
+fn append_script[A: Allocator, let n: UInt64](inout out: String[A], lines: [Str; n]) -> Result[(), mem.Oom] {
+    for index in 0..n {
+        if index != 0 {
+            &out.append("\n")?
+        }
+        &out.append(lines[index])?
+    }
+    .Ok(())
+}
+
+impl[A: Allocator] Command[A] {
+    // Protocol names have to be free at the root when a command opts in.
+    fn completion_reserved(self: Self) -> Bool {
+        for read f in self.flags {
+            if f.long == "--complete" || f.long == "--generate-completions" {
+                return true
+            }
+        }
+        for read o in self.options {
+            if o.long == "--complete" || o.long == "--generate-completions" {
+                return true
+            }
+        }
+        false
+    }
+
+    // Generate a shell adapter for this command's schema name, or the actual
+    // executable name when a caller supplies it. The adapter invokes the
+    // same executable to parse the partial argv, so no parser is duplicated.
+    pub fn completion_script(self: Self, shell: CompletionShell, name: Option[Str] = .None) -> Result[String[A], CliError] where carries(.Ok: self.allocator) {
+        match read self.refusal {
+            Some(reason) => return .Err(.Allocation(reason)),
+            None => {},
+        }
+        if self.completion_reserved() {
+            return .Err(.InvalidValue("completion protocol names are already declared"))
+        }
+        let executable = copy(name).unwrap_or(copy(self.name))
+        if executable.length() == 0 || executable.find("\0").is_some() {
+            return .Err(.InvalidValue("completion requires a nonempty executable name"))
+        }
+        defer var script = String.new_in(self.allocator)
+        match read shell {
+            Fish => append_script(&script, fish_completion)?,
+            Bash => append_script(&script, bash_completion)?,
+            Zsh => append_script(&script, zsh_completion)?,
+        }
+        if shell == .Fish {
+            &script.append(
+                if executable.find("/").is_some() {
+                    "-p "
+                } else {
+                    "-c "
+                },
+            )?
+        }
+        shell_word(&script, executable, shell)?
+        &script.append(
+            if shell == .Fish {
+                " -f -a '(__linea_complete)'\n"
+            } else {
+                "\n"
+            },
+        )?
+        .Ok(script)
+    }
+
+    // Opt in at the application's entry point, before normal parsing. A
+    // completion request consumes no application actions. Ordinary arguments
+    // return None and keep their existing parsing, help and status behavior.
+    pub fn completion_action(self: Self, args: env.Args) -> Option[UInt8] {
+        let action = args.at(1) else {
+            return .None
+        }
+        if self.completion_reserved() {
+            return .None
+        }
+        if action == "--generate-completions" {
+            if args.count() != 3 && args.count() != 4 {
+                io.eprintln("usage: {self.name} --generate-completions fish|bash|zsh [executable]")
+                return .Some(usage_status)
+            }
+            let requested = args.at(2) else {
+                io.eprintln("error: {CliError.NotText(2)}")
+                return .Some(usage_status)
+            }
+            let shell: CompletionShell = if requested == "fish" {
+                .Fish
+            } else if requested == "bash" {
+                .Bash
+            } else if requested == "zsh" {
+                .Zsh
+            } else {
+                io.eprintln("error: expected fish, bash or zsh")
+                return .Some(usage_status)
+            }
+            let name = args.at(3)
+            if args.count() == 4 && name.is_none() {
+                io.eprintln("error: {CliError.NotText(3)}")
+                return .Some(usage_status)
+            }
+            defer let output = self.completion_script(shell, name: name) else |error| {
+                io.eprintln("error: {error}")
+                return .Some(match read error { Allocation(_) => 1, _ => usage_status })
+            }
+            return .Some(
+                if io.print(output.view()).is_ok() {
+                    0
+                } else {
+                    1
+                },
+            )
+        }
+        if action == "--complete" {
+            let prefix = args.at(2) else {
+                return .Some(usage_status)
+            }
+            var cursor = ArgCursor.new(args)
+            let _ = &cursor.next().unwrap()
+            let _ = &cursor.next().unwrap()
+            defer let answer = self.complete(&cursor, prefix) else |error| {
+                return .Some(match read error { Allocation(_) => 1, _ => usage_status })
+            }
+            if io.print(
+                if answer.free_argument {
+                    "files\0"
+                } else {
+                    "none\0"
+                },
+            ).is_err() {
+                return .Some(1)
+            }
+            for candidate in answer.candidates.as_slice() {
+                if io.print("{*candidate}\0").is_err() {
+                    return .Some(1)
+                }
+            }
+            return .Some(0)
+        }
+        .None
+    }
+}
+
+fn completion_has[A: Allocator](answer: Completion[A], name: Str) -> Bool {
+    answer.candidates.as_slice().any([name] |sink candidate| *candidate == name)
+}
+
+fn completion_command() -> Command {
+    var root = Command.new("tool")
+    &root.flag("quiet", "--quiet", short: .Some("-q"), global: true)
+    &root.option("config", "--config", short: .Some("-c"), repeatable: true, global: true)
+    &root.flag("local", "--local")
+    var run = Command.new("run")
+    &run.option("device", "--device", short: .Some("-d"), required: true)
+    &run.flag("trace", "--trace")
+    &run.positional("target", required: false)
+    var deep = Command.new("deep")
+    &deep.flag("force", "--force")
+    &run.subcommand(deep)
+    &root.subcommand(run)
+    &root.subcommand(Command.new("help"))
+    root
+}
+
+test "completion follows nested parser scope aliases and supplied option cardinality" {
+    defer let root = completion_command()
+    let input = ["run", "-dmetal", "--config=a", "-q"]
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    defer let answer = root.complete(&cursor, "").unwrap()
+    testing.assert(completion_has(answer, "deep") && completion_has(answer, "--quiet") && completion_has(answer, "-q"), "active subcommands or global aliases missing")?
+    testing.assert(completion_has(answer, "--config") && completion_has(answer, "-c"), "repeatable option disappeared after use")?
+    testing.assert(!completion_has(answer, "--device") && !completion_has(answer, "-d") && !completion_has(answer, "--local"), "unavailable option was offered")?
+    testing.assert(answer.free_argument, "optional positional was lost")?
+    let nested = ["run", "--device=cpu", "deep"]
+    var nested_cursor = ArgCursor.from_slice(nested.as_slice())
+    defer let deep = root.complete(&nested_cursor, "--f").unwrap()
+    testing.assert(deep.candidates.length() == 1 && completion_has(deep, "--force"), "nested option prefix differed")?
+}
+
+test "completion distinguishes missing option values end of options and help paths" {
+    defer let root = completion_command()
+    let pending = ["run", "--device"]
+    var value_cursor = ArgCursor.from_slice(pending.as_slice())
+    defer let value = root.complete(&value_cursor, "m").unwrap()
+    testing.assert(value.free_argument && value.candidates.length() == 0, "a pending option value offered switches")?
+    let entered = ["run"]
+    var attached_cursor = ArgCursor.from_slice(entered.as_slice())
+    defer let attached = root.complete(&attached_cursor, "--device=me").unwrap()
+    testing.assert(attached.free_argument && attached.candidates.length() == 0, "an attached long option value was treated as a switch")?
+    var short_cursor = ArgCursor.from_slice(entered.as_slice())
+    defer let short = root.complete(&short_cursor, "-qdme").unwrap()
+    testing.assert(short.free_argument && short.candidates.length() == 0, "a clustered attached short value was treated as a switch")?
+    let ended = ["run", "--"]
+    var ended_cursor = ArgCursor.from_slice(ended.as_slice())
+    defer let positional = root.complete(&ended_cursor, "--x").unwrap()
+    testing.assert(positional.free_argument && positional.candidates.length() == 0, "-- did not end option and child completion")?
+    let full = ["run", "target"]
+    var full_cursor = ArgCursor.from_slice(full.as_slice())
+    defer let no_more = root.complete(&full_cursor, "").unwrap()
+    testing.assert(!no_more.free_argument && completion_has(no_more, "deep"), "positional cardinality hid a subcommand or offered an extra argument")?
+    let help_input = ["help", "run"]
+    var help_cursor = ArgCursor.from_slice(help_input.as_slice())
+    defer let help = root.complete(&help_cursor, "").unwrap()
+    testing.assert(help.candidates.length() == 1 && completion_has(help, "deep") && !help.free_argument, "help path accepted options or positionals")?
+    let invalid = ["run", "--unrecognized"]
+    var invalid_cursor = ArgCursor.from_slice(invalid.as_slice())
+    defer let refused = root.complete(&invalid_cursor, "").unwrap()
+    testing.assert(refused.candidates.length() == 0 && !refused.free_argument, "a previous invalid argument was silently repaired")?
+}
+
+test "completion does not resurrect a shadowed nonrepeatable option" {
+    defer var root = Command.new("tool")
+    &root.option("root_mode", "--mode", short: .Some("-m"), global: true, repeatable: true)
+    var child = Command.new("child")
+    &child.option("child_mode", "--mode", short: .Some("-m"))
+    &root.subcommand(child)
+    let input = ["child", "--mode=value"]
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    defer let result = root.complete(&cursor, "--m").unwrap()
+    testing.assert(result.candidates.length() == 0, "shadowed ancestor escaped option cardinality")?
+}
+
+test "unknown option suggestions are scoped unique and keep the error contract" {
+    defer let root = completion_command()
+    let input = ["run", "--devcie=cpu"]
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    let error = CliError.UnknownOption("--devcie=cpu")
+    defer let diagnostic = root.diagnostic_for_arguments(&cursor, error, suggest: true).unwrap()
+    testing.assert(match read diagnostic.suggestion { Some(spelling) => spelling.view() == "--device", None => false }, "transposition or attached value lost its suggestion")?
+    testing.assert(diagnostic.help.view().starts_with("usage: tool run"), "suggestion changed contextual help")?
+    let parent_only = ["run", "--loca"]
+    var parent_cursor = ArgCursor.from_slice(parent_only.as_slice())
+    defer let hidden = root.diagnostic_for_arguments(&parent_cursor, .UnknownOption("--loca"), suggest: true).unwrap()
+    testing.assert(hidden.suggestion.is_none(), "suggestion named an out-of-scope option")?
+    // An ambiguous one-edit hint would tell a user to choose arbitrarily.
+    defer var cmd = Command.new("tool")
+    &cmd.flag("one", "--mode")
+    &cmd.flag("two", "--more")
+    let ambiguous = ["--moge"]
+    var tie_cursor = ArgCursor.from_slice(ambiguous.as_slice())
+    defer let tie = cmd.diagnostic_for_arguments(&tie_cursor, .UnknownOption("--moge"), suggest: true).unwrap()
+    testing.assert(tie.suggestion.is_none(), "ambiguous typo offered an arbitrary switch")?
+    testing.assert(close_spelling("--devic", "--device") && close_spelling("--devixe", "--device") && !close_spelling("--other", "--device"), "edit matching admitted the wrong spelling")?
+}
+
+test "completion scripts quote registration names and share one parser protocol" {
+    defer var reserved = Command.new("tool")
+    &reserved.option("application", "--complete")
+    testing.assert(
+        match reserved.completion_script(.Bash) {
+            Err(InvalidValue(_)) => true,
+            Err(_) => false,
+            Ok(script) => {
+                script.release()
+                false
+            },
+        },
+        "a protocol collision generated a conflicting adapter",
+    )?
+    defer let cmd = Command.new("tool")
+    let name = "tool's \\ $name"
+    defer let fish = cmd.completion_script(.Fish, name: .Some(copy(name))).unwrap()
+    defer let bash = cmd.completion_script(.Bash, name: .Some(copy(name))).unwrap()
+    defer let zsh = cmd.completion_script(.Zsh, name: .Some(name)).unwrap()
+    testing.assert(fish.view().find("complete -c 'tool\\'s \\\\ $name'").is_some(), "Fish registration was not quoted")?
+    testing.assert(bash.view().find("-- 'tool'\\''s \\ $name'").is_some(), "Bash registration was not quoted")?
+    testing.assert(zsh.view().find("compdef _linea_complete 'tool'\\''s \\ $name'").is_some(), "Zsh registration was not quoted")?
+    for script in [fish.view(), bash.view(), zsh.view()] {
+        testing.assert(script.find("--complete").is_some() && script.find("eval").is_none(), "completion did not delegate to parser protocol")?
+    }
+}
+
+// Measure the completion allocations separately from construction so every
+// refusal can be replayed against a complete schema.
+fn completion_allocation_attempts() -> Result[UInt64, testing.Failure] {
+    defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+    var command = Command.new_in(log.handle(), "tool")
+    &command.flag("quiet", "--quiet", short: .Some("-q"))
+    let entered: [Str; 0] = []
+    var cursor = ArgCursor.from_slice(entered.as_slice())
+    let before = log.attempts()
+    let result = command.complete(&cursor, "").unwrap()
+    result.release()
+    let attempts = log.attempts() - before
+    command.release()
+    testing.assert(log.all_disposed(), "a successful completion retained storage")?
+    .Ok(attempts)
+}
+
+test "completion allocation refusals settle the parser and candidate storage" {
+    let attempts = completion_allocation_attempts()?
+    testing.assert(attempts > 0, "the allocation baseline did not run")?
+    for refusal in UInt64(1)..(attempts + 1) {
+        defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+        var command = Command.new_in(log.handle(), "tool")
+        &command.flag("quiet", "--quiet", short: .Some("-q"))
+        let entered: [Str; 0] = []
+        var cursor = ArgCursor.from_slice(entered.as_slice())
+        log.fail_at(.Some(log.attempts() + refusal))
+        let result = command.complete(&cursor, "")
+        let failed = match result {
+            Err(Allocation(_)) => true,
+            Err(_) => false,
+            Ok(value) => {
+                value.release()
+                false
+            },
+        }
+        command.release()
+        testing.assert(failed && log.all_disposed(), "completion refusal leaked or succeeded")?
+    }
+}

@@ -444,3 +444,43 @@ defaults; [`bounded_echo`](../../examples/bounded_echo.lin) and
 [`tcp_echo`](../../examples/tcp_echo.lin) demonstrate servers and clients with
 subcommands, options, and variadic trailing arguments.
 
+## Complete a command from its schema
+
+`Command.complete` reads completed arguments and offers literal candidates for
+the next argument. It uses the same subcommand and option scope as `parse`,
+including global switches, aliases and repeated arguments. A supplied
+nonrepeatable option is omitted. A free argument is a value or positional
+whose choices the schema does not enumerate.
+
+```linea
+import std.cli
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    defer var command = cli.Command.new("tool")
+    &command.option("device", "--device", short: .Some("-d"))
+    &command.flag("trace", "--trace")
+    let entered = ["--device=cpu"]
+    var cursor = cli.ArgCursor.from_slice(entered.as_slice())
+    defer let completion = command.complete(&cursor, "--").unwrap()
+    for candidate in completion.candidates.as_slice() {
+        io.println("{*candidate}")?
+    }
+    .Ok(0)
+}
+```
+
+```
+--trace
+--help
+```
+
+The unit converter also calls `completion_action(env.args())` before parsing
+ordinary arguments. An application using this action can generate a Fish,
+Bash or Zsh adapter with `--generate-completions fish`, `bash` or `zsh` respectively.
+An optional executable name registers a binary whose name differs from the
+command schema's. The shell invokes that binary with a partial-argument query,
+and the same parser supplies candidate data. No application work runs for a
+completion action. Existing help and invalid-argument status handling stay the
+same. For an unknown long option, `report` can additionally suggest a unique
+nearby spelling in the command the parse reached.

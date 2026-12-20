@@ -77,3 +77,45 @@ conversion; after `--` every word is a value, so `--` changes nothing here.
   
   convert g, kg, oz or lb
   [64]
+
+The opt-in adapters share the command schema and partial parser. An explicit
+executable name lets a completion script register the name this test built.
+
+  $ ./units --generate-completions fish units > units.fish
+  $ tail -n 1 units.fish
+  complete -c 'units' -f -a '(__linea_complete)'
+  $ ./units --generate-completions bash units > units.bash
+  $ tail -n 1 units.bash
+  complete -o filenames -F _linea_complete -- 'units'
+  $ ./units --generate-completions zsh units > units.zsh
+  $ tail -n 1 units.zsh
+  compdef _linea_complete 'units'
+  $ ./units --complete le | tr '\000' '\n'
+  none
+  length
+  $ ./units --complete '' length | tr '\000' '\n'
+  files
+  --help
+  -h
+  $ ./units --complete '--' length -- | tr '\000' '\n'
+  files
+  $ ./units --complete '' length 5 km mi | tr '\000' '\n'
+  none
+  --help
+  -h
+  $ ./units --generate-completions unknown
+  error: expected fish, bash or zsh
+  [64]
+  $ ./units --generate-completions fish ''
+  error: completion requires a nonempty executable name
+  [64]
+  $ ./units --generate-completions fish "$(printf '\377')"
+  error: argument 3 is not valid UTF-8
+  [64]
+  $ ./units --complete '' "$(printf '\377')"
+  [64]
+  $ ./units --hlep 2> typo.err
+  [64]
+  $ head -n 2 typo.err
+  error: unrecognized option '--hlep'
+  Did you mean '--help'?

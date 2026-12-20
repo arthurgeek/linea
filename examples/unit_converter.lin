@@ -195,6 +195,10 @@ test "the schema names every command" {
 
 fn main() -> UInt8 {
     defer var cmd = build_cli()
+    match cmd.completion_action(env.args()) {
+        Some(status) => return status,
+        None => {},
+    }
     // `cmd.report` writes a refused argument with the help of the command it
     // belongs to, and answers 64, the exit status for a program called
     // wrongly.

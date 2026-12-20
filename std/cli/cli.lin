@@ -1195,6 +1195,8 @@ struct ParseState[A: Allocator] {
     help: Bool,
     help_path: Bool,
     lenient: Bool,
+    completing: Bool,
+    missing_value: Bool,
     stopped: Option[UInt64],
 }
 
@@ -1208,6 +1210,8 @@ fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where
         help = false,
         help_path = false,
         lenient,
+        completing = false,
+        missing_value = false,
         stopped = .None,
     }
 }
@@ -1218,9 +1222,10 @@ impl[A: Allocator] ParseState[A] {
     // lenient parse otherwise records `depth` and returns nothing, and its
     // caller stops reading arguments.
     fn refuse(inout self: Self, depth: UInt64, sink error: CliError) -> Result[(), CliError] where carries(.Err: error) {
-        if !self.lenient || match read error { Allocation(_) => true, _ => false } {
+        if !self.lenient || match read error { Allocation(_) => true, NotText(_) => self.completing, _ => false } {
             return .Err(error)
         }
+        self.missing_value = match read error { MissingOptionValue(_) => true, _ => false }
         self.stopped = .Some(depth)
         .Ok(())
     }
@@ -1228,7 +1233,7 @@ impl[A: Allocator] ParseState[A] {
     // Return whether a command's required positionals and options are
     // checked: not when help was asked for, nor once a lenient parse stopped.
     fn checks_requirements(self: Self) -> Bool {
-        !self.help && self.stopped.is_none()
+        !self.help && !self.completing && self.stopped.is_none()
     }
 
     // Return the flag in scope whose long form is `long`, the deepest first.
@@ -1304,6 +1309,12 @@ impl[A: Allocator] ParseState[A] {
             return self.declares_short(token)
         }
         false
+    }
+
+    // At a positional boundary, the parser recognizes long switch words and
+    // a short switch word unless it is an unclaimed negative number.
+    fn option_word(self: Self, token: Str) -> Bool {
+        token.starts_with("-") && token.length() > 1 && (self.declares_short(token) || !reads_as_negative_number(token))
     }
 
     // Return whether the first character after the dash of `token` is the
@@ -2400,7 +2411,7 @@ impl[A: Allocator] Command[A] {
                 }
                 // A negative number such as `-2` is a value unless a declared short
                 // switch is named by its first character after the dash.
-                if arg.starts_with("-") && arg.length() > 1 && (state.declares_short(arg) || !reads_as_negative_number(arg)) {
+                if state.option_word(arg) {
                     match &state.take_short(arg, &cursor) {
                         Ok(_) => {},
                         Err(error) => {
@@ -3001,6 +3012,12 @@ impl[A: Allocator] Command[A] {
     // to, and that was given the value `error` refuses. Otherwise it is the
     // help of the deepest command reached.
     pub fn help_for_arguments(self: Self, inout cursor: ArgCursor, error: CliError) -> Result[String[A], mem.Oom] where carries(.Ok: self.allocator) {
+        let { help, suggestion } = self.diagnostic_for_arguments(&cursor, error)?
+        suggestion.release()
+        .Ok(help)
+    }
+
+    fn diagnostic_for_arguments(self: Self, inout cursor: ArgCursor, error: CliError, suggest: Bool = false) -> Result[ArgumentDiagnostic[A], mem.Oom] where carries(.Ok: self.allocator) {
         match read self.refusal {
             Some(reason) => return .Err(reason),
             None => {},
@@ -3035,7 +3052,19 @@ impl[A: Allocator] Command[A] {
                 self.describing_depth(borrow matches, 0, option, positional, value).unwrap_or(UInt64.max)
             },
         }
-        self.help_at(borrow matches, levels)
+        defer let suggestion: Option[String[A]] = match read error {
+            UnknownOption(given) => match if suggest {
+                state.suggest_option(given)
+            } else {
+                .None
+            } {
+                Some(spelling) => .Some(spelling.to_owned_in(self.allocator)?),
+                None => .None,
+            },
+            _ => .None,
+        }
+        let help = self.help_at(borrow matches, levels)?
+        .Ok(.{ help, suggestion })
     }
 
     test "help_for_arguments shows the command a refused parse reached" {
@@ -3319,13 +3348,17 @@ impl[A: Allocator] Command[A] {
             _ => {},
         }
         var cursor = ArgCursor.new(args)
-        let help = self.help_for_arguments(&cursor, error) else |reason| {
+        let diagnostic = self.diagnostic_for_arguments(&cursor, error, suggest: true) else |reason| {
             let refused: CliError = .Allocation(reason)
             io.eprintln("error: {refused}")
             return 1
         }
-        io.eprint(help.view())
-        help.release()
+        defer let diagnostic = diagnostic
+        match read diagnostic.suggestion {
+            Some(spelling) => io.eprintln("Did you mean '{spelling}'?"),
+            None => {},
+        }
+        io.eprint(diagnostic.help.view())
         usage_status
     }
 
