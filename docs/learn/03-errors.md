@@ -1132,7 +1132,7 @@ type Percent = UInt8 where it in 0..=100
 
 fn discounted(price_cents: UInt64, discount: Percent) -> UInt64 {
     let read Percent(rate) = discount
-    price_cents - price_cents * UInt64(rate) / 100
+    price_cents - (price_cents / 100) * UInt64(rate) - (price_cents % 100) * UInt64(rate) / 100
 }
 
 fn main() -> Result[UInt8, io.IoError] {
@@ -1208,12 +1208,13 @@ type Percent = UInt8 where it in 0..=100
 
 fn price_after(price_cents: UInt64, discount: Percent = Percent(10)) -> UInt64 {
     let read Percent(rate) = discount
-    price_cents - price_cents * UInt64(rate) / 100
+    price_cents - (price_cents / 100) * UInt64(rate) - (price_cents % 100) * UInt64(rate) / 100
 }
 
 fn main() -> Result[UInt8, io.IoError] {
     io.println("Usual price: {price_after(5000)} cents.")?
     io.println("Sale price: {price_after(5000, discount: Percent(25))} cents.")?
+    io.println("Full discount on the largest price: {price_after(UInt64.max, discount: Percent(100))} cents.")?
     .Ok(0)
 }
 ```
@@ -1221,6 +1222,7 @@ fn main() -> Result[UInt8, io.IoError] {
 ```
 Usual price: 4500 cents.
 Sale price: 3750 cents.
+Full discount on the largest price: 0 cents.
 ```
 
 A default built from a type's parts — `Percent(10)`, or a struct literal such
