@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2167 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2168 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -1453,6 +1453,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.releasing a closure returns its bytes
   ok    mem.releasing a drain stopped early releases only what remains
   ok    mem.releasing a slice leaves its storage owned
+  ok    mem.replace returns the previous owner and installs the new one
   ok    mem.report answers status 1
   ok    mem.rewinding gives back every chunk but the first
   ok    mem.settling a refused push releases the value and keeps the reason
@@ -2172,4 +2173,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2133 passed, 0 failed
+  non-GPU: 2134 passed, 0 failed
