@@ -158,21 +158,20 @@ explains `enumerate`.
 
 ## Walk two sequences together
 
-`zip` pairs the first item of one sequence with the first of the other, then
-the second with the second, and stops when either runs out. The greenhouse
-report pairs each day's name with that day's reading:
+`zip_arrays` pairs two fixed arrays with equal lengths proven by the compiler.
+The greenhouse report pairs each day's name with that day's reading:
 
 <!-- guide: excerpt examples/temperature_readings.lin -->
 ```linea
 let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-for (day, reading) in days.as_slice().zip(week.readings.as_slice()) {
+for (day, reading) in iter.zip_arrays(days, week.readings) {
     println("{day}: {reading} degrees")?
 }
 ```
 
 From [`temperature_readings.lin`](../../examples/temperature_readings.lin).
 [Pairs from `enumerate` and `zip`](05-iterating.md#pairs-from-enumerate-and-zip)
-explains `zip`, and [`zip` draws from its first sequence
+explains the truncating `zip`, and [`zip` draws from its first sequence
 first](05-iterating.md#zip-draws-from-its-first-sequence-first) says what
 happens to the longer one.
 

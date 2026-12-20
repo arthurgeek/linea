@@ -603,6 +603,44 @@ jam costs 40 cents
 view of a `Str` in the array, and `*item` reads the text it points at, just as
 `*cents` read a number in the chains above.
 
+If every item must have a partner, a checked zip can enforce equal lengths.
+`iter.zip_arrays` checks the common compile-time length of two fixed arrays.
+For a dynamic slice, `zip_exact` checks the remaining lengths before taking an
+item from either source and returns a mismatch with both iterators and counts.
+
+```linea
+import std.io
+import std.iter
+
+fn main() -> Result[UInt8, io.IoError] {
+    let letters = ["a", "b"]
+    let scores = [UInt64(2), 4]
+    for (letter, score) in iter.zip_arrays(letters, scores) {
+        io.println("{*letter}: {*score}")?
+    }
+    match letters.as_slice().zip_exact(scores.as_slice().subspan(start: 0, count: 1).unwrap()) {
+        Ok(pairs) => pairs.release(),
+        Err(mismatch) => {
+            defer let error = mismatch
+            io.println("Lengths differ: {error.left_length} and {error.right_length}")?
+        },
+    }
+    .Ok(0)
+}
+```
+
+```
+a: 2
+b: 4
+Lengths differ: 2 and 1
+```
+
+A successful checked zip does not request an unmatched item, so both item
+types may be linear. `ExactSize` is the iterator capability behind the check.
+Slice iterators and length-preserving adapters report `remaining()` without
+walking their sources. A filtering iterator has no exact remaining length
+until it evaluates its predicate, and uses the ordinary truncating `zip`.
+
 A component of the pattern can be a pattern of its own. Here each item is a
 pair whose first part is itself a pair, and one pattern names all three:
 
@@ -2840,6 +2878,7 @@ holds and lists its largest files.
 | a chain across several lines | one step per line, each opening with `.` |
 | each item with its position | `for (i, x) in xs.enumerate()` |
 | the items of two sequences, paired | `for (a, b) in xs.zip(ys)`, with Discardable items in `xs` |
+| exactly paired items | `iter.zip_arrays(xs, ys)` for fixed arrays, or `xs.zip_exact(ys)` for exact-size iterators |
 | the first few items, or all but the first few | `xs.take(n)`, `xs.skip(n)` |
 | one sequence, then another of the same item type | `for x in xs.chain(ys)` |
 | to say two types a function reads are one | `where B.Item == A.Item` |
