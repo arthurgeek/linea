@@ -77,91 +77,121 @@ impl Mistake {
     }
 }
 
-// Convert a temperature to kelvin, or `.None` for a name that is not a
-// temperature unit.
-fn to_kelvin(value: Float64, unit: Str) -> Option[Float64] {
-    if unit == "C" {
-        return .Some(value + 273.15)
-    }
-    if unit == "F" {
-        return .Some((value - 32.0) * 5.0 / 9.0 + 273.15)
-    }
-    if unit == "K" {
-        return .Some(value)
-    }
-    .None
+@copyable
+enum TemperatureUnit {
+    Celsius,
+    Fahrenheit,
+    Kelvin,
 }
 
-// Convert a temperature in kelvin to `unit`, which `to_kelvin` accepted.
-fn from_kelvin(kelvin: Float64, unit: Str) -> Float64 {
-    if unit == "C" {
-        return kelvin - 273.15
+impl TemperatureUnit {
+    fn from_name(name: Str) -> Option[Self] {
+        if name == "C" {
+            return .Some(.Celsius)
+        }
+        if name == "F" {
+            return .Some(.Fahrenheit)
+        }
+        if name == "K" {
+            return .Some(.Kelvin)
+        }
+        .None
     }
-    if unit == "F" {
-        return (kelvin - 273.15) * 9.0 / 5.0 + 32.0
+
+    fn to_kelvin(self: Self, value: Float64) -> Float64 {
+        match self {
+            Celsius => value + 273.15,
+            Fahrenheit => (value - 32.0) * 5.0 / 9.0 + 273.15,
+            Kelvin => value,
+        }
     }
-    kelvin
+
+    fn from_kelvin(self: Self, kelvin: Float64) -> Float64 {
+        match self {
+            Celsius => kelvin - 273.15,
+            Fahrenheit => (kelvin - 273.15) * 9.0 / 5.0 + 32.0,
+            Kelvin => kelvin,
+        }
+    }
 }
 
-// Convert `value` from the unit `from` to the unit `to` for the kind of
-// measurement the command `kind` names: a length through metres, a weight
-// through grams, and a temperature through kelvin.
-fn convert(kind: Str, value: Float64, from: Str, to: Str) -> Result[Float64, Mistake] {
-    if kind == "length" {
-        if value < 0.0 {
-            return .Err(.NegativeLength)
-        }
-        let from_metres = metres_in(from) else {
-            return .Err(.LengthUnit)
-        }
-        let to_metres = metres_in(to) else {
-            return .Err(.LengthUnit)
-        }
-        return .Ok(value * from_metres / to_metres)
+@copyable
+enum MeasurementKind {
+    Length,
+    Weight,
+    Temperature,
+}
+
+// Convert through the canonical unit for the selected measurement.
+fn convert(kind: MeasurementKind, value: Float64, from: Str, to: Str) -> Result[Float64, Mistake] {
+    match kind {
+        Length => {
+            if value < 0.0 {
+                return .Err(.NegativeLength)
+            }
+            let from_metres = metres_in(from) else {
+                return .Err(.LengthUnit)
+            }
+            let to_metres = metres_in(to) else {
+                return .Err(.LengthUnit)
+            }
+            .Ok(value * from_metres / to_metres)
+        },
+        Weight => {
+            if value < 0.0 {
+                return .Err(.NegativeWeight)
+            }
+            let from_grams = grams_in(from) else {
+                return .Err(.WeightUnit)
+            }
+            let to_grams = grams_in(to) else {
+                return .Err(.WeightUnit)
+            }
+            .Ok(value * from_grams / to_grams)
+        },
+        Temperature => {
+            let from_unit = TemperatureUnit.from_name(from) else {
+                return .Err(.TemperatureUnit)
+            }
+            let to_unit = TemperatureUnit.from_name(to) else {
+                return .Err(.TemperatureUnit)
+            }
+            let kelvin = from_unit.to_kelvin(value)
+            if kelvin < 0.0 {
+                return .Err(.BelowAbsoluteZero)
+            }
+            .Ok(to_unit.from_kelvin(kelvin))
+        },
     }
-    if kind == "weight" {
-        if value < 0.0 {
-            return .Err(.NegativeWeight)
-        }
-        let from_grams = grams_in(from) else {
-            return .Err(.WeightUnit)
-        }
-        let to_grams = grams_in(to) else {
-            return .Err(.WeightUnit)
-        }
-        return .Ok(value * from_grams / to_grams)
-    }
-    let kelvin = to_kelvin(value, from) else {
-        return .Err(.TemperatureUnit)
-    }
-    if to_kelvin(0.0, to).is_none() {
-        return .Err(.TemperatureUnit)
-    }
-    if kelvin < 0.0 {
-        return .Err(.BelowAbsoluteZero)
-    }
-    .Ok(from_kelvin(kelvin, to))
 }
 
 test "a length converts through metres" {
-    let miles = convert("length", 5.0, "km", "mi").unwrap()
+    let miles = convert(.Length, 5.0, "km", "mi").unwrap()
     testing.assert(miles > 3.106 && miles < 3.107, "five kilometres are not 3.107 miles")?
 }
 
 test "a weight converts through grams" {
-    let ounces = convert("weight", 1.0, "lb", "oz").unwrap()
+    let ounces = convert(.Weight, 1.0, "lb", "oz").unwrap()
     testing.assert(ounces > 15.999 && ounces < 16.001, "a pound is not sixteen ounces")?
 }
 
 test "a temperature converts through kelvin" {
-    let boiling = convert("temperature", 100.0, "C", "F").unwrap()
+    let boiling = convert(.Temperature, 100.0, "C", "F").unwrap()
     testing.assert(boiling > 211.999 && boiling < 212.001, "water does not boil at 212 F")?
 }
 
 test "a conversion refuses what the parse accepted but the units cannot hold" {
-    testing.assert_eq(convert("length", -2.0, "m", "ft"), .Err(Mistake.NegativeLength), "a negative length was converted")?
-    testing.assert_eq(convert("weight", 3.0, "kg", "ft"), .Err(Mistake.WeightUnit), "a length unit was taken as a weight")?
-    testing.assert_eq(convert("temperature", -300.0, "C", "K"), .Err(Mistake.BelowAbsoluteZero), "a temperature below absolute zero was converted")?
+    testing.assert_eq(convert(.Length, -2.0, "m", "ft"), .Err(Mistake.NegativeLength), "a negative length was converted")?
+    testing.assert_eq(convert(.Weight, 3.0, "kg", "ft"), .Err(Mistake.WeightUnit), "a length unit was taken as a weight")?
+    testing.assert_eq(convert(.Temperature, -300.0, "C", "K"), .Err(Mistake.BelowAbsoluteZero), "a temperature below absolute zero was converted")?
+}
+
+test "temperature units are validated before converting in either direction" {
+    testing.assert_eq(convert(.Temperature, 0.0, "K", "C"), .Ok(Float64(-273.15)), "zero kelvin changed")?
+    testing.assert_eq(convert(.Temperature, 32.0, "F", "K"), .Ok(Float64(273.15)), "freezing point changed")?
+    testing.assert_eq(convert(.Temperature, 0.0, "X", "K"), .Err(Mistake.TemperatureUnit), "unknown source unit accepted")?
+    testing.assert_eq(convert(.Temperature, -1.0, "K", "X"), .Err(Mistake.TemperatureUnit), "unknown destination did not keep diagnostic precedence")?
+    testing.assert_eq(convert(.Temperature, 0.0, "k", "C"), .Err(Mistake.TemperatureUnit), "temperature unit spelling changed")?
 }
 
 // Declare a conversion command: the value and the two units it converts
@@ -231,7 +261,16 @@ fn main() -> UInt8 {
     }
     // A negative length parses as a number, and an unknown unit as text, so
     // the program refuses them itself with `cmd.usage_error`.
-    let converted = convert(sub.name, value, from, to) else |mistake| {
+    let kind: MeasurementKind = if sub.name == "length" {
+        .Length
+    } else if sub.name == "weight" {
+        .Weight
+    } else if sub.name == "temperature" {
+        .Temperature
+    } else {
+        return cmd.usage_error(env.args(), "unknown conversion")
+    }
+    let converted = convert(kind, value, from, to) else |mistake| {
         return cmd.usage_error(env.args(), mistake.message())
     }
     if io.println("{value} {from} = {converted:.2} {to}").is_err() {
