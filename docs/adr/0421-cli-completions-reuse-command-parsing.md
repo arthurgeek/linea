@@ -32,12 +32,22 @@ request is `--generate-completions shell [executable]` and the dynamic query
 is `--complete prefix [completed arguments...]`. Only the query consumes
 these internal argument positions. It emits a NUL-separated mode and literal
 candidate records, passed as data by the shells rather than evaluated as shell
-source. Both names are reserved only when a command opts in and leaves them
+source. An attached option value includes its literal option attachment, so
+the adapter completes the value and restores the attachment without mistaking
+it for a path. A pending duplicate nonrepeatable option offers no value. Both names are reserved only when a command opts in and leaves them
 unclaimed in its schema. The ordinary parser and report exit statuses keep
 their existing contracts. Schema strings used in shell registration are quoted
-for that shell. A Fish candidate containing a control separator is not printed
-through Fish's line-oriented completion API. Bash can reconstruct certain
-word-break characters through bash-completion's optional standard helper.
+for that shell. Leading-dash executable names require an explicit path;
+Zsh registrations containing `=` are refused because `compdef` interprets
+them as command-to-service mappings. Fish uses non-evaluating tokenized reads of the literal command line, keeping
+embedded newlines in a single word; a candidate containing a control separator
+is not printed through its line-oriented completion API. Bash decodes ordinary
+quotes and escapes from the shell-provided words, reconstructing adjacent
+word-break fragments when the raw line matches them. Zsh removes shell quoting
+with its own parameter flags and uses its current prefix. These adapters do
+not evaluate arbitrary shell expansions or command substitutions. Bash
+returns no candidates for expansion syntax or an ambiguous raw word boundary.
+Bash can use bash-completion's optional standard helper for word breaks.
 Bash registers file-style insertion quoting for candidates; older Bash
 versions may consequently decorate a name that also denotes a directory.
 

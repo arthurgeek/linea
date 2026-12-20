@@ -8,6 +8,7 @@ import std.testing
 pub struct Completion[A: Allocator = mem.SystemAllocator] {
     candidates: Vec[Str, A],
     free_argument: Bool,
+    attachment: Option[Str],
 }
 
 @(copyable, derive(Release, Debug, Equatable))
@@ -173,39 +174,53 @@ fn supplied_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: St
 }
 
 impl[A: Allocator] ParseState[A] {
-    fn attached_value(self: Self, matches: borrow Matches[A], prefix: Str) -> Bool {
+    // Return the literal portion that precedes an attached option value.
+    // Shells complete just the value, then restore this attachment when needed.
+    fn attachment(self: Self, matches: borrow Matches[A], prefix: Str) -> Option[Str] where carries(.Some: prefix) {
         if prefix.starts_with("--") {
             let (name, _) = prefix.split_once("=") else {
-                return false
+                return .None
             }
             if self.long_flag(name).is_some() {
-                return false
+                return .None
             }
             let option = self.long_option(name) else {
-                return false
+                return .None
             }
-            return option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)
+            if option.def.repeatable || !supplied_at(matches, option.depth, option.def.name) {
+                return prefix.slice(0, name.length() + 1)
+            }
+            return .None
         }
         if !self.option_word(prefix) {
-            return false
+            return .None
         }
         var start = UInt64(1)
         while start < prefix.length() {
             let end = character_end(prefix, start)
             let letter = prefix.slice(start, end).unwrap()
+            let rest = prefix.slice(end, prefix.length()).unwrap()
             if self.short_flag(letter).is_some() {
-                if prefix.slice(end, prefix.length()).unwrap().starts_with("=") {
-                    return false
+                if rest.starts_with("=") {
+                    return .None
                 }
                 start = end
                 continue
             }
             let option = self.short_option(letter) else {
-                return false
+                return .None
             }
-            return end < prefix.length() && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name))
+            if rest.length() > 0 && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) {
+                let value_start = if rest.starts_with("=") {
+                    end + 1
+                } else {
+                    end
+                }
+                return prefix.slice(0, value_start)
+            }
+            return .None
         }
-        false
+        .None
     }
 
     fn complete_switches(self: Self, matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
@@ -295,7 +310,7 @@ impl[A: Allocator] Command[A] {
 
     // Complete the next argument after the tokens in cursor. No application
     // callback runs: the ordinary parser handles already-entered tokens.
-    pub fn complete(self: Self, inout cursor: ArgCursor, prefix: Str) -> Result[Completion[A], CliError] where carries(.Ok: self, cursor), carries(.Err: self, cursor) {
+    pub fn complete(self: Self, inout cursor: ArgCursor, prefix: Str) -> Result[Completion[A], CliError] where carries(.Ok: self, cursor, prefix), carries(.Err: self, cursor) {
         match read self.refusal {
             Some(reason) => return .Err(.Allocation(reason)),
             None => {},
@@ -309,15 +324,19 @@ impl[A: Allocator] Command[A] {
                 _ => panic("a completion parse returned an unexpected error"),
             }
         }
-        defer var answer: Completion[A] = .{ candidates = Vec.new_in(self.allocator), free_argument = false }
+        defer var answer: Completion[A] = .{ candidates = Vec.new_in(self.allocator), free_argument = false, attachment = .None }
         if state.stopped.is_some() {
             answer.free_argument = state.missing_value && !cursor.has_next() && !state.names_switch(prefix)
             return .Ok(answer)
         }
         if !state.ended && !state.help_path {
-            if state.attached_value(borrow matches, prefix) {
-                answer.free_argument = true
-                return .Ok(answer)
+            match state.attachment(borrow matches, prefix) {
+                Some(attachment) => {
+                    answer.free_argument = true
+                    answer.attachment = .Some(attachment)
+                    return .Ok(answer)
+                },
+                None => {},
             }
             state.complete_switches(borrow matches, prefix, &answer)?
         }
@@ -331,10 +350,35 @@ impl[A: Allocator] Command[A] {
 // command that opts into this protocol.
 let fish_completion = [
     r#"function __linea_complete"#,
-    r#"    set -l words (commandline -opc)"#,
-    r#"    set -l prefix (commandline -ct)"#,
+    r#"    # Read literal shell tokens without expansion, including embedded newlines."#,
+    r#"    set -l raw (commandline -pc | string collect -N)"#,
+    r#"    set -l raw_parts (string split -r -m 1 \n -- "$raw")"#,
+    r#"    printf '%s\0' "$raw_parts[1]" | read -z -t -a -l words; or return"#,
+    r#"    set -l current_raw (commandline -ct | string collect -N)"#,
+    r#"    set -l current_parts (string split -r -m 1 \n -- "$current_raw")"#,
+    r#"    printf '%s\0' "$current_parts[1]" | read -z -t -a -l current; or return"#,
+    r#"    set -l prefix ''"#,
+    r#"    switch (count $current)"#,
+    r#"        case 1"#,
+    r#"            set prefix "$current[1]""#,
+    r#"            set -e words[-1]"#,
+    r#"        case 0"#,
+    r#"        case '*'"#,
+    r#"            return"#,
+    r#"    end"#,
+    r#"    if test (count $words) -eq 0; or string match -q -- '-*' "$words[1]""#,
+    r#"        return"#,
+    r#"    end"#,
     r#"    set -l result (command $words[1] --complete "$prefix" $words[2..-1] 2>/dev/null | string split0)"#,
     r#"    if test (count $result) -eq 0"#,
+    r#"        return"#,
+    r#"    end"#,
+    r#"    if test "$result[1]" = attached; and test (count $result) -eq 2"#,
+    r#"        set -l attachment "$result[2]""#,
+    r#"        set -l value (string replace -- "$attachment" '' "$prefix" | string collect)"#,
+    r#"        for item in (__fish_complete_path "$value")"#,
+    r#"            printf '%s%s\n' "$attachment" "$item""#,
+    r#"        end"#,
     r#"        return"#,
     r#"    end"#,
     r#"    for candidate in $result[2..-1]"#,
@@ -351,30 +395,124 @@ let fish_completion = [
 ]
 
 let bash_completion = [
+    r#"# Decode literal shell quoting, leaving expansion syntax unsupported."#,
+    r#"_linea_unquote_word() {"#,
+    r#"    local raw=$1 out= quote= ch next i"#,
+    r#"    local LC_ALL=C"#,
+    r#"    for ((i=0; i<${#raw}; i++)); do"#,
+    r#"        ch=${raw:i:1}"#,
+    r#"        if [[ $quote == "'" ]]; then"#,
+    r#"            if [[ $ch == "'" ]]; then quote=; else out+="$ch"; fi"#,
+    r#"        elif [[ $quote == '"' ]]; then"#,
+    r#"            case $ch in"#,
+    r#"                '"') quote= ;;"#,
+    r#"                '$'|'`') return 1 ;;"#,
+    r#"                \\)"#,
+    r#"                    if (( i+1 < ${#raw} )); then"#,
+    r#"                        next=${raw:i+1:1}"#,
+    r#"                        case $next in"#,
+    r#"                            '$'|'`'|'"'|\\) out+="$next"; ((i++)) ;;"#,
+    r#"                            $'\n') ((i++)) ;;"#,
+    r#"                            *) out+="$ch" ;;"#,
+    r#"                        esac"#,
+    r#"                    else out+="$ch"; fi ;;"#,
+    r#"                *) out+="$ch" ;;"#,
+    r#"            esac"#,
+    r#"        else"#,
+    r#"            case $ch in"#,
+    r#"                "'"|'"') quote=$ch ;;"#,
+    r#"                '$'|'`'|'*'|'?'|'['|'{'|'}'|'('|')'|'<'|'>'|'|'|'&'|';') return 1 ;;"#,
+    r#"                \\)"#,
+    r#"                    if (( i+1 < ${#raw} )); then"#,
+    r#"                        ((i++)); next=${raw:i:1}"#,
+    r#"                        [[ $next == $'\n' ]] || out+="$next""#,
+    r#"                    fi ;;"#,
+    r#"                *) out+="$ch" ;;"#,
+    r#"            esac"#,
+    r#"        fi"#,
+    r#"    done"#,
+    r#"    REPLY=$out"#,
+    r#"}"#,
+    r#"# Bare Bash splits at word-break characters. Reassemble only adjacent shell"#,
+    r#"# words whose raw spelling matches the line before the cursor exactly."#,
+    r#"_linea_bash_words() {"#,
+    r#"    local raw token space i last"#,
+    r#"    local LC_ALL=C"#,
+    r#"    words=()"#,
+    r#"    if [[ -z ${COMP_LINE+x} || -z ${COMP_POINT+x} ]]; then"#,
+    r#"        words=("${COMP_WORDS[@]:0:COMP_CWORD+1}")"#,
+    r#"        return 0"#,
+    r#"    fi"#,
+    r#"    raw=${COMP_LINE:0:COMP_POINT}"#,
+    r#"    for ((i=0; i<=COMP_CWORD; i++)); do"#,
+    r#"        token=${COMP_WORDS[i]-}"#,
+    r#"        space="#,
+    r#"        while [[ ${raw:0:1} == ' ' || ${raw:0:1} == $'\t' || ${raw:0:1} == $'\n' ]]; do"#,
+    r#"            raw=${raw:1}; space=yes"#,
+    r#"        done"#,
+    r#"        # The current token may stretch beyond the cursor."#,
+    r#"        if (( i == COMP_CWORD )); then"#,
+    r#"            if [[ $token == "$raw"* ]]; then token=$raw; fi"#,
+    r#"        fi"#,
+    r#"        [[ $raw == "$token"* ]] || return 1"#,
+    r#"        raw=${raw:${#token}}"#,
+    r#"        if (( ${#words[@]} > 0 )) && [[ -z $space ]]; then"#,
+    r#"            last=$((${#words[@]}-1))"#,
+    r#"            words[last]+="$token""#,
+    r#"        else"#,
+    r#"            words+=("$token")"#,
+    r#"        fi"#,
+    r#"    done"#,
+    r#"    [[ -z $raw ]]"#,
+    r#"}"#,
     r#"_linea_complete() {"#,
-    r#"    local -a words"#,
-    r#"    local cword cur mode item"#,
-    r#"    words=("${COMP_WORDS[@]}")"#,
-    r#"    cword=$COMP_CWORD"#,
-    r#"    cur=${words[cword]-}"#,
-    r#"    # Bash-completion can reconstruct words at attached '=' and ':' breaks."#,
+    r#"    local -a words decoded"#,
+    r#"    local cword cur fragment retained= mode item attachment= value REPLY i"#,
+    r#"    COMPREPLY=()"#,
+    r#"    decoded=()"#,
+    r#"    local LC_ALL=C"#,
     r#"    if declare -F _get_comp_words_by_ref >/dev/null; then"#,
     r#"        _get_comp_words_by_ref -n =: words cword cur"#,
+    r#"        words=("${words[@]:0:cword}" "$cur")"#,
+    r#"    else"#,
+    r#"        _linea_bash_words || return 0"#,
     r#"    fi"#,
-    r#"    COMPREPLY=()"#,
+    r#"    for ((i=0; i<${#words[@]}; i++)); do"#,
+    r#"        _linea_unquote_word "${words[i]}" || return 0"#,
+    r#"        decoded+=("$REPLY")"#,
+    r#"    done"#,
+    r#"    cword=$((${#decoded[@]}-1))"#,
+    r#"    (( cword >= 1 )) || return 0"#,
+    r#"    cur=${decoded[cword]}"#,
+    r#"    # Bash passes the exact replacement fragment as argument two."#,
+    r#"    if (( $# >= 2 )); then"#,
+    r#"        fragment=$2"#,
+    r#"    else"#,
+    r#"        _linea_unquote_word "${COMP_WORDS[COMP_CWORD]-}" || return 0"#,
+    r#"        fragment=$REPLY"#,
+    r#"    fi"#,
+    r#"    if [[ $cur == *"$fragment" ]]; then"#,
+    r#"        retained=${cur:0:${#cur}-${#fragment}}"#,
+    r#"    fi"#,
     r#"    mode="#,
     r#"    while IFS= read -r -d '' item; do"#,
     r#"        if [[ -z $mode ]]; then"#,
     r#"            mode=$item"#,
-    r#"        else"#,
-    r#"            COMPREPLY+=("$item")"#,
+    r#"        elif [[ $mode == attached && -z $attachment ]]; then"#,
+    r#"            attachment=$item"#,
+    r#"        elif [[ $item == "$retained"* ]]; then"#,
+    r#"            COMPREPLY+=("${item:${#retained}}")"#,
     r#"        fi"#,
-    r#"    done < <(command "${words[0]}" --complete "$cur" "${words[@]:1:cword-1}" 2>/dev/null)"#,
-    r#"    if [[ $mode == files ]]; then"#,
-    r#"        if type compopt >/dev/null 2>&1; then"#,
+    r#"    done < <(command -- "${decoded[0]}" --complete "$cur" "${decoded[@]:1:cword-1}" 2>/dev/null)"#,
+    r#"    if [[ $mode == attached || $mode == files ]]; then"#,
+    r#"        value=${cur#"$attachment"}"#,
+    r#"        if [[ -z $retained && -z $attachment ]] && type compopt >/dev/null 2>&1; then"#,
     r#"            compopt -o default 2>/dev/null || :"#,
     r#"        else"#,
-    r#"            while IFS= read -r item; do COMPREPLY+=("$item"); done < <(compgen -f -- "$cur")"#,
+    r#"            while IFS= read -r item; do"#,
+    r#"                item=$attachment$item"#,
+    r#"                if [[ $item == "$retained"* ]]; then COMPREPLY+=("${item:${#retained}}"); fi"#,
+    r#"            done < <(compgen -f -- "$value")"#,
     r#"        fi"#,
     r#"    else"#,
     r#"        compopt +o default 2>/dev/null || :"#,
@@ -385,22 +523,30 @@ let bash_completion = [
 
 let zsh_completion = [
     r#"_linea_complete() {"#,
-    r#"    local prefix=${words[CURRENT]}"#,
-    r#"    local mode item"#,
-    r#"    local -a candidates"#,
+    r#"    local prefix=${(Q)PREFIX}"#,
+    r#"    local mode item attachment="#,
+    r#"    local -a candidates completed"#,
+    r#"    local i"#,
+    r#"    for ((i=2; i<CURRENT; i++)); do"#,
+    r#"        completed+=("${(Q)words[i]}")"#,
+    r#"    done"#,
     r#"    mode="#,
     r#"    while IFS= read -r -d $'\0' item; do"#,
     r#"        if [[ -z $mode ]]; then"#,
     r#"            mode=$item"#,
+    r#"        elif [[ $mode == attached && -z $attachment ]]; then"#,
+    r#"            attachment=$item"#,
     r#"        else"#,
     r#"            candidates+=("$item")"#,
     r#"        fi"#,
-    r#"    done < <(command "${words[1]}" --complete "$prefix" "${(@)words[2,CURRENT-1]}" 2>/dev/null)"#,
+    r#"    done < <(command -- "${(Q)words[1]}" --complete "$prefix" "${(@)completed}" 2>/dev/null)"#,
     r#"    if (( ${#candidates} )); then"#,
     r#"        compadd -a candidates"#,
     r#"    fi"#,
     r#"    if [[ $mode == files ]]; then"#,
     r#"        _files"#,
+    r#"    elif [[ $mode == attached && $PREFIX == "$attachment"* ]]; then"#,
+    r#"        compset -P ${#attachment} && _files"#,
     r#"    fi"#,
     r#"    return 0"#,
     r#"}"#,
@@ -447,6 +593,12 @@ impl[A: Allocator] Command[A] {
         let executable = copy(name).unwrap_or(copy(self.name))
         if executable.length() == 0 || executable.find("\0").is_some() {
             return .Err(.InvalidValue("completion requires a nonempty executable name"))
+        }
+        if executable.starts_with("-") {
+            return .Err(.InvalidValue("completion executable names must not begin with a dash; use an explicit path"))
+        }
+        if shell == .Zsh && executable.find("=").is_some() {
+            return .Err(.InvalidValue("Zsh completion cannot register an executable name containing ="))
         }
         defer var script = String.new_in(self.allocator)
         match read shell {
@@ -530,14 +682,23 @@ impl[A: Allocator] Command[A] {
             defer let answer = self.complete(&cursor, prefix) else |error| {
                 return .Some(match read error { Allocation(_) => 1, _ => usage_status })
             }
-            if io.print(
-                if answer.free_argument {
-                    "files\0"
-                } else {
-                    "none\0"
+            match read answer.attachment {
+                Some(attachment) => {
+                    if io.print("attached\0{attachment}\0").is_err() {
+                        return .Some(1)
+                    }
                 },
-            ).is_err() {
-                return .Some(1)
+                None => {
+                    if io.print(
+                        if answer.free_argument {
+                            "files\0"
+                        } else {
+                            "none\0"
+                        },
+                    ).is_err() {
+                        return .Some(1)
+                    }
+                },
             }
             for candidate in answer.candidates.as_slice() {
                 if io.print("{*candidate}\0").is_err() {
@@ -595,10 +756,14 @@ test "completion distinguishes missing option values end of options and help pat
     let entered = ["run"]
     var attached_cursor = ArgCursor.from_slice(entered.as_slice())
     defer let attached = root.complete(&attached_cursor, "--device=me").unwrap()
-    testing.assert(attached.free_argument && attached.candidates.length() == 0, "an attached long option value was treated as a switch")?
+    testing.assert(attached.free_argument && attached.attachment == Option.Some("--device=") && attached.candidates.length() == 0, "an attached long option value was treated as a switch")?
     var short_cursor = ArgCursor.from_slice(entered.as_slice())
     defer let short = root.complete(&short_cursor, "-qdme").unwrap()
-    testing.assert(short.free_argument && short.candidates.length() == 0, "a clustered attached short value was treated as a switch")?
+    testing.assert(short.free_argument && short.attachment == Option.Some("-qd") && short.candidates.length() == 0, "a clustered attached short value was treated as a switch")?
+    let duplicate = ["run", "--device=cpu", "--device"]
+    var duplicate_cursor = ArgCursor.from_slice(duplicate.as_slice())
+    defer let refused_duplicate = root.complete(&duplicate_cursor, "m").unwrap()
+    testing.assert(!refused_duplicate.free_argument && refused_duplicate.candidates.length() == 0, "a pending duplicate nonrepeatable option offered a value")?
     let ended = ["run", "--"]
     var ended_cursor = ArgCursor.from_slice(ended.as_slice())
     defer let positional = root.complete(&ended_cursor, "--x").unwrap()
@@ -653,6 +818,29 @@ test "unknown option suggestions are scoped unique and keep the error contract" 
 }
 
 test "completion scripts quote registration names and share one parser protocol" {
+    defer let literal = Command.new("tool")
+    testing.assert(
+        match literal.completion_script(.Zsh, name: .Some("alpha=beta")) {
+            Err(InvalidValue(_)) => true,
+            Err(_) => false,
+            Ok(script) => {
+                script.release()
+                false
+            },
+        },
+        "Zsh service assignment was registered as a command name",
+    )?
+    testing.assert(
+        match literal.completion_script(.Fish, name: .Some("-p")) {
+            Err(InvalidValue(_)) => true,
+            Err(_) => false,
+            Ok(script) => {
+                script.release()
+                false
+            },
+        },
+        "leading-dash executable was accepted",
+    )?
     defer var reserved = Command.new("tool")
     &reserved.option("application", "--complete")
     testing.assert(

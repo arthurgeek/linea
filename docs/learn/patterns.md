@@ -480,7 +480,9 @@ ordinary arguments. An application using this action can generate a Fish,
 Bash or Zsh adapter with `--generate-completions fish`, `bash` or `zsh` respectively.
 An optional executable name registers a binary whose name differs from the
 command schema's. The shell invokes that binary with a partial-argument query,
-and the same parser supplies candidate data. No application work runs for a
-completion action. Existing help and invalid-argument status handling stay the
+and the same parser supplies candidate data. Literal quoting and escaped
+arguments retain their boundaries, and attached option values identify the
+part to complete. The adapters do not evaluate command substitutions. No
+application work runs for a completion action. Existing help and invalid-argument status handling stay the
 same. For an unknown long option, `report` can additionally suggest a unique
 nearby spelling in the command the parse reached.

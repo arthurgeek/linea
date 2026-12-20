@@ -1,0 +1,13 @@
+import std.cli
+import std.env
+
+fn main() -> UInt8 {
+    defer var command = cli.Command.new("probe")
+    &command.flag("quiet", "--quiet", short: .Some("-q"), global: true)
+    &command.option("device", "--device", short: .Some("-d"), global: true)
+    var child = cli.Command.new("two words")
+    &child.flag("only", "--only")
+    &child.positional("value", required: false)
+    &command.subcommand(child)
+    command.completion_action(env.args()).unwrap_or(0)
+}

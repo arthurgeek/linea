@@ -1,0 +1,28 @@
+Completion token boundaries and attached values. The native query is common to
+all adapters. Exercise each installed shell without changing its configuration.
+
+  $ linea build "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/probe.lin" -o probe
+  $ ./probe --complete '--device=me' | tr '\000' '\n'
+  attached
+  --device=
+  $ ./probe --complete '-qdme' | tr '\000' '\n'
+  attached
+  -qd
+  $ ./probe --complete 'me' --device=cpu --device | tr '\000' '\n'
+  none
+  $ ./probe --complete '--on' 'two words' "$(printf 'a\nb')" | tr '\000' '\n'
+  none
+  --only
+  $ ./probe --generate-completions fish probe > probe.fish
+  $ ./probe --generate-completions bash probe > probe.bash
+  $ ./probe --generate-completions zsh probe > probe.zsh
+  $ touch media-file
+  $ if command -v fish >/dev/null 2>&1; then fish --no-config "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/fish.fish"; fi
+  $ if test -x /bin/bash; then /bin/bash "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/bash.bash"; fi
+  $ if command -v zsh >/dev/null 2>&1; then zsh -f "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/zsh.zsh"; fi
+  $ ./probe --generate-completions zsh 'alpha=beta'
+  error: Zsh completion cannot register an executable name containing =
+  [64]
+  $ ./probe --generate-completions fish -p
+  error: completion executable names must not begin with a dash; use an explicit path
+  [64]

@@ -1197,6 +1197,7 @@ struct ParseState[A: Allocator] {
     lenient: Bool,
     completing: Bool,
     missing_value: Bool,
+    completion_value_allowed: Bool,
     stopped: Option[UInt64],
 }
 
@@ -1212,6 +1213,7 @@ fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where
         lenient,
         completing = false,
         missing_value = false,
+        completion_value_allowed = true,
         stopped = .None,
     }
 }
@@ -1225,7 +1227,7 @@ impl[A: Allocator] ParseState[A] {
         if !self.lenient || match read error { Allocation(_) => true, NotText(_) => self.completing, _ => false } {
             return .Err(error)
         }
-        self.missing_value = match read error { MissingOptionValue(_) => true, _ => false }
+        self.missing_value = self.completion_value_allowed && match read error { MissingOptionValue(_) => true, _ => false }
         self.stopped = .Some(depth)
         .Ok(())
     }
@@ -1334,6 +1336,15 @@ impl[A: Allocator] ParseState[A] {
         false
     }
 
+    // Completion must not offer a value for a duplicate nonrepeatable option,
+    // even though the ordinary parser reports a missing value before checking
+    // duplication. The strict parse's error ordering stays unchanged.
+    fn note_completion_value(inout self: Self, scoped: ScopedOption) {
+        if self.completing {
+            self.completion_value_allowed = scoped.def.repeatable || !self.supplied(scoped.depth, scoped.def.name)
+        }
+    }
+
     // Take the next argument as the value of `flag`. A missing argument, or
     // one that `names_switch` reads as a switch, is `MissingOptionValue`.
     fn take_value(self: Self, flag: Str, inout cursor: ArgCursor) -> Result[Str, CliError] where carries(.Ok: cursor), carries(.Err: flag, cursor) {
@@ -1388,6 +1399,7 @@ impl[A: Allocator] ParseState[A] {
         let scoped = self.long_option(long) else {
             return .Err(.UnknownOption(copy(arg)))
         }
+        &self.note_completion_value(scoped)
         let value = match attached {
             Some(v) => v,
             None => self.take_value(scoped.def.long, &cursor)?,
@@ -1417,6 +1429,7 @@ impl[A: Allocator] ParseState[A] {
             let scoped = self.short_option(letter) else {
                 return .Err(.UnknownOption(copy(arg)))
             }
+            &self.note_completion_value(scoped)
             // The value is the rest of the argument, after an `=` if one
             // follows the letter, or else the next argument.
             let rest = arg.slice(end, arg.length()).unwrap()
