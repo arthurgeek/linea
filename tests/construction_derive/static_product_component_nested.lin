@@ -1,0 +1,15 @@
+trait Schema {
+    fn register()
+}
+
+template impl Schema where reflect.target: struct {
+    fn register() {
+        for _component in reflect.product.components {
+            for _inner in reflect.product.components {}
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

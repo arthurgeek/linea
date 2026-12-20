@@ -1,0 +1,60 @@
+import std.cli
+import std.text
+
+use cli.ArgCursor
+use cli.CliError
+use cli.Command
+use cli.Matches
+use text.Parse
+
+trait Arguments {
+    fn command() -> Command
+
+    fn decode(matches: Matches) -> Result[Self, CliError] where carries(.Err: matches)
+}
+
+template impl Arguments where reflect.target: struct, reflect.components: Parse + Release {
+    fn command() -> Command {
+        var command = Command.new("render")
+        for component in reflect.product.components {
+            &command.option(component.name, "--{component.name}", required: true)
+        }
+        command
+    }
+
+    fn decode(matches: Matches) -> Result[Self, CliError] where carries(.Err: matches) {
+        let decoded: Self = reflect.construct(
+            reflect.product,
+            |component| {
+                defer let field: component.Type = matches.get(component.name)?
+                field
+            },
+            {},
+        )
+        .Ok(decoded)
+    }
+}
+
+@derive(Arguments)
+struct Options {
+    steps: UInt64,
+    rate: Float32,
+}
+
+fn main() -> UInt8 {
+    defer let command = Options.command()
+    defer let help = command.usage().unwrap()
+    if help.view().find("--steps <value>").is_none() || help.view().find("--rate <value>").is_none() {
+        return 1
+    }
+    let args = ["--rate", "0.5", "--steps", "12"]
+    var cursor = ArgCursor.from_slice(args.as_slice())
+    defer let matches = command.parse(&cursor).unwrap()
+    let decoded: Result[Options, CliError] = Arguments.decode(matches)
+    let options = decoded.unwrap()
+    if options.steps == 12 && options.rate == 0.5 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,5 @@
+error[T-Reflection]: state `reflect.target: struct` in the template
+ --> tests/construction_derive/static_product_requires_struct_target.lin:7:27
+  |
+7 |         for _component in reflect.product.components {}
+  |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^ product traversal requires a struct target

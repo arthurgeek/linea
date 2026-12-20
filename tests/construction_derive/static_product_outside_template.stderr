@@ -1,0 +1,5 @@
+error[T-Reflection]: walk product components outside reflected cases and component loops
+ --> tests/construction_derive/static_product_outside_template.lin:2:23
+  |
+2 |     for _component in reflect.product.components {}
+  |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^ this product traversal has no valid lexical template context
