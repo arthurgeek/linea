@@ -2899,7 +2899,7 @@ queue of payments with a lent walk, the [savings
 planner](../../examples/savings_planner.lin) sums a range, the [parcel
 manifest](../../examples/parcel_manifest.lin) filters and collects a shipment,
 the [upcoming leap years](../../examples/upcoming_leap_years.lin) are taken
-from a walk of years that never ends, the [trail
+from a lazy walk of representable years, the [trail
 profile](../../examples/trail_profile.lin) reports a hike with `windows`,
 `scan`, `peekable` and `rev`. The [uptime report](../../examples/uptime_report.lin)
 reads a log of health checks as JSON Lines and writes a summary for each
