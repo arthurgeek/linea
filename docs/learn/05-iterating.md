@@ -762,7 +762,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Discardable`, and `Payment` does not 
 22  |     for (payment, till) in payments.zip(tills.as_slice()) {
     |                                     ^^^ `zip` may dispose of a `Payment`, so it requires the type to be Discardable; give the value to an operation that keeps it, or settle it before. `zip` draws an item from the first sequence before asking the second, and if the second sequence ends first it disposes of that first item, so the first sequence's items must be Discardable; zip in the other order, with the sequence whose items are Discardable first, or walk both sequences by hand
    ::: std/iter/iter.lin
-414 |         Self.Iter.Item: Discardable
+420 |         Self.Iter.Item: Discardable
     |         -------------- required by this `where` clause
 ```
 
@@ -930,7 +930,7 @@ error[T-Equal]: `S.Iter.Item` must be the same type as `Self.Iter.Item`, and her
 8   |     for count in morning.as_slice().chain(evening.as_slice()) {
     |                                     ^^^^^ `chain` hands out the second sequence's items as the first's, so both must yield one type; `map` one of them to the other's item first
    ::: std/iter/iter.lin
-448 |         S.Iter.Item == Self.Iter.Item
+473 |         S.Iter.Item == Self.Iter.Item
     |         ----------------------------- required by this `where` clause
 ```
 
@@ -1256,7 +1256,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Additive`, and `borrow UInt64` does n
 5   |     let total = prices.as_slice().sum()
     |                                   ^^^ only the library, which declares `Additive`, may implement it for `borrow UInt64`; pass a value whose type implements it
    ::: std/iter/iter.lin
-652 |         Self.Iter.Item: num.Additive
+677 |         Self.Iter.Item: num.Additive
     |         -------------- required by this `where` clause
 ```
 
@@ -1385,7 +1385,7 @@ error[T-Bound]: `Self.Iter` requires `DoubleEnded`, and `Countdown` does not imp
 18  |     for n in (Countdown { left = 3 }).rev() {
     |                                       ^^^ implement it for that type
    ::: std/iter/iter.lin
-564 |         Self.Iter: DoubleEnded
+589 |         Self.Iter: DoubleEnded
     |         --------- required by this `where` clause
 ```
 
@@ -1638,7 +1638,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Discardable`, and `Payment` does not 
 24  |         .filter([limit] |payment| payment.cents <= limit)
     |          ^^^^^^ `filter` may dispose of a `Payment`, so it requires the type to be Discardable; give the value to an operation that keeps it, or settle it before
    ::: std/iter/iter.lin
-353 |         Self.Iter.Item: Discardable
+359 |         Self.Iter.Item: Discardable
     |         -------------- required by this `where` clause
 ```
 
@@ -2017,7 +2017,7 @@ error[S-Mutation]: this argument is mutated, so it is marked `&`
 31  |     let total = order.as_slice().map(|sink line| line.cents * line.quantity).fold(0, adding)
     |                                                                                      ^^^^^^ expected `&` here
    ::: std/iter/iter.lin
-882 |     ](sink self: Self, sink initial: A, inout combine: F) -> A where
+907 |     ](sink self: Self, sink initial: A, inout combine: F) -> A where
     |                                               ------- declared `inout`
 ```
 
