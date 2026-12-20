@@ -72,55 +72,6 @@ impl[A: Allocator] json.Decode[A] for Author[A] {
     }
 }
 
-// The URL a `Link` header names as `rel="next"`: GitHub pages a long list
-// and names the page after this one, and the last, as
-// `<https://…&page=2>; rel="next", <https://…&page=5>; rel="last"`. The last
-// page names no next one.
-pub fn next_link(link: Str) -> Option[Str] where carries(.Some: link) {
-    for entry in link.split(",").unwrap() {
-        let (target, parameters) = entry.split_once(";") else {
-            continue
-        }
-        let url = target.trim_ascii()
-        if url.starts_with("<") && url.ends_with(">") && has_next_relation(parameters) {
-            return url.slice(1, url.length() - 1)
-        }
-    }
-    .None
-}
-
-test "the next page is the link whose relation is next" {
-    let link = r#"<http://api.test/repos/a/b/issues?page=2>; rel="next", <http://api.test/repos/a/b/issues?page=5>; rel="last""#
-    testing.assert_eq(next_link(link), Option.Some("http://api.test/repos/a/b/issues?page=2"), "the next page changed")?
-    testing.assert_eq(next_link(r#"<http://api.test/x?page=1>; rel="first", <http://api.test/x?page=4>; rel="prev""#), .None, "the last page named a next one")?
-    testing.assert_eq(next_link(""), .None, "an empty header named a page")?
-    .Ok(())
-}
-
-// Whether the parameters after a link's URL say `rel="next"`. A relation may
-// list several types separated by spaces.
-fn has_next_relation(parameters: Str) -> Bool {
-    for parameter in parameters.split(";").unwrap() {
-        let (name, value) = parameter.split_once("=") else {
-            continue
-        }
-        if name.trim_ascii().equals_ascii_folded("rel") {
-            let quoted = value.trim_ascii()
-            let types = if quoted.starts_with(r#"""#) && quoted.ends_with(r#"""#) && quoted.length() >= 2 {
-                quoted.slice(1, quoted.length() - 1).unwrap()
-            } else {
-                quoted
-            }
-            for kind in types.split(" ").unwrap() {
-                if kind.equals_ascii_folded("next") {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
 // What fetching a repository's open issues found: the issues in the order
 // GitHub listed them, how many pages that took, and the rate limit GitHub
 // reported with the last page: requests left in the current window and the
@@ -169,110 +120,54 @@ let page_seconds: UInt64 = 30
 // most `max_pages` pages of 100, sending `token` as a bearer token when
 // there is one. Each page's `Link` header names the next.
 pub fn fetch_open_issues(inout client: http.Client, api: Str, repo: Str, token: Option[Str], max_pages: UInt64) -> Result[Report, FetchError] {
-    let first = fmt.render_owned("{api}/repos/{repo}/issues?state=open&per_page=100")?
-    var report = Report { issues = mem.Vec.new(), pages = 0, remaining = .None, resets_at = .None }
-    let fetched = fetch_pages(&client, api, first, token, max_pages, &report)
-    match fetched {
-        Ok(_) => .Ok(report),
-        Err(error) => {
-            report.release()
-            .Err(error)
-        },
+    let (owner, name) = repo.split_once("/") else {
+        return .Err(.Request(.InvalidRequest))
     }
-}
-
-// Follow at most the requested number of pages, retaining one URL between
-// requests. A Link cycle is bounded by the same page limit.
-fn fetch_pages(inout client: http.Client, api: Str, sink first: String, token: Option[Str], max_pages: UInt64, inout report: Report) -> Result[(), FetchError] {
-    defer var current = first
-    for _ in UInt64(0)..max_pages {
-        // Only the configured API origin is allowed to receive the token.
-        let sent: Option[Str] = if same_origin(api, current.view()) {
-            copy(token)
-        } else {
-            .None
-        }
-        let next = fetch_page(&client, current.view(), sent, &report)?
-        report.pages += 1
-        let following = next else {
+    if name.find("/").is_some() {
+        return .Err(.Request(.InvalidRequest))
+    }
+    let base = http.Url.parse(api) else |error| {
+        return .Err(.Request(.Url(error)))
+    }
+    let origin = base.origin()
+    defer let first = http.ClientRequest.new("GET", api)?.with_path_segment("repos")?.with_path_segment(owner)?.with_path_segment(name)?.with_path_segment("issues")?.with_query("state", "open")?.with_query("per_page", 100)?
+    defer var pages = http.LinkPages.new(first.url(), max_pages)?
+    defer var report = Report { issues = mem.Vec.new(), pages = 0, remaining = .None, resets_at = .None }
+    // The CLI warns before an explicitly selected HTTP API sends credentials.
+    // The scoped builder adds them only for the API origin, even if the
+    // pages lead away from it and then return.
+    let prepare = [origin, token] |url: Str| -> Result[http.ClientRequest, http.ClientError] {
+        http.ClientRequest.new("GET", url)?.with_header("User-Agent", "linea-github-issues")?.with_header("Accept", "application/vnd.github+json")?.with_header("X-GitHub-Api-Version", "2022-11-28")?.with_scoped_bearer(origin, token, allow_plaintext: true)
+    }
+    while true {
+        let response = &pages.next(&client, prepare, deadline: time.Deadline.after(time.Duration.from_seconds(page_seconds)))? else {
             break
         }
-        mem.replace(&current, following).release()
-    }
-    .Ok(())
-}
-
-// Whether two URLs name the same scheme, host and port.
-fn same_origin(first: Str, second: Str) -> Bool {
-    match (http.Url.parse(first), http.Url.parse(second)) {
-        (Ok(a), Ok(b)) => a.origin() == b.origin(),
-        _ => false,
-    }
-}
-
-test "only a url on the API's own origin is sent the token" {
-    testing.assert(same_origin("http://127.0.0.1:8080", "http://127.0.0.1:8080/repos/a/b/issues?page=2"), "the API's own page was another origin")?
-    testing.assert(!same_origin("http://127.0.0.1:8080", "http://elsewhere.test/repos/a/b/issues?page=2"), "another host was the API's origin")?
-    .Ok(())
-}
-
-// Fetch the page at `url`, add its issues to `report` with the rate limit
-// it reported, and answer the next page's URL, if any.
-fn fetch_page(inout client: http.Client, url: Str, token: Option[Str], inout report: Report) -> Result[Option[String], FetchError] {
-    // GitHub refuses a request without a `User-Agent`, and answers in the
-    // version of its API that `X-GitHub-Api-Version` names. Each `with_`
-    // call answers the request with one more header, and releases it if the
-    // header is refused, so one `?` ends the chain.
-    var request = http.ClientRequest.new("GET", url)?.with_header("User-Agent", "linea-github-issues")?.with_header("Accept", "application/vnd.github+json")?.with_header("X-GitHub-Api-Version", "2022-11-28")?
-    match read token {
-        Some(secret) => request = request.with_header("Authorization", "Bearer {secret}")?,
-        None => {},
-    }
-    // One deadline bounds the page: connecting, the TLS handshake and
-    // reading its body together.
-    let response = &client.send(request, deadline: time.Deadline.after(time.Duration.from_seconds(page_seconds)))?
-    let status = response.status().code()
-    report.remaining = number_header(response, "X-RateLimit-Remaining")
-    report.resets_at = number_header(response, "X-RateLimit-Reset")
-    if status != 200 {
-        &client.discard(response)
-        return .Err(.Status(status))
-    }
-    defer var next: Option[String] = match response.header("Link") {
-        Some(link) => match next_link(link) {
-            Some(url) => {
-                let owned = url.to_owned() else |error| {
-                    &client.discard(response)
-                    return .Err(.Allocation(error))
-                }
-                .Some(owned)
+        let status = response.status().code()
+        report.remaining = number_header(response, "X-RateLimit-Remaining")
+        report.resets_at = number_header(response, "X-RateLimit-Reset")
+        if status != 200 {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        let decoded = &client.read_json[mem.Vec[Issue[mem.SystemAllocator]]](response, max_page_bytes)
+        let issues = match decoded {
+            Ok(value) => value,
+            Err(Read(error)) => return .Err(.Request(error)),
+            Err(Decode(error)) => {
+                error.release()
+                return .Err(.NotIssues)
             },
-            None => .None,
-        },
-        None => .None,
+        }
+        defer var pending = issues.drain()
+        for issue in &pending {
+            let _ = &report.issues.push(issue).settled() else |_| {
+                return .Err(.Request(.Allocation))
+            }
+        }
+        report.pages += 1
     }
-    let body = match &client.read_text(response, max_page_bytes) {
-        Ok(body) => body,
-        Err(error) => {
-            return .Err(.Request(error))
-        },
-    }
-    let decoded: Result[mem.Vec[Issue[mem.SystemAllocator], mem.SystemAllocator], json.DecodeError] = json.decode(body.view())
-    body.release()
-    let issues = match decoded {
-        Ok(issues) => issues,
-        Err(error) => {
-            error.release()
-            return .Err(.NotIssues)
-        },
-    }
-    // `drain` hands each issue over once; walking it lent and releasing it
-    // after settles whatever a failed push would leave.
-    defer var pending = issues.drain()
-    for issue in &pending {
-        &report.issues.push(issue).settled()?
-    }
-    .Ok(mem.replace(&next, .None))
+    .Ok(report)
 }
 
 // A header's value read as a whole number, or `.None` when it is absent or
@@ -315,6 +210,7 @@ test "pagination stops at zero, one and the limit of a Link cycle" {
     defer let empty = fetch_open_issues(&client, "http://127.0.0.1:1", "linea-lang/linea", .None, max_pages: 0).unwrap()
     testing.assert_eq(empty.pages, UInt64(0), "zero pages")?
     testing.assert_eq(empty.issues.length(), UInt64(0), "zero issues")?
+    testing.assert_eq(client.outstanding(), UInt64(0), "zero pages opened a response")?
     defer let one = fetched_from_recording(token: .Some("test-token"), secure: false, max_pages: 1).unwrap()
     testing.assert_eq(one.pages, UInt64(1), "one page")?
     testing.assert_eq(one.issues.length(), UInt64(2), "first page issues")?
@@ -414,7 +310,7 @@ fn recorded_api(cycle: Bool = false) -> http.Router[()] {
     router
 }
 
-// The same server over HTTPS, whose `Link` header names `https` pages.
+// The same server over HTTPS, whose relative Link uses the request origin.
 fn recorded_api_over_tls() -> http.Router[()] {
     var router = http.Router.new()
     &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues_over_tls).unwrap()
@@ -423,22 +319,21 @@ fn recorded_api_over_tls() -> http.Router[()] {
 
 fn recorded_issues[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
     let _ = borrow body
-    recorded_page(request, "http")
+    recorded_page(request)
 }
 
 fn recorded_issues_cycle[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
     let _ = borrow body
-    recorded_page(request, "http", cycle: true)
+    recorded_page(request, cycle: true)
 }
 
 fn recorded_issues_over_tls[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
     let _ = borrow body
-    recorded_page(request, "https")
+    recorded_page(request)
 }
 
-// Answer `request` with the recorded page it asks for, naming the next page
-// under `scheme`.
-fn recorded_page[P: Allocator](request: http.Request[P], scheme: Str, cycle: Bool = false) -> Result[http.Response[P], http.Error[P]] where carries(request) {
+// Answer `request` with a recorded page, naming the next page relatively.
+fn recorded_page[P: Allocator](request: http.Request[P], cycle: Bool = false) -> Result[http.Response[P], http.Error[P]] where carries(request) {
     if request.header("Authorization") != Option.Some("Bearer test-token") {
         return .Err(http.error(request, .Unauthorized, "Bad credentials"))
     }
@@ -462,8 +357,7 @@ fn recorded_page[P: Allocator](request: http.Request[P], scheme: Str, cycle: Boo
     )?
     &response.set_header("X-RateLimit-Reset", "1795180800")?
     if !second || cycle {
-        let host = request.header("Host").unwrap_or("")
-        &response.set_header("Link", "<{scheme}://{host}/repos/linea-lang/linea/issues?state=open&per_page=100&page=2>; rel=\"next\", <{scheme}://{host}/repos/linea-lang/linea/issues?state=open&per_page=100&page=2>; rel=\"last\"")?
+        &response.set_header("Link", r#"<?state=open&per_page=100&page=2>; rel="next", <?state=open&per_page=100&page=2>; rel="last""#)?
     }
     .Ok(response)
 }

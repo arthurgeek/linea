@@ -1,0 +1,168 @@
+import std.fmt
+import std.mem
+import std.testing
+import std.time
+
+// Separate Link values on a comma only outside an angle-bracketed URL or
+// quoted parameter. A semicolon inside either is part of its value.
+fn link_boundary(text: Str, separator: UInt8) -> UInt64 {
+    var angle = false
+    var quoted = false
+    var escaped = false
+    for index in UInt64(0)..text.length() {
+        let byte = text.byte(index).unwrap()
+        if escaped {
+            escaped = false
+        } else if quoted {
+            if byte == 92 {
+                escaped = true
+            } else if byte == 34 {
+                quoted = false
+            }
+        } else if angle {
+            if byte == 62 {
+                angle = false
+            }
+        } else if byte == separator {
+            return index
+        } else if byte == 60 {
+            angle = true
+        } else if byte == 34 {
+            quoted = true
+        }
+    }
+    text.length()
+}
+
+fn link_has_next(parameters: Str) -> Bool {
+    var rest = copy(parameters)
+    while rest.length() > 0 {
+        let boundary = link_boundary(rest, 59)
+        let parameter = rest.slice(0, boundary).unwrap()
+        match parameter.split_once("=") {
+            Some((name, value)) => {
+                if name.trim_ascii().equals_ascii_folded("rel") {
+                    let quoted = value.trim_ascii()
+                    let types = if quoted.length() >= 2 && quoted.starts_with(r#"""#) && quoted.ends_with(r#"""#) {
+                        quoted.slice(1, quoted.length() - 1).unwrap()
+                    } else {
+                        quoted
+                    }
+                    for kind in types.split(" ").unwrap() {
+                        if kind.equals_ascii_folded("next") {
+                            return true
+                        }
+                    }
+                }
+            },
+            None => {},
+        }
+        if boundary == rest.length() {
+            break
+        }
+        rest = rest.slice(boundary + 1, rest.length()).unwrap()
+    }
+    false
+}
+
+// The target of the first Link value naming the relation `next`. Unrelated
+// and malformed values are ignored. Returns a borrowed URL reference.
+pub fn next_link(link: Str) -> Option[Str] where carries(.Some: link) {
+    var rest = copy(link)
+    while rest.length() > 0 {
+        let boundary = link_boundary(rest, 44)
+        let entry = rest.slice(0, boundary).unwrap().trim_ascii()
+        let end = link_boundary(entry, 59)
+        if end < entry.length() {
+            let url = entry.slice(0, end).unwrap().trim_ascii()
+            if url.length() >= 2 && url.starts_with("<") && url.ends_with(">") && link_has_next(entry.slice(end + 1, entry.length()).unwrap()) {
+                return url.slice(1, url.length() - 1)
+            }
+        }
+        if boundary == rest.length() {
+            break
+        }
+        rest = rest.slice(boundary + 1, rest.length()).unwrap()
+    }
+    .None
+}
+
+test "link pagination recognizes relative targets and quoted delimiters" {
+    testing.assert_eq(next_link(r#"</a?x=1,2;3>; title="a;b,c"; rel="next previous", </last>; rel="last""#), .Some("/a?x=1,2;3"), "link delimiters changed the URL")?
+    testing.assert_eq(next_link(r#"</unused>; title="rel=next"; rel="last", <?page=2>; rel=next"#), .Some("?page=2"), "an unrelated parameter selected a page")?
+    testing.assert_eq(next_link(r#"</last>; rel="last""#), .None, "a last page led to another page")?
+    testing.assert_eq(next_link("malformed"), .None, "malformed link supplied a target")
+}
+
+// A bounded stream of Link pages. Only the next URL is stored. Each request
+// is made by the caller's factory, so headers and origin-scoped credentials
+// are constructed anew. A returned response is settled through the client
+// before asking for another page, under the usual ClientResponse contract.
+@(opaque, derive(Release))
+struct LinkPages[A: Allocator = mem.SystemAllocator] {
+    allocator: A,
+    next_url: Option[String[A]],
+    remaining: UInt64,
+}
+
+impl LinkPages[mem.SystemAllocator] {
+    pub fn new[U: Display](first: U, max_pages: UInt64) -> Result[LinkPages[mem.SystemAllocator], ClientError] {
+        LinkPages.new_in(mem.system(), first, max_pages)
+    }
+}
+
+impl[A: Allocator] LinkPages[A] {
+    pub fn new_in[U: Display](allocator: A, first: U, max_pages: UInt64) -> Result[LinkPages[A], ClientError] where carries(.Ok: allocator) {
+        defer let first_url = fmt.render_owned_in(allocator, first) else |_| {
+            return .Err(.Allocation)
+        }
+        let _ = Url.parse(first_url.view()) else |error| {
+            return .Err(.Url(error))
+        }
+        .Ok(.{ allocator = copy(allocator), next_url = .Some(first_url), remaining = max_pages })
+    }
+
+    // The limit is checked before issuing a request, including a zero limit.
+    // Relative next links resolve against the actual URL after redirects. A
+    // response other than 200 is returned normally and ends pagination.
+    // A request or cursor failure settles any response it has obtained.
+    pub fn next[F: fn(url: Str) -> Result[ClientRequest[A], ClientError]](inout self: Self, inout client: Client[A], prepare: F, deadline: time.Deadline = time.never) -> Result[Option[ClientResponse[A]], ClientError] where carries(.Ok: client), retains(self: self) {
+        if self.remaining == 0 {
+            return .Ok(.None)
+        }
+        let current = mem.exchange(&self.next_url, .None) else {
+            return .Ok(.None)
+        }
+        defer let url = current
+        let request = prepare(url.view())?
+        let response = &client.send(request, deadline)?
+        self.remaining -= 1
+        let code = response.status().code()
+        if self.remaining > 0 && code == 200 {
+            let next = page_link(self.allocator, response) else |error| {
+                &client.discard(response)
+                return .Err(error)
+            }
+            mem.exchange(&self.next_url, next).release()
+        }
+        .Ok(.Some(response))
+    }
+}
+
+// Examine every Link header in order, resolving the first next relation.
+fn page_link[A: Allocator](allocator: A, response: ClientResponse[A]) -> Result[Option[String[A]], ClientError] where carries(.Ok: allocator) {
+    for header in response.headers() {
+        if header.name.equals_ascii_folded("Link") {
+            let target = next_link(header.value) else {
+                continue
+            }
+            let base = Url.parse(response.url()).unwrap()
+            return match resolve_url_in(allocator, base, target) {
+                Ok(url) => .Ok(.Some(url)),
+                Err(Url(error)) => .Err(.Url(error)),
+                Err(Allocation) => .Err(.Allocation),
+            }
+        }
+    }
+    .Ok(.None)
+}
