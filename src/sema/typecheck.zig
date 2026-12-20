@@ -84,6 +84,7 @@ const Fold = union(enum) {
     string: []const u8,
     truth: bool,
     aggregate: constfold.ConstantId,
+    floating: u64,
 
     /// What the routine that folds a constant expression wherever one is read
     /// answered, preserving the value's domain.
@@ -92,6 +93,7 @@ const Fold = union(enum) {
             .not_constant => .not_constant,
             .absent => .absent,
             .integer => |n| .{ .value = n },
+            .floating => |bits| .{ .floating = bits },
             .truth => |b| .{ .truth = b },
             .string => |literal| .{ .string = literal },
             .aggregate => |id| .{ .aggregate = id },
@@ -11751,7 +11753,7 @@ const Checker = struct {
                 _ = try self.refuseUncountedLength(length);
                 return null;
             } else v,
-            .truth, .string, .aggregate => {
+            .truth, .string, .aggregate, .floating => {
                 _ = try self.refuseUncountedLength(length);
                 return null;
             },
@@ -15818,13 +15820,16 @@ const Checker = struct {
         for (self.open_types.pending.items[start..]) |waiting| {
             const t = self.open_types.settled(waiting.v).?;
             if (waiting.rule == .float_literal) {
-                const literal = self.literalSpelling(waiting.expr, .float_literal).?.literal;
+                const literal = self.ast.literalSpelling(waiting.expr, .float_literal).?.literal;
                 const text = self.ast.tokenText(self.ast.exprMain(literal));
                 const rounded = roundFloatLiteral(text, t.floatBits().?).?;
                 if (rounded.refusal) |refusal| {
                     if ((try reported.getOrPut(self.gpa, waiting.expr)).found_existing) continue;
                     _ = try self.reportFloatLiteralRange(waiting.expr, t, refusal, try self.chosenLabel(waiting.v));
-                } else try self.literal_values.put(self.gpa, literal, .{ .float = rounded.value });
+                } else {
+                    try self.literal_values.put(self.gpa, literal, .{ .float = rounded.value });
+                    self.folds.set(literal, .{ .floating = @bitCast(rounded.value) });
+                }
                 continue;
             }
             if (self.waitingFits(waiting, t)) continue;
@@ -16010,7 +16015,7 @@ const Checker = struct {
     fn waitingFits(self: *const Checker, waiting: open_types_mod.Pending, t: TypeId) bool {
         if (waiting.rule == .float_literal) {
             const bits = t.floatBits() orelse return false;
-            const literal = self.literalSpelling(waiting.expr, .float_literal).?.literal;
+            const literal = self.ast.literalSpelling(waiting.expr, .float_literal).?.literal;
             const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(literal)), bits).?;
             return rounded.refusal == null;
         }
@@ -19214,7 +19219,28 @@ const Checker = struct {
         var names = self.res.nameSites();
         names.scalar_ctx = self;
         names.bitwise_max = bitwiseMaximum;
+        names.float_literal = checkedFloatLiteral;
         return constfold.foldConstant(self.gpa, self.ast, names, &self.folded, id);
+    }
+
+    fn checkedFloatLiteral(context: *const anyopaque, id: ExprId) ?u64 {
+        const self: *Checker = @ptrCast(@alignCast(@constCast(context)));
+        const ty = self.builder.exprType(id);
+        if (ty.isFloat()) {
+            const value = self.literal_values.get(id) orelse return null;
+            return @as(u64, @bitCast(value.float));
+        }
+        // An open literal may already have a chosen width while finishing
+        // its pending range check. Round its written text at that width,
+        // never the provisional binary64 approximation.
+        const variable = switch (self.builder.get(ty)) {
+            .open_float => |open| open,
+            else => return null,
+        };
+        const settled = self.open_types.settled(variable) orelse return null;
+        const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(id)), settled.floatBits().?) orelse return null;
+        if (rounded.refusal != null) return null;
+        return @as(u64, @bitCast(rounded.value));
     }
 
     fn bitwiseMaximum(context: *const anyopaque, id: ExprId) ?i128 {
@@ -19268,6 +19294,7 @@ const Checker = struct {
         errdefer self.gpa.free(plan.fields);
         switch (stored) {
             .integer => if (ty.integerInfo() == null) return .refused,
+            .floating => if (!ty.isFloat()) return .refused,
             .truth => if (shape != .boolean) return .refused,
             .string => {},
             .unit => if (shape != .unit) return .refused,
@@ -19785,8 +19812,11 @@ const Checker = struct {
                 }
 
                 const t = self.binding_types.get(target);
+                // Context can settle an inferred numeric binding before its
+                // reference asks for the checked constant value.
+                const settled = try self.expect(id, t, expected);
                 self.folds.set(id, .of(try self.worth(id)));
-                break :blk try self.expect(id, t, expected);
+                break :blk settled;
             },
 
             .grouped => blk: {
@@ -20136,9 +20166,9 @@ const Checker = struct {
     /// type holds it. A literal an expected float type reaches is checked now;
     /// any other is open, settled by its uses, and checked by
     /// `checkSettledRanges` once its type is final. Its rounded value is
-    /// retained for emission without admitting floats as constant expressions.
+    /// retained for emission and checked constant expressions.
     fn checkFloatLiteral(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
-        self.folds.set(id, .not_constant);
+        self.folds.set(id, .absent);
         const written = if (self.negated_float != ExprId.none) self.negated_float else id;
         self.negated_float = .none;
 
@@ -20158,6 +20188,7 @@ const Checker = struct {
                 return try self.record(id, .poison);
             }
             try self.literal_values.put(self.gpa, id, .{ .float = rounded.value });
+            self.folds.set(id, .{ .floating = @bitCast(rounded.value) });
             return try self.record(id, want);
         };
 
@@ -20183,7 +20214,7 @@ const Checker = struct {
     /// infinity, or a nonzero one that rounds to zero. `written` is the
     /// literal or a negation of it, and the report names the signed value.
     fn reportFloatLiteralRange(self: *Checker, written: ExprId, t: TypeId, refusal: FloatLiteralRefusal, origin: ?Label) std.mem.Allocator.Error!TypeId {
-        const spelling = self.literalSpelling(written, .float_literal).?;
+        const spelling = self.ast.literalSpelling(written, .float_literal).?;
         const message = try std.fmt.allocPrint(self.sink.arena, "`{s}` cannot hold {s}{s}", .{
             (try self.typeName(t)),
             if (spelling.negated) "-" else "",
@@ -20346,7 +20377,7 @@ const Checker = struct {
         // has to happen before the range check, not after.
         // A float literal under negations is reported as the whole written
         // value, so `--1e39` names 1e39 and spans both signs, as `--128` does.
-        const outermost = self.negated_float == ExprId.none and self.literalSpelling(id, .float_literal) != null;
+        const outermost = self.negated_float == ExprId.none and self.ast.literalSpelling(id, .float_literal) != null;
         if (outermost) self.negated_float = id;
         defer if (outermost) {
             self.negated_float = .none;
@@ -20485,7 +20516,7 @@ const Checker = struct {
         // again to the target. Any other operand keeps its own type, so a
         // binding or a sum of literals converted to `Float32` is a `Float64`
         // narrowed.
-        const literal_target: ?Expected = if (target.isFloat() and self.literalSpelling(operand, .float_literal) != null) .{
+        const literal_target: ?Expected = if (target.isFloat() and self.ast.literalSpelling(operand, .float_literal) != null) .{
             .ty = target,
             .at = .{ .file = self.ast.fileOfExpr(self.ast.call(id).callee), .span = self.ast.exprSpan(self.ast.call(id).callee) },
             .reason = .conversion,
@@ -20522,11 +20553,19 @@ const Checker = struct {
             return self.expect(id, target, expected);
         }
 
-        // A conversion to a float is defined for every value and may round,
-        // so there is no range to test. It also never folds: the table holds
-        // an integer, and the result is not one.
+        // A conversion naming a float literal settles it at the target
+        // width, without another rounding. Other numeric conversions involving
+        // floats retain their runtime semantics.
         if (target.isFloat()) {
-            self.foldFailed(id, &.{operand});
+            if (literal_target != null) {
+                self.folds.set(id, self.folds.get(operand));
+            } else {
+                try self.markNotConstant(id);
+            }
+            return self.expect(id, target, expected);
+        }
+        if (from.isFloat()) {
+            try self.markNotConstant(id);
             return self.expect(id, target, expected);
         }
 
@@ -32280,23 +32319,6 @@ const Checker = struct {
         return true;
     }
 
-    const LiteralSpelling = struct { literal: ExprId, negated: bool };
-
-    /// The literal of the kind `literal` names that an expression is under
-    /// any parentheses and negations, which the literal and negation checks
-    /// type from the position alone, and whether an odd number of negations
-    /// applies to it. Null where the expression is not one.
-    fn literalSpelling(self: *const Checker, id: ExprId, literal: node.Expr.Tag) ?LiteralSpelling {
-        var at = self.ast.withoutGroups(id);
-        var negated = false;
-        while (self.ast.exprTag(at) == .negate) {
-            negated = !negated;
-            at = self.ast.withoutGroups(self.ast.unaryOperand(at));
-        }
-        if (self.ast.exprTag(at) != literal) return null;
-        return .{ .literal = at, .negated = negated };
-    }
-
     /// A bracket over a container: the place that type's `Index` implementation
     /// projects, and the element that implementation bound.
     ///
@@ -32329,7 +32351,7 @@ const Checker = struct {
         // none the literal keeps `UInt64`, and the missing implementation is
         // reported as for any other key. Anything else settles on its own,
         // and what it settled to is the key.
-        const spelling = self.literalSpelling(b.rhs, .int_literal);
+        const spelling = self.ast.literalSpelling(b.rhs, .int_literal);
         const literal_key: ?Expected = if (spelling != null) blk: {
             const inferred = try self.integerIndexKey(self.generic, head);
             const key: TypeId = switch (inferred) {
@@ -42687,7 +42709,7 @@ const Checker = struct {
 
     fn checkArrayArithmeticConstant(self: *Checker, id: ExprId, ty: TypeId) std.mem.Allocator.Error!TypeId {
         const array = self.builder.get(ty).array;
-        if (self.isSymbolicInteger(array.element)) {
+        if (self.isSymbolicInteger(array.element) or self.isFloatType(array.element)) {
             try self.markNotConstant(id);
             return ty;
         }
@@ -43206,7 +43228,7 @@ const Checker = struct {
 
         if (self.builder.get(result_type) == .array)
             return self.expect(id, try self.checkArrayArithmeticConstant(id, result_type), expected);
-        if (self.isSymbolicInteger(lhs)) {
+        if (self.isSymbolicInteger(lhs) or self.isFloatType(element)) {
             try self.markNotConstant(id);
             return self.expect(id, result_type, expected);
         }

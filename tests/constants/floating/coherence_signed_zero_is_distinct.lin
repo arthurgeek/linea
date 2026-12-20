@@ -1,0 +1,15 @@
+trait Select[phantom F] {}
+
+struct Holder {}
+
+impl Select[fn(read value: Float32 = 0.0) -> UInt8] for Holder {}
+
+impl Select[fn(read value: Float32 = -0.0) -> UInt8] for Holder {}
+
+fn require[T: Select[fn(read value: Float32 = 0.0) -> UInt8] + Select[fn(read value: Float32 = -0.0) -> UInt8]](_: T) -> UInt8 {
+    0
+}
+
+fn main() -> UInt8 {
+    require(Holder {})
+}

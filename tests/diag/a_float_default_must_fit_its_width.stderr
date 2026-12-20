@@ -1,0 +1,12 @@
+error[T-Literal]: `Float32` cannot hold 1e39
+ --> tests/diag/a_float_default_must_fit_its_width.lin:1:27
+  |
+1 | fn large(value: Float32 = 1e39) -> Float32 {
+  |          ----- expected because of this parameter
+  |                           ^^^^ literal is out of range for its type
+error[T-Literal]: `Float64` cannot hold 1e-400
+ --> tests/diag/a_float_default_must_fit_its_width.lin:5:26
+  |
+5 | fn tiny(value: Float64 = 1e-400) -> Float64 {
+  |         ----- expected because of this parameter
+  |                          ^^^^^^ a nonzero literal that rounds to zero in this type

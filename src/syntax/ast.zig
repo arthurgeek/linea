@@ -1258,6 +1258,23 @@ pub const Ast = struct {
         return at;
     }
 
+    pub const LiteralSpelling = struct { literal: ExprId, negated: bool };
+
+    /// The literal of the kind `literal` names that an expression is under
+    /// any parentheses and negations, which the literal and negation checks
+    /// type from the position alone, and whether an odd number of negations
+    /// applies to it. Null where the expression is not one.
+    pub fn literalSpelling(self: *const Ast, id: ExprId, literal: node.Expr.Tag) ?LiteralSpelling {
+        var at = self.withoutGroups(id);
+        var negated = false;
+        while (self.exprTag(at) == .negate) {
+            negated = !negated;
+            at = self.withoutGroups(self.unaryOperand(at));
+        }
+        if (self.exprTag(at) != literal) return null;
+        return .{ .literal = at, .negated = negated };
+    }
+
     test "parentheses are stepped through and a tuple is not" {
         const gpa = testing.allocator;
         const source: Source = .{ .path = "t.lin", .text = "((1, 2))" };

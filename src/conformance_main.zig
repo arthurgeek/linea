@@ -1853,7 +1853,7 @@ test "the two corpus tallies account for the corpus exactly" {
 /// Answers whether the case gave the property anything to read: a case with
 /// no selected float literal is the caller's to pass over.
 ///
-/// Source literals outside function declarations retain their own obligations.
+/// Runtime source literals outside function declarations retain their own obligations.
 /// A function's literals are checked only where discovery materialized its body;
 /// tests, benchmarks and their private helpers may be checked without being
 /// emitted by an ordinary build. Generated bodies use the expanded tree's IDs
@@ -1904,6 +1904,25 @@ fn checkFloatRoundTrip(
         @memset(materialized[range.start.index()..range.end.index()], true);
     }
 
+    // A checked constant is materialized where it is used. Parameter
+    // defaults may be present only in type identity, and module constants
+    // may have no reachable read. Their declarations need not emit a value.
+    // Runtime body literals retain their source-to-emission check; static
+    // float values are checked separately against their typed MIR parts.
+    for (0..ast.declCount()) |d| {
+        const decl = node_mod.DeclId.at(@intCast(d));
+        if (ast.declTag(decl) != .constant or ast.declInit(decl) == .none) continue;
+        const range = ast.exprTokens(ast.declInit(decl));
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+    for (ast.params) |param| {
+        if (param.default == .none) continue;
+        const range = ast.exprTokens(param.default);
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+
+    var emitted: ?std.AutoHashMap(FloatBits, void) = null;
+    defer if (emitted) |*index| index.deinit();
     var any = false;
     const tags = ast.tokens.items(.tag);
     for (tags, 0..) |tag, i| {
@@ -1912,7 +1931,10 @@ fn checkFloatRoundTrip(
         const wide = std.fmt.parseFloat(f64, text) catch continue;
         const narrow = std.fmt.parseFloat(f32, text) catch continue;
         any = true;
-        if (!irHoldsFloat(ir_text, @bitCast(wide), "f64") and !irHoldsFloat(ir_text, @as(u32, @bitCast(narrow)), "f32")) {
+        if (emitted == null) emitted = try emittedFloatBits(gpa, ir_text);
+        if (!emitted.?.contains(.{ .width = 64, .bits = @bitCast(wide) }) and
+            !emitted.?.contains(.{ .width = 32, .bits = @as(u32, @bitCast(narrow)) }))
+        {
             try failures.append(gpa, .{
                 .path = display_path,
                 .what = "a float literal's constant reaches the backend changed",
@@ -1921,31 +1943,56 @@ fn checkFloatRoundTrip(
             });
         }
     }
+    for (module.statics) |entry| for (entry.parts) |part| {
+        const width = switch (module.representationOf(part.ty).storage) {
+            .float => |bits| bits,
+            else => continue,
+        };
+        const widened: f64 = @bitCast(@as(u64, @intCast(part.value.constant)));
+        const bits: u64 = if (width == 32) @as(u32, @bitCast(@as(f32, @floatCast(widened)))) else @bitCast(widened);
+        any = true;
+        if (emitted == null) emitted = try emittedFloatBits(gpa, ir_text);
+        if (!emitted.?.contains(.{ .width = width, .bits = bits, .static = true })) {
+            try failures.append(gpa, .{
+                .path = display_path,
+                .what = "a static float's constant reaches the backend changed",
+                .expected = try std.fmt.allocPrint(gpa, "an f{d} constant holding bits 0x{X}", .{ width, bits }),
+                .actual = "no emitted constant holds those bits",
+            });
+        }
+    };
     return any;
 }
 
-/// Whether any constant of MLIR float type `float_type` in the emitted text
-/// has exactly the bits `want_bits`.
-fn irHoldsFloat(ir_text: []const u8, want_bits: u64, float_type: []const u8) bool {
-    // A float constant is spelled as its bits in hex, typed by its width, so
-    // the comparison is bit equality with no parsing of a rounded decimal.
-    // Only lines defining a value are read: a string literal passes user bytes
-    // into a `@linea_str` blob verbatim, so a spelling found anywhere else in
-    // the text is a spelling a program can forge.
+const FloatBits = struct { width: u8, bits: u64, static: bool = false };
+
+/// Index exact bits in typed SSA value definitions. A string literal can pass
+/// arbitrary user bytes into a blob, so matching arbitrary text is insufficient.
+fn emittedFloatBits(gpa: std.mem.Allocator, ir_text: []const u8) !std.AutoHashMap(FloatBits, void) {
+    var found = std.AutoHashMap(FloatBits, void).init(gpa);
+    errdefer found.deinit();
     var lines = std.mem.splitScalar(u8, ir_text, '\n');
     while (lines.next()) |line| {
         const op = std.mem.trimStart(u8, line, " ");
         if (!std.mem.startsWith(u8, op, "%")) continue;
-        const at = std.mem.indexOf(u8, op, " = arith.constant 0x") orelse continue;
-        const start = at + " = arith.constant 0x".len;
+        const arith = " = arith.constant 0x";
+        const llvm = " = llvm.mlir.constant(0x";
+        const position = std.mem.indexOf(u8, op, arith);
+        const start = if (position) |at|
+            at + arith.len
+        else if (std.mem.indexOf(u8, op, llvm)) |at|
+            at + llvm.len
+        else
+            continue;
         var end = start;
         while (end < op.len and std.ascii.isHex(op[end])) end += 1;
         const typed = op[end..];
-        if (!std.mem.startsWith(u8, typed, " : ") or !std.mem.startsWith(u8, typed[3..], float_type)) continue;
+        if (!std.mem.startsWith(u8, typed, " : ")) continue;
+        const width: u8 = if (std.mem.startsWith(u8, typed[3..], "f32")) 32 else if (std.mem.startsWith(u8, typed[3..], "f64")) 64 else continue;
         const bits = std.fmt.parseInt(u64, op[start..end], 16) catch continue;
-        if (bits == want_bits) return true;
+        try found.put(.{ .width = width, .bits = bits, .static = position == null }, {});
     }
-    return false;
+    return found;
 }
 
 test "float round trip follows materialized helpers and detects changed reachable constants" {
@@ -1958,6 +2005,9 @@ test "float round trip follows materialized helpers and detects changed reachabl
         \\export fn ordinary() -> Float64 { reachable(UInt8(0)) }
         \\fn reachable[T](_value: T) -> Float64 { 0.5 }
         \\export fn narrow() -> Float64 { Float64(Float32(0.375)) }
+        \\let fixed: [Float32; 2] = [0.875, -0.0]
+        \\fn stored() -> borrow [Float32; 2] where carries() { borrow fixed }
+        \\export fn first() -> Float64 { let values = stored(); Float64((*values)[0]) }
         \\trait Valued { fn value(self: Self) -> Float64 }
         \\template impl Valued { fn value(_self: Self) -> Float64 { 0.625 } }
         \\@derive(Valued)
@@ -1980,14 +2030,18 @@ test "float round trip follows materialized helpers and detects changed reachabl
     for ([_][2][]const u8{
         .{ "0x3FE0000000000000", "0x3FD0000000000000" }, // Generic helper: 0.5 -> 0.25.
         .{ "0x3EC00000", "0x3E800000" }, // Float32: 0.375 -> 0.25.
-        .{ "0x3FE4000000000000", "0x3FEC000000000000" }, // Generated member: 0.625 -> 0.875.
+        .{ "0x3FE4000000000000", "0x3FE8000000000000" }, // Generated member: 0.625 -> 0.75.
+        .{ "0x3F600000", "0x3F400000" }, // Static Float32: 0.875 -> 0.75.
     }) |mutation| {
         const changed = try std.mem.replaceOwned(u8, gpa, ir.written(), mutation[0], mutation[1]);
         try testing.expect(!std.mem.eql(u8, ir.written(), changed));
         failures.clearRetainingCapacity();
         try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &module, &case, changed));
         try testing.expectEqual(@as(usize, 1), failures.items.len);
-        try testing.expectEqualStrings("a float literal's constant reaches the backend changed", failures.items[0].what);
+        try testing.expectEqualStrings(
+            if (std.mem.eql(u8, mutation[0], "0x3F600000")) "a static float's constant reaches the backend changed" else "a float literal's constant reaches the backend changed",
+            failures.items[0].what,
+        );
     }
 }
 
@@ -15059,6 +15113,7 @@ fn writeSourceConstant(
     };
     switch (folded) {
         .integer => |n| try out.print(gpa, "int[{d}]", .{n}),
+        .floating => |bits| try out.print(gpa, "float[{x:0>16}]", .{bits}),
         .truth => |t| try out.print(gpa, "truth[{}]", .{t}),
         .string => |bytes| try out.print(gpa, "string[{s}]", .{bytes}),
         .aggregate => |constant| try out.print(gpa, "aggregate[{d}]", .{@intFromEnum(constant)}),

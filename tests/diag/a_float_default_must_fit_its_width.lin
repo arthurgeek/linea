@@ -1,0 +1,13 @@
+fn large(value: Float32 = 1e39) -> Float32 {
+    value
+}
+
+fn tiny(value: Float64 = 1e-400) -> Float64 {
+    value
+}
+
+fn main() -> UInt8 {
+    let _ = large()
+    let _ = tiny()
+    0
+}

@@ -7530,6 +7530,7 @@ const Lowerer = struct {
         if (!self.carriesBytes(ty)) return;
         switch (value) {
             .integer => |integer| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = integer } }),
+            .floating => |bits| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = bits } }),
             .truth => |truth| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = @intFromBool(truth) } }),
             .string => |bytes| {
                 const fields = self.types().textFields(ty).?;
@@ -7554,6 +7555,7 @@ const Lowerer = struct {
         const node_value = self.typing.constant_pool.get(id);
         switch (node_value) {
             .integer => |value| return self.layOutConstant(parts, .{ .integer = value }, ty, offset),
+            .floating => |bits| return self.layOutConstant(parts, .{ .floating = bits }, ty, offset),
             .truth => |value| return self.layOutConstant(parts, .{ .truth = value }, ty, offset),
             .string => |value| return self.layOutConstant(parts, .{ .string = value }, ty, offset),
             .unit => return,
@@ -7600,7 +7602,7 @@ const Lowerer = struct {
                     try self.layOutNode(parts, child, .{ .ty = field, .array = .ordinary }, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
                 }
             },
-            .integer, .truth, .string, .unit => unreachable,
+            .integer, .truth, .string, .unit, .floating => unreachable,
         }
     }
 
