@@ -209,6 +209,22 @@ test "a refused head is a malformed or oversized response" {
     .Ok(())
 }
 
+// A bounded JSON response read may fail before decoding or during decoding.
+@derive(Release, Debug)
+pub enum ClientJsonError[A: Allocator = mem.SystemAllocator] {
+    Read(ClientError),
+    Decode(json_format.DecodeError[A]),
+}
+
+impl[A: Allocator] Display for ClientJsonError[A] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        match read self {
+            Read(error) => error.fmt(&w),
+            Decode(error) => error.fmt(&w),
+        }
+    }
+}
+
 // A `ClientRequest` is what a client sends: a method, a URL, the headers the
 // program adds, and a body held whole. It owns each of them, from its
 // allocator. A client writes `Host`, `Content-Length`, `Transfer-Encoding`
@@ -341,6 +357,118 @@ impl[A: Allocator] ClientRequest[A] {
         testing.assert(refused("content-length", "4"), "a framing header was accepted")?
         testing.assert(refused("Bad Name", "x"), "a name holding a space was accepted")?
         .Ok(())
+    }
+
+    // Append one unencoded path segment, retaining the existing query.
+    // Empty and dot segments are refused instead of changing path structure.
+    pub fn with_path_segment(sink self: Self, segment: Str) -> Result[ClientRequest[A], ClientError] where carries(.Ok: self) {
+        defer var request = self
+        if segment.length() == 0 || segment == "." || segment == ".." {
+            return .Err(.InvalidRequest)
+        }
+        let url = Url.parse(request.url.view()).unwrap()
+        defer var target = String.new_in(request.allocator)
+        let separator = if url.path().ends_with("/") {
+            ""
+        } else {
+            "/"
+        }
+        let _ = "{url.origin()}{url.path()}{separator}{percent_encoded(segment)}".fmt(&target) else |_| {
+            return .Err(.Allocation)
+        }
+        if url.query().is_some() {
+            let _ = "?{url.query().unwrap()}".fmt(&target) else |_| {
+                return .Err(.Allocation)
+            }
+        }
+        mem.exchange(&request.url, target).release()
+        .Ok(request)
+    }
+
+    // Append a query pair, percent-encoding its name and rendered value.
+    pub fn with_query[V: Display](sink self: Self, name: Str, value: V) -> Result[ClientRequest[A], ClientError] where carries(.Ok: self) {
+        defer var request = self
+        if name.length() == 0 {
+            return .Err(.InvalidRequest)
+        }
+        defer let rendered = fmt.render_owned_in(request.allocator, value) else |_| {
+            return .Err(.Allocation)
+        }
+        let url = Url.parse(request.url.view()).unwrap()
+        defer var target = String.new_in(request.allocator)
+        let _ = url.fmt(&target) else |_| {
+            return .Err(.Allocation)
+        }
+        let separator = match read url.query {
+            Some(query) => if query.length() == 0 {
+                ""
+            } else {
+                "&"
+            },
+            None => "?",
+        }
+        let _ = "{separator}{percent_encoded(name)}={percent_encoded(rendered.view())}".fmt(&target) else |_| {
+            return .Err(.Allocation)
+        }
+        mem.exchange(&request.url, target).release()
+        .Ok(request)
+    }
+
+    // Replace Authorization with a bearer token only on its permitted origin.
+    // Explicit plaintext opt-in is necessary even when the origins match.
+    pub fn with_scoped_bearer(sink self: Self, origin: Origin, token: Option[Str], allow_plaintext: Bool = false) -> Result[ClientRequest[A], ClientError] where carries(.Ok: self) {
+        defer var request = self
+        let target = Url.parse(request.url.view()).unwrap()
+        let admitted = target.origin() == origin
+        let secure = target.is_https()
+        &request.remove_headers("Authorization")
+        if admitted {
+            match read token {
+                Some(secret) => {
+                    if !secure && !allow_plaintext {
+                        return .Err(.InvalidRequest)
+                    }
+                    &request.push_header("Authorization", "Bearer {secret}")?
+                },
+                None => {},
+            }
+        }
+        .Ok(request)
+    }
+
+    test "request path segments and query pairs encode their delimiters" {
+        defer let request = ClientRequest.new("GET", "https://example.test/api?old=1#fragment").unwrap().with_path_segment("Ada López/a").unwrap().with_query("tag&name", "a?b+ c").unwrap().with_query("page", 2).unwrap()
+        testing.assert_eq(request.url(), "https://example.test/api/Ada%20L%C3%B3pez%2Fa?old=1&tag%26name=a%3Fb%2B%20c&page=2", "a component was not encoded")?
+        defer let refused = ClientRequest.new("GET", "https://example.test/api").unwrap().with_path_segment("..")
+        testing.assert(match read refused { Err(InvalidRequest) => true, _ => false }, "dot path segment was accepted")?
+        defer let empty_query = ClientRequest.new("GET", "https://example.test/?").unwrap().with_query("page", 1).unwrap()
+        testing.assert_eq(empty_query.url(), "https://example.test/?page=1", "empty query gained a separator")
+    }
+
+    test "scoped bearer replaces credentials and requires plaintext opt in" {
+        let origin = Url.parse("https://example.test/api").unwrap().origin()
+        defer let own = ClientRequest.new("GET", "https://EXAMPLE.test:443/items").unwrap().with_scoped_bearer(origin, .Some("secret")).unwrap()
+        testing.assert_eq(own.header("Authorization"), .Some("Bearer secret"), "matching origin lost credentials")?
+        defer let other = ClientRequest.new("GET", "https://other.test/items").unwrap().with_header("Authorization", "old").unwrap().with_scoped_bearer(origin, .Some("secret")).unwrap()
+        testing.assert_eq(other.header("Authorization"), .None, "different origin kept credentials")?
+        let plaintext = Url.parse("http://example.test/").unwrap().origin()
+        defer let refused = ClientRequest.new("GET", "http://example.test/items").unwrap().with_scoped_bearer(plaintext, .Some("secret"))
+        testing.assert(match read refused { Err(InvalidRequest) => true, _ => false }, "plaintext credentials were sent implicitly")?
+        defer let opt_in = ClientRequest.new("GET", "http://example.test/items").unwrap().with_scoped_bearer(plaintext, .Some("secret"), allow_plaintext: true).unwrap()
+        testing.assert_eq(opt_in.header("Authorization"), .Some("Bearer secret"), "plaintext opt-in was lost")
+    }
+
+    test "owned request builders release allocations when an operation is refused" {
+        let walked = testing.each_allocation_failure(
+            mem.system(),
+            |allocator| -> Result[(), ClientError] {
+                let origin = Url.parse("https://example.test/").unwrap().origin()
+                defer let request = ClientRequest.new_in(allocator, "GET", "https://example.test/")?.with_path_segment("a/b")?.with_query("q", "a&b")?.with_scoped_bearer(origin, .Some("secret"))?
+                .Ok(())
+            },
+            |error| error == ClientError.Allocation,
+        )
+        testing.assert(walked.is_ok(), "a refused request allocation was not settled")
     }
 
     // The first value of the header `name`, compared under ASCII case
@@ -1392,6 +1520,20 @@ impl[A: Allocator] Client[A] {
         testing.assert_eq(said.view(), "body too large idle=0 outstanding=0", "a body past its bound was read")
     }
 
+    // Decode the bounded response into a typed value, settling the response
+    // even when reading or decoding fails. Applications may distinguish
+    // transport failures from JSON syntax/schema/allocator failures.
+    pub fn read_json[T: json_format.Decode[A]](inout self: Self, sink response: ClientResponse[A], max_bytes: UInt64) -> Result[T, ClientJsonError[A]] where carries(.Ok: self), carries(.Err: self) {
+        defer let body = &self.read_text(response, max_bytes) else |error| {
+            return .Err(.Read(error))
+        }
+        let decoded: Result[T, json_format.DecodeError[A]] = json_format.decode_in(self.allocator, body.view())
+        match decoded {
+            Ok(value) => .Ok(value),
+            Err(error) => .Err(.Decode(error)),
+        }
+    }
+
     // Read the rest of `response`'s body, at most `max_bytes`, and settle the
     // response. A longer body is `BodyTooLarge` and closes the connection.
     pub fn read_bytes(inout self: Self, sink response: ClientResponse[A], max_bytes: UInt64) -> Result[Vec[UInt8, A], ClientError] where carries(.Ok: self) {
@@ -2253,7 +2395,114 @@ fn client_test_router() -> Router[()] {
     &router.route_raw("GET /long", say_long).unwrap()
     &router.route_raw("GET /bounce", say_bounce).unwrap()
     &router.route_raw("GET /auth", say_auth).unwrap()
+    &router.route_raw("GET /page", say_page).unwrap()
+    &router.route_raw("GET /page-auth", say_page_auth).unwrap()
     router
+}
+
+// A repeated relative next link, allowing a test to prove the cursor's cap.
+fn say_page[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    var response = json(request, UInt64(1))?
+    &response.set_header("Link", r#"<?page=2>; rel="next""#)?
+    .Ok(response)
+}
+
+fn say_page_auth[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    var response = json(request, request.header("Authorization") == .Some("Bearer secret"))?
+    match request.query().unwrap_or("").split_once("next=") {
+        Some((_, following)) => &response.set_header("Link", "<{following}>; rel=\"next\"")?,
+        None => (),
+    }
+    .Ok(response)
+}
+
+fn ask_scoped_pages(http_port: UInt16, https_port: UInt16) -> String {
+    defer var client = Client.with_tls(tls.ClientConfig.open(roots: test_root).unwrap(), ClientLimits { max_idle_connections = 0, ..ClientLimits.default() })
+    defer let base = fmt.render_owned("https://127.0.0.1:{https_port}").unwrap()
+    let origin = Url.parse(base.view()).unwrap().origin()
+    defer let chain = fmt.render_owned("{base.view()}/page-auth?next=http://127.0.0.1:{http_port}/page-auth?next={base.view()}/page-auth").unwrap()
+    defer var pages = LinkPages.new(chain.view(), 10).unwrap()
+    let prepare = [origin] |url: Str| -> Result[ClientRequest, ClientError] {
+        ClientRequest.new("GET", url)?.with_scoped_bearer(origin, .Some("secret"))
+    }
+    var observed = String.new()
+    while true {
+        let page = &pages.next(&client, prepare).unwrap() else {
+            break
+        }
+        let authorized = &client.read_json[Bool](page, 32).unwrap()
+        "{authorized} ".fmt(&observed).unwrap()
+    }
+    "outstanding={client.outstanding()}".fmt(&observed).unwrap()
+    observed
+}
+
+test "link pagination restores scoped credentials only on return to its origin" {
+    defer let said = asked_while_serving_both(1, 2, ask_scoped_pages)
+    testing.assert_eq(said.view(), "true false true outstanding=0", "page credentials crossed their origin or were not restored")
+}
+
+fn ask_pages(port: UInt16) -> String {
+    defer var client = Client.new()
+    defer var pages = LinkPages.new("http://127.0.0.1:{port}/page", 7).unwrap()
+    let prepare = |url: Str| -> Result[ClientRequest, ClientError] {
+        ClientRequest.new("GET", url)
+    }
+    var count = UInt64(0)
+    var sum = UInt64(0)
+    while true {
+        let page = &pages.next(&client, prepare).unwrap() else {
+            break
+        }
+        let number = &client.read_json[UInt64](page, 32).unwrap()
+        count += 1
+        sum += number
+    }
+    fmt.render_owned("count={count} sum={sum} outstanding={client.outstanding()}").unwrap()
+}
+
+test "link pages follow a relative cycle only to the page limit" {
+    defer let said = asked_while_serving(1, ask_pages)
+    testing.assert_eq(said.view(), "count=7 sum=7 outstanding=0", "pagination did not settle its pages or honor the limit")
+}
+
+test "zero link pages do not open a request" {
+    defer var client = Client.new()
+    defer var pages = LinkPages.new("http://127.0.0.1:1/page", 0).unwrap()
+    let prepare = |url: Str| -> Result[ClientRequest, ClientError] {
+        ClientRequest.new("GET", url)
+    }
+    let answer = &pages.next(&client, prepare).unwrap()
+    let none = match answer {
+        Some(response) => {
+            &client.discard(response)
+            false
+        },
+        None => true,
+    }
+    testing.assert(none, "a zero page limit made a request")
+}
+
+fn ask_bad_json(port: UInt16) -> String {
+    defer var client = Client.new()
+    let response = &client.get("http://127.0.0.1:{port}/hello").unwrap()
+    let decoded = &client.read_json[UInt64](response, 32)
+    let failed = match decoded {
+        Err(Decode(error)) => {
+            error.release()
+            true
+        },
+        Err(Read(_)) => false,
+        Ok(_) => false,
+    }
+    fmt.render_owned("decode={failed} outstanding={client.outstanding()}").unwrap()
+}
+
+test "typed JSON decoding failure leaves no outstanding response" {
+    defer let said = asked_while_serving(1, ask_bad_json)
+    testing.assert_eq(said.view(), "decode=true outstanding=0", "a decoding failure did not settle the response")
 }
 
 fn say_hello[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {

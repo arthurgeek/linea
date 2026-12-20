@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2166 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2174 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -775,6 +775,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.json reads the explicit body instead of the metadata payload
   ok    http.json refuses a body that is not utf8
   ok    http.limits beyond every arena are refused without overflowing
+  ok    http.link pages follow a relative cycle only to the page limit
+  ok    http.link pagination recognizes relative targets and quoted delimiters
+  ok    http.link pagination restores scoped credentials only on return to its origin
   ok    http.listening in the system allocator serves nothing when told to
   ok    http.materializing a body keeps its bytes for repeated readers
   ok    http.more idle connections than workers can all make another request
@@ -783,6 +786,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.one connection is served and serve returns
   ok    http.only a timed out wait is a timeout
   ok    http.only reads the single value whatever its name
+  ok    http.owned request builders release allocations when an operation is refused
   ok    http.path values belong to the request answered
   ok    http.percent decoding reads escapes in either case and keeps plus
   ok    http.percent decoding refuses an escape that is not two hexadecimal digits
@@ -801,9 +805,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.removing a header leaves the others in order
   ok    http.request is_https checks forwarded headers and env
   ok    http.request is_https reads a quoted Forwarded value whole
+  ok    http.request path segments and query pairs encode their delimiters
   ok    http.resolve_url resolves with the system allocator
   ok    http.running out of memory answers 500
   ok    http.same_origin policy validates requests
+  ok    http.scoped bearer replaces credentials and requires plaintext opt in
   ok    http.sequential routing with path parameters
   ok    http.serve_opened defaults to concurrent worker execution
   ok    http.serving answers each client on its own task
@@ -835,10 +841,12 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.transient accept failures are retried until a connection is served
   ok    http.two requests to one origin share a pooled connection
   ok    http.two tasks failing with owned reasons report one and release the other
+  ok    http.typed JSON decoding failure leaves no outstanding response
   ok    http.typed cgi endpoints keep the configured form limit
   ok    http.unescaping keeps bytes that are not utf8
   ok    http.whitespace around pairs is tolerated and names match exactly
   ok    http.with_state lends its state to every request
+  ok    http.zero link pages do not open a request
   ok    index.a from end index displays its source notation
   ok    index.derived from end debug renders the offset
   ok    index.derived from end equality compares the offset
@@ -2171,4 +2179,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2132 passed, 0 failed
+  non-GPU: 2140 passed, 0 failed
