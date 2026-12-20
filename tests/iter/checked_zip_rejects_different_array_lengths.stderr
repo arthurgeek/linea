@@ -1,0 +1,5 @@
+error[T-Mismatch]: `n` was already settled as `2`, and this settles it as `1`
+ --> tests/iter/checked_zip_rejects_different_array_lengths.lin:6:35
+  |
+6 |     let _ = iter.zip_arrays(left, right)
+  |                                   ^^^^^ one length parameter, two lengths

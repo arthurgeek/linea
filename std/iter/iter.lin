@@ -136,6 +136,12 @@ pub trait DoubleEnded: Iterator {
     fn next_back(inout self: Self) -> Option[Self.Item] where carries(.Some: self)
 }
 
+// An ExactSize iterator reports the number of items still to be yielded.
+// The count must fit UInt64, account for both ends, and never read an item.
+pub trait ExactSize: Iterator {
+    fn remaining(self: Self) -> UInt64
+}
+
 // An Observation is a read-only view whose viewed value can be copied out.
 // `borrow T` is one for every Copyable `T`, which lets `copied` turn the views
 // a slice yields into the values they view.
@@ -414,6 +420,25 @@ pub trait Sequence {
         Self.Iter.Item: Discardable
     {
         .{ first = self.iterate(), second = other.iterate() }
+    }
+
+    // Check the remaining lengths before drawing either source. A mismatch
+    // returns both untouched iterators and their counts for recovery.
+    fn zip_exact[S: Sequence](sink self: Self, sink other: S) -> Result[ExactZip[Self.Iter, S.Iter], ZipLengthMismatch[Self.Iter, S.Iter]] where
+        carries(.Ok: self, other),
+        carries(.Err.first: self),
+        carries(.Err.second: other),
+        Self.Iter: ExactSize,
+        S.Iter: ExactSize
+    {
+        let first = self.iterate()
+        let second = other.iterate()
+        let left_length = first.remaining()
+        let right_length = second.remaining()
+        if left_length != right_length {
+            return .Err(.{ first, second, left_length, right_length })
+        }
+        .Ok(.{ first, second, remaining = left_length })
     }
 
     test "zip stops at the shorter sequence" {
@@ -1570,6 +1595,122 @@ struct Zip[A, B] {
     second: B,
 }
 
+// A checked pair of sources. The private count prevents a read past either
+// end, so neither item type needs Discardable.
+@(opaque, derive(Release))
+struct ExactZip[A, B] {
+    first: A,
+    second: B,
+    remaining: UInt64,
+}
+
+// A length refusal leaves both input iterators at their original positions.
+@derive(Release)
+pub struct ZipLengthMismatch[A, B] {
+    first: A,
+    second: B,
+    left_length: UInt64,
+    right_length: UInt64,
+}
+
+impl[A, B] Display for ZipLengthMismatch[A, B] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        &w.write_str("cannot zip sequences of lengths ")?
+        self.left_length.fmt(&w)?
+        &w.write_str(" and ")?
+        self.right_length.fmt(&w)
+    }
+}
+
+// Borrow two fixed arrays. The common const parameter proves equality at
+// compile time, so no runtime length check or allocation is necessary.
+pub fn zip_arrays[T, U, let n: UInt64](left: [T; n], right: [U; n]) -> ExactZip[mem.SliceIter[T], mem.SliceIter[U]] where borrows(left, right) {
+    .{ first = left.as_slice().iterate(), second = right.as_slice().iterate(), remaining = n }
+}
+
+impl[A: Iterator, B: Iterator] Iterator for ExactZip[A, B] {
+    type Item = (A.Item, B.Item)
+
+    fn next(inout self: Self) -> Option[Self.Item] where carries(.Some: self) {
+        if self.remaining == 0 {
+            return .None
+        }
+        self.remaining -= 1
+        .Some((&self.first.next().unwrap(), &self.second.next().unwrap()))
+    }
+}
+
+impl[A: Iterator, B: Iterator] ExactSize for ExactZip[A, B] {
+    fn remaining(self: Self) -> UInt64 {
+        self.remaining
+    }
+}
+
+impl[A, B] ExactZip[A, B] {
+    pub fn into_parts(sink self: Self) -> (A, B) where carries(.0: self.first), carries(.1: self.second) {
+        let ExactZip { first, second, remaining: _ } = self
+        (first, second)
+    }
+}
+
+impl[I: ExactSize, U, F: inout fn(sink item: I.Item) -> U] ExactSize for Map[I, U, F] {
+    fn remaining(self: Self) -> UInt64 {
+        self.iterator.remaining()
+    }
+}
+
+impl[I: ExactSize] ExactSize for Enumerate[I] {
+    fn remaining(self: Self) -> UInt64 {
+        self.iterator.remaining()
+    }
+}
+
+impl[I: ExactSize] ExactSize for Copied[I] where I.Item: Observation + Discardable {
+    fn remaining(self: Self) -> UInt64 {
+        self.iterator.remaining()
+    }
+}
+
+impl[I: ExactSize + DoubleEnded] ExactSize for Rev[I] {
+    fn remaining(self: Self) -> UInt64 {
+        self.iterator.remaining()
+    }
+}
+
+impl[I: ExactSize] ExactSize for Take[I] {
+    fn remaining(self: Self) -> UInt64 {
+        let source = self.iterator.remaining()
+        if source < self.remaining {
+            source
+        } else {
+            self.remaining
+        }
+    }
+}
+
+impl[I: ExactSize] ExactSize for Skip[I] where I.Item: Discardable {
+    fn remaining(self: Self) -> UInt64 {
+        let source = self.iterator.remaining()
+        if source < self.remaining {
+            0
+        } else {
+            source - self.remaining
+        }
+    }
+}
+
+impl[A: ExactSize, B: ExactSize] ExactSize for Zip[A, B] where A.Item: Discardable {
+    fn remaining(self: Self) -> UInt64 {
+        let left = self.first.remaining()
+        let right = self.second.remaining()
+        if left < right {
+            left
+        } else {
+            right
+        }
+    }
+}
+
 // Chain yields the items of `first`, then, once `first` has ended, the items
 // of `second`; `into_parts` recovers both.
 @opaque
@@ -2069,6 +2210,107 @@ impl Iterator for AskedSource {
         self.at += 1
         .Some(value)
     }
+}
+
+impl ExactSize for AskedSource {
+    fn remaining(self: Self) -> UInt64 {
+        if self.at >= self.stop {
+            0
+        } else {
+            UInt64(self.stop - self.at)
+        }
+    }
+}
+
+impl ExactSize for TokenCounter {
+    fn remaining(self: Self) -> UInt64 {
+        if self.at >= self.stop {
+            0
+        } else {
+            UInt64(self.stop - self.at)
+        }
+    }
+}
+
+impl ExactSize for LoggedCursor {
+    fn remaining(self: Self) -> UInt64 {
+        if self.visited {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+test "checked zip refuses unequal lengths without drawing either source" {
+    for (left_stop, right_stop) in [(UInt8(3), UInt8(1)), (UInt8(1), UInt8(3)), (UInt8(0), UInt8(3))] {
+        let result = (AskedSource { at = 0, stop = left_stop, asked = 0 }).zip_exact(AskedSource { at = 0, stop = right_stop, asked = 0 })
+        let mismatch = match result {
+            Ok(zipped) => {
+                let _ = zipped.into_parts()
+                panic("unequal lengths were accepted")
+            },
+            Err(mismatch) => mismatch,
+        }
+        let ZipLengthMismatch { first, second, left_length, right_length } = mismatch
+        testing.assert_eq(left_length, UInt64(left_stop), "left count changed")?
+        testing.assert_eq(right_length, UInt64(right_stop), "right count changed")?
+        testing.assert_eq(first.asked, UInt8(0), "length refusal drew the left source")?
+        testing.assert_eq(second.asked, UInt8(0), "length refusal drew the right source")?
+    }
+}
+
+test "checked zip consumes exactly the validated count and recovers both sources" {
+    var zipped = (AskedSource { at = 2, stop = 4, asked = 0 }).zip_exact(AskedSource { at = 8, stop = 10, asked = 0 }).unwrap()
+    testing.assert_eq(zipped.remaining(), UInt64(2), "initial exact size changed")?
+    testing.assert_eq(&zipped.next(), Option.Some((UInt8(2), UInt8(8))), "first pair changed")?
+    testing.assert_eq(zipped.remaining(), UInt64(1), "remaining count failed to advance")?
+    testing.assert_eq(&zipped.next(), Option.Some((UInt8(3), UInt8(9))), "second pair changed")?
+    testing.assert(&zipped.next().is_none() && &zipped.next().is_none(), "checked zip did not stay exhausted")?
+    let (first, second) = zipped.into_parts()
+    testing.assert_eq(first.asked, UInt8(2), "asked left source past its length")?
+    testing.assert_eq(second.asked, UInt8(2), "asked right source past its length")?
+}
+
+test "checked zip yields linear items on both sides and releases early in reverse order" {
+    let tokens = (TokenCounter { at = 1, stop = 3 }).zip_exact(TokenCounter { at = 5, stop = 7 }).unwrap()
+    for (left, right) in tokens {
+        consume_token(left)
+        consume_token(right)
+    }
+    let log = mem.ReleaseLog.open(2)
+    let zipped = (LoggedCursor { tag = log.tag(4), visited = false }).zip_exact(LoggedCursor { tag = log.tag(5), visited = false }).unwrap()
+    zipped.release()
+    let released = log.holds([5, 4])
+    log.release()
+    testing.assert(released, "checked zip did not settle the two sources once in reverse order")?
+}
+
+test "checked zip borrows fixed arrays and partly consumed dynamic adapters" {
+    let left = [UInt8(2), 3, 4]
+    let right = [UInt64(6), 7, 8]
+    var array_pairs = zip_arrays(left, right)
+    let (a, b) = &array_pairs.next().unwrap()
+    testing.assert_eq(*a, UInt8(2), "fixed zip changed left element")?
+    testing.assert_eq(*b, UInt64(6), "fixed zip changed right element")?
+    testing.assert_eq(array_pairs.remaining(), UInt64(2), "fixed zip lost the known extent")?
+    var reverse = left.as_slice().copied().rev()
+    let _ = &reverse.next()
+    var enumerated = right.as_slice().map(|sink item| *item).enumerate()
+    let _ = &enumerated.next()
+    var pairs = reverse.zip_exact(enumerated).unwrap()
+    testing.assert_eq(&pairs.next(), Option.Some((UInt8(3), (UInt64(1), UInt64(7)))), "checked adapters lost positions")?
+    testing.assert_eq(&pairs.next(), Option.Some((UInt8(2), (UInt64(2), UInt64(8)))), "checked adapters changed order")?
+    testing.assert(&pairs.next().is_none(), "checked adapters had an extra pair")?
+    let clipped = left.as_slice().skip(1).take(4)
+    testing.assert_eq(clipped.remaining(), UInt64(2), "skip or take changed count")?
+    let ordinary = left.as_slice().take(1).zip(right.as_slice())
+    testing.assert_eq(ordinary.remaining(), UInt64(1), "truncating zip changed count")?
+    let windows = left.as_slice().windows(2)
+    testing.assert_eq(windows.remaining(), UInt64(2), "overlapping windows changed count")?
+    let empty: [UInt8; 0] = []
+    var empty_pairs = zip_arrays(empty, empty)
+    testing.assert(&empty_pairs.next().is_none(), "empty fixed arrays yielded a pair")?
 }
 
 impl[I: Iterator] Enumerate[I] {
