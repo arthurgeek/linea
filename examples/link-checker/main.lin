@@ -4,11 +4,11 @@
 //     link-checker links.txt
 //     link-checker links.txt --jobs 16
 //
-// The links are fetched in parallel through `task.lazy_map`, with an automatic
+// The links are fetched in parallel through `task.lazy_map_with`, with an automatic
 // worker limit unless `--jobs` is given. Each link is reported as soon as its check
 // finishes, so a slow link does not hold back the ones after it.
-// Each check runs on a task of its own with an `http.Client` of its own, and
-// asks for the link without following a redirect, so a moved page is
+// Each worker keeps its own `http.Client`, reusing connections between
+// checks. It asks for a link without following a redirect, so a moved page is
 // reported with where it moved to. A blank line or one starting with `#` is
 // skipped. An `https` link is checked over TLS, its certificate against the
 // operating system's roots.
@@ -32,6 +32,7 @@ enum Outcome {
     Moved(UInt16, String),
     Broken(UInt16),
     Unreachable(http.ClientError),
+    Allocation,
 }
 
 // A link and what checking it found.
@@ -48,75 +49,114 @@ impl Display for Checked {
             Moved(code, location) => "moved   {code} {self.url.view()} -> {location.view()}".fmt(&w),
             Broken(code) => "broken  {code} {self.url.view()}".fmt(&w),
             Unreachable(error) => "failed      {self.url.view()}: {error}".fmt(&w),
+            Allocation => "failed      {self.url.view()}: unable to allocate redirect URL".fmt(&w),
         }
     }
 }
 
-// Fetch `url` once, without following a redirect, and say what it answered.
-fn check(sink url: String) -> Checked {
-    var client = http.Client.new(http.ClientLimits { max_redirects = 0, max_idle_connections = 0, read_timeout_ms = 10000, ..http.ClientLimits.default() })
+// Resolve relative redirects while the response is live. A malformed
+// target is still reported as written; allocation refusal is a failed check.
+fn resolved_location_in[A: Allocator](allocator: A, base: Str, location: Str) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
+    let parsed = http.Url.parse(base) else |_| {
+        return location.to_owned_in(allocator)
+    }
+    match http.resolve_url_in(allocator, parsed, location) {
+        Ok(resolved) => .Ok(resolved),
+        Err(Url(_)) => location.to_owned_in(allocator),
+        Err(Allocation) => .Err(.Exhausted),
+    }
+}
+
+fn new_client() -> http.Client {
+    http.Client.new(http.ClientLimits { max_redirects = 0, read_timeout_ms = 10000, ..http.ClientLimits.default() })
+}
+
+// Fetch `url` without following a redirect, and settle the response so a
+// bounded unread body can be drained and its connection reused.
+fn check(inout client: http.Client, sink url: String) -> Checked {
     let outcome = match &client.get(url.view()) {
         Ok(response) => {
             let code = response.status().code()
-            let moved_to: Option[String] = match response.header("Location") {
-                Some(location) => match http.resolve_url(http.Url.parse(response.url()).unwrap(), location) {
-                    Ok(resolved) => .Some(resolved),
-                    Err(_) => .Some(location.to_owned().unwrap()),
-                },
-                None => .None,
-            }
-            &client.discard(response)
-            if code >= 300 && code < 400 {
-                match moved_to {
-                    Some(location) => Outcome.Moved(code, location),
+            let result = if code >= 300 && code < 400 {
+                match response.header("Location") {
+                    Some(location) => match resolved_location_in(mem.system(), response.url(), location) {
+                        Ok(resolved) => Outcome.Moved(code, resolved),
+                        Err(_) => .Allocation,
+                    },
                     None => .Broken(code),
                 }
+            } else if code >= 400 {
+                Outcome.Broken(code)
             } else {
-                moved_to.release()
-                if code >= 400 {
-                    Outcome.Broken(code)
-                } else {
-                    .Fine(code)
-                }
+                .Fine(code)
             }
+            &client.finish(response)
+            result
         },
         Err(error) => .Unreachable(error),
     }
-    client.release()
     .{ url, outcome }
 }
 
-// The URLs `text` lists: one per line, skipping blank lines and `#` comments.
-fn listed(text: Str) -> mem.Vec[String, mem.SystemAllocator] {
-    var urls: mem.Vec[String, mem.SystemAllocator] = mem.Vec.new()
+// Skip blank lines and comments, refusing the entire list if a URL cannot
+// be copied or appended.
+fn listed_in[A: Allocator](allocator: A, text: Str) -> Result[mem.Vec[String[A], A], mem.Oom] where carries(.Ok: allocator) {
+    defer var urls: mem.Vec[String[A], A] = mem.Vec.new_in(allocator)
     for line in text.lines() {
         let url = line.trim_ascii()
         if url.length() > 0 && !url.starts_with("#") {
-            &urls.push(url.to_owned().unwrap()).unwrap()
+            &urls.push(url.to_owned_in(allocator)?).settled()?
         }
     }
-    urls
+    .Ok(urls)
 }
 
 test "a list skips blank lines and comments" {
-    defer let urls = listed("# the docs\nhttp://a.test/\n\n  http://b.test/x  \n")
+    defer let urls = listed_in(mem.system(), "# the docs\nhttp://a.test/\n\n  http://b.test/x  \n").unwrap()
     testing.assert_eq(urls.length(), UInt64(2), "a blank line or a comment was listed")?
     testing.assert_eq(urls[UInt64(1)].view(), "http://b.test/x", "a link kept its spaces")?
     .Ok(())
 }
 
+test "link collection and redirect resolution report allocation refusal" {
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), testing.Failure] {
+            let urls = testing.allocated(listed_in(allocator, "http://a.test/a\nhttp://b.test/b"), "a URL list was refused")?
+            let count = urls.length()
+            urls.release()
+            testing.assert_eq(count, UInt64(2), "URL list lost an item")?
+            let resolved = testing.allocated(resolved_location_in(allocator, "http://a.test/a", "/b"), "a redirect was refused")?
+            let equal = resolved.view() == "http://a.test/b"
+            resolved.release()
+            testing.assert(equal, "relative redirect changed")?
+            let malformed = testing.allocated(resolved_location_in(allocator, "http://a.test/a", "ftp://b.test/b"), "a malformed redirect was refused")?
+            let retained = malformed.view() == "ftp://b.test/b"
+            malformed.release()
+            testing.assert(retained, "malformed redirect lost its original text")
+        },
+        |error| error.is_refusal(),
+    )
+    testing.assert(checked.is_ok(), "a refused allocation was not reported")?
+}
+
 // Check every link in `urls` under `policy`, and call `report` with
-// each result as its check finishes. Answers how many links were broken or
-// unreachable.
+// each result as its check finishes. Answers how many checks failed.
 fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.SystemAllocator], sink policy: task.Policy, inout report: F) -> UInt64 {
-    // `lazy_map` starts a check only when a worker is free.
+    // `lazy_map_with` starts a check only when a worker is free.
     // `order: .Completion` hands each result back as soon as its check
     // finishes, the fastest first, rather than in the order of the list;
     // each result names its own URL, so the report needs no position.
-    defer var checks = task.lazy_map(urls.drain(), check, order: .Completion, policy: policy)
+    defer var checks = task.lazy_map_with(
+        urls.drain(),
+        check,
+        worker: new_client,
+        order: .Completion,
+        policy: policy,
+    )
     var failed: UInt64 = 0
     for checked in &checks {
-        if match read checked.outcome { Broken(_) => true, Unreachable(_) => true, _ => false } {
+        if match read checked.outcome { Broken(_) => true, Unreachable(_) => true, Allocation => true, _ => false } {
             failed += 1
         }
         &report(checked)
@@ -126,31 +166,38 @@ fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.Syste
 }
 
 test "every link is reported once as fine moved or broken" {
+    check_recorded_site(.Threads(3), connections: 3)
+}
+
+test "a worker-local HTTP client reuses one connection across three checks" {
+    check_recorded_site(.Sequential, connections: 1)
+}
+
+fn check_recorded_site(policy: task.Policy, connections: UInt64) -> Result[(), testing.Failure] where carries() {
     let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let checking = task.prepare(
-        sink [port] |sink me: session.Chan[session.Send[String, session.End]]| {
+        sink [port, policy] |sink me: session.Chan[session.Send[String, session.End]]| {
             let base = fmt.render_owned("http://127.0.0.1:{port}").unwrap()
             let list = fmt.render_owned("{base.view()}/guide\n{base.view()}/old-guide\n{base.view()}/gone\n").unwrap()
-            let urls = listed(list.view())
+            let urls = listed_in(mem.system(), list.view()).unwrap()
             list.release()
             base.release()
             var lines = String.new()
             var report = inout [inout lines] |checked: Checked| {
                 "{checked}\n".fmt(&lines).unwrap()
             }
-            let failed = check_all(urls, .Automatic, &report)
+            let failed = check_all(urls, copy(policy), &report)
             "{failed} failed".fmt(&lines).unwrap()
             me.send(lines).close()
         },
     ).unwrap().start()
-    let limits = http.Limits { connections = .Some(3), ..http.Limits.default() }
+    let limits = http.Limits { connections = .Some(connections), ..http.Limits.default() }
     match http.serve(listener, site, limits: limits, policy: .Threads(3)) { _ => () }
     let (lines, done) = checking.recv()
     done.close()
     defer let shown = lines
-    // The checks run two at once and are reported as each finishes, so the
-    // test asks that every link is reported once, in any order.
+    // Completion order need not match input order. Check every report.
     defer let fine = fmt.render_owned("ok      200 http://127.0.0.1:{port}/guide").unwrap()
     defer let moved = fmt.render_owned("moved   301 http://127.0.0.1:{port}/old-guide -> http://127.0.0.1:{port}/guide").unwrap()
     defer let broken = fmt.render_owned("broken  404 http://127.0.0.1:{port}/gone").unwrap()
@@ -191,8 +238,10 @@ fn main() -> UInt8 {
     &cmd.option("jobs", "--jobs", "the most links fetched at once (automatic by default)")
     let args = env.args()
     defer let matches = cmd.parse_args(args) else |error| {
-        io.eprintln("error: {error}")
-        return 64
+        return cmd.report(args, error)
+    }
+    if matches.is_help() {
+        return cmd.print_help(borrow matches)
     }
     if matches.is_help() {
         return cmd.print_help(borrow matches)
@@ -205,6 +254,9 @@ fn main() -> UInt8 {
         io.eprintln("error: {error}")
         return 64
     }
+    if jobs == .Some(UInt64(0)) {
+        return cmd.report(args, .InvalidValue("--jobs must be positive"))
+    }
     let path = fs.Path.from_str(file) else |error| {
         io.eprintln("error: {error}")
         return 64
@@ -214,7 +266,10 @@ fn main() -> UInt8 {
         io.eprintln("error: {file}: {error}")
         return 1
     }
-    let urls = listed(text.view())
+    let urls = listed_in(mem.system(), text.view()) else |error| {
+        text.release()
+        return error.report("the URL list")
+    }
     text.release()
     let policy: task.Policy = match jobs {
         Some(limit) => .Threads(limit),
