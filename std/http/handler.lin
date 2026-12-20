@@ -100,9 +100,9 @@ fn refused_router() -> Result[Router[()], Unopened] {
 test "a handler is made as itself and a result as what it holds" {
     defer var made = made_by(greeting_router).unwrap()
     defer let exchange = TestExchange.open()
-    var nothing = ()
+
     defer var sent = exchange.request("GET", "/hello").unwrap()
-    let response = &sent.send_to(&made, &nothing).unwrap()
+    let response = &sent.send(&made).unwrap()
     testing.assert_ok_eq(response.text(), "hello", "the handler a factory returned was not the one made")?
     let refused = match made_by(refused_router) {
         Ok(router) => {
@@ -124,9 +124,9 @@ test "a route returning a response is registered and answers" {
     defer var router: Router[()] = Router.new()
     &router.route_raw("GET /hello", greeting).unwrap()
     defer let exchange = TestExchange.open()
-    var nothing = ()
+
     defer var sent = exchange.request("GET", "/hello").unwrap()
-    let answered: Result[Response, Error] = &sent.send_to(&router, &nothing)
+    let answered: Result[Response, Error] = &sent.send(&router)
     let response = answered.unwrap()
     testing.assert_ok_eq(response.text(), "hello", "the answer changed")?
     .Ok(())

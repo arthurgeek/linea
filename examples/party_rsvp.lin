@@ -98,8 +98,7 @@ test "the invitation is an html form" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/").unwrap()
-    var nothing = ()
-    let page = &sent.send_to(&router, &nothing).unwrap()
+    let page = &sent.send(&router).unwrap()
     testing.assert_eq(page.header("Content-Type"), Option.Some("text/html; charset=utf-8"), "the page is not HTML")?
     testing.assert(page.text().unwrap().find("<form").is_some(), "the page holds no form")?
     // The test process has no `SCRIPT_NAME`, so the form posts to `/reply`.
@@ -111,8 +110,7 @@ test "a reply is confirmed as json" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/reply", body: "name=+Ada+&guests=2", content_type: "application/x-www-form-urlencoded").unwrap()
-    var nothing = ()
-    let confirmed = &sent.send_to(&router, &nothing).unwrap()
+    let confirmed = &sent.send(&router).unwrap()
     let body = confirmed.text().unwrap()
     testing.assert(body.starts_with(r#"{"name":"Ada","guests":2,"message":"see you "#), "the confirmation changed")?
 }
@@ -121,10 +119,9 @@ test "a reply without a name or with too many guests is refused" {
     defer var router: http.Router[()] = http.Router.new()
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
-    var nothing = ()
     for form in ["name=&guests=1", "name=Ada&guests=9"] {
         defer var sent = exchange.request("POST", "/reply", body: form, content_type: "application/x-www-form-urlencoded").unwrap()
-        let refused = match &sent.send_to(&router, &nothing) {
+        let refused = match &sent.send(&router) {
             Ok(_) => return testing.assert(false, "a reply that breaks a rule was confirmed"),
             Err(error) => error,
         }

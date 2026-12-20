@@ -411,13 +411,12 @@ test "stats counts the messages echoed" {
     routes(&router).unwrap()
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     defer var server = http.with_state(quiet(shared.client()), http.with_request_ids(router))
-    var nothing = ()
     defer let exchange = http.TestExchange.open()
     defer var message = sent_by(exchange, "Bearer ada", r#"{"text":"hello"}"#)
-    let echoed = &message.send_to(&server, &nothing).unwrap()
+    let echoed = &message.send(&server).unwrap()
     testing.assert_ok_eq(echoed.text(), r#"{"to":"ada","echo":"hello"}"#, "the echo changed")?
     defer var asked = exchange.request("GET", "/stats").unwrap()
-    let stats = &asked.send_to(&server, &nothing).unwrap()
+    let stats = &asked.send(&server).unwrap()
     testing.assert_ok_eq(stats.text(), r#"{"echoed":1}"#, "the stats changed")?
     testing.assert_eq(server.state().app.call(|inout app: App| app.echoed), 1, "the state did not keep the count")?
 }

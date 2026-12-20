@@ -2,6 +2,7 @@
 // GET /health answers `ok`. POST /echo reads a JSON message such as
 // `{"text":"hello"}` and answers it as `{"echo":"hello"}`. The service listens
 // on 127.0.0.1 at the port its first argument names.
+import std.cli
 import std.env
 import std.http
 import std.io
@@ -21,7 +22,7 @@ struct Message {
 
 // `Reply` is what POST /echo answers, and `json.Encode` writes it as the
 // JSON object `{"echo":"hello"}`.
-@derive(json.Encode)
+@derive(json.Encode, Release)
 struct Reply {
     echo: Str,
 }
@@ -36,30 +37,16 @@ fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[htt
     http.text(request, "ok")
 }
 
-// A handler asks for what it reads by naming it as a parameter. `Message`
-// implements `http.Extract`, so the router reads the JSON body into one before
-// calling `echo`, and answers the request with the refusal when it cannot: 400
-// for a body that is not JSON, and 422 naming the field for one that is not a
-// `Message`. The router releases the message when `echo` returns.
-impl http.Extract[mem.SystemAllocator] for Message {
-    fn extract(request: http.Request) -> Result[Message, http.Error] {
-        request.extract[http.Json[Message]]()
-    }
-}
-
-// `http.Request` is a carrier, so the answer may borrow from the request
-// without a `where` clause, as it does from the message's text held in the
-// request's memory.
-fn echo(message: Message, request: http.Request) -> Result[http.Response, http.Error] {
-    // `http.json` encodes the reply and answers with it.
-    http.json(request, Reply { echo = message.text.view() })
+// Json extraction and response encoding are supplied by the endpoint adapter.
+fn echo(message: Message) -> Reply where carries(message), borrows(message) {
+    .{ echo = message.text.view() }
 }
 
 // A route pairs a method and a path with a handler. `?` stops at a pattern
 // the router refuses.
 fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
     &router.route("GET /health", health)?
-    &router.route("POST /echo", echo)
+    &router.route("POST /echo", http.json_to_json(echo))
 }
 
 // A test builds a request in an arena, as the server does, and sends it
@@ -69,8 +56,7 @@ test "health answers ok" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/health").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_ok_eq(response.text(), "ok", "the health answer changed")?
 }
 
@@ -80,8 +66,7 @@ test "echo answers the text it was sent" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r#"{"text":"hello"}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the content type changed")?
     testing.assert_ok_eq(response.text(), r#"{"echo":"hello"}"#, "the echo changed")?
 }
@@ -92,32 +77,46 @@ test "echo refuses a body without text" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r"{}").unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
-    var nothing = ()
-    let refused = match &sent.send_to(&router, &nothing) {
+    let refused = match &sent.send(&router) {
         Ok(_) => return testing.assert(false, "a message without text was answered"),
         Err(error) => error,
     }
     testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
 }
 
-fn main() -> UInt8 {
-    match port_argument() {
-        Some(port) => serve(port),
-        None => {
-            io.eprintln("usage: hello_http PORT")
-            64
-        },
+// An adapter refuses malformed inputs using the same extractor errors as a
+// handwritten handler, before it calls the application's transform.
+test "json endpoint preserves content type and syntax refusals" {
+    defer var router = serving_router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var missing_type = exchange.request("POST", "/echo", body: r#"{"text":"hello"}"#).unwrap()
+    let refused_type = match &missing_type.send(&router) {
+        Ok(_) => return testing.assert(false, "a body without JSON content type was accepted"),
+        Err(error) => error,
     }
+    testing.assert_eq(refused_type.status(), http.Status.UnsupportedMediaType, "the media type refusal changed")?
+    defer var broken = exchange.request("POST", "/echo", body: r"{", content_type: "application/json").unwrap()
+    let refused_syntax = match &broken.send(&router) {
+        Ok(_) => return testing.assert(false, "malformed JSON was accepted"),
+        Err(error) => error,
+    }
+    testing.assert_eq(refused_syntax.status(), http.Status.BadRequest, "the syntax refusal changed")
 }
 
-// Read the first command-line argument as a port number. `?` returns `None`
-// when there is no argument, and `parse` fails on text that is not a port.
-fn port_argument() -> Option[UInt16] {
-    let text = env.args().at(1)?
-    match text.parse[UInt16]() {
-        Ok(port) => .Some(port),
-        Err(_) => .None,
+fn main() -> UInt8 {
+    let args = env.args()
+    defer var command = cli.Command.new("hello_http", "Serve a health check and a JSON echo endpoint.")
+    &command.positional("port", "TCP port to listen on")
+    defer let matches = command.parse_args(args) else |error| {
+        return command.report(args, error)
     }
+    if matches.is_help() {
+        return command.print_help(borrow matches)
+    }
+    let port = matches.get_positional[UInt16]("port") else |error| {
+        return command.report(args, error)
+    }
+    serve(port)
 }
 
 // A serving task's router. Registering a route can be refused, so the
