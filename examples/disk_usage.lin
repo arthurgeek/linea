@@ -2,6 +2,7 @@
 // each of its entries, largest first, and its largest files. With no argument
 // the program builds a small sample project in a temporary directory, reports
 // on it and removes it again.
+import std.collections
 import std.env
 import std.fmt
 import std.fs
@@ -16,6 +17,13 @@ import std.uuid
 @derive(Release)
 struct Usage {
     name: String,
+    bytes: UInt64,
+    files: UInt64,
+}
+
+// The map owns each top-level path once and keeps its checked totals.
+@(copyable, derive(Release))
+struct Totals {
     bytes: UInt64,
     files: UInt64,
 }
@@ -46,6 +54,7 @@ enum MeasureError {
     Filesystem(fs.FsError),
     Allocation(mem.Oom),
     Overflow,
+    AggregationKey,
 }
 
 // Return the text of `path` below the directory `root`, without the slash
@@ -67,19 +76,32 @@ fn below(root: fs.Path, path: fs.Path) -> Result[String, mem.Oom] {
 
 // Add one file's bytes to the usage of the entry it sits under, the first
 // component of its path below the directory.
-fn count_file(inout usages: Vec[Usage], top: Str, bytes: UInt64) -> Result[(), MeasureError] {
-    for inout usage in usages {
-        if usage.name.view() == top {
+fn count_file[A: Allocator](inout totals: collections.Map[String[A], Totals, A], top: Str, bytes: UInt64) -> Result[(), MeasureError] {
+    match totals.get(top) {
+        Some(usage) => {
             if usage.bytes > UInt64.max - bytes || usage.files == UInt64.max {
                 return .Err(.Overflow)
             }
-            usage.bytes += bytes
-            usage.files += 1
-            return .Ok(())
-        }
+        },
+        None => (),
     }
-    &usages.push(Usage { name = top.to_owned()?, bytes, files = 1 }).settled()?
-    .Ok(())
+    &totals.upsert(
+        top,
+        inout [sink bytes] |query: Str, allocator: A| -> Result[collections.Entry[String[A], Totals], mem.Oom] where carries(.Ok: allocator) {
+            .Ok(.{ key = query.to_owned_in(allocator)?, value = .{ bytes, files = 1 } })
+        },
+        inout [sink bytes] |sink previous| {
+            .{ bytes = previous.bytes + bytes, files = previous.files + 1 }
+        },
+    ).settled().map_err(
+        |sink error| {
+            match error {
+                Allocation(reason) => MeasureError.Allocation(reason),
+                Factory(reason) => MeasureError.Allocation(reason),
+                KeyMismatch => MeasureError.AggregationKey,
+            }
+        },
+    )
 }
 
 // Keep `file` if it is among the largest seen so far.
@@ -107,7 +129,7 @@ fn measure(root: fs.Path) -> Result[Report, MeasureError] {
 }
 
 fn measure_open(root: fs.Path, inout walk: fs.Walk[mem.SystemAllocator]) -> Result[Report, MeasureError] where carries() {
-    defer var usages: Vec[Usage] = Vec.new()
+    defer var grouped: collections.Map[String, Totals] = collections.Map.new()
     defer var largest: Vec[LargeFile] = Vec.new()
     var skipped = UInt64(0)
     var total = UInt64(0)
@@ -138,8 +160,15 @@ fn measure_open(root: fs.Path, inout walk: fs.Walk[mem.SystemAllocator]) -> Resu
             Some((first, _)) => first,
             None => path.view(),
         }
-        count_file(&usages, top, entry.size())?
+        count_file(&grouped, top, entry.size())?
         keep_if_large(&largest, LargeFile { path, bytes = entry.size() })?
+    }
+    defer var usages: Vec[Usage] = Vec.new()
+    &usages.reserve(grouped.length())?
+    defer var entries = grouped.drain()
+    for entry in &entries {
+        let { key, value } = entry
+        &usages.push(Usage { name = key, bytes = value.bytes, files = value.files }).settled()?
     }
     &usages.sort_by(|left, right| left.bytes > right.bytes || (left.bytes == right.bytes && left.name.view() < right.name.view()))
     .Ok(Report { usages, largest, skipped, total, files })
@@ -260,8 +289,23 @@ test "a path below a root ending in a slash keeps its first letter" {
     testing.assert_eq(nested.view(), "a.txt", "the joining slash was kept")?
 }
 
+test "disk usage aggregation settles allocation refusal" {
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), MeasureError] {
+            defer var totals: collections.Map[String[testing.TestHandle[mem.SystemAllocator]], Totals, testing.TestHandle[mem.SystemAllocator]] = collections.Map.new_in(allocator)
+            count_file(&totals, "docs", 10)?
+            count_file(&totals, "src", 20)?
+            count_file(&totals, "docs", 30)?
+            .Ok(())
+        },
+        |error| match read error { Allocation(_) => true, _ => false },
+    )
+    testing.assert(checked.is_ok(), "aggregation allocation failure escaped")
+}
+
 test "an overflowing entry count refuses publication" {
-    defer var usages: Vec[Usage] = Vec.new()
+    defer var usages: collections.Map[String, Totals] = collections.Map.new()
     count_file(&usages, "large", UInt64.max).unwrap()
     let refused = count_file(&usages, "large", 1)
     testing.assert(
@@ -275,8 +319,9 @@ test "an overflowing entry count refuses publication" {
         },
         "overflow was not refused",
     )?
-    testing.assert_eq(usages[0].bytes, UInt64.max, "refusal changed bytes")?
-    testing.assert_eq(usages[0].files, UInt64(1), "refusal changed count")
+    let unchanged = usages.get("large").unwrap()
+    testing.assert_eq(unchanged.bytes, UInt64.max, "refusal changed bytes")?
+    testing.assert_eq(unchanged.files, UInt64(1), "refusal changed count")
 }
 
 test "the report adds up each entry's files and keeps the largest" {
