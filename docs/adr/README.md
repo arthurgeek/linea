@@ -227,6 +227,7 @@ true of a different implementation.
 | [0288](0288-a-session-send-leaves-its-value-queued-and-returns.md) | A session send leaves its value queued and returns | Accepted; supersedes the rendezvous of 0250 §8, the slot clauses of 0250 §10 and the reason 0265 §4.1 gives for an endpoint's readiness; extends 0250 §9 and 0276 |
 | [0295](0295-a-child-process-is-a-linear-value-reaped-by-its-wait.md) | A child process is a linear value, reaped by its wait | Accepted; extends 0265 §1, §4.5 and §5, 0171 and 0255 |
 | [0302](0302-a-lazy-map-yields-in-input-or-completion-order.md) | A lazy map yields in input order or, when asked, in completion order | Accepted; extends 0276 |
+| [0411](0411-lazy-maps-reuse-worker-local-state.md) | Lazy maps reuse worker-local state | Accepted; extends 0276 and 0302 |
 | [0299](0299-a-deadline-is-an-absolute-moment-passed-explicitly.md) | A deadline is an absolute moment, passed explicitly to every wait | Accepted; supersedes the relative connect and accept bounds of 0265 §10; extended by 0300 and 0301 |
 | [0259](0259-a-handler-factory-may-fail-and-serving-begins-once-every-task-has-one.md) | A handler factory may fail, and serving begins once every task has its handler | Accepted; extends 0253; `Shareable` error clause of §2 superseded by 0284; §4 superseded by 0285 |
 | [0284](0284-serving-moves-a-factory-error-and-keeps-its-listener.md) | Serving moves a factory's error and keeps its listener on the calling task | Accepted; supersedes the `Shareable` error clause of 0259 §2; bound on the factory's error superseded by 0290 |
