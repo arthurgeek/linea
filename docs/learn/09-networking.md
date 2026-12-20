@@ -3043,6 +3043,20 @@ idle connections: 1
 
 Reading it from the top:
 
+For a URL built from application data, use the request's `with_path_segment`
+and `with_query` operations; both accept unencoded input and percent-encode
+it before it becomes part of the request. `with_scoped_bearer(origin, token)`
+adds a bearer credential only to its configured origin, and requires an
+explicit `allow_plaintext: true` for HTTP. A JSON response can be read with
+`&client.read_json[Reply](response, max_bytes: ...)`, after checking the
+status; this settles the response and distinguishes read and decode failures.
+The `http.LinkPages` cursor follows relative or absolute next links up to a
+page limit, using a request factory supplied at each `next`. It keeps one
+next URL, resolves it against the actual response URL, and returns a response
+for the caller to settle through its client. See the
+[GitHub Issues example](../../examples/github-issues/main.lin) for a complete
+report that uses these operations.
+
 - `http.ClientRequest.new("GET", url)` builds a request; the URL is any value
   that displays as one, so an interpolation names it. Each `with_header`
   answers the request with one more header, or releases it and answers why
