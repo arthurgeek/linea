@@ -95,16 +95,9 @@ fn main() -> UInt8 {
                 None => .None,
             }
             match format {
-                Table => {
-                    defer let rendered = TableFormatter.render_table(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter)
-                    io.print(rendered.view()).unwrap()
-                },
-                Json => {
-                    defer let rendered = TableFormatter.render_json(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter)
-                    io.println(rendered.view()).unwrap()
-                },
+                Table => print_rendered(TableFormatter.render_table(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter)),
+                Json => print_rendered(TableFormatter.render_json(store.notes.as_slice(), status_filter: list_status, tag_filter: tag_filter), newline: true),
             }
-            0
         },
         Done(id) => {
             if !&store.mark_done(id) {
@@ -145,20 +138,23 @@ fn main() -> UInt8 {
                 return 1
             }
             match format {
-                Table => {
-                    defer let rendered = TableFormatter.render_detail(note)
-                    io.print(rendered.view()).unwrap()
-                },
-                Json => {
-                    defer let rendered = TableFormatter.render_detail_json(note)
-                    io.println(rendered.view()).unwrap()
-                },
+                Table => print_rendered(TableFormatter.render_detail(note)),
+                Json => print_rendered(TableFormatter.render_detail_json(note), newline: true),
             }
-            0
         },
         Help(text) => {
             text.release()
             0
         },
     }
+}
+
+fn print_rendered[E: Debug + Release](sink rendered: Result[String, E], newline: Bool = false) -> UInt8 {
+    defer let text = rendered else |error| {
+        defer error.release()
+        let _ = io.eprintln("error: failed to render notes: {error:?}")
+        return 1
+    }
+    let printed = if newline { io.println(text.view()) } else { io.print(text.view()) }
+    if printed.is_err() { 1 } else { 0 }
 }

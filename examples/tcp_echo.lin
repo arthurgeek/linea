@@ -10,6 +10,7 @@ import std.mem
 import std.net
 import std.testing
 
+use io.Close
 use mem.Lender
 use net.Accepted
 use net.Acceptor
@@ -54,7 +55,7 @@ fn main() -> UInt8 {
         let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
             return cmd.report(args, error)
         }
-        return serve(port, clients.unwrap_or(UInt64.max))
+        return serve(port, clients)
     }
     if sub.name == "send" {
         let port: UInt16 = sub.matches.get_positional("port") else |error| {
@@ -69,7 +70,7 @@ fn main() -> UInt8 {
     cmd.report(args, .UnknownCommand(copy(sub.name)))
 }
 
-fn serve(port: UInt16, clients: UInt64) -> UInt8 {
+fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
     var listener = net.listen(net.Address.loopback(port)) else |error| {
@@ -96,11 +97,11 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
 }
 
-// Echo clients one at a time until `clients` have been served, and answer
-// whether accepting never failed.
-fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
-    var served: UInt64 = 0
-    while served < clients {
+// Echo clients one at a time, optionally stopping after a fixed count.
+// This loop demonstrates accepting and closing connections explicitly.
+fn accept_clients[L: Acceptor](inout listener: L, clients: Option[UInt64]) -> Bool {
+    var remaining = copy(clients)
+    while remaining != .Some(0) {
         // `Accepted` holds the connection and the address of the client, and
         // the pattern takes both out of it as soon as `accept` succeeds.
         let Accepted { connection, address } = &listener.accept() else |error| {
@@ -111,7 +112,10 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
         match open.close() { _ => () }
-        served += 1
+        remaining = match read remaining {
+            Some(count) => .Some(count - 1),
+            None => .None,
+        }
     }
     true
 }
@@ -205,4 +209,21 @@ test "a client gets its lines back" {
 test "a client that sends nothing gets nothing back" {
     defer let echoed = echo_text("")
     testing.assert_eq(echoed.view(), "", "an empty message was answered")?
+}
+
+
+test "an omitted limit accepts until the first error and settles the connection" {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let bound = listener.local_address().unwrap()
+    var client = net.connect(bound).unwrap()
+    &client.shutdown_write().unwrap()
+    let failure = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
+    var accepting = net.scripted(listener, [.None, .Some(.Io(failure))], .None)
+    let served = accept_clients(&accepting, .None)
+    let closed = accepting.close()
+    defer let received = io.read_text(&client, max_bytes: 4096).unwrap()
+    client.close().unwrap()
+    testing.assert(!served, "an explicit accept loop must report its first failure")?
+    testing.assert(closed.is_ok(), "the listener did not close")?
+    testing.assert_eq(received.view(), "", "the empty connection was not settled")?
 }

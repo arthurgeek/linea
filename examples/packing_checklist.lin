@@ -14,13 +14,7 @@ struct Item {
 // for however many items the caller's array holds, so this one function
 // counts a list of five and a list of eight.
 fn done_count[let n: UInt64](items: [Item; n]) -> UInt64 {
-    var done: UInt64 = 0
-    for read item in items {
-        if item.done {
-            done += 1
-        }
-    }
-    done
+    items.as_slice().filter(|item| item.done).count()
 }
 
 test "only finished items are counted" {

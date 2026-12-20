@@ -7,12 +7,15 @@
 //
 //   linea run examples/uptime_report.lin -- checks.jsonl
 //   tail -n 1000 checks.jsonl | linea run examples/uptime_report.lin
+import std.collections
 import std.env
 import std.fs
 import std.io
 import std.json
 import std.mem
 import std.testing
+
+use mem.Lender
 
 // `json.Decode[A]` builds a `Check` from each line's document, and a line
 // missing a field or holding a field `Check` does not declare is refused.
@@ -24,9 +27,9 @@ struct Check[A: Allocator = mem.SystemAllocator] {
 }
 
 // Tally is what the report knows about one service so far.
-@derive(Release)
+@(copyable, derive(Release))
 struct Tally {
-    service: String,
+    first_seen: UInt64,
     checks: UInt64,
     failed: UInt64,
     slowest_ms: UInt64,
@@ -42,48 +45,78 @@ struct Summary {
     slowest_ms: UInt64,
 }
 
-// Add `check` to its service's tally, starting a tally the first time a
-// service is seen, so the summaries come out in that order.
-fn record(inout tallies: Vec[Tally], check: Check) -> Result[(), mem.Oom] {
-    for inout tally in tallies {
-        if tally.service.view() == check.service.view() {
-            count(&tally, check)
-            return .Ok(())
+alias Tallies = collections.Map[String, Tally]
+alias OrderedTallies = Vec[borrow collections.Entry[String, Tally]]
+
+// The decoded service name is already owned. A hit updates its value and
+// releases this check's name; a miss transfers the name into the map.
+fn record[A: Allocator, K: Allocator](inout tallies: collections.Map[String[K], Tally, A], sink check: Check[K]) -> Result[(), mem.Oom] where retains(tallies: check) {
+    let Check { service, ok, ms } = check
+    defer service.release()
+    let failed = if ok { UInt64(0) } else { UInt64(1) }
+    if &tallies.update(service.view(), [sink failed, sink ms] |sink current| {
+        Tally {
+            first_seen = current.first_seen,
+            checks = current.checks + 1,
+            failed = current.failed + failed,
+            slowest_ms = if current.slowest_ms > ms { current.slowest_ms } else { ms },
         }
+    }) {
+        return .Ok(())
     }
-    var tally = Tally { service = check.service.view().to_owned()?, checks = 0, failed = 0, slowest_ms = 0 }
-    count(&tally, check)
-    // `settled()` releases a tally the vector had no room for and keeps the
-    // reason.
-    &tallies.push(tally).settled()?
+    let incoming = Tally { first_seen = tallies.length(), checks = 1, failed, slowest_ms = ms }
+    &tallies.insert(service, incoming).settled()?.release()
     .Ok(())
 }
 
-// Count one check in its service's tally.
-fn count(inout tally: Tally, check: Check) {
-    tally.checks += 1
-    if !check.ok {
-        tally.failed += 1
-    }
-    if check.ms > tally.slowest_ms {
-        tally.slowest_ms = check.ms
-    }
+// Retain the encounter order without copying names out of the map.
+fn ordered(tallies: Tallies) -> Result[OrderedTallies, mem.Oom] where borrows(.Ok: tallies) {
+    let { values, iterator: _ } = tallies.entries().collect().settled()?
+    var rows = values
+    &rows.sort_by(|left, right| left.value.first_seen < right.value.first_seen)
+    .Ok(rows)
 }
 
 test "checks are tallied per service in the order services appear" {
-    defer var tallies: Vec[Tally] = Vec.new()
-    defer let first = Check { service = "search".to_owned().unwrap(), ok = true, ms = 40 }
-    defer let second = Check { service = "checkout".to_owned().unwrap(), ok = false, ms = 900 }
-    defer let third = Check { service = "search".to_owned().unwrap(), ok = false, ms = 75 }
+    defer var tallies = Tallies.new()
+    let first = Check { service = "search".to_owned().unwrap(), ok = true, ms = 40 }
+    let second = Check { service = "checkout".to_owned().unwrap(), ok = false, ms = 900 }
+    let third = Check { service = "search".to_owned().unwrap(), ok = false, ms = 75 }
     record(&tallies, first).unwrap()
     record(&tallies, second).unwrap()
     record(&tallies, third).unwrap()
     testing.assert_eq(tallies.length(), UInt64(2), "a service was tallied twice")?
-    let search = tallies.as_slice().get(0).unwrap()
-    testing.assert_eq(search.service.view(), "search", "the first service seen did not come first")?
+    defer let rows = ordered(tallies).unwrap()
+    let search = borrow rows[0].value
+    testing.assert_eq(rows[0].key.view(), "search", "the first service seen did not come first")?
+    testing.assert_eq(rows[1].key.view(), "checkout", "the second service changed position")?
     testing.assert_eq(search.checks, UInt64(2), "a check was not counted")?
     testing.assert_eq(search.failed, UInt64(1), "a failed check was not counted")?
     testing.assert_eq(search.slowest_ms, UInt64(75), "the slowest check was not kept")?
+}
+
+test "a refused tally insertion settles the decoded name" {
+    defer let arena = mem.Arena.open(mem.system(), size: 1)
+    defer var tallies: collections.Map[String, Tally, mem.Handle] = collections.Map.new_in(arena.handle())
+    let check = Check { service = "search".to_owned().unwrap(), ok = true, ms = 40 }
+    testing.assert(record(&tallies, check).is_err(), "a map without storage accepted a new tally")?
+    testing.assert_eq(tallies.length(), UInt64(0), "refused insertion published a tally")?
+}
+
+test "a repeated service updates without allocating and releases its incoming name" {
+    defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+    {
+        defer var tallies: collections.Map[String[mem.TestHandle[mem.SystemAllocator]], Tally, mem.TestHandle[mem.SystemAllocator]] = collections.Map.new_in(log.handle())
+        let first: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = true, ms = 40 }
+        record(&tallies, first).unwrap()
+        let second: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = false, ms = 70 }
+        let attempts = log.attempts()
+        let disposals = log.disposed()
+        record(&tallies, second).unwrap()
+        testing.assert_eq(log.attempts(), attempts, "updating a service allocated again")?
+        testing.assert_eq(log.disposed(), disposals + 1, "duplicate service storage was not released")?
+    }
+    testing.assert(log.all_disposed(), "tallies retained tracked allocations")?
 }
 
 // Reading tells `main` how many lines were not checks, and whether the input
@@ -97,7 +130,7 @@ struct Reading {
 // not a check is reported on standard error with its number, and counted.
 // Reading stops early when the input itself fails, and when there is no
 // memory for another service's tally.
-fn tally_checks[R: io.Reader](sink reader: R, inout tallies: Vec[Tally]) -> Result[Reading, mem.Oom] where R: Release, R.Error: Display + Release {
+fn tally_checks[R: io.Reader](sink reader: R, inout tallies: Tallies) -> Result[Reading, mem.Oom] where R: Release, R.Error: Display + Release {
     // `json.Lines.open` reads `reader` one line at a time, as the loop asks
     // for checks; a log of any length takes the memory of one line.
     // `decoded[Check]()` decodes each line's document into a `Check`.
@@ -112,7 +145,6 @@ fn tally_checks[R: io.Reader](sink reader: R, inout tallies: Vec[Tally]) -> Resu
         match item {
             Ok(check) => {
                 tallied = record(&tallies, check)
-                check.release()
                 if tallied.is_err() {
                     break
                 }
@@ -151,11 +183,14 @@ enum ReportFailure {
 
 // Write one summary line for each service. The buffered writer collects the
 // lines, and `finish` hands what it holds to standard output.
-fn write_report(tallies: Vec[Tally]) -> Result[(), ReportFailure] {
+fn write_report(tallies: Tallies) -> Result[(), ReportFailure] {
+    defer let rows = ordered(tallies) else |_| {
+        return .Err(.Memory)
+    }
     var output = io.BufferedWriter.open(capacity: 4096, writer: io.stdout()) else |_| {
         return .Err(.Memory)
     }
-    if write_summaries(&output, tallies).is_err() {
+    if write_summaries(&output, rows).is_err() {
         // `abort` drops the lines not yet written and hands back stdout.
         let _ = output.abort()
         return .Err(.Output)
@@ -168,9 +203,10 @@ fn write_report(tallies: Vec[Tally]) -> Result[(), ReportFailure] {
 }
 
 // Write each service's summary as one line of JSON.
-fn write_summaries[W: Writer](inout output: W, tallies: Vec[Tally]) -> Result[(), json.EncodeError[W.Error]] where carries(.Err: output) {
-    for read tally in tallies {
-        let summary = Summary { service = tally.service.view(), checks = tally.checks, failed = tally.failed, slowest_ms = tally.slowest_ms }
+fn write_summaries[W: Writer](inout output: W, rows: OrderedTallies) -> Result[(), json.EncodeError[W.Error]] where carries(.Err: output) {
+    for read entry in rows {
+        let tally = borrow entry.value
+        let summary = Summary { service = entry.key.view(), checks = tally.checks, failed = tally.failed, slowest_ms = tally.slowest_ms }
         // `encode_line` writes the summary as compact JSON and a line feed.
         json.encode_line(&output, summary)?
     }
@@ -183,7 +219,7 @@ fn main() -> UInt8 {
         io.eprintln("usage: uptime_report [checks.jsonl]")
         return 1
     }
-    defer var tallies: Vec[Tally] = Vec.new()
+    defer var tallies = Tallies.new()
     let tallied = if args.count() == 1 {
         tally_checks(io.stdin(), &tallies)
     } else {

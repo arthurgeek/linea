@@ -86,14 +86,12 @@ fn plan(sink van: UInt64) -> Route {
     while left.length() > 0 {
         var nearest = UInt64(0)
         var shortest = UInt64(0)
-        var index = UInt64(0)
-        for stop in left.as_slice() {
+        for (index, stop) in left.as_slice().enumerate() {
             let distance = street_distance(here, *stop)
             if index == 0 || distance < shortest {
                 nearest = index
                 shortest = distance
             }
-            index += 1
         }
         here = &left.remove(nearest).unwrap()
         kilometres += shortest

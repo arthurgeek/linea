@@ -1,19 +1,8 @@
+import std.fmt
 import std.io
 import std.json
 import std.mem
 import std.testing
-
-// Helper to write text followed by padding spaces up to width.
-fn write_padded[W: io.Writer](inout w: W, text: Str, width: UInt64) -> Result[(), W.Error] where carries(.Err: w) {
-    &w.write_str(text)?
-    if text.length() < width {
-        let remaining = width - text.length()
-        for _ in 0..remaining {
-            &w.write_str(" ")?
-        }
-    }
-    .Ok(())
-}
 
 // `Matching` encodes the notes that pass a status and a tag filter as one
 // JSON array. Each note writes itself with the `json.Encode` it derives.
@@ -40,28 +29,19 @@ pub struct TableFormatter {}
 
 impl TableFormatter {
     // Render single note detailed view.
-    pub fn render_detail(note: borrow Note) -> String {
-        var result = String.new()
-        &result.append("ID:          ").unwrap()
-        note.id.fmt(&result).unwrap()
-        &result.append("\nStatus:      ").unwrap()
-        &result.append(note.status.as_str()).unwrap()
-        &result.append("\nPriority:    ").unwrap()
-        &result.append(note.priority.as_str()).unwrap()
-        &result.append("\nTitle:       ").unwrap()
-        &result.append(note.title.view()).unwrap()
-        &result.append("\nTags:        ").unwrap()
-        defer let tags_str = note.tags_display()
-        &result.append(tags_str.view()).unwrap()
-        &result.append("\n").unwrap()
-        result
+    pub fn render_detail(note: borrow Note) -> Result[String, mem.Oom] {
+        defer var result = String.new()
+        "ID:          {note.id}\nStatus:      {note.status.as_str()}\nPriority:    {note.priority.as_str()}\nTitle:       {note.title.view()}\nTags:        ".fmt(&result)?
+        note.write_tags(&result)?
+        &result.append("\n")?
+        .Ok(result)
     }
 
     // Render single note as JSON.
-    pub fn render_detail_json(note: borrow Note) -> String {
-        var output = String.new()
-        json.encode(&output, note).unwrap()
-        output
+    pub fn render_detail_json(note: borrow Note) -> Result[String, json.EncodeError[mem.Oom]] {
+        defer var output = String.new()
+        json.encode(&output, note)?
+        .Ok(output)
     }
 
     test "json serialization escapes special characters" {
@@ -69,27 +49,30 @@ impl TableFormatter {
         &tags.push("tag\"with\"quotes".to_owned().unwrap()).unwrap()
         let note = Note.new(42, "Title with \"quotes\" and \n newline", .Normal, tags).unwrap()
         defer note.release()
-        defer let json_str = TableFormatter.render_detail_json(borrow note)
+        defer let json_str = TableFormatter.render_detail_json(borrow note).unwrap()
         let expected = r#"{"id":42,"title":"Title with \"quotes\" and \n newline","status":"open","priority":"normal","tags":["tag\"with\"quotes"]}"#
         testing.assert_eq(json_str.view(), expected, "JSON output was not properly escaped")?
         .Ok(())
     }
 
     // Render list of notes as aligned text table with optional filters.
-    pub fn render_table(notes: mem.Slice[Note], status_filter: Option[Status] = .None, tag_filter: Option[Str] = .None) -> String {
-        var output = String.new()
+    pub fn render_table(notes: mem.Slice[Note], status_filter: Option[Status] = .None, tag_filter: Option[Str] = .None) -> Result[String, mem.Oom] {
+        defer var output = String.new()
+        TableFormatter.write_table(&output, notes, status_filter: status_filter, tag_filter: tag_filter)?
+        .Ok(output)
+    }
 
-        // Check if any matching notes exist and compute dynamic column widths
+    // Count Unicode scalars as fmt.Spec does. This is not terminal cell width.
+    fn write_table[W: io.Writer](inout output: W, notes: mem.Slice[Note], status_filter: Option[Status] = .None, tag_filter: Option[Str] = .None) -> Result[(), W.Error] where carries(.Err: output) {
         var match_count: UInt64 = 0
         var max_title_len: UInt64 = 16
         var max_id_digits: UInt64 = 2
-        var i: UInt64 = 0
-        while i < notes.length() {
-            let note = notes.get(i).unwrap()
+        for read note in notes {
             if note.matches_status(status_filter) && note.matches_tag(tag_filter) {
                 match_count += 1
-                if note.title.length() > max_title_len {
-                    max_title_len = note.title.length()
+                let title_len = note.title.scalars().count()
+                if title_len > max_title_len {
+                    max_title_len = title_len
                 }
                 var temp_id = note.id
                 var digits: UInt64 = 1
@@ -101,54 +84,31 @@ impl TableFormatter {
                     max_id_digits = digits
                 }
             }
-            i += 1
         }
 
         if match_count == 0 {
-            &output.append("No notes found.\n").unwrap()
-            return output
+            return &output.write_str("No notes found.\n")
         }
 
         let title_col_width = max_title_len + 2
-        let id_col_width = if max_id_digits + 2 > 4 {
-            max_id_digits + 2
-        } else {
-            4
-        }
+        let id_col_width = max_id_digits + 2
+        fmt.write_display("ID", fmt.Spec.padded(id_col_width), &output)?
+        fmt.write_display("STATUS", fmt.Spec.padded(8), &output)?
+        fmt.write_display("PRIORITY", fmt.Spec.padded(10), &output)?
+        fmt.write_display("TITLE", fmt.Spec.padded(title_col_width), &output)?
+        &output.write_str("TAGS\n")?
 
-        // Header: ID (id_col_width), STATUS (8), PRIORITY (10), TITLE (title_col_width), TAGS
-        write_padded(&output, "ID", id_col_width).unwrap()
-        write_padded(&output, "STATUS", 8).unwrap()
-        write_padded(&output, "PRIORITY", 10).unwrap()
-        write_padded(&output, "TITLE", title_col_width).unwrap()
-        &output.append("TAGS\n").unwrap()
-
-        var j: UInt64 = 0
-        while j < notes.length() {
-            let note = notes.get(j).unwrap()
+        for read note in notes {
             if note.matches_status(status_filter) && note.matches_tag(tag_filter) {
-                var id_buf = String.new()
-                note.id.fmt(&id_buf).unwrap()
-                write_padded(&output, id_buf.view(), id_col_width).unwrap()
-                id_buf.release()
-
-                defer var status_str = String.new()
-                &status_str.append("[").unwrap()
-                &status_str.append(note.status.as_str()).unwrap()
-                &status_str.append("]").unwrap()
-                write_padded(&output, status_str.view(), 8).unwrap()
-
-                write_padded(&output, note.priority.as_str(), 10).unwrap()
-                write_padded(&output, note.title.view(), title_col_width).unwrap()
-
-                defer let tags = note.tags_display()
-                &output.append(tags.view()).unwrap()
-                &output.append("\n").unwrap()
+                fmt.write_integer(note.id, fmt.Spec { align = .Some(.Left), ..fmt.Spec.padded(id_col_width) }, &output)?
+                fmt.write_display("[{note.status.as_str()}]", fmt.Spec.padded(8), &output)?
+                fmt.write_display(note.priority.as_str(), fmt.Spec.padded(10), &output)?
+                fmt.write_display(note.title.view(), fmt.Spec.padded(title_col_width), &output)?
+                note.write_tags(&output)?
+                &output.write_str("\n")?
             }
-            j += 1
         }
-
-        output
+        .Ok(())
     }
 
     test "table formatter renders aligned rows" {
@@ -166,25 +126,40 @@ impl TableFormatter {
         &notes_vec.push(note1).unwrap()
         &notes_vec.push(note2).unwrap()
 
-        defer let table = TableFormatter.render_table(notes_vec.as_slice())
+        defer let table = TableFormatter.render_table(notes_vec.as_slice()).unwrap()
 
         let expected = "ID  STATUS  PRIORITY  TITLE             TAGS\n1   [open]  high      Write design doc  work, spec\n2   [open]  low       Buy groceries     home, errands\n"
         testing.assert_eq(table.view(), expected, "table output differed from expected alignment")?
-        defer let status_table = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done))
+        defer let status_table = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done)).unwrap()
         testing.assert_eq(status_table.view(), "No notes found.\n", "unmatched status")?
-        defer let tag_table = TableFormatter.render_table(notes_vec.as_slice(), tag_filter: .Some("work"))
+        defer let tag_table = TableFormatter.render_table(notes_vec.as_slice(), tag_filter: .Some("work")).unwrap()
         let work_expected = "ID  STATUS  PRIORITY  TITLE             TAGS\n1   [open]  high      Write design doc  work, spec\n"
         testing.assert_eq(tag_table.view(), work_expected, "tag filter")?
-        defer let both = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done), tag_filter: .Some("work"))
+        defer let both = TableFormatter.render_table(notes_vec.as_slice(), status_filter: .Some(.Done), tag_filter: .Some("work")).unwrap()
         testing.assert_eq(both.view(), "No notes found.\n", "combined filters")?
         .Ok(())
     }
 
+    test "table width uses scalar counts and propagates a refused writer" {
+        let first = Note.new(UInt64.max, "café", .Normal, Vec.new()).unwrap()
+        let second = Note.new(2, "é", .Normal, Vec.new()).unwrap()
+        defer var notes: Vec[Note] = Vec.new()
+        &notes.push(first).unwrap()
+        &notes.push(second).unwrap()
+        defer let rendered = TableFormatter.render_table(notes.as_slice()).unwrap()
+        let expected = "18446744073709551615  [open]  normal    café              "
+        testing.assert(rendered.view().find(expected).is_some(), "wide ID or scalar title padding changed")?
+        testing.assert(rendered.view().find("é                ").is_some(), "combining scalar padding changed")?
+        var refusing = TableTestWriter { remaining = 2 }
+        testing.assert_eq(TableFormatter.write_table(&refusing, notes.as_slice()), .Err(UInt8(73)), "the table lost its writer error")?
+        .Ok(())
+    }
+
     // Render list of notes as JSON array with optional filters.
-    pub fn render_json(sink notes: mem.Slice[Note], sink status_filter: Option[Status] = .None, sink tag_filter: Option[Str] = .None) -> String {
-        var output = String.new()
-        json.encode(&output, Matching { notes, status_filter, tag_filter }).unwrap()
-        output
+    pub fn render_json(sink notes: mem.Slice[Note], sink status_filter: Option[Status] = .None, sink tag_filter: Option[Str] = .None) -> Result[String, json.EncodeError[mem.Oom]] {
+        defer var output = String.new()
+        json.encode(&output, Matching { notes, status_filter, tag_filter })?
+        .Ok(output)
     }
 
     test "filtered json holds only the matching notes" {
@@ -199,11 +174,29 @@ impl TableFormatter {
         &notes.push(report).unwrap()
         &notes.push(groceries).unwrap()
 
-        defer let home_json = TableFormatter.render_json(notes.as_slice(), tag_filter: .Some("home"))
+        defer let home_json = TableFormatter.render_json(notes.as_slice(), tag_filter: .Some("home")).unwrap()
         let expected = r#"[{"id":2,"title":"Buy groceries","status":"open","priority":"low","tags":["home"]}]"#
         testing.assert_eq(home_json.view(), expected, "the filter did not select the home note alone")?
-        defer let none_json = TableFormatter.render_json(notes.as_slice(), status_filter: .Some(.Done))
+        defer let none_json = TableFormatter.render_json(notes.as_slice(), status_filter: .Some(.Done)).unwrap()
         testing.assert_eq(none_json.view(), "[]", "notes that match no filter were written")?
+        .Ok(())
+    }
+}
+
+
+// A writer that accepts a prefix and refuses the next write.
+struct TableTestWriter {
+    remaining: UInt64,
+}
+
+impl io.Writer for TableTestWriter {
+    type Error = UInt8
+
+    fn write_str(inout self: Self, s: Str) -> Result[(), UInt8] where carries() {
+        if s.length() > self.remaining {
+            return .Err(73)
+        }
+        self.remaining -= s.length()
         .Ok(())
     }
 }

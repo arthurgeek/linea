@@ -74,10 +74,8 @@ test "late parcels follow the existing manifest" {
 
 fn print_manifest(weights: Vec[UInt64], inspected: UInt64) -> Result[(), io.IoError] {
     io.println("Shipping manifest: {weights.length()} parcels; {inspected} arrivals inspected")?
-    var number: UInt64 = 0
-    for read parcel in weights {
-        number += 1
-        io.println("Parcel {number}: {parcel} g")?
+    for (index, parcel) in weights.as_slice().enumerate() {
+        io.println("Parcel {index + 1}: {*parcel} g")?
     }
     .Ok(())
 }

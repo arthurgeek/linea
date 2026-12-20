@@ -1,3 +1,4 @@
+import std.io
 import std.json
 import std.mem
 import std.testing
@@ -38,7 +39,8 @@ impl Note[mem.SystemAllocator] {
         testing.assert(!note.matches_tag(.Some("home")), "matched missing home tag")?
         testing.assert(note.matches_tag(.None), "did not match none tag filter")?
 
-        defer let display = note.tags_display()
+        defer var display = String.new()
+        note.write_tags(&display).unwrap()
         testing.assert_eq(display.view(), "work, urgent", "tags display formatted incorrectly")?
         .Ok(())
     }
@@ -83,9 +85,14 @@ impl[A: Allocator] Note[A] {
         }
     }
 
-    // Format tags as a comma-separated string: "tag1, tag2". `String.join`
-    // puts the separator only between tags and sizes the text once.
-    pub fn tags_display(self: Self) -> String[mem.SystemAllocator] {
-        String.join(self.tags.as_slice(), ", ").unwrap()
+    // Write comma-separated tags directly into the destination.
+    pub fn write_tags[W: io.Writer](self: Self, inout writer: W) -> Result[(), W.Error] where carries(.Err: writer) {
+        for (index, tag) in self.tags.as_slice().enumerate() {
+            if index != 0 {
+                &writer.write_str(", ")?
+            }
+            &writer.write_str(tag.view())?
+        }
+        .Ok(())
     }
 }

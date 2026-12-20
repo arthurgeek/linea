@@ -43,9 +43,8 @@ enum RenderError {
 fn parse_in[A: Allocator](allocator: A, input: Str) -> Result[Vec[Entry, A], ConfigError] where carries(.Ok: allocator, input) {
     // Error exits release partial entries; returning them transfers ownership.
     defer var entries: Vec[Entry, A] = Vec.new_in(allocator)
-    var number: UInt64 = 0
-    for record in input.lines() {
-        number += 1
+    for (index, record) in input.lines().enumerate() {
+        let number = index + 1
         let line = record.trim_ascii()
         if line.length() == 0 || line.starts_with("#") {
             continue
@@ -109,8 +108,8 @@ test "configuration parsing refuses ambiguous or malformed records" {
             false
         },
     }
-    let malformed = match parse("name\n") {
-        Err(error) => match read error.reason { Syntax => error.line == 1, _ => false },
+    let malformed = match parse("# heading\n\nname=Ada\n\nname\n") {
+        Err(error) => match read error.reason { Syntax => error.line == 5, _ => false },
         Ok(entries) => {
             entries.release()
             false

@@ -486,13 +486,8 @@ fn main() -> UInt8 {
             return cmd.report(env.args(), error)
         }
         // `clients` is optional: without it the server serves for ever.
-        let clients: UInt64 = if sub.matches.positional("clients").is_some() {
-            let count: UInt64 = sub.matches.get_positional("clients") else |error| {
-                return cmd.report(env.args(), error)
-            }
-            count
-        } else {
-            UInt64.max
+        let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
+            return cmd.report(env.args(), error)
         }
         return serve(port, clients)
     }
@@ -509,7 +504,7 @@ fn main() -> UInt8 {
     cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
 }
 
-fn serve(port: UInt16, clients: UInt64) -> UInt8 {
+fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
     var listener = net.listen(net.Address.loopback(port)) else |error| {
@@ -536,11 +531,11 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
 }
 
-// Echo clients one at a time until `clients` have been served, and answer
-// whether accepting never failed.
-fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
-    var served: UInt64 = 0
-    while served < clients {
+// Echo clients one at a time, optionally stopping after a fixed count.
+// This loop demonstrates accepting and closing connections explicitly.
+fn accept_clients[L: Acceptor](inout listener: L, clients: Option[UInt64]) -> Bool {
+    var remaining = copy(clients)
+    while remaining != .Some(0) {
         // `Accepted` holds the connection and the address of the client, and
         // the pattern takes both out of it as soon as `accept` succeeds.
         let Accepted { connection, address } = &listener.accept() else |error| {
@@ -551,7 +546,10 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
         match open.close() { _ => () }
-        served += 1
+        remaining = match read remaining {
+            Some(count) => .Some(count - 1),
+            None => .None,
+        }
     }
     true
 }
