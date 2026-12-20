@@ -1,8 +1,8 @@
 error[T-Bound]: `Self.Iter` requires `ExactSize`, and `iter.Filter[mem.SliceIter[UInt8], <closure>]` does not implement it
-   --> tests/iter/checked_zip_requires_exact_size.lin:5:22
-    |
-5   |     let _ = filtered.zip_exact(right.as_slice()).unwrap()
-    |                      ^^^^^^^^^ the library declares both `iter.Filter[mem.SliceIter[UInt8], <closure>]` and `ExactSize`; wrap it in a type this program declares that implements `ExactSize`
-   ::: std/iter/iter.lin
-431 |         Self.Iter: ExactSize,
-    |         --------- required by this `where` clause
+ --> tests/iter/checked_zip_requires_exact_size.lin:5:22
+  |
+5 |     let _ = filtered.zip_exact(right.as_slice()).unwrap()
+  |                      ^^^^^^^^^ the library declares both `iter.Filter[mem.SliceIter[UInt8], <closure>]` and `ExactSize`; wrap it in a type this program declares that implements `ExactSize`
+ ::: std/iter/iter.lin
+L |         Self.Iter: ExactSize,
+  |         --------- required by this `where` clause
