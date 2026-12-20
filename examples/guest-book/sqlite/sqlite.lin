@@ -7,7 +7,6 @@
 // - no floating-point, blob or NULL binding, and no reads of those columns;
 // - no named parameters, and no column names;
 // - no `reset`, so a compiled statement is run once and finished;
-// - no transaction helper (`execute("BEGIN")` works);
 // - no busy handler beyond `wait_when_busy`;
 // - no backup, user functions or extensions.
 //
@@ -87,6 +86,8 @@ extern fn sqlite_shim_prepare(read database: DatabaseHandle, sql: ffi.Bytes, len
 
 extern fn sqlite_shim_bind_text(statement: StatementHandle, index: Int32, text: ffi.Bytes, length: Int32) -> Int32
 
+extern fn sqlite3_bind_parameter_count(read statement: StatementHandle) -> Int32
+
 extern fn sqlite3_bind_int64(statement: StatementHandle, index: Int32, value: Int64) -> Int32
 
 extern fn sqlite3_step(statement: StatementHandle) -> Int32
@@ -146,6 +147,7 @@ pub enum Error {
     InteriorNul(UInt64),
     TooLong,
     InvalidParameter(UInt32),
+    ParameterCount(UInt64, UInt64),
     InvalidColumn(UInt32),
     NoRow,
     OutOfMemory,
@@ -170,6 +172,7 @@ impl Display for Error {
             InteriorNul(offset) => "the text holds a NUL byte at {offset}".fmt(&w),
             TooLong => "the text exceeds SQLite's 32-bit limit".fmt(&w),
             InvalidParameter(parameter) => "parameter {parameter} is out of bounds (parameter index must be in 1..2147483647)".fmt(&w),
+            ParameterCount(expected, supplied) => "statement expects {expected} parameters, got {supplied}".fmt(&w),
             InvalidColumn(column) => "column {column} is out of bounds".fmt(&w),
             NoRow => "no row is current: read a column after `step` answers `true`".fmt(&w),
             OutOfMemory => "out of memory".fmt(&w),
@@ -189,6 +192,21 @@ fn said(text: ffi.CText) -> String[mem.SystemAllocator] {
             String.new()
         },
     }
+}
+
+// A value bound separately from SQL text. The statement copies text when bound.
+@copyable
+pub enum Parameter {
+    Text(Str),
+    Integer(Int64),
+}
+
+// The operation and cleanup results are retained independently.
+@derive(Release, Debug)
+pub enum TransactionError[E: Release] {
+    Begin(Error),
+    Body(E, Option[Error]),
+    Commit(Error, Option[Error]),
 }
 
 // A connection to a SQLite database file, or to one in memory. It must be
@@ -399,6 +417,107 @@ impl Database {
         .Ok(statement)
     }
 
+    // This owns one transaction over the exclusive connection loan. The
+    // callback must not issue its own transaction-control SQL. Rollback
+    // failures are preserved alongside the original operation failure.
+    pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout database: Self) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
+        let _ = &self.execute("BEGIN") else |error| {
+            return .Err(.Begin(error))
+        }
+        let value = &body(&self) else |error| {
+            let rollback = &self.rollback_failure()
+            return .Err(.Body(error, rollback))
+        }
+        let _ = &self.execute("COMMIT") else |error| {
+            value.release()
+            let rollback = &self.rollback_failure()
+            return .Err(.Commit(error, rollback))
+        }
+        .Ok(value)
+    }
+
+    fn rollback_failure(inout self: Self) -> Option[Error] {
+        match &self.execute("ROLLBACK") {
+            Ok(_) => .None,
+            Err(error) => .Some(error),
+        }
+    }
+
+    test "transaction commits successful work and rolls back a refused operation" {
+        defer var database = Database.open_in_memory("transaction_settlement").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER UNIQUE)").unwrap()
+        var success = |inout connection: Database| -> Result[UInt64, Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (1)")?
+            .Ok(1)
+        }
+        testing.assert_eq(&database.transaction(&success).unwrap(), UInt64(1), "successful result")?
+        var failure = |inout connection: Database| -> Result[UInt64, Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (2)")?
+            &connection.execute("INSERT INTO t VALUES (1)")?
+            .Ok(2)
+        }
+        let failed = &database.transaction(&failure)
+        let rolled_back = match failed {
+            Err(Body(error, rollback)) => {
+                error.release()
+                let clean = rollback.is_none()
+                rollback.release()
+                clean
+            },
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(_) => false,
+        }
+        testing.assert(rolled_back, "transaction did not report body failure and successful rollback")?
+        defer var count = database.prepare("SELECT COUNT(*) FROM t").unwrap()
+        testing.assert(&count.step().unwrap(), "missing count")?
+        testing.assert_eq(count.integer(0).unwrap(), Int64(1), "failed transaction published a row")
+    }
+
+    /// Prepare and execute exactly one statement with every parameter bound.
+    pub fn execute_bound[let count: UInt64](inout self: Self, sql: Str, parameters: [Parameter; count]) -> Result[(), Error] {
+        defer var statement = self.prepare(sql)?
+        &statement.bind(parameters)?
+        &statement.run()
+    }
+
+    /// Prepare, bind and decode each row into an owned value. A decoder can
+    /// retain application-specific validation errors through From[Error].
+    pub fn query[T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, mem.SystemAllocator], E] where carries() {
+        defer var statement = self.prepare(sql)?
+        &statement.bind(parameters)?
+        defer var rows: Vec[T] = Vec.new()
+        while &statement.step()? {
+            let row = decode(statement)?
+            &rows.push(row).settled()?
+        }
+        .Ok(rows)
+    }
+
+    test "bound execution checks arity before running and binds mixed values" {
+        defer var database = Database.open_in_memory("bound_execution_checks_arity").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT, n INTEGER)").unwrap()
+        let refused = &database.execute_bound("INSERT INTO t VALUES (?1, ?2)", [Parameter.Text("Ada")])
+        let arity = match refused {
+            Err(ParameterCount(expected, supplied)) => expected == 2 && supplied == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(_) => false,
+        }
+        testing.assert(arity, "wrong parameter count was accepted")?
+        &database.execute_bound("INSERT INTO t VALUES (?1, ?2)", [Parameter.Text("Ada"), .Integer(-42)]).unwrap()
+        defer var select = database.prepare("SELECT name, n FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no inserted row")?
+        defer let name = select.text(0).unwrap()
+        testing.assert_eq(name.view(), "Ada", "text changed")?
+        testing.assert_eq(select.integer(1).unwrap(), Int64(-42), "integer changed")?
+        testing.assert(!&select.step().unwrap(), "refused insert wrote a row")
+    }
+
     test "prepare refuses a misspelt statement and trailing sql" {
         defer var database = Database.open_in_memory("prepare_refuses_a_misspelt_statement_and_trailing_sql").unwrap()
         defer let misspelt = match database.prepare("SELEC 1") {
@@ -509,6 +628,21 @@ impl Release for Database {
 impl Statement {
     fn refused(self: Self, code: Int32) -> Error {
         self.database.refused(code)
+    }
+
+    /// Bind exactly the statement's parameter count in positional order.
+    pub fn bind[let count: UInt64](inout self: Self, parameters: [Parameter; count]) -> Result[(), Error] {
+        let expected = UInt64(sqlite3_bind_parameter_count(self.handle))
+        if expected != count {
+            return .Err(.ParameterCount(expected, count))
+        }
+        for index in UInt64(0)..count {
+            match read parameters[index] {
+                Text(text) => &self.bind_text(UInt32(index + 1), text)?,
+                Integer(value) => &self.bind_integer(UInt32(index + 1), value)?,
+            }
+        }
+        .Ok(())
     }
 
     // Bind `text` to the 1-based `?` or `?N` parameter at `parameter`. SQLite
