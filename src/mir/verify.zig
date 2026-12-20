@@ -386,6 +386,7 @@ fn verifyStatics(module: *const Module, sink: *Sink) std.mem.Allocator.Error!boo
                     .constant => |value| fitsStorage(value, integer.signedness, integer.bits),
                     .bytes => |blob| integer.bits == 64 and blob < module.bytes.len,
                 },
+                .float => |bits| part.value == .constant and fitsFloatStorage(part.value.constant, bits),
                 .boolean => part.value == .constant and (part.value.constant == 0 or part.value.constant == 1),
                 .enum_tag => part.value == .constant and part.value.constant >= 0 and part.value.constant <= std.math.maxInt(u32),
                 else => false,
@@ -401,6 +402,18 @@ fn fitsStorage(value: i128, signedness: mir_mod.Signedness, bits: u8) bool {
     return switch (signedness) {
         .unsigned => value >= 0 and value < (@as(i128, 1) << width),
         .signed => value >= -(@as(i128, 1) << (width - 1)) and value < (@as(i128, 1) << (width - 1)),
+    };
+}
+
+fn fitsFloatStorage(value: i128, bits: u8) bool {
+    if (!fitsStorage(value, .unsigned, 64)) return false;
+    const raw: u64 = @intCast(value);
+    const widened: f64 = @bitCast(raw);
+    if (!std.math.isFinite(widened)) return false;
+    return switch (bits) {
+        32 => @as(u64, @bitCast(@as(f64, @as(f32, @floatCast(widened))))) == raw,
+        64 => true,
+        else => false,
     };
 }
 

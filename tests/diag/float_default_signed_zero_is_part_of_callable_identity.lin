@@ -1,0 +1,5 @@
+fn main() -> UInt8 {
+    let value: fn(read zero: Float64 = 0.0) -> UInt64 = |zero: Float64 = -0.0| zero.to_bits()
+    let _ = value()
+    0
+}

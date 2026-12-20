@@ -1,0 +1,55 @@
+@copyable
+struct Policy {
+    rate: Float32,
+    epsilon: Float64,
+}
+
+let rate: Float32 = 0.9
+
+let inferred = 0.9
+
+let negative_zero: Float64 = -0.0
+
+let factors: [Float32; 2] = [0.9, -0.0]
+
+let policy: Policy = .{ rate = rate, epsilon = negative_zero }
+
+fn stored() -> borrow Policy where carries() {
+    borrow policy
+}
+
+fn bits(beta: Float32 = rate, zero: Float64 = negative_zero) -> Bool {
+    beta.to_bits() == UInt32(1063675494) && zero.to_bits() == 9223372036854775808
+}
+
+fn configured(settings: Policy = policy) -> Bool {
+    settings.rate.to_bits() == UInt32(1063675494) && settings.epsilon.to_bits() == 9223372036854775808
+}
+
+fn matching(values: [Float32; 2] = factors) -> Bool {
+    values[0].to_bits() == UInt32(1063675494) && values[1].to_bits() == 2147483648
+}
+
+fn main() -> UInt8 {
+    let held = stored()
+    let local: Float32 = 1.0e-45
+    let tiny = |value: Float32 = local| value.to_bits()
+    let rounded: fn(read value: Float32 = 0.9) -> UInt32 = |value: Float32 = Float32(-(-0.9))| value.to_bits()
+    let inferred_local = 0.9
+    let wide = |value: Float64 = inferred| value.to_bits()
+    let _ = inferred_local
+    let parent_local = |value: Float64 = inferred_local| value.to_bits()
+    let once = |value: Float32 = 1.0000000596046448| value.to_bits()
+    let local_once = 1.0000000596046448
+    let _ = local_once
+    let local_single_round = |value: Float32 = local_once| value.to_bits()
+    let defaults = bits() && bits(0.9, -0.0) && configured() && matching()
+    let wide_defaults = wide() == UInt64(4606281698874543309) && parent_local() == UInt64(4606281698874543309)
+    let rounding = once() == UInt32(1065353217) && local_single_round() == UInt32(1065353217)
+    let static_values = held.rate.to_bits() == UInt32(1063675494) && held.epsilon.to_bits() == 9223372036854775808
+    let closure_values = tiny() == UInt32(1) && rounded() == UInt32(1063675494)
+    if defaults && wide_defaults && rounding && static_values && closure_values {
+        return 0
+    }
+    1
+}

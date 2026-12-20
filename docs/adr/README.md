@@ -79,9 +79,9 @@ true of a different implementation.
 | [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 and 0325 |
 | [0018](0018-the-integer-model.md) | Fixed-width integers, literals typed by context, conversions explicit | Accepted; extended by 0092, 0152, 0207 and 0226 |
 | [0019](0019-entry-point-is-main-returning-u8.md) | A program is `fn main() -> u8` | Superseded by 0024 |
-| [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157 and 0311 |
+| [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157, 0311 and 0420 |
 | [0058](0058-a-constant-declaration-is-a-binding-the-definition-covers.md) | A constant declaration is a binding the definition already covers | Superseded by 0059 |
-| [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md) | One table answers both questions about a constant expression | Accepted; supersedes 0058, extends 0020; extended by 0127, 0140 and 0146 |
+| [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md) | One table answers both questions about a constant expression | Accepted; supersedes 0058, extends 0020; extended by 0127, 0140, 0146 and 0420 |
 | [0024](0024-a-program-is-a-list-of-declarations.md) | A program is a list of declarations | Accepted; supersedes 0019, extended by 0071 |
 | [0025](0025-mutation-through-a-parameter-is-marked.md) | Mutation through a parameter is a convention, marked at the call | Accepted; exclusivity clause superseded by 0053; reference and ABI clauses superseded by 0123; extended by 0267 |
 | [0040](0040-conditional-control-flow-has-one-form.md) | Conditional control flow has one form | Accepted |
@@ -242,7 +242,8 @@ true of a different implementation.
 | [0262](0262-a-hand-written-c-declaration-is-held-to-the-c-compilers-prototype.md) | A hand-written C declaration is held to the C compiler's prototype | Accepted; extends 0228; `ifunc` clause superseded by 0279 |
 | [0279](0279-an-extern-naming-a-c-ifunc-is-held-to-its-declared-type.md) | An `extern` naming a C `ifunc` is held to the type C declares for it | Accepted; supersedes the `ifunc` clause of 0262 |
 | [0126](0126-observations-project-referent-places-transparently.md) | Observations project referent places transparently | Accepted; supersedes projection syntax of 0123; extends 0088 |
-| [0127](0127-constants-retain-distinct-values-and-infer-their-types.md) | Constants infer initializer types and retain distinct integer, boolean and text values | Accepted; extends 0020 and 0059, supersedes the representation decision in 0078; extended by 0140, 0146 and 0157 |
+| [0127](0127-constants-retain-distinct-values-and-infer-their-types.md) | Constants infer initializer types and retain distinct integer, boolean and text values | Accepted; extends 0020 and 0059, supersedes the representation decision in 0078; extended by 0140, 0146, 0157 and 0420 |
+| [0420](0420-floating-literal-constants-retain-checked-bits.md) | Floating literal constants retain checked bits | Accepted; extends 0020, 0059 and 0127 |
 | [0140](0140-aggregate-constants-retain-checked-construction-plans.md) | Aggregate constants retain shared data and checked construction plans | Accepted; extends 0020, 0059 and 0127; extended by 0157, 0183 and 0227; materialization clause superseded by 0178; unit-expression clause superseded by 0188 |
 | [0188](0188-the-unit-value-is-written-as-its-type.md) | The unit value is written as its type is, `()` | Accepted; supersedes the unit-expression clause of 0140 |
 | [0223](0223-a-function-returning-nothing-writes-no-result.md) | A function returning nothing writes no result | Accepted |

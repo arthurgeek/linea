@@ -1,0 +1,5 @@
+pub let rate: Float32 = 0.9
+
+pub fn bits(value: Float32 = rate) -> UInt32 {
+    value.to_bits()
+}

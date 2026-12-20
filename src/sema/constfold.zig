@@ -84,6 +84,9 @@ pub const ConstantCall = union(enum) {
     /// refinement admits that value is decided where the construction is
     /// type checked, since the refinement is a property of the checked type.
     construction,
+    /// A float conversion of a syntactic float literal settles the literal at
+    /// the conversion's width; there is no second numeric conversion.
+    float_literal,
 };
 
 /// What folding needs from a pass and the tree does not hold.
@@ -132,6 +135,10 @@ pub const Names = struct {
     /// The all-ones value of the unsigned type settled for a bitwise expression.
     bitwise_max: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?i128 = null,
 
+    /// Bits of the checked float literal, widened exactly to binary64. A
+    /// typed caller returns null until the literal's width has settled.
+    float_literal: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?u64 = null,
+
     /// A checked primitive conversion at this call expression, after the
     /// caller's existing type substitution. Unchecked callers leave it absent.
     scalar_conversion: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?Range = null,
@@ -170,11 +177,13 @@ pub const CheckedValue = union(enum) {
     truth: bool,
     string: []const u8,
     aggregate: ConstantId,
+    floating: u64,
 
     pub fn eql(a: CheckedValue, b: CheckedValue) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
             .integer => |n| n == b.integer,
+            .floating => |bits| bits == b.floating,
             .truth => |truth| truth == b.truth,
             .string => |bytes| std.mem.eql(u8, bytes, b.string),
             .aggregate => |id| id == b.aggregate,
@@ -186,6 +195,7 @@ pub const CheckedValue = union(enum) {
         state.update(std.mem.asBytes(&tag));
         switch (self) {
             .integer => |n| state.update(std.mem.asBytes(&n)),
+            .floating => |bits| state.update(std.mem.asBytes(&bits)),
             .truth => |truth| state.update(std.mem.asBytes(&truth)),
             .aggregate => |id| state.update(std.mem.asBytes(&id)),
             .string => |bytes| {
@@ -205,6 +215,7 @@ pub const CheckedValue = union(enum) {
 
     pub fn encoding(self: CheckedValue, gpa: std.mem.Allocator, pool: *const constants.Pool) std.mem.Allocator.Error![]u8 {
         if (self == .aggregate) return pool.encoding(gpa, self.aggregate);
+        if (self == .floating) return std.fmt.allocPrint(gpa, "f{x:0>16}", .{self.floating});
         return self.text(gpa, pool);
     }
 
@@ -212,6 +223,7 @@ pub const CheckedValue = union(enum) {
         return switch (self) {
             .aggregate => |id| id,
             .integer => |value| pool.intern(gpa, .{ .integer = value }),
+            .floating => |value| pool.intern(gpa, .{ .floating = value }),
             .truth => |value| pool.intern(gpa, .{ .truth = value }),
             .string => |value| pool.intern(gpa, .{ .string = value }),
         };
@@ -221,6 +233,7 @@ pub const CheckedValue = union(enum) {
         switch (self) {
             .aggregate => unreachable,
             .integer => |n| try writer.print("{d}", .{n}),
+            .floating => |bits| try constants.writeFloat(writer, bits),
             .truth => |truth| try writer.writeAll(if (truth) "true" else "false"),
             .string => |bytes| try constants.writeString(writer, bytes),
         }
@@ -251,10 +264,12 @@ pub const Value = union(enum) {
     truth: bool,
     string: []const u8,
     aggregate: ConstantId,
+    floating: u64,
 
     pub fn checked(self: Value) ?CheckedValue {
         return switch (self) {
             .integer => |n| .{ .integer = n },
+            .floating => |bits| .{ .floating = bits },
             .truth => |truth| .{ .truth = truth },
             .string => |bytes| .{ .string = bytes },
             .aggregate => |id| .{ .aggregate = id },
@@ -281,7 +296,7 @@ pub const Value = union(enum) {
     pub fn number(self: Value) ?i128 {
         return switch (self) {
             .integer => |v| v,
-            .not_constant, .absent, .truth, .string, .aggregate => null,
+            .not_constant, .absent, .truth, .string, .aggregate, .floating => null,
         };
     }
 };
@@ -314,6 +329,7 @@ pub const Memo = struct {
     exprs: std.AutoHashMapUnmanaged(ExprId, Value) = .empty,
     /// A typed caller can revisit expressions after a width has settled.
     width_requests: usize = 0,
+    last_width_request: ?WidthRequest = null,
     /// The sites whose initialisers are waiting on one another, outermost
     /// first. A chain is followed by pushing onto this rather than by calling
     /// deeper, so its length is bounded by what a program can allocate and not
@@ -326,11 +342,29 @@ pub const Memo = struct {
         if (self.aggregates.fetchRemove(id)) |entry| gpa.free(entry.value.values);
     }
 
+    const WidthRequest = union(enum) {
+        float_literal: ExprId,
+        bitwise: ExprId,
+
+        fn ready(self: WidthRequest, names: Names) bool {
+            const context = names.scalar_ctx orelse names.ctx;
+            return switch (self) {
+                .float_literal => |id| if (names.float_literal) |checked| checked(context, id) != null else false,
+                .bitwise => |id| if (names.bitwise_max) |checked| checked(context, id) != null else false,
+            };
+        }
+    };
+
+    fn needWidth(self: *Memo, request: WidthRequest) void {
+        self.width_requests += 1;
+        self.last_width_request = request;
+    }
+
     const State = union(enum) {
         /// Being worked out. A name reaching it has come back around.
         open,
         settled: Value,
-        awaiting_width,
+        awaiting_width: WidthRequest,
     };
 
     pub fn takeTexts(self: *Memo, gpa: std.mem.Allocator) ![][]const u8 {
@@ -451,7 +485,7 @@ pub fn foldConstant(
                 if (memo.waiting.items.len == floor) return v;
                 const site = memo.waiting.pop().?;
                 if (memo.width_requests != requests) {
-                    try memo.sites.put(gpa, site.key(), .awaiting_width);
+                    try memo.sites.put(gpa, site.key(), .{ .awaiting_width = memo.last_width_request.? });
                 } else {
                     try memo.settle(gpa, site, v);
                 }
@@ -514,6 +548,16 @@ fn stepValue(
                     // and one whose value does not exist.
                     .absent),
             };
+        },
+        .float_literal => {
+            const checked = names.float_literal orelse return .{ .done = try memo.note(gpa, id, .not_constant) };
+            const bits = checked(names.scalar_ctx orelse names.ctx, id) orelse {
+                // Like an operation requiring a width, the literal and its
+                // enclosing folds must be revisited once the checker settles it.
+                memo.needWidth(.{ .float_literal = id });
+                return .{ .done = .absent };
+            };
+            return .{ .done = try memo.note(gpa, id, .{ .floating = bits }) };
         },
         .str_literal => return .{ .done = try memo.note(gpa, id, .{ .string = try memo.literalText(gpa, ast, id) }) },
         // The bytes are the program's, held as long as its sources, so the
@@ -583,7 +627,7 @@ fn stepValue(
             const op = ast.exprTag(id);
             if (names.bitwise_max != null and max == null and (unary or op == .shift_left or op == .shift_right) and
                 lhs.isConstant() and (rhs == null or rhs.?.isConstant()))
-                memo.width_requests += 1;
+                memo.needWidth(.{ .bitwise = id });
             return .{ .done = try memo.recordBitwise(gpa, id, op, lhs, rhs, max) };
         },
         .add, .sub, .mul, .div, .rem => {
@@ -638,6 +682,8 @@ fn stepValue(
                 names.constantCallAt(ast, c.callee)) orelse {
                 return .{ .done = try memo.note(gpa, id, .not_constant) };
             };
+            if (call == .float_literal and ast.literalSpelling(c.args[0], .float_literal) == null)
+                return .{ .done = try memo.note(gpa, id, .not_constant) };
             const inner = switch (try step(gpa, ast, names, memo, c.args[0])) {
                 .waits => |w| return .{ .waits = w },
                 .done => |v| v,
@@ -645,6 +691,7 @@ fn stepValue(
             return .{ .done = try memo.note(gpa, id, switch (call) {
                 .into => |range| converted(inner, range),
                 .construction => inner,
+                .float_literal => inner,
             }) };
         },
         // A name and a name reached through what declares it are one clause:
@@ -660,8 +707,12 @@ fn stepValue(
                 // itself, and so does every member of a ring of them.
                 .open => return .{ .done = try memo.note(gpa, id, .absent) },
                 .settled => |v| return .{ .done = try memo.note(gpa, id, v) },
-                .awaiting_width => {
-                    memo.width_requests += 1;
+                .awaiting_width => |request| {
+                    // Retry only after the particular dependency can supply
+                    // a value. A chain of aliases then resumes once, without
+                    // walking unfinished initialisers at each reference.
+                    if (request.ready(names)) return .{ .waits = site };
+                    memo.needWidth(request);
                     return .{ .done = .absent };
                 },
             };
@@ -686,7 +737,7 @@ fn arrayLength(memo: *const Memo, receiver: Value) Value {
             else => .not_constant,
         },
         .absent => .absent,
-        .not_constant, .integer, .truth, .string => .not_constant,
+        .not_constant, .integer, .truth, .string, .floating => .not_constant,
     };
 }
 
@@ -835,6 +886,7 @@ fn negated(v: Value) Value {
         .not_constant => .not_constant,
         .absent, .truth, .string, .aggregate => .absent,
         .integer => |n| if (std.math.negate(n)) |r| .{ .integer = r } else |_| .absent,
+        .floating => |bits| .{ .floating = bits ^ (@as(u64, 1) << 63) },
     };
 }
 
@@ -870,7 +922,7 @@ fn negatedValue(gpa: std.mem.Allocator, pool: *constants.Pool, value: Value) !Va
 }
 
 fn combinedValue(gpa: std.mem.Allocator, pool: *constants.Pool, op: node.Expr.Tag, a: Value, b: Value) !Value {
-    if (a == .not_constant or b == .not_constant) return .not_constant;
+    if (a == .not_constant or b == .not_constant or a == .floating or b == .floating) return .not_constant;
     const left = arrayItems(pool, a);
     const right = arrayItems(pool, b);
     const count = if (left) |items| items.len else if (right) |items| items.len else return combined(op, a, b);
@@ -892,7 +944,7 @@ fn combinedValue(gpa: std.mem.Allocator, pool: *constants.Pool, op: node.Expr.Ta
 /// that leaves its type has none.
 fn converted(v: Value, range: Range) Value {
     return switch (v) {
-        .not_constant => .not_constant,
+        .not_constant, .floating => .not_constant,
         .absent, .truth, .string, .aggregate => .absent,
         .integer => |n| if (n >= range.min and n <= range.max) .{ .integer = n } else .absent,
     };

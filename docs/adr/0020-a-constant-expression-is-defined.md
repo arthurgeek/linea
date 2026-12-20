@@ -4,8 +4,8 @@ Date: 2026-07-25
 
 ## Status
 
-Accepted; extended by 0059 and 0078; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md)
-and [0311](0311-numeric-arrays-apply-scalar-arithmetic-elementwise.md).
+Accepted; extended by 0059 and 0078; extended by [0140](0140-aggregate-constants-retain-checked-construction-plans.md),
+[0311](0311-numeric-arrays-apply-scalar-arithmetic-elementwise.md) and [0420](0420-floating-literal-constants-retain-checked-bits.md).
 
 ## Context
 

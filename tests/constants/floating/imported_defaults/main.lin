@@ -1,0 +1,9 @@
+import config
+
+fn main() -> UInt8 {
+    let call: fn(read value: Float32 = config.rate) -> UInt32 = config.bits
+    if call() == 1063675494 && call(0.9) == 1063675494 {
+        return 0
+    }
+    1
+}

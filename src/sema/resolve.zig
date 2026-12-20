@@ -2885,6 +2885,7 @@ fn conversionInto(kind: Kind, held: TypeId) ?constfold.Range {
 /// building and the checker asks it of the finished tables.
 fn callOn(ast: *const Ast, callee: ExprId, kind: Kind, held: TypeId, decl: DeclId) ?constfold.ConstantCall {
     if (conversionInto(kind, held)) |range| return .{ .into = range };
+    if (builtinNames(kind, held)) |ty| if (ty.isFloat()) return .float_literal;
     if (headsConstruction(ast, callee, kind, decl)) return .construction;
     return null;
 }

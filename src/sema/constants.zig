@@ -24,12 +24,14 @@ pub const Node = union(enum) {
     record: []const Field,
     array: []const ConstantId,
     variant: Variant,
+    floating: u64,
 
     const Context = struct {
         pub fn hash(_: Context, node: Node) u64 {
             var state = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(node)));
             switch (node) {
                 .integer => |value| state.update(std.mem.asBytes(&value)),
+                .floating => |bits| state.update(std.mem.asBytes(&bits)),
                 .truth => |value| state.update(std.mem.asBytes(&value)),
                 .string => |value| state.update(value),
                 .unit => {},
@@ -52,6 +54,7 @@ pub const Node = union(enum) {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             return switch (left) {
                 .integer => |value| value == right.integer,
+                .floating => |bits| bits == right.floating,
                 .truth => |value| value == right.truth,
                 .string => |value| std.mem.eql(u8, value, right.string),
                 .unit => true,
@@ -71,7 +74,7 @@ pub const Node = union(enum) {
 
     fn clone(node: Node, gpa: std.mem.Allocator) !Node {
         return switch (node) {
-            .integer, .truth, .unit => node,
+            .integer, .truth, .unit, .floating => node,
             .string => |bytes| .{ .string = try gpa.dupe(u8, bytes) },
             .array => |values| .{ .array = try gpa.dupe(ConstantId, values) },
             .variant => |value| blk: {
@@ -97,7 +100,7 @@ pub const Node = union(enum) {
 
     fn deinit(node: Node, gpa: std.mem.Allocator) void {
         switch (node) {
-            .integer, .truth, .unit => {},
+            .integer, .truth, .unit, .floating => {},
             .string => |bytes| gpa.free(bytes),
             .array => |values| gpa.free(values),
             .variant => |value| {
@@ -181,6 +184,7 @@ pub const Pool = struct {
         remaining.* -= 1;
         switch (self.get(id)) {
             .integer => |value| try writer.print("{d}", .{value}),
+            .floating => |bits| try writeFloat(writer, bits),
             .truth => |value| try writer.writeAll(if (value) "true" else "false"),
             .string => |value| try writeString(writer, value),
             .unit => try writer.writeAll("()"),
@@ -244,6 +248,7 @@ pub const Pool = struct {
             try output.writer.print("{d}=", .{at});
             switch (self.get(order.items[at])) {
                 .integer => |value| try output.writer.print("i{d}", .{value}),
+                .floating => |bits| try output.writer.print("f{x:0>16}", .{bits}),
                 .truth => |value| try output.writer.writeAll(if (value) "true" else "false"),
                 .string => |value| {
                     try output.writer.print("s{d}:", .{value.len});
@@ -284,6 +289,12 @@ pub const Pool = struct {
         return result;
     }
 };
+
+/// Write a finite, already-rounded float as a decimal literal. Exponential
+/// notation bounds the length for every binary64 value, including subnormals.
+pub fn writeFloat(writer: *std.Io.Writer, bits: u64) std.Io.Writer.Error!void {
+    try writer.print("{e}", .{@as(f64, @bitCast(bits))});
+}
 
 pub fn writeString(writer: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
