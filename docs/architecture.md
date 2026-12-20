@@ -1116,9 +1116,11 @@ same-case, component-loop, component-place, metadata and ordinal rows retain
 resolved binding identity and are sorted once by source expression ID. The
 renderer consumes them before the expanded tree freezes: structs and newtypes
 become one ordinary case, enums become one ordinary arm per variant,
-component loops become one ordinary block per component of the active case,
-and `component.of(subject)` becomes the binding introduced for that subject.
-Metadata becomes ordinary literals and `reflect.ordinal_of` becomes one
+observed component loops become one ordinary block per component of the active
+case, and `component.of(subject)` becomes the binding introduced for that
+subject. Type-only product loops require a struct target and expand its one
+product's fields without a subject binding. Their written component types use
+the same substituted source ranges as construction recipes. Metadata becomes ordinary literals and `reflect.ordinal_of` becomes one
 ordinary match that evaluates its operand once. An uninhabited enum produces an
 ordinary empty match. `reflect.wrap(parameter)` becomes the contextual
 variant reference `.wrap(parameter)`, which names no variant, and expansion

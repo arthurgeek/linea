@@ -20,6 +20,8 @@ generic call cycles; instantiation remains a backend responsibility. Preserves
 [0079](0079-a-projection-is-one-structural-step.md)'s opaque projection measure
 and [0093](0093-two-implementations-that-could-answer-once-are-refused.md)'s
 complete-key coherence rule.
+Extended by [0419](0419-type-only-product-components-expand-without-a-subject.md)
+for type-only traversal of a struct product, reusing written component types.
 
 ## Context
 

@@ -3925,12 +3925,25 @@ may use `reflect.same_case` for one named subject and an optional final
 latter denotes all other cases. An independent `reflect.case` may not appear
 while another reflected case is active.
 
-A component loop must iterate over exactly `reflect.components` or
-`reflect.components.reversed` inside an active reflected case. Component loops
-cannot nest. The binder is one name, never a tuple pattern, and it is a
-descriptor, not a runtime value. Its `of` operation takes exactly one argument
-naming a subject matched by the active case or same-case arm. Subject identity
-follows the resolved binding, not its spelling.
+An observed component loop iterates over exactly `reflect.components` or
+`reflect.components.reversed` inside an active reflected case. Its `of`
+operation takes exactly one argument naming a subject matched by the active
+case or same-case arm. Subject identity follows the resolved binding, not its
+spelling.
+
+A type-only product loop iterates over exactly `reflect.product.components` or
+`reflect.product.components.reversed` in a template declaring
+`reflect.target: struct`, outside any active reflected case or component
+recipe. It reads the struct's declaration-ordered fields without a subject
+value. Its descriptor has no `of` operation. The descriptor's
+`component.Type` denotes the substituted written field type and is valid in
+type positions without arguments, as in a construction recipe. There is no
+active case metadata in a type-only product loop.
+
+Both loop forms use an ordinary `for` with one binder name, never a tuple
+pattern or a lending convention. Component loops cannot nest. The binder is
+a descriptor, not a runtime value. Expansion writes one ordinary block per
+field, in forward or reversed order; an empty product writes an empty block.
 
 Inside an active case, `reflect.case.name`, `reflect.case.ordinal`,
 `reflect.case.components_named` and `reflect.case.component_count` are
