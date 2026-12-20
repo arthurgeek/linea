@@ -6,6 +6,7 @@ import std.env
 import std.fmt
 import std.fs
 import std.io
+import std.mem
 import std.testing
 import std.uuid
 
@@ -36,13 +37,22 @@ struct Report {
     usages: Vec[Usage],
     largest: Vec[LargeFile],
     skipped: UInt64,
+    total: UInt64,
+    files: UInt64,
+}
+
+@derive(Display, Release, From[fs.FsError], From[mem.Oom])
+enum MeasureError {
+    Filesystem(fs.FsError),
+    Allocation(mem.Oom),
+    Overflow,
 }
 
 // Return the text of `path` below the directory `root`, without the slash
 // that joins them. A walk adds no slash after a root that ends in one, such as
 // `/`. A name that is not UTF-8 is written with escapes, as `fs.Path`
 // displays it.
-fn below(root: fs.Path, path: fs.Path) -> String {
+fn below(root: fs.Path, path: fs.Path) -> Result[String, mem.Oom] {
     let start = root.as_bytes()
     // ASCII 47 is the slash.
     let joined = start.length() > 0 && start[start.length() - 1] != 47
@@ -52,41 +62,56 @@ fn below(root: fs.Path, path: fs.Path) -> String {
         start.length()
     }
     let rest = path.as_bytes().subspan(start: skip, count: path.as_bytes().length() - skip).unwrap()
-    fmt.render_owned(fs.Path.from_bytes(rest).unwrap()).unwrap()
+    fmt.render_owned(fs.Path.from_bytes(rest).unwrap())
 }
 
 // Add one file's bytes to the usage of the entry it sits under, the first
 // component of its path below the directory.
-fn count_file(inout usages: Vec[Usage], top: Str, bytes: UInt64) {
+fn count_file(inout usages: Vec[Usage], top: Str, bytes: UInt64) -> Result[(), MeasureError] {
     for inout usage in usages {
         if usage.name.view() == top {
+            if usage.bytes > UInt64.max - bytes || usage.files == UInt64.max {
+                return .Err(.Overflow)
+            }
             usage.bytes += bytes
             usage.files += 1
-            return
+            return .Ok(())
         }
     }
-    &usages.push(Usage { name = top.to_owned().unwrap(), bytes, files = 1 }).unwrap()
+    &usages.push(Usage { name = top.to_owned()?, bytes, files = 1 }).settled()?
+    .Ok(())
 }
 
 // Keep `file` if it is among the largest seen so far.
-fn keep_if_large(inout largest: Vec[LargeFile], sink file: LargeFile) {
-    &largest.push(file).unwrap()
+fn keep_if_large(inout largest: Vec[LargeFile], sink file: LargeFile) -> Result[(), mem.Oom] {
+    &largest.push(file).settled()?
     &largest.sort_by(|left, right| left.bytes > right.bytes || (left.bytes == right.bytes && left.path.view() < right.path.view()))
     if largest.length() > largest_kept {
         let dropped = &largest.pop().unwrap()
         dropped.release()
     }
+    .Ok(())
 }
 
 // Walk everything under `root` and add up what each of its entries holds. A
 // file the walk cannot read is counted as skipped, and the walk goes on.
-fn measure(root: fs.Path) -> Result[Report, fs.FsError] {
+fn measure(root: fs.Path) -> Result[Report, MeasureError] {
     // `Walk.open` opens the root; each step of the `for` reads one entry and
     // its size, and the walk enters a directory only after reporting it.
     var walk = fs.Walk.open(root)?
-    var usages: Vec[Usage] = Vec.new()
-    var largest: Vec[LargeFile] = Vec.new()
-    var skipped = 0
+    let report = measure_open(root, &walk)
+    let _ = walk.close() else |error| {
+        io.eprintln("closing the walk failed: {error}")
+    }
+    report
+}
+
+fn measure_open(root: fs.Path, inout walk: fs.Walk[mem.SystemAllocator]) -> Result[Report, MeasureError] where carries() {
+    defer var usages: Vec[Usage] = Vec.new()
+    defer var largest: Vec[LargeFile] = Vec.new()
+    var skipped = UInt64(0)
+    var total = UInt64(0)
+    var files = UInt64(0)
     // `&walk` lends the walk to the loop, so it is still ours to close after.
     for found in &walk {
         // An entry the walk could not read arrives as an error, and the walk
@@ -94,27 +119,30 @@ fn measure(root: fs.Path) -> Result[Report, fs.FsError] {
         defer let entry = found else |error| {
             io.eprintln("skipped {error}")
             error.release()
+            if skipped == UInt64.max {
+                return .Err(.Overflow)
+            }
             skipped += 1
             continue
         }
         if !entry.is_file() {
             continue
         }
-        let path = below(root, entry.path())
+        if total > UInt64.max - entry.size() || files == UInt64.max {
+            return .Err(.Overflow)
+        }
+        total += entry.size()
+        files += 1
+        defer let path = below(root, entry.path())?
         let top = match path.view().split_once("/") {
             Some((first, _)) => first,
             None => path.view(),
         }
-        count_file(&usages, top, entry.size())
-        keep_if_large(&largest, LargeFile { path, bytes = entry.size() })
-    }
-    // `close` closes the directories the walk still holds open, and says if
-    // one of them failed to close.
-    let _ = walk.close() else |error| {
-        io.eprintln("closing the walk failed: {error}")
+        count_file(&usages, top, entry.size())?
+        keep_if_large(&largest, LargeFile { path, bytes = entry.size() })?
     }
     &usages.sort_by(|left, right| left.bytes > right.bytes || (left.bytes == right.bytes && left.name.view() < right.name.view()))
-    .Ok(Report { usages, largest, skipped })
+    .Ok(Report { usages, largest, skipped, total, files })
 }
 
 // Return "file" for one file and "files" for any other count.
@@ -127,15 +155,11 @@ fn files_word(count: UInt64) -> Str {
 }
 
 fn print_report(root: fs.Path, report: Report) -> Result[(), io.IoError] {
-    var total = 0
-    var files = 0
     io.println("{root}")?
     for read usage in report.usages {
         io.println("{usage.bytes:>8} bytes {usage.files:>3} {files_word(usage.files):<5}  {usage.name}")?
-        total += usage.bytes
-        files += usage.files
     }
-    io.println("{total:>8} bytes {files:>3} {files_word(files):<5}  in all")?
+    io.println("{report.total:>8} bytes {report.files:>3} {files_word(report.files):<5}  in all")?
     io.println("largest files:")?
     for read file in report.largest {
         io.println("{file.bytes:>8} bytes  {file.path}")?
@@ -230,10 +254,29 @@ fn main() -> UInt8 {
 }
 
 test "a path below a root ending in a slash keeps its first letter" {
-    defer let text = below(fs.Path.from_str("/").unwrap(), fs.Path.from_str("/usr/lib").unwrap())
+    defer let text = below(fs.Path.from_str("/").unwrap(), fs.Path.from_str("/usr/lib").unwrap()).unwrap()
     testing.assert_eq(text.view(), "usr/lib", "the first letter below the root was lost")?
-    defer let nested = below(fs.Path.from_str("notes").unwrap(), fs.Path.from_str("notes/a.txt").unwrap())
+    defer let nested = below(fs.Path.from_str("notes").unwrap(), fs.Path.from_str("notes/a.txt").unwrap()).unwrap()
     testing.assert_eq(nested.view(), "a.txt", "the joining slash was kept")?
+}
+
+test "an overflowing entry count refuses publication" {
+    defer var usages: Vec[Usage] = Vec.new()
+    count_file(&usages, "large", UInt64.max).unwrap()
+    let refused = count_file(&usages, "large", 1)
+    testing.assert(
+        match refused {
+            Err(Overflow) => true,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(_) => false,
+        },
+        "overflow was not refused",
+    )?
+    testing.assert_eq(usages[0].bytes, UInt64.max, "refusal changed bytes")?
+    testing.assert_eq(usages[0].files, UInt64(1), "refusal changed count")
 }
 
 test "the report adds up each entry's files and keeps the largest" {
