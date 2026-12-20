@@ -141,7 +141,7 @@ fn serve(port: UInt16) -> UInt8 {
     }
     // Port zero asks the OS to choose a free port. Keep the listener open
     // from the moment it binds until the serving tasks finish.
-    let listener = net.listen(net.loopback(port), backlog: net.Backlog(1024)) else |error| {
+    let listener = net.listen(net.Address.loopback(port), backlog: net.Backlog(1024)) else |error| {
         io.eprintln("listening failed: {error}")
         return 1
     }

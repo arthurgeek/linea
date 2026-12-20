@@ -141,7 +141,7 @@ fn serve(port: UInt16) -> UInt8 {
     // Each serving task builds its own router with `serving_router`, and a
     // task whose router is refused ends serving before a connection is
     // accepted.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router, on: execution) else |error| {
         io.eprintln("{error}")
         return 1
     }

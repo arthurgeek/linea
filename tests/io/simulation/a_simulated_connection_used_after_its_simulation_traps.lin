@@ -8,8 +8,8 @@ fn main() -> UInt8 {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let made = &sim.run(
         |inout _| {
-            let listener = net.listen(net.loopback(80)).unwrap()
-            let client = net.connect(net.loopback(80)).unwrap()
+            let listener = net.listen(net.Address.loopback(80)).unwrap()
+            let client = net.connect(net.Address.loopback(80)).unwrap()
             listener.close().unwrap()
             client
         },

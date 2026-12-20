@@ -37,23 +37,13 @@ test "an address displays as dotted octets and a port" {
     .Ok(())
 }
 
-// Return the loopback address 127.0.0.1, which reaches only this host.
-pub fn loopback(port: UInt16) -> Address {
-    Address.v4(127, 0, 0, 1, port)
-}
-
 test "loopback names this host" {
-    testing.assert_eq(loopback(8080), Address.v4(127, 0, 0, 1, 8080), "loopback is not 127.0.0.1")?
+    testing.assert_eq(Address.loopback(8080), Address.v4(127, 0, 0, 1, 8080), "loopback is not 127.0.0.1")?
     .Ok(())
 }
 
-// Listening on 0.0.0.0 accepts connections on every local interface.
-pub fn any(port: UInt16) -> Address {
-    Address.v4(0, 0, 0, 0, port)
-}
-
 test "any names every interface" {
-    testing.assert_eq(any(0), Address.v4(0, 0, 0, 0, 0), "any is not 0.0.0.0")?
+    testing.assert_eq(Address.any(0), Address.v4(0, 0, 0, 0, 0), "any is not 0.0.0.0")?
     .Ok(())
 }
 
@@ -73,8 +63,8 @@ pub fn resolve(host: Str, port: UInt16) -> Result[Address, NetError] {
 }
 
 test "resolving a dotted address or localhost needs no network" {
-    testing.assert_ok_eq(resolve("127.0.0.1", 8080), loopback(8080), "a dotted address did not answer itself")?
-    testing.assert_ok_eq(resolve("localhost", 80), loopback(80), "localhost was not the loopback address")?
+    testing.assert_ok_eq(resolve("127.0.0.1", 8080), Address.loopback(8080), "a dotted address did not answer itself")?
+    testing.assert_ok_eq(resolve("localhost", 80), Address.loopback(80), "localhost was not the loopback address")?
     let empty = match resolve("", 80) {
         Err(Io(error)) => error.operation == .Resolve && error.category == .NotFound,
         _ => false,
@@ -83,6 +73,16 @@ test "resolving a dotted address or localhost needs no network" {
 }
 
 impl Address {
+    // Return the loopback address 127.0.0.1, which reaches only this host.
+    pub fn loopback(port: UInt16) -> Address {
+        Address.v4(127, 0, 0, 1, port)
+    }
+
+    // Listening on 0.0.0.0 accepts connections on every local interface.
+    pub fn any(port: UInt16) -> Address {
+        Address.v4(0, 0, 0, 0, port)
+    }
+
     // Build an address from its four octets, most significant first, and a
     // port.
     pub fn v4(a: UInt8, b: UInt8, c: UInt8, d: UInt8, port: UInt16) -> Address {
@@ -152,7 +152,7 @@ impl Address {
         testing.assert(Address.parse("127.0.0.1:0000080").is_err(), "a seven-digit port parsed")?
         testing.assert(Address.parse("010.0.0.1:80").is_err(), "an octet with a leading zero parsed")?
         testing.assert(Address.parse("1.2.3.4:080").is_err(), "a port with a leading zero parsed")?
-        testing.assert_eq(Address.parse("0.0.0.0:0").unwrap(), any(0), "a zero field was refused")?
+        testing.assert_eq(Address.parse("0.0.0.0:0").unwrap(), Address.any(0), "a zero field was refused")?
         .Ok(())
     }
 

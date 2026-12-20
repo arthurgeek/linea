@@ -23,7 +23,7 @@ fn changed_carrier(before: task.Carrier, failure: Str) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let first_client = net.connect(address).unwrap()
     let second_client = net.connect(address).unwrap()
@@ -44,7 +44,7 @@ fn main() -> UInt8 {
         changed_carrier(before_descriptor, "descriptor I/O pinned its calling continuation")
 
         let before_socket = task.current_carrier().unwrap()
-        let temporary = net.listen(net.loopback(0)).unwrap()
+        let temporary = net.listen(net.Address.loopback(0)).unwrap()
         let _ = temporary.local_address().unwrap()
         temporary.close().unwrap()
         let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()

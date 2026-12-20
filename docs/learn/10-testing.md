@@ -652,7 +652,7 @@ test "a server refused its buffers stops and gives everything back" {
         &router.route_raw("GET /", hello).unwrap()
         router
     }
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let served = http.serve_in(parent, listener, made, policy: .Threads(4))
     testing.assert_eq(served, .Err(.Memory(.Exhausted)), "serving went on without its buffers")?
     testing.assert(log.all_disposed(), "serving kept memory it took")?

@@ -3,7 +3,8 @@
 Status: Accepted — 2026-11-20. Supersedes the clause of
 [0265](0265-waits-go-through-the-runtimes-poller-and-a-loop-runs-tasks-as-fibers.md)
 §10 that states a connect's and an accept's bound as relative milliseconds
-(`within_ms`, `accept_within(ms)`, zero meaning none).
+(`within_ms`, `accept_within(ms)`, zero meaning none). Its public serving-helper interface is
+superseded by [0380](0380-accept-schedules-own-connection-limits-and-retries.md).
 
 ## Context
 

@@ -59,7 +59,7 @@ fn fetch(address: net.Address, request: Str) -> String {
 // it. `tls: .Some(borrow config)` lends the configuration to serving, which
 // wraps every connection it accepts in a TLS stream.
 test "a greeting is served over TLS" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(embed("localhost.pem"), embed("localhost_key.pem")).unwrap()
     let client = task.start(
@@ -95,7 +95,7 @@ fn main() -> UInt8 {
         routed().map([sink logger = copy(logger)] |sink router: http.Router[()]| http.logged(copy(logger), router))
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
     config.close()
     options.release()
     let _ = served else |error| {
@@ -121,10 +121,12 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     &cmd.option("requests", "--requests", "number of requests to serve")
     &cmd.option("certificate", "--certificate", "PEM certificate chain", required: true)
     &cmd.option("key", "--key", "PEM private key", required: true)
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
+    defer let matches = cmd.parse_args(args) else |error| {
         io.eprintln("error: {error}")
         return .Err(64)
+    }
+    if matches.is_help() {
+        return .Err(cmd.print_help(borrow matches))
     }
     let port: UInt16 = matches.get("port") else |error| {
         io.eprintln("error: {error}")
@@ -142,5 +144,13 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
         io.eprintln("error: {error}")
         return .Err(64)
     }
-    .Ok(.{ port, requests, certificate = certificate.to_owned().unwrap(), key = key.to_owned().unwrap() })
+    defer let owned_certificate = certificate.to_owned() else |_| {
+        io.eprintln("https-greeting: cannot allocate certificate path")
+        return .Err(1)
+    }
+    let owned_key = key.to_owned() else |_| {
+        io.eprintln("https-greeting: cannot allocate key path")
+        return .Err(1)
+    }
+    .Ok(.{ port, requests, certificate = owned_certificate, key = owned_key })
 }

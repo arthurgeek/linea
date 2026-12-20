@@ -311,7 +311,7 @@ test "materializing a body keeps its bytes for repeated readers" {
 
 test "a socket body preserves the next requests read ahead" {
     defer let arena = mem.Arena.open(mem.system(), size: 4096)
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, "head\nbodytail\n".as_bytes()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
@@ -333,7 +333,7 @@ test "a socket body preserves the next requests read ahead" {
 
 test "a truncated socket body reports a sticky bad request" {
     defer let arena = mem.Arena.open(mem.system(), size: 4096)
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, "ab".as_bytes()).unwrap()
     &client.shutdown_write().unwrap()

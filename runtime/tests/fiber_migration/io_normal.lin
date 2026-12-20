@@ -10,7 +10,7 @@ use session.Chan
 use session.End
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0), backlog: net.Backlog(1)).unwrap()
+    var listener = net.listen(net.Address.loopback(0), backlog: net.Backlog(1)).unwrap()
     let address = listener.local_address().unwrap()
     let occupied_first = net.connect(address, deadline: time.Deadline.after(time.Duration.from_milliseconds(1000))).unwrap()
     let occupied_second = net.connect(address, deadline: time.Deadline.after(time.Duration.from_milliseconds(1000))).unwrap()

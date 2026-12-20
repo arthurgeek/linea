@@ -24,6 +24,7 @@ enum BillError {
     MeterNumber(text.ParseError),
     Allocation,
     RunsBackward,
+    Overflow,
 }
 
 // A reading arrives as `{"meter":"0042","previous":1200,"current":1375}`.
@@ -80,6 +81,9 @@ fn bill(document: Str) -> Result[Bill, BillError] {
         return .Err(.RunsBackward)
     }
     let kwh = reading.current - reading.previous
+    if kwh > UInt64.max / cents_per_kwh {
+        return .Err(.Overflow)
+    }
     .Ok(.{ meter, kwh, cents = kwh * cents_per_kwh })
 }
 
@@ -97,6 +101,11 @@ test "each library error becomes its bill error" {
 test "a meter that runs backward is refused" {
     testing.assert_eq(bill(r#"{"meter":"0042","previous":9,"current":8}"#), .Err(.RunsBackward), "a backward reading was billed")?
     testing.assert_eq(bill(r#"{"meter":"0042","current":8}"#), .Err(.Reading(.MissingField)), "a missing reading was billed")?
+}
+
+test "billing refuses a tariff multiplication that cannot fit" {
+    testing.assert_eq(bill(r#"{"meter":"0042","previous":0,"current":802032351030850070}"#), .Ok(.{ meter = 42, kwh = 802032351030850070, cents = 18446744073709551610 }), "largest bill")?
+    testing.assert_eq(bill(r#"{"meter":"0042","previous":0,"current":802032351030850071}"#), .Err(.Overflow), "overflowing bill")
 }
 
 fn main() -> Result[UInt8, io.IoError] {

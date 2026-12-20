@@ -32,52 +32,47 @@ fn build_cli() -> cli.Command {
 
 fn main() -> UInt8 {
     defer var cmd = build_cli()
-    var cursor = cli.ArgCursor.new(env.args())
+    let args = env.args()
     // `cmd.report` writes the error and the help of the command it is about
     // to standard error, and answers 64, the exit status for a program called
     // wrongly. `cmd.print_help` answers `--help` with the help the schema
     // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return cmd.report(env.args(), error)
+    defer let matches = cmd.parse_args(args) else |error| {
+        return cmd.report(args, error)
     }
     if matches.is_help() {
         return cmd.print_help(borrow matches)
     }
     let sub = matches.subcommand() else {
-        return cmd.usage_error(env.args(), "no command given")
+        return cmd.usage_error(args, "no command given")
     }
     if sub.name == "serve" {
         let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(env.args(), error)
+            return cmd.report(args, error)
         }
         // `clients` is optional: without it the server serves for ever.
-        let clients: UInt64 = if sub.matches.positional("clients").is_some() {
-            let count: UInt64 = sub.matches.get_positional("clients") else |error| {
-                return cmd.report(env.args(), error)
-            }
-            count
-        } else {
-            UInt64.max
+        let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
+            return cmd.report(args, error)
         }
-        return serve(port, clients)
+        return serve(port, clients.unwrap_or(UInt64.max))
     }
     if sub.name == "send" {
         let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(env.args(), error)
+            return cmd.report(args, error)
         }
         defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(env.args(), .Allocation(reason))
+            return cmd.report(args, .Allocation(reason))
         }
         return send(port, messages)
     }
     // `parse` refuses a command the schema does not declare.
-    cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
+    cmd.report(args, .UnknownCommand(copy(sub.name)))
 }
 
 fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -139,7 +134,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
 }
 
 fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -188,7 +183,7 @@ fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
 // `echo_text` connects a client to a fresh listener, sends `text`, echoes it
 // with `echo`, and returns what the client reads back.
 fn echo_text(text: Str) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, text.as_bytes()).unwrap()
     &client.shutdown_write().unwrap()

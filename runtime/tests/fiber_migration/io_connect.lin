@@ -12,7 +12,7 @@ use session.Chan
 use session.End
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0), backlog: net.Backlog(1)).unwrap()
+    var listener = net.listen(net.Address.loopback(0), backlog: net.Backlog(1)).unwrap()
     let address = listener.local_address().unwrap()
     // Linux admits one connection beyond the backlog before reporting a full
     // accept queue. Keep both queued so the next handshake must wait.

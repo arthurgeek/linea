@@ -1109,7 +1109,7 @@ impl[A: Allocator] Client[A] {
     }
 
     test "a silent server times the read out" {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let port = listener.local_address().unwrap().port
         defer var client = Client.new(ClientLimits { read_timeout_ms = 50, ..ClientLimits.default() })
         let timed_out = match &client.get("http://127.0.0.1:{port}/") {
@@ -1126,7 +1126,7 @@ impl[A: Allocator] Client[A] {
     }
 
     test "a closed port refuses the connection" {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let port = listener.local_address().unwrap().port
         listener.close().unwrap()
         defer var client = Client.new()
@@ -1224,7 +1224,7 @@ impl[A: Allocator] Client[A] {
     }
 
     test "a request whose deadline has passed is never sent" {
-        var listener = net.listen(net.loopback(0)).unwrap()
+        var listener = net.listen(net.Address.loopback(0)).unwrap()
         let port = listener.local_address().unwrap().port
         defer var client = Client.new()
         let refused = match &client.get("http://127.0.0.1:{port}/", deadline: time.Deadline.after(time.Duration.from_nanoseconds(0))) {
@@ -1494,7 +1494,7 @@ impl[A: Allocator] Client[A] {
     }
 
     test "the pool keeps an https connection apart from an http one" {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let port = listener.local_address().unwrap().port
         var client = Client.new()
         let plain = Origin { is_https = false, host = "127.0.0.1", port }
@@ -2030,7 +2030,7 @@ struct PostedNote {
 // on another task against that port, and answer what `ask` answered. A
 // connection idle for `server_idle_ms` is closed by the server.
 fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, server_idle_ms: UInt64 = 2000) -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
         sink [port, ask] |sink me: session.Chan[session.Send[String, session.End]]| {
@@ -2057,7 +2057,7 @@ let test_server_key: Str = embed("../tls/testdata/server_key.pem")
 // `asked_while_serving` serves them in plain text, while `ask` runs on another
 // task against that port.
 fn asked_while_serving_securely(connections: UInt64, ask: fn(port: UInt16) -> String) -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
         sink [port, ask] |sink me: session.Chan[session.Send[String, session.End]]| {
@@ -2077,9 +2077,9 @@ fn asked_while_serving_securely(connections: UInt64, ask: fn(port: UInt16) -> St
 // `plain_connections` connections, and over TLS on another, for
 // `secure_connections`, while `ask` runs against both.
 fn asked_while_serving_both(plain_connections: UInt64, secure_connections: UInt64, ask: fn(http_port: UInt16, https_port: UInt16) -> String) -> String {
-    let plain = net.listen(net.loopback(0)).unwrap()
+    let plain = net.listen(net.Address.loopback(0)).unwrap()
     let http_port = plain.local_address().unwrap().port
-    let secure = net.listen(net.loopback(0)).unwrap()
+    let secure = net.listen(net.Address.loopback(0)).unwrap()
     let https_port = secure.local_address().unwrap().port
     let serving_plain = task.prepare(
         sink [sink plain, plain_connections] |sink me: session.Chan[session.Send[Bool, session.End]]| {
@@ -2115,7 +2115,7 @@ let answer_before_extra: UInt64 = 40
 // Accept one connection on a loopback port over TLS, read a request's head,
 // and send `answer_with_extra` in one write, while `ask` runs on another task.
 fn asked_while_serving_raw_tls(ask: fn(port: UInt16) -> String) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
         sink [port, ask] |sink me: session.Chan[session.Send[String, session.End]]| {
@@ -2141,7 +2141,7 @@ fn asked_while_serving_raw_tls(ask: fn(port: UInt16) -> String) -> String {
 // 100-byte body sent a byte every 20 milliseconds, while `ask` runs on
 // another task.
 fn asked_while_dribbling(ask: fn(port: UInt16) -> String) -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
         sink [port, ask] |sink me: session.Chan[session.Send[String, session.End]]| {
@@ -2184,7 +2184,7 @@ fn dribble_body(sink connection: net.Connection) {
 // up to its last chunk, and answer with the request's bytes as the body,
 // with the port written as `PORT`, while `ask` runs on another task.
 fn asked_while_recording(ask: fn(port: UInt16) -> String) -> String {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
         sink [port, ask] |sink me: session.Chan[session.Send[String, session.End]]| {

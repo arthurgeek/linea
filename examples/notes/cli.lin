@@ -47,20 +47,14 @@ pub struct CliInvocation {
 // is returned, so a note is never added with fewer tags than were asked for.
 fn parse_tags_in[A: Allocator](allocator: A, tags_str: Str) -> Result[Vec[String[A], A], mem.Oom] where carries(.Ok: allocator) {
     defer var tags: Vec[String[A], A] = Vec.new_in(allocator)
-    var cursor = tags_str.split(",") else |_| {
+    let parts = tags_str.split(",") else |_| {
         return .Ok(tags)
     }
-    while true {
-        let part_opt = &cursor.next()
-        match part_opt {
-            Some(part) => {
-                let trimmed = part.trim_ascii()
-                if trimmed.length() > 0 {
-                    let owned = trimmed.to_owned_in(allocator)?
-                    &tags.push(owned).settled()?
-                }
-            },
-            None => break,
+    for part in parts {
+        let trimmed = part.trim_ascii()
+        if trimmed.length() > 0 {
+            let owned = trimmed.to_owned_in(allocator)?
+            &tags.push(owned).settled()?
         }
     }
     .Ok(tags)
@@ -143,9 +137,8 @@ impl CliParser {
     }
 
     pub fn parse(args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: args), carries(.Err: args) {
-        var cursor = cli.ArgCursor.new(args)
         defer var cmd = build_cli()
-        defer let matches = cmd.parse(&cursor)?
+        defer let matches = cmd.parse_args(args)?
 
         if matches.is_help() {
             let help_text = cmd.format_help(borrow matches)?

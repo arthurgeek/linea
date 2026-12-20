@@ -152,7 +152,7 @@ fn main() -> UInt8 {
     // chose.
     // Countdown timers suspend their fibers so other requests can use the
     // carriers. Eligible ready fibers can resume on an idle carrier.
-    let _ = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -175,8 +175,7 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     &cmd.option("port", "--port", "port to listen on", required: true)
     &cmd.option("requests", "--requests", "number of requests to serve")
 
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
+    defer let matches = cmd.parse_args(args) else |error| {
         return .Err(cmd.report(args, error))
     }
     if matches.is_help() {

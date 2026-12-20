@@ -737,7 +737,7 @@ impl[P: Allocator] Writer for BodyWriter[P] {
 }
 
 test "a failed write is reported by every later write" {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     // A connection shut down for writing refuses every write to it.
@@ -877,7 +877,7 @@ test "bodyless statuses emit no content type and no body" {
 
 // A body larger than the arena streams through the 4 KiB buffer.
 test "a streamed body may exceed the arena" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     var accepting = listener
     let Accepted { connection: accepted, address: _ } = &accepting.accept().unwrap()
@@ -1170,7 +1170,7 @@ fn answered(request: Request, answer: Reply) -> Result[Response, Error] where ca
 // Answer a request of `method` as `answer` describes, over a self-connected
 // pair, and return every byte the client received.
 fn exchanged(method: Method, answer: Reply) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     // The backlog queues the connection before accept is called.
     let client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()

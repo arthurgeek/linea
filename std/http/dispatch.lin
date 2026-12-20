@@ -28,7 +28,7 @@ pub enum Shutdown {
 }
 
 test "pipelined requests keep their order on a sequential dispatcher" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\n\r\nGET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Sequential, shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -269,9 +269,8 @@ struct Dispatch[L, E, F] {
     free: mem.Vec[DispatchFree[E, F]],
     busy: UInt64,
     open: UInt64,
-    accepted: UInt64,
+    accepting: net.AcceptSchedule,
     serial: UInt64,
-    accept_backoff: time.Backoff,
     stopped: Bool,
     terminate: Option[task.Registered[io.SignalShare]],
     interrupt: Option[task.Registered[io.SignalShare]],
@@ -406,7 +405,7 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
 
     // The listener stays registered at capacity so a newcomer can evict idle work.
     fn watch_listener(inout self: Self, limits: Limits) where retains(self: self) {
-        if self.stopped || self.failed.is_some() || net.reached(limits.connections, self.accepted) || self.listening.is_some() || self.retry.is_some() || self.backoff.is_some() {
+        if self.stopped || self.failed.is_some() || self.accepting.reached() || self.listening.is_some() || self.retry.is_some() || self.backoff.is_some() {
             return
         }
         if self.open >= limits.open_connections && self.idle.count == 0 {
@@ -638,7 +637,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                 ),
             )
         }
-        if state.open == 0 && state.busy == 0 && (state.stopped || net.reached(limits.connections, state.accepted)) {
+        if state.open == 0 && state.busy == 0 && (state.stopped || state.accepting.reached()) {
             break
         }
         &state.watch_listener(limits)
@@ -649,7 +648,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
             Listener(listener) => {
                 state.listening = .None
                 &state.put_listener(.Some(listener))
-                if state.stopped || net.reached(limits.connections, state.accepted) {
+                if state.stopped || state.accepting.reached() {
                     continue
                 }
                 if state.open >= limits.open_connections && !&state.evict_oldest() {
@@ -657,11 +656,10 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                     continue
                 }
                 var listener = mem.exchange(&state.listener, .None).unwrap()
-                let attempt = net.accept_attempt(&listener, &state.accept_backoff)
+                let attempt = &state.accepting.attempt(&listener)
                 &state.put_listener(.Some(listener))
                 match attempt {
                     Connected(Accepted { connection, address: _ }) => {
-                        state.accepted += 1
                         let link = match read secure {
                             Some(config) => match tls.Stream.accept_later_in(mem.system(), *config, connection) {
                                 Ok(stream) => Link.secure(stream),
@@ -687,6 +685,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                             },
                         }
                     },
+                    Done => {},
                     Retry(retry) => state.retry = .Some(retry),
                     Failed(reason) => &state.fail(.Accept(reason)),
                 }
@@ -750,7 +749,7 @@ fn dispatch_remember_failure[E: Owned + Isolated + Release](inout failed: Option
 }
 
 // Withdrawal returns values even when they are signalled; every owner is settled.
-fn dispatch_finish[L: io.Close, E: Owned + Isolated + Release, F](sink state { waiting, listener, listening: _, idle, ready, free, busy: _, open: _, accepted: _, serial: _, accept_backoff: _, stopped: _, terminate: _, interrupt: _, failed, retry: _, backoff: _ }: Dispatch[L, E, F]) -> Result[(), ServeError[E]] where L.CloseError: Into[io.IoError] {
+fn dispatch_finish[L: io.Close, E: Owned + Isolated + Release, F](sink state { waiting, listener, listening: _, idle, ready, free, busy: _, open: _, accepting: _, serial: _, stopped: _, terminate: _, interrupt: _, failed, retry: _, backoff: _ }: Dispatch[L, E, F]) -> Result[(), ServeError[E]] where L.CloseError: Into[io.IoError] {
     var failure = failed
     var withdrawn = waiting.close().drain()
     for woke in &withdrawn {
@@ -813,7 +812,7 @@ fn dispatch_finish[L: io.Close, E: Owned + Isolated + Release, F](sink state { w
     }
 }
 
-fn dispatch_open[L, E, F](sink listener: L) -> Dispatch[L, E, F] where carries(listener) {
+fn dispatch_open[L, E, F](sink listener: L, connections: Option[UInt64]) -> Dispatch[L, E, F] where carries(listener) {
     .{
         waiting = task.WaitSet.open(),
         listener = .Some(listener),
@@ -823,9 +822,8 @@ fn dispatch_open[L, E, F](sink listener: L) -> Dispatch[L, E, F] where carries(l
         free = mem.Vec.new(),
         busy = 0,
         open = 0,
-        accepted = 0,
+        accepting = net.AcceptSchedule.new(connections),
         serial = 0,
-        accept_backoff = net.accept_backoff(),
         stopped = false,
         terminate = .None,
         interrupt = .None,
@@ -836,7 +834,7 @@ fn dispatch_open[L, E, F](sink listener: L) -> Dispatch[L, E, F] where carries(l
 }
 
 fn dispatch_sequential[L: net.Acceptor + io.Close + io.Pollable, P: Allocator, R: MadeHandler[P], M: fn() -> R](sink listener: L, parent: P, make_handler: M, limits: Limits, announce: Option[net.Address], shutdown: Shutdown, secure: Option[borrow tls.ServerConfig]) -> Result[(), ServeError[R.Error]] where L.CloseError: Into[io.IoError], R.Handler: Handler[(), P] + Observer + Release, R.Error: Owned + Isolated + Release {
-    var state: Dispatch[L, R.Error, ()] = dispatch_open(listener)
+    var state: Dispatch[L, R.Error, ()] = dispatch_open(listener, limits.connections)
     let _ = &state.reserve_tables(limits) else |reason| {
         &state.fail(.Memory(reason))
         return dispatch_finish(state)
@@ -922,7 +920,7 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
         return .Err(.Task(reason))
     }
     let (started, worker) = first.start().recv()
-    var state = dispatch_open_for(listener, worker)
+    var state = dispatch_open_for(listener, worker, limits.connections)
     &state.free.push(worker).unwrap()
     match started {
         Ok(_) => {},
@@ -976,13 +974,13 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
 }
 
 // The endpoint fixes the dispatcher's handle type; it is moved into the free pool next.
-fn dispatch_open_for[L, E, F](sink listener: L, _: DispatchFree[E, F]) -> Dispatch[L, E, F] where carries(listener) {
-    dispatch_open(listener)
+fn dispatch_open_for[L, E, F](sink listener: L, _: DispatchFree[E, F], connections: Option[UInt64]) -> Dispatch[L, E, F] where carries(listener) {
+    dispatch_open(listener, connections)
 }
 
 // A threaded dispatcher preserves pipelining with a single serving task too.
 test "pipelined requests keep their order with one worker" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\n\r\nGET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Threads(1), shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -1015,7 +1013,7 @@ fn dispatch_read_known(inout client: net.Connection, expected: Str) -> Bool {
 }
 
 test "more idle connections than workers can all make another request" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let body = sink [sink listener] |sink me: session.Chan[session.Send[Result[(), ServeError], session.End]]| {
         me.send(serve(listener, health_router, limits: serving(3), policy: .Threads(1), shutdown: .Manual)).close()
@@ -1047,7 +1045,7 @@ test "more idle connections than workers can all make another request" {
 }
 
 test "a newcomer at capacity closes the connection idle longest and keeps the rest" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     let limits = Limits { open_connections = 2, ..serving(3) }
     let body = sink [sink listener, limits] |sink me: session.Chan[session.Send[Result[(), ServeError], session.End]]| {
@@ -1077,7 +1075,7 @@ test "a newcomer at capacity closes the connection idle longest and keeps the re
 }
 
 test "a close token in a second connection header closes after the response" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n")
     let served = serve(listener, health_router, limits: serving(1), policy: .Sequential, shutdown: .Manual)
     defer let answer = read_to_end(client)
@@ -1087,7 +1085,7 @@ test "a close token in a second connection header closes after the response" {
 }
 
 test "an idle keepalive connection expires without another response" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let client = send(listener.local_address().unwrap(), dispatch_keepalive_request)
     let limits = Limits { idle_timeout_ms = 5, ..serving(1) }
     let served = serve(listener, health_router, limits, policy: .Sequential, shutdown: .Manual)

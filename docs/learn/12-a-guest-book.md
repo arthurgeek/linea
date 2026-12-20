@@ -651,7 +651,7 @@ fn routes() -> Result[http.Router[()], Str] {
 }
 
 fn main() -> UInt8 {
-    let _ = http.listen_and_serve(net.loopback(8080), routes) else |_| {
+    let _ = http.listen_and_serve(net.Address.loopback(8080), routes) else |_| {
         return 1
     }
     0
@@ -662,7 +662,7 @@ fn main() -> UInt8 {
 error[T-Bound]: `R.Error` requires `Owned`, and `Str` can carry a borrow: it holds a view of storage it does not own
    --> routes_from_a_file.lin:9:18
     |
-9   |     let _ = http.listen_and_serve(net.loopback(8080), routes) else |_| {
+9   |     let _ = http.listen_and_serve(net.Address.loopback(8080), routes) else |_| {
     |                  ^^^^^^^^^^^^^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds
    ::: std/http/serve.lin
 987 | ... ler: Handler[(), mem.SystemAllocator] + Observer + Release, R.Error: Owned + Isolated + Release {
@@ -952,7 +952,7 @@ fn main() -> UInt8 {
             },
         )
     }
-    let _ = http.listen_and_serve(net.loopback(port), serving, limits: limits(), on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving, limits: limits(), on: execution) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
         return 1

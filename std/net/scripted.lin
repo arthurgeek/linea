@@ -22,7 +22,7 @@ pub fn scripted[let n: UInt64](sink listener: Listener, sink script: [Option[Net
 }
 
 test "a scripted listener fails as scripted then accepts and reports its close failure" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let client = connect(listener.local_address().unwrap()).unwrap()
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let broken = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }

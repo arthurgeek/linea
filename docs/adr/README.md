@@ -171,6 +171,8 @@ true of a different implementation.
 | [0357](0357-cpu-maximum-selection-keeps-float64-precision.md) | CPU maximum selection keeps Float64 precision | Accepted. Extends 0346 and 0349 |
 | [0358](0358-axis-gather-copies-checked-index-selections.md) | Axis gather copies checked index selections | Accepted. Extended by 0359 |
 | [0359](0359-axis-scatter-adds-updates-in-input-order.md) | Axis scatter adds updates in input order | Accepted. Extends 0358 |
+| [0379](0379-address-constructors-belong-to-address.md) | Address constructors belong to Address | Accepted; extends 0154 |
+| [0380](0380-accept-schedules-own-connection-limits-and-retries.md) | Accept schedules own connection limits and retries | Accepted; supersedes the serving-helper interface of 0299 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
@@ -227,7 +229,7 @@ true of a different implementation.
 | [0288](0288-a-session-send-leaves-its-value-queued-and-returns.md) | A session send leaves its value queued and returns | Accepted; supersedes the rendezvous of 0250 §8, the slot clauses of 0250 §10 and the reason 0265 §4.1 gives for an endpoint's readiness; extends 0250 §9 and 0276 |
 | [0295](0295-a-child-process-is-a-linear-value-reaped-by-its-wait.md) | A child process is a linear value, reaped by its wait | Accepted; extends 0265 §1, §4.5 and §5, 0171 and 0255 |
 | [0302](0302-a-lazy-map-yields-in-input-or-completion-order.md) | A lazy map yields in input order or, when asked, in completion order | Accepted; extends 0276 |
-| [0299](0299-a-deadline-is-an-absolute-moment-passed-explicitly.md) | A deadline is an absolute moment, passed explicitly to every wait | Accepted; supersedes the relative connect and accept bounds of 0265 §10; extended by 0300 and 0301 |
+| [0299](0299-a-deadline-is-an-absolute-moment-passed-explicitly.md) | A deadline is an absolute moment, passed explicitly to every wait | Accepted; supersedes the relative connect and accept bounds of 0265 §10; extended by 0300 and 0301; serving-helper interface superseded by 0380 |
 | [0259](0259-a-handler-factory-may-fail-and-serving-begins-once-every-task-has-one.md) | A handler factory may fail, and serving begins once every task has its handler | Accepted; extends 0253; `Shareable` error clause of §2 superseded by 0284; §4 superseded by 0285 |
 | [0284](0284-serving-moves-a-factory-error-and-keeps-its-listener.md) | Serving moves a factory's error and keeps its listener on the calling task | Accepted; supersedes the `Shareable` error clause of 0259 §2; bound on the factory's error superseded by 0290 |
 | [0290](0290-a-handler-factory-error-holds-no-end-of-a-session.md) | A handler factory's error holds no end of a session | Accepted; supersedes the bound 0284 gives a factory's error |
@@ -246,7 +248,7 @@ true of a different implementation.
 | [0141](0141-json-documents-own-bounded-trees-and-number-tokens.md) | JSON documents own bounded trees and validated number tokens | Accepted; same-allocator `from_value` sentence superseded by 0286; extended by 0292 |
 | [0286](0286-a-document-decodes-into-any-allocator.md) | A JSON document decodes into an allocator of its own | Accepted; supersedes the same-allocator `from_value` sentence of 0141 |
 | [0292](0292-json-lines-are-read-lazily-one-bounded-line-at-a-time.md) | JSON Lines are read lazily, one bounded line at a time, and a failed line is an item | Accepted; extends 0141 |
-| [0154](0154-sockets-and-http-follow-go.md) | Sockets and HTTP follow Go's shape where ownership allows | Accepted; extended by 0174, 0180, 0185, 0300 and 0301; subtree clause superseded by 0222; arena-memory clause superseded by 0263; test clause superseded by 0297 |
+| [0154](0154-sockets-and-http-follow-go.md) | Sockets and HTTP follow Go's shape where ownership allows | Accepted; extended by 0174, 0180, 0185, 0300, 0301 and 0379; subtree clause superseded by 0222; arena-memory clause superseded by 0263; test clause superseded by 0297 |
 | [0174](0174-logging-is-a-leveled-structured-logger-and-http-logs-through-middleware.md) | Logging is a leveled, structured logger, and HTTP logs through middleware | Accepted; extends 0154; extended by 0180; duration display clause superseded by 0321 |
 | [0180](0180-state-is-lent-down-through-every-handler.md) | The application's state is lent down through every handler | Accepted; extends 0154, 0173 and 0174; extended by 0185 and 0214 |
 | [0185](0185-a-handler-reads-its-inputs-through-extractors.md) | A handler reads its inputs through extractors | Accepted; extends 0154 and 0180; refined by 0214; `Message.add_header` sentence superseded by 0297; extended by 0410 |

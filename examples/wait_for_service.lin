@@ -9,6 +9,7 @@
 // attempt that hangs cannot outlast the wait, and `time.Backoff` gives no
 // pause that would end past it, so the program gives up while it still has
 // time to say why, instead of sleeping into the deadline.
+import std.cli
 import std.env
 import std.io
 import std.net
@@ -50,8 +51,8 @@ test "a service that is listening is ready at the first attempt" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let waited = &sim.run(
         |inout _| {
-            let listener = net.listen(net.loopback(5432)).unwrap()
-            let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
+            let listener = net.listen(net.Address.loopback(5432)).unwrap()
+            let waited = wait_for(net.Address.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             listener.close().unwrap()
             waited
         },
@@ -67,7 +68,7 @@ test "a service that never listens is given up on before the deadline" {
     let (waited, took) = &sim.run(
         |inout _| {
             let started = time.Instant.now()
-            let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
+            let waited = wait_for(net.Address.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             (waited, started.elapsed())
         },
     )
@@ -76,39 +77,54 @@ test "a service that never listens is given up on before the deadline" {
     testing.assert_eq(took, time.Duration.from_milliseconds(750), "the wait took other than its four pauses")?
 }
 
-// Read a whole number of seconds, or 30 when none is given.
-fn seconds_given(sink text: Option[Str]) -> Option[UInt64] {
-    let written = text else {
-        return .Some(30)
-    }
-    match written.parse[UInt64]() {
-        Ok(seconds) => .Some(seconds),
-        Err(_) => .None,
-    }
+fn wait_command() -> cli.Command {
+    var command = cli.Command.new("wait_for_service", "Wait for a local service to accept connections (default wait: 30 seconds).")
+    &command.positional("PORT", "port to connect to")
+    &command.positional("SECONDS", "maximum wait (default 30)", required: false)
+    command
 }
 
 test "the wait is 30 seconds unless given" {
-    testing.assert_eq(seconds_given(.None), Option.Some(UInt64(30)), "the default wait changed")?
-    testing.assert_eq(seconds_given(.Some("5")), Option.Some(UInt64(5)), "a given wait was not read")?
-    testing.assert_eq(seconds_given(.Some("soon")), .None, "a wait that is not a number was read")?
+    defer let command = wait_command()
+    let default_args = ["5432"]
+    var default_cursor = cli.ArgCursor.from_slice(default_args.as_slice())
+    defer let defaults = command.parse(&default_cursor).unwrap()
+    testing.assert_eq(defaults.get_optional_positional[UInt64]("SECONDS").unwrap().unwrap_or(30), UInt64(30), "default wait changed")?
+    let explicit_args = ["5432", "5"]
+    var explicit_cursor = cli.ArgCursor.from_slice(explicit_args.as_slice())
+    defer let explicit = command.parse(&explicit_cursor).unwrap()
+    testing.assert_eq(explicit.get_optional_positional[UInt64]("SECONDS").unwrap(), .Some(UInt64(5)), "given wait was not read")?
+    let invalid_args = ["5432", "soon"]
+    var invalid_cursor = cli.ArgCursor.from_slice(invalid_args.as_slice())
+    defer let invalid = command.parse(&invalid_cursor).unwrap()
+    testing.assert(invalid.get_optional_positional[UInt64]("SECONDS").is_err(), "a wait that is not a number was read")
 }
 
 fn main() -> UInt8 {
-    let given = env.args()
-    let port_text = given.at(1) else {
-        io.eprintln("usage: wait_for_service PORT [SECONDS]")
-        return 64
+    defer let command = wait_command()
+    let args = env.args()
+    defer let matches = command.parse_args(args) else |error| {
+        return command.report(args, error)
     }
-    let port = port_text.parse[UInt16]() else |_| {
-        io.eprintln("usage: wait_for_service PORT [SECONDS]")
-        return 64
+    if matches.is_help() {
+        return command.print_help(borrow matches)
     }
-    let seconds = seconds_given(given.at(2)) else {
-        io.eprintln("usage: wait_for_service PORT [SECONDS]")
-        return 64
+    let port = matches.get_positional[UInt16]("PORT") else |error| {
+        return command.report(args, error)
     }
-    let address = net.loopback(port)
-    match wait_for(address, time.Deadline.after(time.Duration.from_seconds(seconds))) {
+    let offered = matches.get_optional_positional[UInt64]("SECONDS") else |error| {
+        return command.report(args, error)
+    }
+    let seconds = offered.unwrap_or(30)
+    if seconds > UInt64.max / 1000000000 {
+        return command.usage_error(args, "SECONDS exceeds the representable duration.")
+    }
+    let deadline = time.Deadline.after(time.Duration.from_seconds(seconds))
+    if deadline.remaining().is_none() {
+        return command.usage_error(args, "SECONDS exceeds the monotonic deadline range.")
+    }
+    let address = net.Address.loopback(port)
+    match wait_for(address, deadline) {
         Ready(attempts) => {
             io.eprintln("{address} is accepting connections (attempt {attempts})")
             0

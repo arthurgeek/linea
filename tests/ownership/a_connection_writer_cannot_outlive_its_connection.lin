@@ -4,7 +4,7 @@ import std.io
 import std.net
 
 fn main() -> UInt8 {
-    defer let listener = net.listen(net.loopback(0)).unwrap()
+    defer let listener = net.listen(net.Address.loopback(0)).unwrap()
     let connection = net.connect(listener.local_address().unwrap()).unwrap()
     let writer = connection.writer()
     connection.close().unwrap()

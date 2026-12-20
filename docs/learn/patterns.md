@@ -189,7 +189,7 @@ let serving = [sink logger = copy(logger)] |app: task.Client[App]| -> where carr
 
 <!-- guide: excerpt examples/http-json-echo/main.lin -->
 ```linea
-let finished = http.listen_and_serve_with(net.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
     logger.error("serving stopped", log.field("error", error))
     return 1
 }

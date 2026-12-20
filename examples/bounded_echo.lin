@@ -53,46 +53,46 @@ fn build_cli() -> cli.Command {
 
 fn main() -> UInt8 {
     defer var cmd = build_cli()
-    var cursor = cli.ArgCursor.new(env.args())
+    let args = env.args()
     // `cmd.report` writes the error and the help of the command it is about
     // to standard error, and answers 64, the exit status for a program called
     // wrongly. `cmd.print_help` answers `--help` with the help the schema
     // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return cmd.report(env.args(), error)
+    defer let matches = cmd.parse_args(args) else |error| {
+        return cmd.report(args, error)
     }
     if matches.is_help() {
         return cmd.print_help(borrow matches)
     }
     let sub = matches.subcommand() else {
-        return cmd.usage_error(env.args(), "no command given")
+        return cmd.usage_error(args, "no command given")
     }
     if sub.name == "serve" {
         let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(env.args(), error)
+            return cmd.report(args, error)
         }
         let connections: Option[UInt64] = sub.matches.get_optional("connections") else |error| {
-            return cmd.report(env.args(), error)
+            return cmd.report(args, error)
         }
         return run_serve(.{ port, connections })
     }
     if sub.name == "send" {
         let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(env.args(), error)
+            return cmd.report(args, error)
         }
         defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(env.args(), .Allocation(reason))
+            return cmd.report(args, .Allocation(reason))
         }
         return run_send(port, messages)
     }
     // `parse` refuses a command the schema does not declare.
-    cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
+    cmd.report(args, .UnknownCommand(copy(sub.name)))
 }
 
 fn run_serve(options: ServeOptions) -> UInt8 {
     // The server's logger writes lines at `Info` and above to standard error.
     let logger = log.to_stderr(minimum: .Info)
-    let address = net.loopback(options.port)
+    let address = net.Address.loopback(options.port)
     // A port another program holds makes `listen` fail; the error is logged
     // with the address and the server stops.
     var listener = net.listen(address) else |error| {
@@ -181,7 +181,7 @@ fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: l
 }
 
 fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    let target = net.loopback(port)
+    let target = net.Address.loopback(port)
     // One deadline covers the whole exchange: the connect, sending the lines
     // and reading them back share ten seconds, however that time divides
     // between them.
@@ -267,7 +267,7 @@ let standard_bounds: Bounds = .{ session_ms = 10000, max_echo_bytes = 65536 }
 // the client reads back once the server has closed the connection. A client
 // that is `silent` never stops writing, so the server waits for it.
 fn serve_one(bounds: Bounds, lines: Str, silent: Bool) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, lines.as_bytes()).unwrap()
     if !silent {

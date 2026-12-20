@@ -32,7 +32,7 @@ fn receive(sink connection: net.Connection, inout passed: Bool, sink me: Chan[En
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     let (first_peer, first_connection) = pair(&listener)
     let (second_peer, second_connection) = pair(&listener)
     let (third_peer, third_connection) = pair(&listener)

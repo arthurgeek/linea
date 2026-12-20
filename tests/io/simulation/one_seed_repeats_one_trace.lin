@@ -17,8 +17,8 @@ fn exchange(seed: UInt64) -> (UInt64, UInt64) {
     let elapsed = &sim.run(
         |inout _| {
             let started = time.Instant.now()
-            var listener = net.listen(net.loopback(80)).unwrap()
-            var client = net.connect(net.loopback(80)).unwrap()
+            var listener = net.listen(net.Address.loopback(80)).unwrap()
+            var client = net.connect(net.Address.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
             let _ = io.write_all(&client, "a dozen bytes".as_bytes()).unwrap()

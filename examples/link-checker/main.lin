@@ -126,7 +126,7 @@ fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.Syste
 }
 
 test "every link is reported once as fine moved or broken" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let checking = task.prepare(
         sink [port] |sink me: session.Chan[session.Send[String, session.End]]| {
@@ -190,10 +190,12 @@ fn main() -> UInt8 {
     &cmd.positional("file", "a file listing one URL per line")
     &cmd.option("jobs", "--jobs", "the most links fetched at once (automatic by default)")
     let args = env.args()
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
+    defer let matches = cmd.parse_args(args) else |error| {
         io.eprintln("error: {error}")
         return 64
+    }
+    if matches.is_help() {
+        return cmd.print_help(borrow matches)
     }
     let file = matches.required_positional("file") else |error| {
         io.eprintln("error: {error}")

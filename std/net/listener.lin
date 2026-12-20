@@ -52,11 +52,11 @@ pub fn listen(address: Address, backlog: Backlog = Backlog(128)) -> Result[Liste
 }
 
 test "listen queues the default backlog or the one given" {
-    let default_listened = match listen(loopback(0)) {
+    let default_listened = match listen(Address.loopback(0)) {
         Ok(listener) => listener.close().is_ok(),
         Err(_) => false,
     }
-    let given_listened = match listen(loopback(0), backlog: Backlog(1024)) {
+    let given_listened = match listen(Address.loopback(0), backlog: Backlog(1024)) {
         Ok(listener) => listener.close().is_ok(),
         Err(_) => false,
     }
@@ -66,7 +66,7 @@ test "listen queues the default backlog or the one given" {
 }
 
 test "a second listener on one address is in use" {
-    let first = listen(loopback(0)).unwrap()
+    let first = listen(Address.loopback(0)).unwrap()
     let bound = first.local_address().unwrap()
     let refused = match listen(bound) {
         Ok(second) => {
@@ -98,14 +98,14 @@ impl Acceptor for Listener {
 }
 
 test "a connection reaches its own listener" {
-    var listener = listen(loopback(0)).unwrap()
+    var listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     // The backlog queues the connection before accept is called.
     var client = connect(bound).unwrap()
     let sent = io.write_all(&client, "ping".as_bytes()).is_ok()
     let client_closed = client.close().is_ok()
     let Accepted { connection: connection, address: peer } = &listener.accept().unwrap()
-    let from_loopback = peer == loopback(peer.port)
+    let from_loopback = peer == Address.loopback(peer.port)
     var reader = io.BufferedReader.open(capacity: 16, reader: connection) else |_| {
         panic("the reader was refused its buffer")
     }
@@ -125,7 +125,7 @@ test "a connection reaches its own listener" {
 }
 
 test "a connection reset before accept is reported as reset and the next is accepted" {
-    var listener = listen(loopback(0)).unwrap()
+    var listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     connect(bound).unwrap().reset().unwrap()
     let next = connect(bound).unwrap()
@@ -163,7 +163,7 @@ impl Listener {
     }
 
     test "a listener close reports success" {
-        let listener = listen(loopback(0)).unwrap()
+        let listener = listen(Address.loopback(0)).unwrap()
         testing.assert_ok_eq(listener.close(), (), "closing the listener failed")?
         .Ok(())
     }
@@ -186,7 +186,7 @@ impl Listener {
     }
 
     test "a listener reports the port it was given" {
-        let listener = listen(loopback(0)).unwrap()
+        let listener = listen(Address.loopback(0)).unwrap()
         let bound = listener.local_address()
         let closed = listener.close().is_ok()
         let port = match read bound {
@@ -194,7 +194,7 @@ impl Listener {
             Err(_) => 0,
         }
         testing.assert(port != 0, "port 0 was not replaced by a free port")?
-        testing.assert_ok_eq(bound, loopback(port), "the bound address is not loopback")?
+        testing.assert_ok_eq(bound, Address.loopback(port), "the bound address is not loopback")?
         testing.assert(closed, "closing the listener failed")?
         .Ok(())
     }
@@ -228,8 +228,8 @@ impl Listener {
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (early, on_time, waited) = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
-                let client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                let client = connect(Address.loopback(80)).unwrap()
                 let connected = time.Instant.now()
                 let early = timed_out(&listener.accept_by(time.Deadline.after(time.Duration.from_milliseconds(9))))
                 let on_time = !timed_out(&listener.accept_by(time.Deadline.after(time.Duration.from_milliseconds(1))))
@@ -246,7 +246,7 @@ impl Listener {
     }
 
     test "an accept whose deadline is never waits as accept does" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         let client = connect(listener.local_address().unwrap()).unwrap()
         let accepted = !timed_out(&listener.accept_by(time.never))
         client.close().unwrap()
@@ -258,7 +258,7 @@ impl Listener {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let expired = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
                 let expired = timed_out(&listener.accept_by(time.Deadline.after(time.Duration.from_nanoseconds(0))))
                 listener.close().unwrap()
                 expired
@@ -318,11 +318,11 @@ fn accept_once[L: Acceptor](sink acceptor: L) -> Result[Address, NetError] {
 }
 
 test "a listener accepts through the acceptor trait" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let client = connect(listener.local_address().unwrap()).unwrap()
     let accepted = accept_once(listener).unwrap()
     client.close().unwrap()
-    testing.assert_eq(accepted, loopback(accepted.port), "the acceptor did not accept the loopback client")?
+    testing.assert_eq(accepted, Address.loopback(accepted.port), "the acceptor did not accept the loopback client")?
     .Ok(())
 }
 

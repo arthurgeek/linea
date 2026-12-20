@@ -233,7 +233,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
     test "a handshake the server never answers ends at its deadline" {
         // The listener's backlog completes the TCP connection, and nothing
         // ever answers the client's hello.
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let connection = net.connect(listener.local_address().unwrap()).unwrap()
         let client = client_config()
         let opened = Stream.connect(client, connection, "localhost", deadline: time.Deadline.after(time.Duration.from_milliseconds(50)))
@@ -810,7 +810,7 @@ impl[A: Allocator] Stream[Connection, A] {
     }
 
     test "a stream's writer sends encrypted bytes over the connection" {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let bound = listener.local_address().unwrap()
         let client = task.start(
             sink [bound] |sink me: Chan[Send[String, End]]| {
@@ -840,7 +840,7 @@ impl[A: Allocator] Stream[Connection, A] {
     }
 
     test "a stream's writer refuses to write before the handshake" {
-        let listener = net.listen(net.loopback(0)).unwrap()
+        let listener = net.listen(net.Address.loopback(0)).unwrap()
         let client = net.connect(listener.local_address().unwrap()).unwrap()
         var accepting = listener
         let Accepted { connection, address: _ } = &accepting.accept().unwrap()
