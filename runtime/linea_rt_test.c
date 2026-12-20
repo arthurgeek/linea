@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -19,6 +20,7 @@ unsigned long linea_alloc(unsigned long size, unsigned long align);
 void linea_free(unsigned long at, unsigned long size, unsigned long align);
 void linea_set_args(int argc, char **argv);
 unsigned long linea_arg_count(void);
+uint64_t linea_claim_identity(void);
 unsigned long linea_arg_span(unsigned long i, unsigned long *length);
 unsigned long linea_env_count(void);
 unsigned long linea_env_span(unsigned long i, unsigned long *length);
@@ -486,6 +488,34 @@ static void allocation(void) {
     if (large != 0) linea_free(large, 1UL << 46, 8);
 }
 
+enum { identity_threads = 4, identities_per_thread = 256 };
+
+static void *claim_identities(void *argument) {
+    uint64_t *values = argument;
+    for (int i = 0; i < identities_per_thread; i++) {
+        values[i] = linea_claim_identity();
+        assert(values[i] != 0);
+    }
+    return NULL;
+}
+
+static void identities(void) {
+    pthread_t threads[identity_threads];
+    uint64_t values[identity_threads * identities_per_thread];
+    for (int i = 0; i < identity_threads; i++) {
+        assert(pthread_create(&threads[i], NULL, claim_identities,
+                              &values[i * identities_per_thread]) == 0);
+    }
+    for (int i = 0; i < identity_threads; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+    uint64_t next = linea_claim_identity();
+    for (int i = 0; i < identity_threads * identities_per_thread; i++) {
+        assert(values[i] < next);
+        for (int j = 0; j < i; j++) assert(values[j] != values[i]);
+    }
+}
+
 static void arguments(void) {
     char a[] = "prog", b[] = "two words";
     char *argv[] = {a, b, NULL};
@@ -748,6 +778,7 @@ static void fault_handler_stays_and_is_informative(void) {
 #endif
 
 int main(void) {
+    identities();
     /* First, so the host's handlers are in place before the runtime installs
      * its own in that child. */
     exits_cleanly(host_handlers_survive);

@@ -172,8 +172,12 @@ struct Options {
 // mistake is printed with the help.
 fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     defer var cmd = cli.Command.new("countdown-server", "Countdown server")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
+    let port_field = &cmd.typed_option[UInt16]("port", "--port", "port to listen on", required: true) else |error| {
+        return .Err(cmd.report(args, error))
+    }
+    let requests_field = &cmd.typed_option[UInt64]("requests", "--requests", "number of requests to serve") else |error| {
+        return .Err(cmd.report(args, error))
+    }
 
     defer let matches = cmd.parse_args(args) else |error| {
         return .Err(cmd.report(args, error))
@@ -181,10 +185,10 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
     if matches.is_help() {
         return .Err(cmd.print_help(borrow matches))
     }
-    let port: UInt16 = matches.get("port") else |error| {
+    let port = matches.value(port_field) else |error| {
         return .Err(cmd.report(args, error))
     }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
+    let requests = matches.optional_value(requests_field) else |error| {
         return .Err(cmd.report(args, error))
     }
     .Ok(.{ port, requests })

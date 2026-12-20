@@ -3,6 +3,7 @@ import std.env
 import std.fs
 import std.mem
 import std.testing
+import std.text
 
 use cli.Command
 
@@ -75,37 +76,69 @@ test "parse_tags_in keeps every tag or reports the refusal" {
     .Ok(())
 }
 
-// Build the declarative CLI command schema for notes. A refused allocation
-// is kept on the command and reported when it parses or writes its help.
-pub fn build_cli() -> Command {
-    var cmd = Command.new("notes", "Manage personal notes")
+@(copyable, derive(Release))
+enum StatusFilter {
+    All,
+    Only(Status),
+}
 
-    &cmd.flag("json", "--json", "shortcut for --format json", global: true)
-    &cmd.flag("table", "--table", "shortcut for --format table", global: true)
-    &cmd.option("format", "--format", "output format: table or json", global: true)
+impl text.Parse for StatusFilter {
+    fn parse(text: Str) -> Result[StatusFilter, text.ParseError] where carries() {
+        if text.equals_ascii_folded("all") {
+            return .Ok(.All)
+        }
+        let status = Status.parse(text) else {
+            return .Err(.Syntax(0))
+        }
+        .Ok(.Only(status))
+    }
+}
+
+// Keep the handles with the command that declared them. Each field has its
+// own command identity, including the identically named subcommand IDs.
+@derive(Release)
+struct NotesCli {
+    command: Command,
+    json: cli.Field[Bool],
+    table: cli.Field[Bool],
+    format: cli.Field[OutputFormat],
+    priority: cli.Field[Priority],
+    status: cli.Field[StatusFilter],
+    done_id: cli.Field[UInt64],
+    remove_id: cli.Field[UInt64],
+    show_id: cli.Field[UInt64],
+}
+
+pub fn build_cli() -> Result[NotesCli, cli.CliError] where carries() {
+    defer var cmd = Command.new("notes", "Manage personal notes")
+
+    let json = &cmd.typed_flag("json", "--json", "shortcut for --format json", global: true)?
+    let table = &cmd.typed_flag("table", "--table", "shortcut for --format table", global: true)?
+    &cmd.mutually_exclusive(json.key(), table.key())?
+    let format = &cmd.typed_option[OutputFormat]("format", "--format", "output format: table or json", global: true)?
     &cmd.option("config", "--config", "path to configuration file", default: .Some("notes.cfg"), global: true)
 
-    var add_cmd = Command.new("add", "add a new note")
+    defer var add_cmd = Command.new("add", "add a new note")
     &add_cmd.positional("title", "note title", required: true)
     &add_cmd.option("tags", "--tags", "comma-separated list of tags")
-    &add_cmd.option("priority", "--priority", "note priority (low, normal, high)")
+    let priority = &add_cmd.typed_option[Priority]("priority", "--priority", "note priority (low, normal, high)")?
     &cmd.subcommand(add_cmd)
 
-    var list_cmd = Command.new("list", "list matching notes")
-    &list_cmd.option("status", "--status", "filter by status (open, done, all)")
+    defer var list_cmd = Command.new("list", "list matching notes")
+    let status = &list_cmd.typed_option[StatusFilter]("status", "--status", "filter by status (open, done, all)")?
     &list_cmd.option("tag", "--tag", "filter by tag")
     &cmd.subcommand(list_cmd)
 
-    var done_cmd = Command.new("done", "mark a note as completed")
-    &done_cmd.positional("id", "note id", required: true)
+    defer var done_cmd = Command.new("done", "mark a note as completed")
+    let done_id = &done_cmd.typed_positional[UInt64]("id", "note id")?
     &cmd.subcommand(done_cmd)
 
-    var remove_cmd = Command.new("remove", "delete a note by ID")
-    &remove_cmd.positional("id", "note id", required: true)
+    defer var remove_cmd = Command.new("remove", "delete a note by ID")
+    let remove_id = &remove_cmd.typed_positional[UInt64]("id", "note id")?
     &cmd.subcommand(remove_cmd)
 
-    var show_cmd = Command.new("show", "display single note details")
-    &show_cmd.positional("id", "note id", required: true)
+    defer var show_cmd = Command.new("show", "display single note details")
+    let show_id = &show_cmd.typed_positional[UInt64]("id", "note id")?
     &cmd.subcommand(show_cmd)
 
     // Registering a subcommand named `help` makes `notes help add` ask for
@@ -113,15 +146,15 @@ pub fn build_cli() -> Command {
     let help_cmd = Command.new("help", "display this help message")
     &cmd.subcommand(help_cmd)
 
-    cmd
+    .Ok(.{ command = cmd, json, table, format, priority, status, done_id, remove_id, show_id })
 }
 
 pub struct CliParser {}
 
 impl CliParser {
-    pub fn usage() -> Result[String, mem.Oom] {
-        defer var cmd = build_cli()
-        cmd.usage()
+    pub fn usage() -> Result[String, cli.CliError] {
+        defer let schema = build_cli()?
+        .Ok(schema.command.usage()?)
     }
 
     test "usage contains all command names" {
@@ -136,34 +169,29 @@ impl CliParser {
         .Ok(())
     }
 
-    pub fn parse(args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: args), carries(.Err: args) {
-        defer var cmd = build_cli()
-        defer let matches = cmd.parse_args(args)?
+    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: schema, args), carries(.Err: schema, args) {
+        defer let matches = schema.command.parse_args(args).map_err(cli_error)?
 
         if matches.is_help() {
-            let help_text = cmd.format_help(borrow matches)?
+            let help_text = schema.command.format_help(borrow matches)?
             return .Ok(.{ action = .Help(help_text), format = .None, config_path = .None })
         }
 
         // Determine global format with conflict checking
         var format: Option[OutputFormat] = .None
-        if matches.flag("json") && matches.flag("table") {
-            return .Err(cli.CliError.InvalidValue("conflicting output format options: cannot specify both --json and --table"))
-        }
-        if matches.flag("json") {
+        if matches.enabled(schema.json)? {
             format = .Some(.Json)
-        } else if matches.flag("table") {
+        } else if matches.enabled(schema.table)? {
             format = .Some(.Table)
         }
-        if matches.is_supplied("format") {
-            let fmt_str = matches.option("format").unwrap()
-            let parsed_fmt = OutputFormat.parse(fmt_str) else {
-                return .Err(cli.CliError.InvalidValue("unknown format, expected 'table' or 'json'"))
-            }
-            if format.is_some() && format.unwrap() != parsed_fmt {
-                return .Err(cli.CliError.InvalidValue("conflicting output format options"))
-            }
-            format = .Some(parsed_fmt)
+        match matches.optional_value(schema.format)? {
+            Some(parsed_fmt) => {
+                if format.is_some() && format.unwrap() != parsed_fmt {
+                    return .Err(cli.CliError.InvalidValue("conflicting output format options"))
+                }
+                format = .Some(parsed_fmt)
+            },
+            None => (),
         }
 
         // Determine global config path
@@ -179,7 +207,7 @@ impl CliParser {
         let sub = match matches.subcommand() {
             Some(s) => s,
             None => {
-                let help_text = cmd.usage()?
+                let help_text = schema.command.usage()?
                 return .Ok(.{ action = .Help(help_text), format, config_path })
             },
         }
@@ -189,12 +217,7 @@ impl CliParser {
             if title_str.trim_ascii().length() == 0 {
                 return .Err(cli.CliError.InvalidValue("note title cannot be empty"))
             }
-            let parse_prio = |s: Str| -> Option[Priority] {
-                Priority.parse(s)
-            }
-            let prio = sub.matches.optional_parsed("priority", parse_prio) else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid priority, expected 'low', 'normal', or 'high'"))
-            }
+            let prio = sub.matches.optional_value(schema.priority)?
             let tags = match sub.matches.option("tags") {
                 Some(t_str) => parse_tags_in(mem.system(), t_str)?,
                 None => Vec.new(),
@@ -205,18 +228,9 @@ impl CliParser {
             }
             Action.Add(.{ title, priority = prio, tags })
         } else if sub.name == "list" {
-            let status = match sub.matches.option("status") {
-                Some(s_str) => {
-                    if s_str.equals_ascii_folded("all") {
-                        Option.None
-                    } else {
-                        let parsed = Status.parse(s_str) else {
-                            return .Err(cli.CliError.InvalidValue("unknown status, expected 'open', 'done', or 'all'"))
-                        }
-                        Option.Some(parsed)
-                    }
-                },
-                None => .None,
+            let status: Option[Status] = match sub.matches.optional_value(schema.status)? {
+                Some(Only(value)) => .Some(value),
+                _ => .None,
             }
             let tag: Option[String] = match sub.matches.option("tag") {
                 Some(t_str) => {
@@ -227,24 +241,47 @@ impl CliParser {
             }
             Action.List(.{ status, tag })
         } else if sub.name == "done" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
+            let id = sub.matches.value(schema.done_id)?
             Action.Done(id)
         } else if sub.name == "remove" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
+            let id = sub.matches.value(schema.remove_id)?
             Action.Remove(id)
         } else if sub.name == "show" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
+            let id = sub.matches.value(schema.show_id)?
             Action.Show(.{ id })
         } else {
             return .Err(.UnknownCommand(copy(sub.name)))
         }
 
         .Ok(.{ action, format, config_path })
+    }
+}
+
+// Preserve the example's domain-specific diagnostics while schema validation
+// checks typed fields before any configuration or storage is opened.
+fn cli_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
+    match read error {
+        InvalidOptionValue(flag, _) => {
+            if flag == "--format" {
+                .InvalidValue("unknown format, expected 'table' or 'json'")
+            } else if flag == "--priority" {
+                .InvalidValue("invalid priority, expected 'low', 'normal', or 'high'")
+            } else if flag == "--status" {
+                .InvalidValue("unknown status, expected 'open', 'done', or 'all'")
+            } else {
+                error
+            }
+        },
+        InvalidArgumentValue(name, _) => if name == "id" {
+            .InvalidValue("invalid note ID, expected a number")
+        } else {
+            error
+        },
+        ConflictingFields(first, second) => if first == "--json" && second == "--table" {
+            .InvalidValue("conflicting output format options: cannot specify both --json and --table")
+        } else {
+            error
+        },
+        _ => error,
     }
 }

@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2177 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2185 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -82,6 +82,14 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.subcommand returns matched subcommand record
   ok    cli.subcommand_matches returns child matches
   ok    cli.subcommand_name returns subcommand identifier
+  ok    cli.typed CLI defaults and supplied values share parser and help
+  ok    cli.typed CLI global option keeps declaring command identity in subcommand
+  ok    cli.typed CLI groups check presence, not default, and preserve help
+  ok    cli.typed CLI refuses defaults that change through display and parsing
+  ok    cli.typed CLI rejects duplicate spellings and ambiguous positional declarations
+  ok    cli.typed CLI rejects foreign handles even when names and schema coincide
+  ok    cli.typed CLI settles every allocation failure in declarations defaults parsing and help
+  ok    cli.typed CLI shows inherited global constraints in subcommand help
   ok    cli.usage aligns columns by characters
   ok    cli.usage formats aligned help documentation
   ok    cli.usage lists positionals before the subcommand
@@ -2190,4 +2198,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2143 passed, 0 failed
+  non-GPU: 2151 passed, 0 failed

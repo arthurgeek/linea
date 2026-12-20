@@ -602,6 +602,8 @@ pub const runtime_functions = [_]Signature{
 
     .{ .symbol = "linea_alloc", .parameters = &.{ p(.u64), p(.u64) }, .result = .u64, .answers = .allocation, .declared_by = mem_allocation, .migration_contract = .neutral },
     .{ .symbol = "linea_free", .parameters = &.{ allocation, p(.u64), p(.u64) }, .result = .unit, .declared_by = mem_release, .migration_contract = .neutral },
+    // A process-local identity claim changes one atomic counter and retains no thread identity.
+    .{ .symbol = "linea_claim_identity", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "cli", .reached_through = "typed command declarations" } }, .migration_contract = .neutral },
     // Startup records these process-lifetime views before any task starts.
     // Querying them neither changes native state nor retains a thread identity.
     .{ .symbol = "linea_arg_count", .parameters = &.{}, .result = .u64, .declared_by = .granted, .migration_contract = .neutral },

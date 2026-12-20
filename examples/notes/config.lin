@@ -4,6 +4,7 @@ import std.io
 import std.json
 import std.mem
 import std.testing
+import std.text
 
 // Output format for note listings and details.
 @(copyable, derive(Debug, Equatable, Release))
@@ -41,6 +42,15 @@ impl OutputFormat {
         testing.assert_eq(OutputFormat.Table.as_str(), "table", "table serialized incorrectly")?
         testing.assert_eq(OutputFormat.Json.as_str(), "json", "json serialized incorrectly")?
         .Ok(())
+    }
+}
+
+impl text.Parse for OutputFormat {
+    fn parse(text: Str) -> Result[OutputFormat, text.ParseError] where carries() {
+        let value = OutputFormat.parse(text) else {
+            return .Err(.Syntax(0))
+        }
+        .Ok(value)
     }
 }
 
