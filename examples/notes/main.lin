@@ -100,16 +100,10 @@ fn main() -> UInt8 {
             0
         },
         Done(id) => {
-            let note_opt = store.get(id)
-            if note_opt.is_none() {
+            if !&store.mark_done(id) {
                 let _ = io.eprintln("error: note {id} not found")
                 return 1
             }
-            let note = note_opt.unwrap()
-            let title = note.title.to_owned().unwrap()
-            defer title.release()
-
-            let _ = &store.mark_done(id)
             let saved = &store.save()
             match saved {
                 Ok(_) => {},
@@ -118,23 +112,14 @@ fn main() -> UInt8 {
                     return 1
                 },
             }
-            io.println("completed note {id}: \"{title.view()}\"").unwrap()
+            let note = store.get(id).unwrap()
+            io.println("completed note {id}: \"{note.title.view()}\"").unwrap()
             0
         },
         Remove(id) => {
-            let note_opt = store.get(id)
-            if note_opt.is_none() {
+            defer let removed = &store.remove(id) else {
                 let _ = io.eprintln("error: note {id} not found")
                 return 1
-            }
-            let note = note_opt.unwrap()
-            let title = note.title.to_owned().unwrap()
-            defer title.release()
-
-            let removed = &store.remove(id)
-            defer match removed {
-                Some(n) => n.release(),
-                None => {},
             }
             let saved = &store.save()
             match saved {
@@ -144,16 +129,14 @@ fn main() -> UInt8 {
                     return 1
                 },
             }
-            io.println("removed note {id}: \"{title.view()}\"").unwrap()
+            io.println("removed note {id}: \"{removed.title.view()}\"").unwrap()
             0
         },
         Show(opts) => {
-            let note_opt = store.get(opts.id)
-            if note_opt.is_none() {
+            let note = store.get(opts.id) else {
                 let _ = io.eprintln("error: note {opts.id} not found")
                 return 1
             }
-            let note = note_opt.unwrap()
             match format {
                 Table => {
                     defer let rendered = TableFormatter.render_detail(note)

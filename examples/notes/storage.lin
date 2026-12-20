@@ -143,16 +143,8 @@ impl NoteStore {
 
     // Find note by ID.
     pub fn get(self: Self, id: UInt64) -> Option[borrow Note] where borrows(.Some: self) {
-        let slice = self.notes.as_slice()
-        var i: UInt64 = 0
-        while i < slice.length() {
-            let note = slice.get(i).unwrap()
-            if note.id == id {
-                return .Some(note)
-            }
-            i += 1
-        }
-        .None
+        let index = self.notes.as_slice().position([id] |sink note| note.id == id)?
+        self.notes.as_slice().get(index)
     }
 
     // Mark note with `id` as completed. Returns whether it was found.
