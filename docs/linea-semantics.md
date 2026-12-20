@@ -2662,8 +2662,12 @@ finally has. The type must hold it: a literal that rounds to an infinity, or a
 nonzero literal that rounds to zero, is refused at the literal, labelled where
 its type was settled. Inexact rounding of any other value is admitted. A
 literal too large for `Float64` is too large for every float type and is
-refused before its type is known. A float literal is not a constant expression
-under [T-Const]; arithmetic over float literals runs where it is written.
+refused before its type is known. A float literal is a constant expression
+under [T-Const] once its type is settled. Scalar negation preserves its exact
+rounded bits apart from the sign; explicit conversion of a float literal under
+parentheses and signs settles the written literal at the selected float width.
+Other float arithmetic and numeric conversions involving floats run where they
+are written.
 
 The `Float64` math methods are library operations and are not constant
 expressions; their results, including the special values, are defined with the
@@ -6117,7 +6121,7 @@ Aggregate data follows [ADR 0140](adr/0140-aggregate-constants-retain-checked-co
 
 A **constant expression** is:
 
-- an integer literal;
+- an integer or floating-point literal;
 - a truth value, `true` or `false`;
 - a string literal without interpolation, raw or not;
 - an embedded file, `embed(path)` or `embed_bytes(path)`;
@@ -6146,9 +6150,11 @@ A **constant expression** is:
 - a reference to an immutable binding whose initialiser is a constant
   expression.
 
-Arithmetic, negation and conversion with a symbolic numeric operand or result
-type are not constant expressions: their checks execute against the instantiated
-type. Parentheses do not change this classification, and such expressions cannot
+Float arithmetic other than scalar negation is not constant. Numeric conversions
+involving floats are not constant except for the explicit contextual conversion
+of a written float literal under parentheses and signs. Arithmetic, negation and
+conversion with a symbolic numeric operand or result type are not constant
+expressions: their checks execute against the instantiated type. Parentheses do not change this classification, and such expressions cannot
 supply parameter defaults or implementation constants. Range properties selected
 from a symbolic Integer parameter are likewise nonconstant.
 
