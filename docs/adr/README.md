@@ -410,6 +410,7 @@ ones most likely to be superseded as the compiler grows.
 | [0204](0204-mir-verification-re-derives-storage-safety.md) | MIR verification re-derives the storage safety ownership promised | Accepted; extends 0049 and 0050; extended by 0246 |
 | [0257](0257-the-driver-keeps-the-checked-standard-library-on-disk.md) | The driver keeps the checked standard library on disk | Accepted |
 | [0296](0296-a-command-answers-main-for-a-mistake-and-for-help.md) | A command answers `main` for a mistake and for help | Accepted |
+| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted |
 
 ## Open questions
 

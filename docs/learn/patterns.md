@@ -287,6 +287,49 @@ deepest subcommand the arguments reached. After a refused parse,
 writes the help of the command the error is about: the one the parse stopped
 in, so `notes --frmat json add` shows the options of `notes`, not of `add`.
 
+### Typed declarations
+
+For options whose value is known to have a particular type, declare the type
+once and keep the field handle. A typed default is checked by the declaration,
+and a supplied value is parsed and validated before matches are returned.
+
+```linea
+import std.cli
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    defer var cmd = cli.Command.new("render")
+    let steps = &cmd.typed_option_default[UInt64]("steps", "--steps", default: 150, about: "number of steps").unwrap()
+    let verbose = &cmd.typed_flag("verbose", "--verbose").unwrap()
+
+    let arguments = ["--verbose"]
+    var cursor = cli.ArgCursor.from_slice(arguments.as_slice())
+    defer let matches = cmd.parse(&cursor).unwrap()
+    io.println("Steps: {matches.value(steps).unwrap()}")?
+    io.println("Explicit steps: {matches.supplied(steps).unwrap()}")?
+    io.println("Verbose: {matches.enabled(verbose).unwrap()}")?
+    .Ok(0)
+}
+```
+
+```
+Steps: 150
+Explicit steps: false
+Verbose: true
+```
+
+A `Field[UInt64]` always reads a `UInt64`, and another command's matches
+refuse the handle even when that command declares the same spelling.
+`typed_option[T]` declares a field with no default, and
+`typed_positional[T]` declares one positional argument. The same command
+parser handles tokens and subcommands for dynamic and typed declarations.
+Typed fields use their handles to retrieve typed defaults; their generated
+help comes from the same declaration. Use `mutually_exclusive(first.key(),
+second.key())` to allow at most one field, and `together` to require both
+explicitly or neither. A default supplies the value without marking a field
+explicitly present. Custom types, including refined types, may implement
+`text.Parse` to apply their validation in typed declarations.
+
 ### Reporting a mistake and answering `--help`
 
 A command-line program's `main` answers three things the same way every time:
