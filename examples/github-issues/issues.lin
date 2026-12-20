@@ -138,9 +138,10 @@ pub struct Report {
 // repository that does not exist or that the token cannot see, `403` once
 // the rate limit is spent), or a page was not the JSON list of issues the API
 // documents.
-@(copyable, derive(Debug, Release))
+@(copyable, derive(Debug, Release, From[http.ClientError], From[mem.Oom]))
 pub enum FetchError {
     Request(http.ClientError),
+    Allocation(mem.Oom),
     Status(UInt16),
     NotIssues,
 }
@@ -149,16 +150,10 @@ impl Display for FetchError {
     fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         match read self {
             Request(error) => error.fmt(&w),
+            Allocation(error) => error.fmt(&w),
             Status(code) => "GitHub answered {code}".fmt(&w),
             NotIssues => &w.write_str("GitHub answered something other than a list of issues"),
         }
-    }
-}
-
-// `?` turns a client's failure into a fetch's through this conversion.
-impl From[http.ClientError] for FetchError {
-    fn from(sink source: http.ClientError) -> FetchError {
-        .Request(source)
     }
 }
 
@@ -174,10 +169,9 @@ let page_seconds: UInt64 = 30
 // most `max_pages` pages of 100, sending `token` as a bearer token when
 // there is one. Each page's `Link` header names the next.
 pub fn fetch_open_issues(inout client: http.Client, api: Str, repo: Str, token: Option[Str], max_pages: UInt64) -> Result[Report, FetchError] {
+    let first = fmt.render_owned("{api}/repos/{repo}/issues?state=open&per_page=100")?
     var report = Report { issues = mem.Vec.new(), pages = 0, remaining = .None, resets_at = .None }
-    let first = fmt.render_owned("{api}/repos/{repo}/issues?state=open&per_page=100").unwrap()
-    let fetched = fetch_pages(&client, api, first.view(), token, max_pages, &report)
-    first.release()
+    let fetched = fetch_pages(&client, api, first, token, max_pages, &report)
     match fetched {
         Ok(_) => .Ok(report),
         Err(error) => {
@@ -187,30 +181,25 @@ pub fn fetch_open_issues(inout client: http.Client, api: Str, repo: Str, token: 
     }
 }
 
-// Fetch the page at `url` into `report`, then the pages after it, at most
-// `pages_left` in all. Each page is one call deeper, so the depth is bounded
-// by the page limit.
-fn fetch_pages(inout client: http.Client, api: Str, url: Str, token: Option[Str], pages_left: UInt64, inout report: Report) -> Result[(), FetchError] {
-    if pages_left == 0 {
-        return .Ok(())
+// Follow at most the requested number of pages, retaining one URL between
+// requests. A Link cycle is bounded by the same page limit.
+fn fetch_pages(inout client: http.Client, api: Str, sink first: String, token: Option[Str], max_pages: UInt64, inout report: Report) -> Result[(), FetchError] {
+    defer var current = first
+    for _ in UInt64(0)..max_pages {
+        // Only the configured API origin is allowed to receive the token.
+        let sent: Option[Str] = if same_origin(api, current.view()) {
+            copy(token)
+        } else {
+            .None
+        }
+        let next = fetch_page(&client, current.view(), sent, &report)?
+        report.pages += 1
+        let following = next else {
+            break
+        }
+        mem.replace(&current, following).release()
     }
-    // The token goes only to the API it was given for: a `Link` header could
-    // name a page on another host, which must not receive it.
-    let sent: Option[Str] = if same_origin(api, url) {
-        copy(token)
-    } else {
-        .None
-    }
-    let next = fetch_page(&client, url, sent, &report)?
-    report.pages += 1
-    match next {
-        Some(following) => {
-            let fetched = fetch_pages(&client, api, following.view(), token, pages_left - 1, &report)
-            following.release()
-            fetched
-        },
-        None => .Ok(()),
-    }
+    .Ok(())
 }
 
 // Whether two URLs name the same scheme, host and port.
@@ -245,22 +234,26 @@ fn fetch_page(inout client: http.Client, url: Str, token: Option[Str], inout rep
     let status = response.status().code()
     report.remaining = number_header(response, "X-RateLimit-Remaining")
     report.resets_at = number_header(response, "X-RateLimit-Reset")
-    let next: Option[String] = match response.header("Link") {
+    if status != 200 {
+        &client.discard(response)
+        return .Err(.Status(status))
+    }
+    defer var next: Option[String] = match response.header("Link") {
         Some(link) => match next_link(link) {
-            Some(url) => .Some(url.to_owned().unwrap()),
+            Some(url) => {
+                let owned = url.to_owned() else |error| {
+                    &client.discard(response)
+                    return .Err(.Allocation(error))
+                }
+                .Some(owned)
+            },
             None => .None,
         },
         None => .None,
     }
-    if status != 200 {
-        &client.discard(response)
-        next.release()
-        return .Err(.Status(status))
-    }
     let body = match &client.read_text(response, max_page_bytes) {
         Ok(body) => body,
         Err(error) => {
-            next.release()
             return .Err(.Request(error))
         },
     }
@@ -270,18 +263,16 @@ fn fetch_page(inout client: http.Client, url: Str, token: Option[Str], inout rep
         Ok(issues) => issues,
         Err(error) => {
             error.release()
-            next.release()
             return .Err(.NotIssues)
         },
     }
     // `drain` hands each issue over once; walking it lent and releasing it
     // after settles whatever a failed push would leave.
-    var pending = issues.drain()
+    defer var pending = issues.drain()
     for issue in &pending {
-        &report.issues.push(issue).unwrap()
+        &report.issues.push(issue).settled()?
     }
-    pending.release()
-    .Ok(next)
+    .Ok(mem.replace(&next, .None))
 }
 
 // A header's value read as a whole number, or `.None` when it is absent or
@@ -319,6 +310,19 @@ test "the open issues are fetched over HTTPS from recorded responses" {
     .Ok(())
 }
 
+test "pagination stops at zero, one and the limit of a Link cycle" {
+    defer var client = http.Client.new()
+    defer let empty = fetch_open_issues(&client, "http://127.0.0.1:1", "linea-lang/linea", .None, max_pages: 0).unwrap()
+    testing.assert_eq(empty.pages, UInt64(0), "zero pages")?
+    testing.assert_eq(empty.issues.length(), UInt64(0), "zero issues")?
+    defer let one = fetched_from_recording(token: .Some("test-token"), secure: false, max_pages: 1).unwrap()
+    testing.assert_eq(one.pages, UInt64(1), "one page")?
+    testing.assert_eq(one.issues.length(), UInt64(2), "first page issues")?
+    defer let cycle = fetched_from_recording(token: .Some("test-token"), secure: false, max_pages: 7, cycle: true).unwrap()
+    testing.assert_eq(cycle.pages, UInt64(7), "cyclic page limit")?
+    testing.assert_eq(cycle.issues.length(), UInt64(8), "cyclic page issues")
+}
+
 test "a missing token is answered 401" {
     let fetched = fetched_from_recording(token: .None, secure: false)
     let refused = match read fetched {
@@ -341,7 +345,7 @@ let test_root = embed("fixtures/test_ca.pem")
 // Serve the recorded pages on a loopback port, over HTTPS when `secure` is
 // true, while a client on another task fetches every open issue from it with
 // `token`, and answer what it fetched.
-fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, FetchError] {
+fn fetched_from_recording(token: Option[Str], secure: Bool, max_pages: UInt64 = 10, cycle: Bool = false) -> Result[Report, FetchError] {
     let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let secret = match read token {
@@ -350,7 +354,7 @@ fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, Fe
     }
     let has_token = token.is_some()
     let asking = task.prepare(
-        sink [port, has_token, secure, sink secret] |sink me: session.Chan[session.Send[Result[Report, FetchError], session.End]]| {
+        sink [port, has_token, secure, max_pages, sink secret] |sink me: session.Chan[session.Send[Result[Report, FetchError], session.End]]| {
             // A client given the test root trusts it alone, in place of the
             // operating system's roots.
             var client = if secure {
@@ -369,7 +373,7 @@ fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, Fe
             } else {
                 .None
             }
-            let fetched = fetch_open_issues(&client, api.view(), "linea-lang/linea", sent, max_pages: 10)
+            let fetched = fetch_open_issues(&client, api.view(), "linea-lang/linea", sent, max_pages: max_pages)
             api.release()
             secret.release()
             client.release()
@@ -382,7 +386,14 @@ fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, Fe
         match http.serve(listener, recorded_api_over_tls, limits: limits, policy: .Sequential, tls: .Some(borrow config)) { _ => () }
         config.close()
     } else {
-        match http.serve(listener, recorded_api, limits: limits, policy: .Sequential) { _ => () }
+        match http.serve(
+            listener,
+            [cycle] || {
+                recorded_api(cycle: cycle)
+            },
+            limits: limits,
+            policy: .Sequential,
+        ) { _ => () }
     }
     let (fetched, done) = asking.recv()
     done.close()
@@ -393,9 +404,13 @@ fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, Fe
 // names the second in its `Link` header, the second names no next page, and
 // both report the rate limit. A request without the recorded token is
 // answered 401, as GitHub answers a bad one.
-fn recorded_api() -> http.Router[()] {
+fn recorded_api(cycle: Bool = false) -> http.Router[()] {
     var router = http.Router.new()
-    &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues).unwrap()
+    if cycle {
+        &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues_cycle).unwrap()
+    } else {
+        &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues).unwrap()
+    }
     router
 }
 
@@ -411,6 +426,11 @@ fn recorded_issues[P: Allocator](inout _: (), request: http.Request[P], inout bo
     recorded_page(request, "http")
 }
 
+fn recorded_issues_cycle[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    recorded_page(request, "http", cycle: true)
+}
+
 fn recorded_issues_over_tls[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
     let _ = borrow body
     recorded_page(request, "https")
@@ -418,7 +438,7 @@ fn recorded_issues_over_tls[P: Allocator](inout _: (), request: http.Request[P],
 
 // Answer `request` with the recorded page it asks for, naming the next page
 // under `scheme`.
-fn recorded_page[P: Allocator](request: http.Request[P], scheme: Str) -> Result[http.Response[P], http.Error[P]] where carries(request) {
+fn recorded_page[P: Allocator](request: http.Request[P], scheme: Str, cycle: Bool = false) -> Result[http.Response[P], http.Error[P]] where carries(request) {
     if request.header("Authorization") != Option.Some("Bearer test-token") {
         return .Err(http.error(request, .Unauthorized, "Bad credentials"))
     }
@@ -441,7 +461,7 @@ fn recorded_page[P: Allocator](request: http.Request[P], scheme: Str) -> Result[
         },
     )?
     &response.set_header("X-RateLimit-Reset", "1795180800")?
-    if !second {
+    if !second || cycle {
         let host = request.header("Host").unwrap_or("")
         &response.set_header("Link", "<{scheme}://{host}/repos/linea-lang/linea/issues?state=open&per_page=100&page=2>; rel=\"next\", <{scheme}://{host}/repos/linea-lang/linea/issues?state=open&per_page=100&page=2>; rel=\"last\"")?
     }
