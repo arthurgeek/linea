@@ -263,10 +263,27 @@ failure abandon the writer rather than write on.
 ## Record and custom codecs
 
 Struct-derived Encode emits field names in declaration order. Struct-derived
-`Decode[A]` requires an object, decodes each field and refuses unknown fields.
-An absent Option field becomes None; other built-in targets report MissingField.
-Explicit `null` also becomes None for an Option. Newtypes and enums require
-handwritten codecs that choose their JSON representation. See the complete
+`Decode[A]` requires an object and decodes each field, rejecting unknown fields
+by default. A record implementing `json.ObjectPolicy` with `unknown_fields()`
+returning `.Ignore` accepts additional members. Nested record types select
+their own policies. Parsing still checks every member, including duplicate
+names and invalid syntax.
+
+An absent Option field becomes None, as does an explicit `null`. Other built-in
+targets report MissingField. A `json.Presence` field reports `.Absent` for an
+absent member or `.Present` for any present JSON value, including `null` and
+`false`. `is_present()` answers the Boolean decision; a presence marker stores
+no payload. `json.Defaulted[T]` uses `T.default()` when a member is absent and
+uses `T.decode` when it is present. A present `null` follows T's usual decode
+policy. Read the wrapper's `value` field or consume it with `into_value()`;
+encoding a defaulted value uses T's ordinary JSON representation.
+
+Newtypes and enums require handwritten codecs that choose their JSON
+representation. A refined newtype can decode its underlying integer and
+apply the ordinary fallible constructor, propagating the base decode's error
+or reporting `OutOfRange` on a failed refinement. Field renaming uses the
+explicit member name given to `ObjectDecoder.field`, `required` or `optional`;
+derived codecs use declared field names. See the complete
 [settings program](../../examples/json_settings.lin).
 
 ```sh
@@ -279,7 +296,9 @@ A handwritten `Decode[A]` writes
 may be in any allocator, and what it returns is allocated from `allocator`.
 For a handwritten record decoder, `ObjectDecoder.open(document)`, or
 `ObjectDecoder.open_in(allocator, document)`, checks that the document is an
-object and owns its used-name tracking. Settle it with Release. Each helper is
+object and owns its used-name tracking. Settle it with Release. Pass
+`unknown: .Ignore` to either constructor to skip tracking and accept additional
+members explicitly. Each helper is
 given the object again, `&fields.field(document, "name")`, rather than the
 decoder keeping a view of it: a call lends the decoder `inout`, after which
 any part of it may hold what another part held, so a decoder holding the
@@ -289,12 +308,13 @@ names and return independently owned results:
 - `field` uses the target's `Decode.missing` policy for absence.
 - `required` rejects absence even when the target is an Option.
 - `optional` returns None for absence and decodes a present value normally.
-- `finish(document)` rejects every member the decoder did not read.
+- `finish(document)` applies the selected unknown-field policy. By default it
+  rejects every member the decoder did not read.
 
 Place a `defer field.release()` after acquiring each owning field. Returning
 the completed record moves those fields and cancels their deferred release;
-an early error releases the completed prefix. Defaults and domain validation
-belong in the handwritten decoder or a separate validation function.
+an early error releases the completed prefix. For a custom default that needs an allocator, use the missing branch of a
+handwritten decoder. Domain validation remains an ordinary checked function.
 
 Custom Encode implementations use Encoder's scalar and container operations.
 Call `&encoder.value(&writer, child)` for each nested custom value;
