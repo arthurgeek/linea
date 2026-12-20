@@ -254,6 +254,7 @@ true of a different implementation.
 | [0263](0263-an-arena-grows-in-chunks-up-to-its-size-and-a-rewind-returns-them.md) | An arena grows in chunks up to its size, and a rewind returns them | Accepted; supersedes the arena-memory clause of 0154; disposal clause superseded by 0283 |
 | [0283](0283-an-arena-disposes-without-rechecking-where-a-buffer-lies.md) | An arena disposes of a buffer without rechecking where it lies | Accepted; supersedes the disposal clause of 0263 |
 | [0297](0297-a-handler-test-sends-a-request-built-in-the-arena-serve-would-give-it.md) | A handler test sends a request built in the arena `serve` would give it | Accepted; supersedes the test clause of 0154, the `new_request` example of 0220 and the `Message.add_header` sentence of 0185 |
+| [0410](0410-http-adapts-body-transformations-into-endpoints.md) | HTTP adapts body transformations into endpoints | Accepted; extends 0185, 0214 and 0297 |
 | [0232](0232-a-cookie-value-is-percent-encoded-text.md) | A cookie value is percent-encoded text: `set_cookie` takes any text and `Request.cookie` decodes it, reading a value that does not decode as absent | Accepted |
 | [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) | An HTTP client settles each response through the client that sent it | Accepted; extends 0154, 0299 and 0300 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
