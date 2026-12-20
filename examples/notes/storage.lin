@@ -28,6 +28,13 @@ impl fmt.Display for StorageError {
     }
 }
 
+// Adding a note may fail before allocation when every ID is exhausted.
+@(copyable, derive(Debug, Release, From[mem.Oom]))
+pub enum AddError {
+    Allocation(mem.Oom),
+    IdExhausted,
+}
+
 // Return whether a read failure was caused specifically by a missing file.
 pub fn is_not_found(error: fs.ReadTextError) -> Bool {
     match read error {
@@ -121,20 +128,20 @@ impl NoteStore {
     }
 
     // Compute the next available note ID (maximum existing ID + 1).
-    fn next_id(self: Self) -> Result[UInt64, mem.Oom] {
+    fn next_id(self: Self) -> Option[UInt64] {
         // `max` answers None for an empty store, whose first note gets ID 1.
         let max_id = self.notes.as_slice().map(|sink note| note.id).max().unwrap_or(0)
-        if max_id == 18446744073709551615 {
-            return .Err(.Exhausted)
+        if max_id == UInt64.max {
+            return .None
         }
-        .Ok(max_id + 1)
+        .Some(max_id + 1)
     }
 
     // Add a new note and return its assigned ID.
-    pub fn add(inout self: Self, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[UInt64, mem.Oom] {
-        let id = self.next_id() else |_| {
+    pub fn add(inout self: Self, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[UInt64, AddError] {
+        let id = self.next_id() else {
             tags.release()
-            return .Err(.Exhausted)
+            return .Err(.IdExhausted)
         }
         let note = Note.new(id, title, priority, tags)?
         &self.notes.push(note).settled()?
@@ -199,6 +206,18 @@ impl NoteStore {
         match fs.remove_file(path) { _ => () }
         testing.assert(reopened, "save published notes the next open refused")?
         .Ok(())
+    }
+
+    test "note ID exhaustion refuses an add without changing the store" {
+        defer var store = NoteStore { notes = Vec.new(), path = fs.Path.from_str("unused-notes.json").unwrap() }
+        &store.notes.push(Note.new(UInt64.max - 1, "penultimate", .Normal, Vec.new()).unwrap()).unwrap()
+        let last = &store.add("last", .Normal, Vec.new()).unwrap()
+        testing.assert_eq(last, UInt64.max, "last representable ID")?
+        var tags: Vec[String] = Vec.new()
+        &tags.push("owned".to_owned().unwrap()).unwrap()
+        let refused = &store.add("exhausted", .Normal, tags)
+        testing.assert(match refused { Err(IdExhausted) => true, _ => false }, "ID exhaustion was not distinguished")?
+        testing.assert_eq(store.count(), UInt64(2), "store changed after ID exhaustion")
     }
 
     test "note store crud lifecycle" {

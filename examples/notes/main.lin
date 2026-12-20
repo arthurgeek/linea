@@ -19,7 +19,9 @@ fn main() -> UInt8 {
         defer action.release()
         match read action {
             Help(help_text) => {
-                io.print(help_text.view()).unwrap()
+                if io.print(help_text.view()).is_err() {
+                    return 1
+                }
             },
             _ => {},
         }
@@ -64,7 +66,13 @@ fn main() -> UInt8 {
             }
             let prio_str = priority.as_str()
             let id = &store.add(title.view(), priority, tags) else |refusal| {
-                return refusal.report("the new note")
+                return match refusal {
+                    Allocation(error) => error.report("the new note"),
+                    IdExhausted => {
+                        let _ = io.eprintln("error: no note IDs remain")
+                        1
+                    },
+                }
             }
             let saved = &store.save()
             match saved {
