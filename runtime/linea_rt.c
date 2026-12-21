@@ -772,6 +772,27 @@ void linea_storage_extent(unsigned long at, unsigned long len) {
 #endif
 }
 
+/* Called only by the certified private typed Storage member. The
+ * collection owns the logical live prefix and retires the source slots on
+ * success. Refuse malformed geometry before either allocation is touched.
+ * Copying an object representation with memcpy does not interpret padding
+ * or payload bits, and never duplicates a live owner in the source API. */
+unsigned char linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
+        unsigned long source, unsigned long source_extent, unsigned long live, unsigned long size) {
+    const unsigned long stride = size ? size : 1;
+    if (live > (unsigned long)INT64_MAX / stride) return 0;
+    const unsigned long bytes = live * stride;
+    if (bytes > destination_extent || bytes > source_extent) return 0;
+    if (!bytes) return 1;
+    if (!destination || !source || destination % 8 || source % 8 ||
+        destination > UINTPTR_MAX - bytes || source > UINTPTR_MAX - bytes ||
+        (destination < source + bytes && source < destination + bytes)) return 0;
+    linea_storage_extent(source, bytes);
+    linea_storage_extent(destination, bytes);
+    if (size) memcpy((void *)(uintptr_t)destination, (const void *)(uintptr_t)source, bytes);
+    return 1;
+}
+
 #if LINEA_CHECK_STORAGE
 /* The checking allocator.
  *

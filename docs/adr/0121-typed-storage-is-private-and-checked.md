@@ -2,6 +2,8 @@
 
 Status: Accepted — 2026-09-08
 
+Extended by [0459](0459-ordinary-vector-growth-relocates-typed-live-prefixes.md) for ordinary live-prefix relocation.
+
 The reference/address ABI and storage lifetime clauses are superseded by
 [0123](0123-observations-carry-owner-dependencies-through-callable-contracts.md).
 

@@ -2423,6 +2423,24 @@ handle scalar values. Aggregate moves copy into independent destination
 storage. The library decides
 which slots are live and when ownership moves between them.
 
+Ordinary vector reserve transfers a contiguous live prefix through the
+private compiler-lowered `slot_relocate_rows` declaration (ADR 0459).
+Resolution identifies the declarations; type checking verifies matching
+typed storage, two exclusive parameters and the source dependency retention
+contract, confines invocation to reserve and refuses direct source invocation
+of the runtime entry. Ownership verifies the ordinary call contracts.
+Discovery retains the one registered external entry, and lowering reads both
+Storage header field pairs and the concrete element size. It supplies the
+live count to that direct call and compares the byte result to zero.
+The MIR verifier checks its private reserve growth origin, both ordinary managed storage
+owned local places with matching slot types and storage modes, paired header loads at their certified field
+ordinals, types and offsets, the element-size constant and the registered
+ABI. No new byte ownership representation or public byte copy is introduced.
+The runtime verifies geometry, disjointness and actual allocation extents
+before the one representation copy. The source library owns occupancy:
+reserve retires the source slots only on success and disposes a refused fresh
+allocation before restoring the original owner.
+
 The vector's release walk asks a private typed primitive about the exact
 function value selected for `Release.release`. Lowering recognizes a directly
 named empty body with a plain parameter and an element stride divisible by

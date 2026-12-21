@@ -125,6 +125,15 @@ impl[T, A: Allocator] Storage[T, A] {
 // them and is aligned.
 extern fn slot_stride[T](shape: SlotType[T]) -> UInt64
 
+// Move the live prefix of one ordinary typed storage to an independent
+// empty destination. The compiler supplies both certified storage headers
+// and the settled element size; only Vec.reserve may retire the old prefix.
+extern fn slot_relocate_rows[T, A: Allocator](inout destination: Storage[T, A], inout source: Storage[T, A], live: UInt64) -> Bool where retains(destination: source)
+
+// Lowering alone calls this registered runtime entry. Its typed storage
+// arguments are supplied by the intrinsic, never by a source expression.
+extern fn linea_storage_relocate_rows(destination: UInt64, destination_extent: UInt64, source: UInt64, source_extent: UInt64, live: UInt64, size: UInt64) -> UInt8
+
 // A type identity is an equality-only process-local witness. It neither
 // stores a value of its type nor denotes an address. Library subsystems use
 // it to confirm an independently supplied type agrees with registration.

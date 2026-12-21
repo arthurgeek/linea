@@ -3976,6 +3976,204 @@ fn markColumnarVecConstructorOf(gpa: std.mem.Allocator, semantics: *Semantics, d
     return constructor;
 }
 
+test "zero typed buffer offset preserves start while dynamic offset remains checked" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\fn main() -> UInt8 {
+        \\    defer var values: mem.Vec[UInt64] = mem.Vec.new()
+        \\    &values.push(7).unwrap()
+        \\    &values.push(8).unwrap()
+        \\    var answer: UInt64 = 0
+        \\    var read_right = inout [inout answer] |inout left: mem.View[UInt64], inout right: mem.View[UInt64]| {
+        \\        answer = left[0] + right[0]
+        \\    }
+        \\    &values.split(1, &read_right)
+        \\    UInt8(answer)
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &lowered, &sink));
+    const ast = &semantics.expanded.ast;
+    const mir = @import("../mir/mir.zig");
+    var found_zero = false;
+    var found_dynamic = false;
+    for (lowered.functions, lowered.origins) |*function, origin| {
+        if (origin.body != .declaration) continue;
+        const decl = origin.body.declaration;
+        const owner = ast.memberOwner(decl);
+        if (owner == .none or !std.mem.eql(u8, ast.tokenText(owner), "Storage")) continue;
+        const name = ast.tokenText(ast.declName(decl));
+        if (!std.mem.eql(u8, name, "from_buffer") and !std.mem.eql(u8, name, "address_at")) continue;
+        var bounds = false;
+        var overflow = false;
+        for (function.insts.items(.tag), 0..) |tag, i| {
+            if (tag != .check) continue;
+            const check = function.checkOf(mir.InstId.at(@intCast(i)));
+            bounds = bounds or check.kind == .index_out_of_bounds;
+            overflow = overflow or check.kind == .overflow;
+        }
+        if (std.mem.eql(u8, name, "from_buffer")) {
+            found_zero = true;
+            try testing.expect(!bounds and !overflow);
+        } else {
+            found_dynamic = true;
+            try testing.expect(bounds and overflow);
+        }
+    }
+    try testing.expect(found_zero and found_dynamic);
+}
+
+test "zero-start typed span keeps count and physical extent checks" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\fn main() -> UInt8 {
+        \\    defer var values: mem.Vec[UInt64] = mem.Vec.new()
+        \\    &values.push(7).unwrap()
+        \\    let view = values.as_slice()
+        \\    UInt8(view[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &lowered, &sink));
+    const ast = &semantics.expanded.ast;
+    const mir = @import("../mir/mir.zig");
+    var found = false;
+    for (lowered.functions, lowered.origins) |*function, origin| {
+        if (origin.body != .declaration) continue;
+        const decl = origin.body.declaration;
+        const owner = ast.memberOwner(decl);
+        if (owner == .none or !std.mem.eql(u8, ast.tokenText(owner), "Vec") or
+            !std.mem.eql(u8, ast.tokenText(ast.declName(decl)), "as_slice")) continue;
+        var bounds: usize = 0;
+        var overflow: usize = 0;
+        for (function.insts.items(.tag), 0..) |tag, i| {
+            if (tag != .check) continue;
+            const check = function.checkOf(mir.InstId.at(@intCast(i)));
+            if (check.kind == .index_out_of_bounds) bounds += 1;
+            if (check.kind == .overflow) overflow += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), bounds);
+        try testing.expectEqual(@as(usize, 1), overflow);
+        found = true;
+    }
+    try testing.expect(found);
+}
+
+test "ordinary typed row relocation MIR refuses forged paired roots and element size" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.mem
+        \\fn main() -> UInt8 {
+        \\    defer var values: mem.Vec[UInt64] = mem.Vec.new()
+        \\    &values.push(7).unwrap()
+        \\    &values.reserve(20).unwrap()
+        \\    UInt8(values[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+    try testing.expect(!sink.hasErrors());
+    var lowered = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.SourceRejected;
+    defer lowered.deinit(gpa);
+    const verify = @import("../mir/verify.zig").verify;
+    if (!try verify(gpa, &lowered, &sink)) {
+        for (sink.items()) |item| std.debug.print("{s}\n", .{item.message});
+        const include = try gpa.alloc(bool, lowered.functions.len);
+        for (include, 0..) |*selected, i| selected.* = lowered.originOf(.at(@intCast(i))).body == .declaration and lowered.originOf(.at(@intCast(i))).body.declaration == lowered.types.raw_accesses.vec_reserve_growing;
+        var dump: std.Io.Writer.Allocating = .init(gpa);
+        try @import("../mir/dump.zig").dumpModuleSelected(&dump.writer, &lowered, include, null, false);
+        std.debug.print("{s}\n", .{dump.written()});
+        return error.VerificationFailed;
+    }
+    const mir_module = @import("../mir/mir.zig");
+    const runtime = lowered.types.raw_accesses.row_relocate_runtime;
+    var found = false;
+    for (lowered.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .call) continue;
+            const id = mir_module.InstId.at(@intCast(index));
+            const call = function.callOf(id);
+            const origin = lowered.originOf(call.func).body;
+            if (origin != .declaration or origin.declaration != runtime) continue;
+            found = true;
+            try testing.expectEqual(@as(usize, 6), call.args.len);
+            const start = function.insts.items(.data)[index].call.args.index() + 1;
+            const args = @constCast(function.extra)[start..][0..6];
+            const old = args[0..6].*;
+            // An address borrowed from the wrong storage, the other
+            // storage's extent, or a raw number in place of a typed address.
+            for ([_][2]usize{ .{ 2, 0 }, .{ 3, 1 }, .{ 0, 4 } }) |mutation| {
+                args[mutation[0]] = old[mutation[1]];
+                var corrupted = Sink.init(gpa);
+                try testing.expect(!try verify(gpa, &lowered, &corrupted));
+                args[0..6].* = old;
+            }
+            args[2] = old[0];
+            args[3] = old[1];
+            var overlapping = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &overlapping));
+            args[0..6].* = old;
+            const destination = function.fieldAddrOf(function.unaryOf(call.args[0])).base;
+            const source = function.fieldAddrOf(function.unaryOf(call.args[2])).base;
+            try testing.expect(destination != source);
+            try testing.expectEqual(mir_module.Inst.Tag.addr_of, function.tagOf(destination));
+            try testing.expectEqual(mir_module.Inst.Tag.addr_of, function.tagOf(source));
+            const source_local = &function.insts.items(.data)[source.index()].local;
+            const original_local = source_local.*;
+            source_local.* = function.localOf(destination);
+            var duplicate_local = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &duplicate_local));
+            source_local.* = .at(0);
+            var parameter_root = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &parameter_root));
+            source_local.* = original_local;
+            // Even a foreign pointer cannot erase the private checked call.
+            const old_call = function.insts.items(.data)[index];
+            const old_type = function.insts.items(.ty)[index];
+            function.insts.items(.tag)[index] = .foreign_function_addr;
+            function.insts.items(.data)[index] = .{ .function = call.func };
+            function.insts.items(.ty)[index] = lowered.functionOf(call.func).signature;
+            var raw_pointer = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &raw_pointer));
+            function.insts.items(.tag)[index] = .call;
+            function.insts.items(.data)[index] = old_call;
+            function.insts.items(.ty)[index] = old_type;
+            const size = &function.insts.items(.data)[call.args[5].index()].constant;
+            const original_size = size.*;
+            size.* += 1;
+            var wrong_size = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &wrong_size));
+            size.* = original_size;
+            var repaired = Sink.init(gpa);
+            try testing.expect(try verify(gpa, &lowered, &repaired));
+        }
+    }
+    try testing.expect(found);
+}
+
 test "columnar Vec construction reaches MIR and survives generic forwarding" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
@@ -9561,6 +9759,54 @@ test "an address primitive keeps the contract that ties it to its source" {
         var refused = false;
         for (sink.items()) |d| {
             if (d.code == .t_extern and std.mem.indexOf(u8, d.message, "typed storage primitive") != null) refused = true;
+        }
+        try testing.expect(refused);
+    }
+}
+
+test "slow: typed row relocation refuses changed storage types and carried dependencies" {
+    try slow_tests.skipUnlessRun();
+    const cases = [_]struct { path: []const u8, written: []const u8, replacement: []const u8, confinement: bool = false }{
+        .{ .path = "std/mem/slots.lin", .written = "live: UInt64) -> Bool where retains(destination: source)", .replacement = "live: UInt64) -> Bool where carries()" },
+        .{ .path = "std/mem/slots.lin", .written = "inout source: Storage[T, A], live: UInt64) -> Bool", .replacement = "source: Storage[T, A], live: UInt64) -> Bool" },
+        .{ .path = "std/mem/slots.lin", .written = "inout source: Storage[T, A], live: UInt64) -> Bool", .replacement = "inout source: Storage[UInt8, A], live: UInt64) -> Bool" },
+        .{ .path = "std/mem/vec.lin", .written = "let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {", .replacement = "let _transfer = slot_relocate_rows[T, A]\n        let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {", .confinement = true },
+        .{ .path = "std/mem/slots.lin", .written = "extern fn slot_stride[T]", .replacement = "fn _unauthorized_relocation[T, A: Allocator](inout destination: Storage[T, A], inout source: Storage[T, A], live: UInt64) -> Bool where retains(destination: source) { slot_relocate_rows(&destination, &source, live) }\nextern fn slot_stride[T]", .confinement = true },
+        .{ .path = "std/mem/slots.lin", .written = "extern fn slot_stride[T]", .replacement = "fn _unauthorized_raw_relocation() -> UInt8 { linea_storage_relocate_rows(0, 0, 0, 0, 0, 0) }\nextern fn slot_stride[T]", .confinement = true },
+    };
+    for (cases, 0..) |case, case_index| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const files = try gpa.dupe(InMemoryFile, &library.files);
+        var replaced = false;
+        for (files) |*file| {
+            if (!std.mem.eql(u8, file.path, case.path)) continue;
+            const at = std.mem.indexOf(u8, file.text, case.written) orelse return error.TestUnexpectedResult;
+            file.text = try std.mem.concat(gpa, u8, &.{ file.text[0..at], case.replacement, file.text[at + case.written.len ..] });
+            replaced = true;
+        }
+        try testing.expect(replaced);
+        var table: FileTable = .empty;
+        var interner: Interner = .empty;
+        var sink = Sink.init(gpa);
+        var program = try loadFromMemory(gpa, &table, &sink, &interner, library.prelude_dir, files, .program, false, .borrow);
+        program.kind = .library;
+        var resolved = try @import("../sema/resolve.zig").resolveLibraryPrefix(gpa, &program, &interner, &sink);
+        defer resolved.deinit();
+        if (@import("../sema/typecheck.zig").typecheckLibraryPrefix(gpa, &resolved.result.expanded, &resolved.result.resolution, &sink)) |checked| {
+            var held = checked;
+            held.deinit();
+        } else |err| if (err != error.InvalidLibraryPrefix) return err;
+        var refused = false;
+        for (sink.items()) |d| {
+            if (case.confinement) {
+                if (d.code == .t_raw_address or (case_index == 3 and d.code == .n_not_a_value)) refused = true;
+            } else if (d.code == .t_extern and std.mem.indexOf(u8, d.message, "typed storage primitive") != null) refused = true;
+        }
+        if (!refused) {
+            std.debug.print("row relocation mutation {d} in {s}: {s}\n", .{ case_index, case.path, case.replacement });
+            for (sink.items()) |d| std.debug.print("  {any}: {s}\n", .{ d.code, d.message });
         }
         try testing.expect(refused);
     }

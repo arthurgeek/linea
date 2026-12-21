@@ -29,6 +29,8 @@ unsigned long linea_env_span(unsigned long i, unsigned long *length);
 void linea_trap(int kind, const char *file, int line, int col);
 void linea_panic(unsigned long at, unsigned long len, const char *file, int line, int col);
 void linea_storage_extent(unsigned long at, unsigned long len);
+unsigned char linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
+    unsigned long source, unsigned long source_extent, unsigned long live, unsigned long size);
 int linea_thread_begin(unsigned long at, unsigned long bytes, unsigned long low, unsigned long high);
 long linea_read_some(int fd, unsigned long at, unsigned long len);
 long linea_write_some(int fd, unsigned long at, unsigned long len);
@@ -690,6 +692,19 @@ static void store_before_start(void) {
     linea_free(at, 16, 8);
 }
 
+static void relocation_claims_extent(void) {
+    unsigned long source = linea_alloc(8, 8), destination = linea_alloc(48, 8);
+    assert(source && destination);
+    (void)linea_storage_relocate_rows(destination, 48, source, 48, 3, 8);
+}
+
+static void relocation_from_freed(void) {
+    unsigned long source = linea_alloc(48, 8), destination = linea_alloc(48, 8);
+    assert(source && destination);
+    linea_free(source, 48, 8);
+    (void)linea_storage_relocate_rows(destination, 48, source, 48, 3, 8);
+}
+
 static void system_call_on_freed(void) {
     unsigned long at = linea_alloc(64, 8);
     linea_free(at, 64, 8);
@@ -818,6 +833,33 @@ static void fault_handler_stays_and_is_informative(void) {
 }
 #endif
 
+static void relocate_live_rows(void) {
+    unsigned long source = linea_alloc(48, 8), destination = linea_alloc(48, 8);
+    assert(source && destination);
+    unsigned char *from = (unsigned char *)(uintptr_t)source;
+    unsigned char *to = (unsigned char *)(uintptr_t)destination;
+    for (unsigned i = 0; i < 48; ++i) from[i] = (unsigned char)(i + 1);
+    memset(to, 0xA5, 48);
+    assert(linea_storage_relocate_rows(0, 0, 0, 0, 0, 8));
+    assert(linea_storage_relocate_rows(destination, 48, source, 48, 4, 0));
+    assert(!linea_storage_relocate_rows(destination, 23, source, 48, 3, 8));
+    assert(!linea_storage_relocate_rows(destination, 48, source, 23, 3, 8));
+    assert(!linea_storage_relocate_rows(destination, 48, source, 48, UINT64_MAX, 8));
+    assert(!linea_storage_relocate_rows(destination + 1, 47, source, 48, 3, 8));
+    assert(!linea_storage_relocate_rows(destination, 48, source + 1, 47, 3, 8));
+    assert(!linea_storage_relocate_rows(source + 8, 40, source, 48, 3, 8));
+    assert(!linea_storage_relocate_rows(destination, 48, UINTPTR_MAX & ~UINT64_C(7), 48, 3, 8));
+    for (unsigned i = 0; i < 48; ++i) {
+        assert(to[i] == 0xA5);
+        assert(from[i] == (unsigned char)(i + 1));
+    }
+    assert(linea_storage_relocate_rows(destination, 48, source, 48, 3, 8));
+    assert(!memcmp(to, from, 24));
+    for (unsigned i = 24; i < 48; ++i) assert(to[i] == 0xA5);
+    linea_free(source, 48, 8);
+    linea_free(destination, 48, 8);
+}
+
 int main(void) {
     identities();
     /* First, so the host's handlers are in place before the runtime installs
@@ -846,6 +888,7 @@ int main(void) {
     ends_by_fault(default_with_siginfo_ends_the_process);
 #endif
     allocation();
+    relocate_live_rows();
     arguments();
     environment();
 #if defined(LINEA_CHECK_STORAGE) && LINEA_CHECK_STORAGE
@@ -859,6 +902,8 @@ int main(void) {
     for (int i = 0; i < 32; i += 1) aborts_saying(write_after_free_beside_allocation, "linea: storage was used after it was freed\n");
     aborts_saying(view_across_growth, "linea: storage was used after it was freed\n");
     aborts_saying(system_call_on_freed, "linea: storage was used after it was freed\n");
+    aborts_saying(relocation_claims_extent, "linea: an access reached outside its storage\n");
+    aborts_saying(relocation_from_freed, "linea: storage was used after it was freed\n");
     aborts_saying(system_call_past_end, "linea: an access reached outside its storage\n");
     aborts_saying(system_call_before_start, "linea: an access reached outside its storage\n");
     aborts_saying(write_from_freed, "linea: storage was used after it was freed\n");

@@ -4292,6 +4292,9 @@ const Discovery = struct {
                 _ = try self.reference(.{ .body = .{ .declaration = runtime_decl }, .args = &.{}, .self_ty = .poison });
             }
         }
+        if (decl == self.raw_accesses.slot_relocate_rows) {
+            _ = try self.reference(.{ .body = .{ .declaration = self.raw_accesses.row_relocate_runtime }, .args = &.{}, .self_ty = .poison });
+        }
         // A call to an `extern` answering `ffi.Errno` is followed by the
         // runtime's read of `errno`.
         if (self.ast.declIsExtern(decl) and self.raw_accesses.errno_read != .none and

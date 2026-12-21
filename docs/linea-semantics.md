@@ -5736,7 +5736,7 @@ fields `value: R` and `code: Int32`, in that order; a declaration of any other
 shape is [T-Extern] at the declaration, and an `extern` answering it is not
 checked further.
 
-The private `std.mem` declarations `slot_stride`, `slot_take`, `slot_put`,
+The private `std.mem` declarations `slot_stride`, `slot_relocate_rows`, `slot_take`, `slot_put`,
 `slot_place`, `address_in`, `owned_address_in`, `slice_address` and
 `number_address` are typed storage primitives, not foreign calls. A recognized primitive must retain its
 compiler-defined private signature, its contract included; violations are
@@ -5745,6 +5745,35 @@ receives no exemption. A slot primitive reads the slots' address and extent
 from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
+
+The ordinary vector's private reserve growth member alone calls the
+private compiler-lowered primitive
+`slot_relocate_rows[T,A]`, with an exclusive destination and exclusive
+source of the same storage type and the source's live count. Its
+`retains(destination: source)` contract transfers the carried element
+dependencies without lending the previous backing allocation. A different
+signature or effect is [T-Extern]. Source calls outside reservation and
+direct source calls of its foreign runtime entry are [T-RawAddress]; naming
+an extern as a function value is refused by [N-NotAValue], and a function
+address that reaches the raw-storage checker is [T-RawAddress].
+Lowering reads both typed storage addresses and their extent fields, supplies
+the settled element representation size and the live count, and interprets the
+registered runtime entry's nonzero result as success. It does not invoke
+a caller-defined body. Verification holds the emitted call to the two
+ordinary typed storage headers and exact paired address and extent fields,
+the concrete element size and the registered ABI.
+
+The runtime checks overflow against the signed address offset range, both
+complete live extents, eight-byte backing alignment, pointer wrap and
+disjointness before writing. The checking allocator also validates the actual
+extents. Zero-sized elements occupy logical slots but have no representation
+bytes to move. No spare row is copied. Refusal leaves both ranges untouched.
+Reserve settles the old backing allocation only after its live prefix has
+moved; it calls no element release and publishes the original length.
+Refused replacement allocation or relocation restores the original vector.
+The public borrow checker continues to prohibit a live observation of
+the old backing across reservation
+([ADR 0459](adr/0459-ordinary-vector-growth-relocates-typed-live-prefixes.md)).
 
 The private `std.mem` primitive `slot_type_identity[T]` takes a phantom
 `SlotType[T]` and answers a UInt64 naming T's canonical settled type in

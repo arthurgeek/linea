@@ -13,6 +13,7 @@ pub const panic = "linea_panic";
 pub const set_args = "linea_set_args";
 /// What the runtime's I/O entries hand every extent to before a system call.
 pub const storage_extent = "linea_storage_extent";
+pub const storage_relocate_rows = "linea_storage_relocate_rows";
 /// What the socket operations call to check the bytes they are handed, as the
 /// I/O entries do.
 pub const byte_range = "linea_io_byte_range";
@@ -602,6 +603,7 @@ pub const runtime_functions = [_]Signature{
 
     .{ .symbol = "linea_alloc", .parameters = &.{ p(.u64), p(.u64) }, .result = .u64, .answers = .allocation, .declared_by = mem_allocation, .migration_contract = .neutral },
     .{ .symbol = "linea_free", .parameters = &.{ allocation, p(.u64), p(.u64) }, .result = .unit, .declared_by = mem_release, .migration_contract = .neutral },
+    .{ .symbol = storage_relocate_rows, .parameters = &.{ typed_bytes, p(.u64), typed_bytes, p(.u64), p(.u64), p(.u64) }, .result = .u8, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "vector reserve" } }, .migration_contract = .neutral },
     // A process-local identity claim changes one atomic counter and retains no thread identity.
     .{ .symbol = "linea_claim_identity", .parameters = &.{}, .result = .u64, .declared_by = .{ .library = .{ .module = "cli", .reached_through = "typed command declarations" } }, .migration_contract = .neutral },
     // Startup records these process-lifetime views before any task starts.

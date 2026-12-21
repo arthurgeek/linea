@@ -470,6 +470,9 @@ pub fn lower(
     pool.raw_accesses.vec_to_rows = typing.raw_accesses.vec_to_rows;
     pool.raw_accesses.vec_into_columnar_allocation = typing.raw_accesses.vec_into_columnar_allocation;
     pool.raw_accesses.columnar_allocation = typing.raw_accesses.columnar_allocation;
+    pool.raw_accesses.vec_reserve = typing.raw_accesses.vec_reserve;
+    pool.raw_accesses.vec_reserve_growing = typing.raw_accesses.vec_reserve_growing;
+    pool.raw_accesses.row_relocate_runtime = typing.raw_accesses.row_relocate_runtime;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;
@@ -3120,6 +3123,10 @@ const Lowerer = struct {
         var parts = self.ast.patternParts(pattern);
         while (parts.next()) |each| {
             const part = each.node;
+            // A bare discard has no source binding to materialize. Ownership
+            // already checked whether discarding this part is permitted.
+            // Keep the existing unreachable read for an uninhabited part.
+            if (isCatchAll(self.ast, part) and try self.typeAt(part) != .never) continue;
             if (!self.ast.partBinds(part)) {
                 switch (self.ast.patternForm(part)) {
                     .call, .tuple, .struct_ => try self.bindPattern(part, try self.matchedPart(part, m, span), lending, span),
@@ -3404,6 +3411,26 @@ const Lowerer = struct {
         const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = aligned, .rhs = limit } });
         try self.branchOn(fits, fail, span);
         return aligned;
+    }
+
+    fn rowStorageField(self: *Lowerer, owner: InstId, field: RawAccesses.StorageField, span: Span) !InstId {
+        const ty = self.b.insts.items(.ty)[owner.index()];
+        const ordinal = field.index();
+        const field_ty = self.types().fieldType(ty, ordinal);
+        return self.readThrough(try self.fieldAddr(owner, field_ty, self.types().fieldOffset(ty, ordinal), .at(ordinal), span), field_ty, span);
+    }
+
+    fn relocateRowSlots(self: *Lowerer, row: TypeId, args: [3]InstId, span: Span) !InstId {
+        const destination, const source, const live = args;
+        const at = try self.rowStorageField(destination, .at, span);
+        const extent = try self.rowStorageField(destination, .len, span);
+        const old_at = try self.rowStorageField(source, .at, span);
+        const old_extent = try self.rowStorageField(source, .len, span);
+        const size = try self.emit(.constant, .u64, span, .{ .constant = self.types().layoutOf(row).size });
+        const runtime = self.mono.idFor(self.library.raw.row_relocate_runtime, &.{}, .poison, &.{});
+        const moved = try self.directCall(.u8, span, runtime, &.{ at, extent, old_at, old_extent, live, size });
+        const zero = try self.emit(.constant, .u8, span, .{ .constant = 0 });
+        return self.emit(.cmp_ne, .bool_, span, .{ .binary = .{ .lhs = moved, .rhs = zero } });
     }
 
     fn relocateColumnarSlots(self: *Lowerer, row: TypeId, args: [5]InstId, span: Span) std.mem.Allocator.Error!InstId {
@@ -6987,6 +7014,8 @@ const Lowerer = struct {
         }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
+        if (d == self.library.raw.slot_relocate_rows)
+            return self.relocateRowSlots(settled[0], args.items[0..3].*, span);
         if (d == self.library.raw.slot_relocate_columns)
             return self.relocateColumnarSlots(settled[0], args.items[1..6].*, span);
         if (self.library.raw.columnarSlotTransfer(d)) |transfer| {
@@ -7028,6 +7057,11 @@ const Lowerer = struct {
             const buffer = args.items[0];
             const buffer_ty = self.b.insts.items(.ty)[buffer.index()];
             const start = try self.fieldValue(buffer, buffer_ty, "at", span);
+            const offset = args.items[1];
+            // Argument evaluation already finished. UInt64 zero is within
+            // every byte extent (including an empty buffer), and adding zero
+            // cannot overflow. Preserve the same representation as number_address.
+            if (self.literalUInt64Zero(offset)) return start;
             const len = try self.fieldValue(buffer, buffer_ty, "len", span);
             const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = args.items[1], .rhs = len } });
             _ = try self.check(fits, .bool_, span, .index_out_of_bounds);
@@ -7175,6 +7209,13 @@ const Lowerer = struct {
         return base;
     }
 
+    /// A lowered UInt64 constant, with no source operand evaluation omitted.
+    fn literalUInt64Zero(self: *const Lowerer, id: InstId) bool {
+        return self.b.insts.items(.tag)[id.index()] == .constant and
+            self.b.insts.items(.ty)[id.index()] == .u64 and
+            self.b.insts.items(.data)[id.index()].constant == 0;
+    }
+
     fn spanIntrinsic(self: *Lowerer, d: DeclId, ty: TypeId, type_args: []const TypeId, args: []const InstId, span: Span) !InstId {
         const raw = self.library.raw;
         if (raw.processText(d)) |source| {
@@ -7215,19 +7256,29 @@ const Lowerer = struct {
             return self.checkedStorageAddress(element, .{ address, extent, offset }, span);
         }
         const count = if (d == raw.span) args[3] else args[2];
-        const start_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = start, .rhs = live } });
-        _ = try self.check(start_fits, .bool_, span, .index_out_of_bounds);
-        const remaining = try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = live, .rhs = start } });
+        // A literal zero start is within every unsigned live extent;
+        // remaining is live, its byte offset is zero, and the address is
+        // unchanged. Still certify the count and physical storage extent.
+        const zero_start = self.literalUInt64Zero(start);
+        const remaining = if (zero_start) live else blk: {
+            const start_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = start, .rhs = live } });
+            _ = try self.check(start_fits, .bool_, span, .index_out_of_bounds);
+            break :blk try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = live, .rhs = start } });
+        };
         const count_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = count, .rhs = remaining } });
         _ = try self.check(count_fits, .bool_, span, .index_out_of_bounds);
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = start, .rhs = stride } });
-        _ = try self.check(offset, .u64, span, .overflow);
+        const offset = if (zero_start) InstId.none else blk: {
+            const bytes = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = start, .rhs = stride } });
+            _ = try self.check(bytes, .u64, span, .overflow);
+            break :blk bytes;
+        };
         if (d == raw.span) {
             const initialized = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = live, .rhs = stride } });
             _ = try self.check(initialized, .u64, span, .overflow);
             const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = initialized, .rhs = physical_len } });
             _ = try self.check(fits, .bool_, span, .index_out_of_bounds);
         }
+        if (zero_start) return self.buildSpan(ty, address, count, span);
         const at = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = address, .rhs = offset } });
         _ = try self.check(at, .u64, span, .overflow);
         return self.buildSpan(ty, at, count, span);
@@ -8760,6 +8811,31 @@ test "a tuple pattern binds each component by position" {
         }
     }
     try testing.expectEqual(@as(usize, 4), field_addresses);
+}
+
+test "discarded pattern parts need no slot but named underscore binders do" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAsPrelude(gpa,
+        \\@copyable
+        \\pub struct Tuple2[A, B] { first: A, second: B }
+        \\fn pair() -> (UInt8, UInt8) { (1, 2) }
+        \\fn main() -> UInt8 {
+        \\    let (_, _named) = pair()
+        \\    _named
+        \\}
+    );
+    defer module.deinit(gpa);
+    // Two construction projections and one real binder, with the initializer
+    // still called in full. The bare discard projects and stores nothing.
+    var field_addresses: usize = 0;
+    for (module.functions) |function| {
+        for (function.insts.items(.tag)) |tag| {
+            if (tag == .field_addr) field_addresses += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), field_addresses);
 }
 
 test "a lambda parameter's tuple pattern is taken apart where the closure begins" {

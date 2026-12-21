@@ -1038,6 +1038,17 @@ impl[T, A: Allocator] Vec[T, A] {
     // Reserve room for additional elements without changing the live prefix.
     // Allocate before moving elements so refusal leaves the vector intact.
     pub fn reserve(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
+        // A valid vector's live length never exceeds its existing capacity,
+        // which also proves this no-growth request fits the byte-size limit.
+        if additional <= self.spare_capacity() {
+            return .Ok(())
+        }
+        &self.reserve_growing(additional)
+    }
+
+    // The slow path owns allocation and relocation. Spare-capacity reserve
+    // does not need to carry its temporary owners or relocation state.
+    fn reserve_growing(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
         let shape: SlotType[T] = .Type
         let stride = slot_stride(shape)
         let bytes = vec_growth_bytes(self.storage.capacity(), self.len, additional, stride)?
@@ -1048,14 +1059,16 @@ impl[T, A: Allocator] Vec[T, A] {
         let Vec { storage: previous, len: length } = self
         var storage = previous
         var next: Storage[T, A] = Storage.from_buffer(acquired)
-        for i in 0..length {
-            let offset = i * stride
-            let element: T = slot_take(&storage, offset)
-            slot_put(&next, offset, element)
+        let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {
+            storage.dispose()
+            storage = next
+            .Ok(())
+        } else {
+            next.dispose()
+            .Err(.Exhausted)
         }
-        storage.dispose()
-        self = .{ storage = next, len = length }
-        .Ok(())
+        self = .{ storage, len = length }
+        result
     }
 
     test "vec reserved insertions do not allocate" {
@@ -1671,6 +1684,40 @@ impl[T: Release, A: Allocator] Vec[T, A] {
     // Release every element, last first, and keep the storage for reuse.
     pub fn clear(inout self: Self) {
         &self.truncate(0)
+    }
+
+    test "vector growth transfers nested owners and carried release dependencies" {
+        defer let log = system().acquire(32).unwrap()
+        var tracked: Vec[VecTestElement] = Vec.new()
+        for number in UInt64(0)..3 {
+            push_element(&tracked, number, log)
+        }
+        &tracked.reserve(12).unwrap()
+        let untouched = log.load(0) == 0 && tracked[2].value == 2
+        tracked.release()
+        testing.assert(untouched, "reservation settled or changed live affine elements")?
+        testing.assert(log.load(0) == 3 && log.load(8) == 2 && log.load(16) == 1 && log.load(24) == 0, "relocated elements lost release dependencies")?
+
+        defer var nested: Vec[Vec[UInt64]] = Vec.new()
+        for number in UInt64(0)..7 {
+            var item: Vec[UInt64] = Vec.new()
+            &item.push(number).unwrap()
+            &nested.push(item).unwrap()
+        }
+        &nested.reserve(20).unwrap()
+        for number in UInt64(0)..7 {
+            testing.assert_eq(nested[number][0], number, "relocation changed an owned nested vector")?
+        }
+
+        defer var words: Vec[Float32] = Vec.new()
+        let encodings = [UInt32(2147483648), 2143289345, 1, 2139095040]
+        for encoding in copy(encodings) {
+            &words.push(Float32.from_bits(encoding)).unwrap()
+        }
+        &words.reserve(16).unwrap()
+        for i in UInt64(0)..encodings.length() {
+            testing.assert_eq(words[i].to_bits(), encodings[i], "relocation changed a representation bit")?
+        }
     }
 
     test "vec clear releases every element and keeps capacity" {

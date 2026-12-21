@@ -23899,6 +23899,14 @@ const Checker = struct {
     fn checkStorageAddresses(self: *Checker) std.mem.Allocator.Error!void {
         const raw = &self.raw_accesses;
         if (raw.storage == .none) return;
+        for (self.function_values.items) |value| {
+            const target = switch (value.target) {
+                .declared => |decl| decl,
+                else => continue,
+            };
+            if (target != raw.slot_relocate_rows and target != raw.row_relocate_runtime) continue;
+            _ = try self.report(.t_raw_address, value.at, "typed row relocation can only be called directly by vector reservation", .{}, "use vector reserve");
+        }
         var layer = try RawLayer.init(self);
         defer layer.deinit();
         // A callee the checker resolved to a declaration names a method, not
@@ -24102,6 +24110,10 @@ const Checker = struct {
             // at an address trusts the extent passed beside it, whichever
             // symbol the table adds later.
             if (c.ast.declIsExtern(d)) if (runtime_symbols.signatureOf(c.ast.tokenText(c.ast.declName(d)))) |signature| {
+                if (std.mem.eql(u8, signature.symbol, runtime_symbols.storage_relocate_rows)) {
+                    _ = try c.report(.t_raw_address, id, "row relocation's runtime entry is called only by the checked typed intrinsic", .{}, "use vector reserve");
+                    return;
+                }
                 for (signature.parameters) |parameter| if (parameter.address) {
                     const passers = RawAccesses.byte_operations;
                     if (raw.admits(passers, owner, self)) return;
@@ -24457,6 +24469,15 @@ const Checker = struct {
 
     fn checkStorageCertificates(self: *Checker, declarations: types_mod.Returns) !void {
         const raw = self.raw_accesses;
+        if (self.program.libraryDeclIn("mem", "slot_relocate_rows")) |decl| {
+            if (decl != raw.slot_relocate_rows or !self.ast.declIsExtern(decl))
+                try self.reportAtToken(.t_extern, self.ast.declName(decl), "a typed row relocation must be the private compiler intrinsic", "restore the extern declaration without a body", null);
+        }
+        if (raw.slot_relocate_rows != .none and raw.row_relocate_runtime == .none)
+            try self.reportAtToken(.t_extern, self.ast.declName(raw.slot_relocate_rows), "the typed row relocation has no registered runtime declaration", "restore the private runtime extern", null);
+        if (raw.row_relocate_runtime != .none and
+            (!self.ast.declIsExtern(raw.row_relocate_runtime) or self.ast.declVisibility(raw.row_relocate_runtime) != .private))
+            try self.reportAtToken(.t_extern, self.ast.declName(raw.row_relocate_runtime), "the row relocation runtime entry must have its registered foreign ABI", "restore the private extern declaration", null);
         if (raw.buffer != .none) {
             // A buffer keeps its bytes' address as a plain `UInt64` the
             // storage primitives read, an address carrier and not a claim of
@@ -24628,6 +24649,8 @@ const Checker = struct {
         if (contracts.len != 1) return false;
         const effect = contracts[0];
         if (effect.target.len != 0 or effect.source.fields.len != 0 or effect.borrows_source) return false;
+        if (d == raw.slot_relocate_rows) return effect.kind == .retains and effect.source.root == .parameter and effect.source.root.parameter == 1 and
+            effect.destination != null and effect.destination.?.root == .parameter and effect.destination.?.root.parameter == 0 and effect.destination.?.fields.len == 0;
         if (d == raw.put) return effect.kind == .retains and effect.source.root == .parameter and effect.source.root.parameter == 2 and
             effect.destination != null and effect.destination.?.root == .parameter and effect.destination.?.root.parameter == 0 and effect.destination.?.fields.len == 0;
         // A span and the address of a buffer's bytes borrow their owner, so
@@ -24798,6 +24821,11 @@ const Checker = struct {
         if (raw.storage == .none or self.builder.view().declOfType(owner) != raw.storage or
             applied.len != 2 or applied[0] != element or applied[1] != allocator or
             ps[0].convention != (if (d == raw.place) node.Convention.read else .inout)) return false;
+        if (d == raw.slot_relocate_rows) return ps.len == 3 and result == .bool_ and
+            tps[0].kind == .type and tps[1].kind == .type and
+            ps[0].default == .none and ps[1].default == .none and ps[2].default == .none and
+            ps[1].convention == .inout and try self.declaredParamType(d, 1) == owner and
+            ps[2].convention == .read and try self.declaredParamType(d, 2) == .u64;
         // The slots' address and extent are the storage's own; what follows
         // it is a slot's offset, and for a place the live extent before it.
         const scalar_end: usize = if (d == raw.place) 3 else 2;

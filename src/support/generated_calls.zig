@@ -33,6 +33,7 @@ pub const table = [_]Call{
     .{ .module = "mem", .name = "linea_env_count" },
     .{ .module = "mem", .name = "linea_env_span" },
     .{ .module = "mem", .name = "linea_errno" },
+    .{ .module = "mem", .name = @import("runtime_symbols.zig").storage_relocate_rows },
     .{ .module = "core", .name = "report" },
     .{ .module = "core", .name = "report_owned" },
     .{ .module = "core", .name = "ran" },

@@ -1624,6 +1624,12 @@ const Function = struct {
                     try self.reportInstruction(id, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
                     return false;
                 }
+                const relocation = self.module.types.raw_accesses.row_relocate_runtime;
+                const function_origin = self.module.originOf(function).body;
+                if (relocation != .none and function_origin == .declaration and function_origin.declaration == relocation) {
+                    try self.reportInstruction(id, "%{d} code pointer cannot erase typed row relocation", .{id.index()});
+                    return false;
+                }
                 if (self.isPreparedColumnarConstructor(function)) {
                     try self.reportInstruction(id, "%{d} code pointer cannot erase columnar vector formation", .{id.index()});
                     return false;
@@ -3711,10 +3717,81 @@ const Function = struct {
         return std.meta.eql(physical, module.layoutOf(storage.ty));
     }
 
+    /// A relocation runtime call has no source-call form. Its two address
+    /// and extent pairs must be the exact fields of independently named
+    /// ordinary typed storage places, and its final scalar the same element's
+    /// settled byte size. The runtime verifies all actual ranges before copying.
+    fn relocationStorage(self: *const Function, call: InstId, at: InstId, extent: InstId) ?InstId {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const fields = @import("../sema/intrinsics.zig").RawAccesses.StorageField;
+        if (!self.precedes(at, call) or !self.precedes(extent, call) or
+            mir.tagOf(at) != .load_indirect or mir.tagOf(extent) != .load_indirect) return null;
+        const address_field = mir.unaryOf(at);
+        const extent_field = mir.unaryOf(extent);
+        if (!self.precedes(address_field, at) or !self.precedes(extent_field, extent) or
+            mir.tagOf(address_field) != .field_addr or mir.tagOf(extent_field) != .field_addr) return null;
+        const address = mir.fieldAddrOf(address_field);
+        const length = mir.fieldAddrOf(extent_field);
+        const owner = address.base;
+        if (owner != length.base or !self.instInRange(owner) or
+            mir.resultRoleOf(owner) != .managed_address or mir.storageOf(owner).array != .ordinary) return null;
+        const storage = mir.typeOf(owner);
+        if (types.declOfType(storage) != types.raw_accesses.storage or types.fieldCount(storage) != 4 or
+            address.part != mir_mod.Inst.Part.at(fields.at.index()) or length.part != mir_mod.Inst.Part.at(fields.len.index()) or
+            address.variant != .none or length.variant != .none) return null;
+        const address_ty = types.fieldType(storage, fields.at.index());
+        const element = types.appliedTo(storage);
+        if (element.len != 2 or types.raw_accesses.addressElement(types, address_ty) != element[0] or
+            types.erased(address_ty) != .u64 or types.fieldType(storage, fields.len.index()) != .u64) return null;
+        // The settled field keeps its logical Address[T] identity in the
+        // type table; scalar instructions use its erased UInt64 type.
+        if (mir.typeOf(at) != .u64 or mir.typeOf(address_field) != .u64 or
+            mir.typeOf(extent) != .u64 or mir.typeOf(extent_field) != .u64) return null;
+        if (!self.precedes(address.offset, address_field) or !self.precedes(length.offset, extent_field) or
+            mir.tagOf(address.offset) != .constant or mir.tagOf(length.offset) != .constant or
+            mir.constantOf(address.offset) != types.fieldOffset(storage, fields.at.index()) or
+            mir.constantOf(length.offset) != types.fieldOffset(storage, fields.len.index())) return null;
+        return owner;
+    }
+
+    fn validRowRelocation(self: *const Function, id: InstId, call: anytype) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const body = self.module.originOf(self.id).body;
+        if (body != .declaration or body.declaration != types.raw_accesses.vec_reserve_growing or
+            !self.module.isExternal(call.func) or call.args.len != 6) return false;
+        const destination = self.relocationStorage(id, call.args[0], call.args[1]) orelse return false;
+        const source = self.relocationStorage(id, call.args[2], call.args[3]) orelse return false;
+        if (mir.tagOf(destination) != .addr_of or mir.tagOf(source) != .addr_of or
+            mir.localOf(destination) == mir.localOf(source) or mir.typeOf(destination) != mir.typeOf(source)) return false;
+        // Verify the declared local slots as well as the instruction types.
+        // The two relocation roots are materialized owned value locals,
+        // never formal parameters or borrowed address slots.
+        for ([_]InstId{ destination, source }) |root| {
+            const local = mir.localOf(root);
+            if (local.index() < mir.param_count or local.index() >= mir.locals.len or
+                mir.slotRoleOf(local) != .value or !std.meta.eql(mir.slotStorageOf(local), mir.storageOf(root))) return false;
+        }
+        const elements = types.appliedTo(mir.typeOf(source));
+        if (elements.len != 2) return false;
+        const size = call.args[5];
+        return self.precedes(size, id) and mir.tagOf(size) == .constant and
+            mir.typeOf(size) == .u64 and mir.constantOf(size) == types.layoutOf(elements[0]).size and
+            self.precedes(call.args[4], id) and mir.typeOf(call.args[4]) == .u64;
+    }
+
     fn typedArguments(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const c = self.mir.callOf(id);
         const callee = self.module.functionOf(c.func);
         const result_type = self.directResultType(c.func);
+        const origin = self.module.originOf(c.func).body;
+        const relocation = self.module.types.raw_accesses.row_relocate_runtime;
+        if (relocation != .none and origin == .declaration and origin.declaration == relocation and
+            !self.validRowRelocation(id, c))
+        {
+            try self.reportInstruction(id, "%{d} row relocation lacks two certified storage headers and the settled element size", .{id.index()});
+        }
         const is_noreturn = self.mir.tagOf(id) == .call_noreturn;
         if (is_noreturn and result_type != .never) {
             try self.reportInstruction(id, "%{d} noreturn call targets a function returning {s}", .{

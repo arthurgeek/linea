@@ -54,28 +54,8 @@ fn shell_word[A: Allocator](inout out: String[A], word: Str, shell: CompletionSh
 fn close_spelling(left: Str, right: Str) -> Bool {
     let a = left.as_bytes()
     let b = right.as_bytes()
-    if a.length() < 5 || b.length() < 5 || a == b {
+    if a.length() < 5 || b.length() < 5 {
         return false
-    }
-    if a.length() == b.length() {
-        var first = UInt64(0)
-        while first < a.length() && a[first] == b[first] {
-            first += 1
-        }
-        if first == a.length() {
-            return false
-        }
-        var next = first + 1
-        if next < a.length() && a[first] == b[next] && a[next] == b[first] {
-            next += 1
-        }
-        while next < a.length() {
-            if a[next] != b[next] {
-                return false
-            }
-            next += 1
-        }
-        return true
     }
     let longer = if a.length() > b.length() {
         copy(a)
@@ -87,20 +67,32 @@ fn close_spelling(left: Str, right: Str) -> Bool {
     } else {
         a
     }
-    if longer.length() - shorter.length() != 1 {
+    let extra = longer.length() - shorter.length()
+    if extra > 1 {
         return false
     }
-    var at = UInt64(0)
-    while at < shorter.length() && longer[at] == shorter[at] {
-        at += 1
+    var first = UInt64(0)
+    while first < shorter.length() && longer[first] == shorter[first] {
+        first += 1
     }
-    while at < shorter.length() {
-        if longer[at + 1] != shorter[at] {
+    // Equal-length spellings must differ. Skip either the replacement
+    // or both bytes of an adjacent transposition.
+    var tail = first
+    if extra == 0 {
+        if first == shorter.length() {
             return false
         }
-        at += 1
+        tail += 1
+        if tail < shorter.length() && longer[first] == shorter[tail] && longer[tail] == shorter[first] {
+            tail += 1
+        }
     }
-    true
+    // The shorter suffix begins just after the edit. The longer suffix
+    // skips one extra byte for insertion/deletion, including an end edit.
+    let count = shorter.length() - tail
+    let rest = shorter.subspan(tail, count).unwrap()
+    let other = longer.subspan(tail + extra, count).unwrap()
+    rest == other
 }
 
 struct Suggestion {
@@ -1071,6 +1063,9 @@ test "unknown option suggestions are scoped unique and keep the error contract" 
     defer let tie = cmd.diagnostic_for_arguments(&tie_cursor, .UnknownOption("--moge"), suggest: true).unwrap()
     testing.assert(tie.suggestion.is_none(), "ambiguous typo offered an arbitrary switch")?
     testing.assert(close_spelling("--devic", "--device") && close_spelling("--devixe", "--device") && !close_spelling("--other", "--device"), "edit matching admitted the wrong spelling")?
+    testing.assert(close_spelling("--device", "--devic") && close_spelling("--device", "--xdevice") && close_spelling("--xdevice", "--device"), "deletion or insertion boundary changed")?
+    testing.assert(close_spelling("--device", "--devcie") && !close_spelling("--device", "--device") && !close_spelling("--device", "--devcxe"), "equal-length edit test changed")?
+    testing.assert(close_spelling("--café", "--cafè") && !close_spelling("--café", "--caf€") && !close_spelling("--ab", "--ac"), "bytewise UTF-8 or minimum length changed")?
 }
 
 test "completion scripts quote registration names and share one parser protocol" {
