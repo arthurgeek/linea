@@ -178,6 +178,7 @@ impl Arguments for IncompleteRecord {
         let _ = borrow matches
         .Ok(.{ value = "unread".to_owned()? })
     }
+
     fn register_group(inout command: cli.ArgumentCommand) -> Result[UInt64, cli.CliError] where carries() {
         let _ = borrow command
         .Err(.InvalidValue("argument record does not support flattening"))

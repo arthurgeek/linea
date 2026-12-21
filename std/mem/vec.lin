@@ -1056,19 +1056,13 @@ impl[T, A: Allocator] Vec[T, A] {
             return .Ok(())
         }
         let acquired = self.storage.allocator().acquire(bytes)?
-        let Vec { storage: previous, len: length } = self
-        var storage = previous
         var next: Storage[T, A] = Storage.from_buffer(acquired)
-        let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {
-            storage.dispose()
-            storage = next
-            .Ok(())
-        } else {
+        if !slot_relocate_rows(&next, &self.storage, self.len) {
             next.dispose()
-            .Err(.Exhausted)
+            return .Err(.Exhausted)
         }
-        self = .{ storage, len = length }
-        result
+        exchange(&self.storage, next).dispose()
+        .Ok(())
     }
 
     test "vec reserved insertions do not allocate" {
@@ -1108,7 +1102,8 @@ impl[T, A: Allocator] Vec[T, A] {
         // Vec is opaque and keeps len <= byte_capacity / stride. Spare room
         // therefore also proves the checked increment and offset fit.
         if self.len >= self.capacity_for_stride(stride) {
-            match &self.reserve(1) {
+            // The full-vector check already selects the growth path.
+            match &self.reserve_growing(1) {
                 Ok(_) => {},
                 Err(reason) => return .Err(.{ reason, value }),
             }

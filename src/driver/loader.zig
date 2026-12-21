@@ -4140,16 +4140,79 @@ test "ordinary typed row relocation MIR refuses forged paired roots and element 
             const source = function.fieldAddrOf(function.unaryOf(call.args[2])).base;
             try testing.expect(destination != source);
             try testing.expectEqual(mir_module.Inst.Tag.addr_of, function.tagOf(destination));
-            try testing.expectEqual(mir_module.Inst.Tag.addr_of, function.tagOf(source));
-            const source_local = &function.insts.items(.data)[source.index()].local;
-            const original_local = source_local.*;
-            source_local.* = function.localOf(destination);
-            var duplicate_local = Sink.init(gpa);
-            try testing.expect(!try verify(gpa, &lowered, &duplicate_local));
-            source_local.* = .at(0);
-            var parameter_root = Sink.init(gpa);
-            try testing.expect(!try verify(gpa, &lowered, &parameter_root));
-            source_local.* = original_local;
+            try testing.expectEqual(mir_module.Inst.Tag.field_addr, function.tagOf(source));
+            const source_field = &function.insts.items(.data)[source.index()].field;
+            const original_field = source_field.*;
+            try testing.expectEqual(mir_module.Inst.Tag.load, function.tagOf(original_field.base));
+            try testing.expectEqual(mir_module.LocalId.at(0), function.localOf(original_field.base));
+            // No arbitrary local, borrowed parameter or different field
+            // may stand in for the exact canonical Vec storage projection.
+            source_field.base = destination;
+            var unrelated_root = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &unrelated_root));
+            source_field.* = original_field;
+            source_field.part = .at(1);
+            var different_field = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &different_field));
+            source_field.* = original_field;
+            const vector_local = &function.insts.items(.data)[original_field.base.index()].local;
+            vector_local.* = .at(1);
+            var foreign_parameter = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &foreign_parameter));
+            vector_local.* = .at(0);
+            const destination_local = &function.insts.items(.data)[destination.index()].local;
+            const old_destination_local = destination_local.*;
+            destination_local.* = .at(0);
+            var borrowed_destination = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &borrowed_destination));
+            destination_local.* = old_destination_local;
+            // A newly named same-layout local satisfies ordinary address
+            // and extent typing, but no call initializes its storage.
+            const saved_locals = function.locals;
+            const saved_roles = function.slot_roles;
+            const saved_arrays = function.slot_arrays;
+            const alternate = mir_module.LocalId.at(@intCast(saved_locals.len));
+            function.locals = try std.mem.concat(gpa, @TypeOf(saved_locals[0]), &.{ saved_locals, &.{saved_locals[old_destination_local.index()]} });
+            function.slot_roles = try std.mem.concat(gpa, @TypeOf(saved_roles[0]), &.{ saved_roles, &.{saved_roles[old_destination_local.index()]} });
+            function.slot_arrays = try std.mem.concat(gpa, @TypeOf(saved_arrays[0]), &.{ saved_arrays, &.{saved_arrays[old_destination_local.index()]} });
+            destination_local.* = alternate;
+            var uninitialized_destination = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &uninitialized_destination));
+            var destination_diagnostic = false;
+            for (uninitialized_destination.items()) |item| {
+                if (std.mem.indexOf(u8, item.message, "row relocation lacks two certified storage headers") != null) destination_diagnostic = true;
+            }
+            try testing.expect(destination_diagnostic);
+            destination_local.* = old_destination_local;
+            function.locals = saved_locals;
+            function.slot_roles = saved_roles;
+            function.slot_arrays = saved_arrays;
+
+            // An arbitrary typed move is not a certified fresh initializer.
+            var initializer: ?mir_module.InstId = null;
+            for (function.insts.items(.tag), 0..) |candidate_tag, candidate_index| {
+                if (candidate_tag != .call) continue;
+                const candidate = mir_module.InstId.at(@intCast(candidate_index));
+                const called = function.callOf(candidate);
+                const called_origin = lowered.originOf(called.func).body;
+                if (called_origin == .declaration and called_origin.declaration == lowered.types.raw_accesses.storage_from_buffer and
+                    function.callInitializationSlot(candidate) == old_destination_local)
+                {
+                    initializer = candidate;
+                    break;
+                }
+            }
+            const initializer_id = initializer orelse return error.TestUnexpectedResult;
+            const initializer_transfer = &function.insts.items(.data)[initializer_id.index()].call.initializes;
+            const original_transfer = initializer_transfer.*;
+            initializer_transfer.* = .none;
+            var uncertified_constructor = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &uncertified_constructor));
+            initializer_transfer.* = original_transfer;
+            args[4] = old[1];
+            var forged_count = Sink.init(gpa);
+            try testing.expect(!try verify(gpa, &lowered, &forged_count));
+            args[0..6].* = old;
             // Even a foreign pointer cannot erase the private checked call.
             const old_call = function.insts.items(.data)[index];
             const old_type = function.insts.items(.ty)[index];
@@ -9770,7 +9833,7 @@ test "slow: typed row relocation refuses changed storage types and carried depen
         .{ .path = "std/mem/slots.lin", .written = "live: UInt64) -> Bool where retains(destination: source)", .replacement = "live: UInt64) -> Bool where carries()" },
         .{ .path = "std/mem/slots.lin", .written = "inout source: Storage[T, A], live: UInt64) -> Bool", .replacement = "source: Storage[T, A], live: UInt64) -> Bool" },
         .{ .path = "std/mem/slots.lin", .written = "inout source: Storage[T, A], live: UInt64) -> Bool", .replacement = "inout source: Storage[UInt8, A], live: UInt64) -> Bool" },
-        .{ .path = "std/mem/vec.lin", .written = "let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {", .replacement = "let _transfer = slot_relocate_rows[T, A]\n        let result: Result[(), Oom] = if slot_relocate_rows(&next, &storage, length) {", .confinement = true },
+        .{ .path = "std/mem/vec.lin", .written = "if !slot_relocate_rows(&next, &self.storage, self.len) {", .replacement = "let _transfer = slot_relocate_rows[T, A]\n        if !slot_relocate_rows(&next, &self.storage, self.len) {", .confinement = true },
         .{ .path = "std/mem/slots.lin", .written = "extern fn slot_stride[T]", .replacement = "fn _unauthorized_relocation[T, A: Allocator](inout destination: Storage[T, A], inout source: Storage[T, A], live: UInt64) -> Bool where retains(destination: source) { slot_relocate_rows(&destination, &source, live) }\nextern fn slot_stride[T]", .confinement = true },
         .{ .path = "std/mem/slots.lin", .written = "extern fn slot_stride[T]", .replacement = "fn _unauthorized_raw_relocation() -> UInt8 { linea_storage_relocate_rows(0, 0, 0, 0, 0, 0) }\nextern fn slot_stride[T]", .confinement = true },
     };

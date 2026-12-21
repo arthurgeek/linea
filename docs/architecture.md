@@ -2432,14 +2432,17 @@ of the runtime entry. Ownership verifies the ordinary call contracts.
 Discovery retains the one registered external entry, and lowering reads both
 Storage header field pairs and the concrete element size. It supplies the
 live count to that direct call and compares the byte result to zero.
-The MIR verifier checks its private reserve growth origin, both ordinary managed storage
-owned local places with matching slot types and storage modes, paired header loads at their certified field
-ordinals, types and offsets, the element-size constant and the registered
-ABI. No new byte ownership representation or public byte copy is introduced.
-The runtime verifies geometry, disjointness and actual allocation extents
-before the one representation copy. The source library owns occupancy:
-reserve retires the source slots only on success and disposes a refused fresh
-allocation before restoring the original owner.
+The MIR verifier checks its private reserve growth origin, the ordinary owned
+local destination initialized by the canonical storage constructor immediately
+before the argument reads, and the canonical storage projection from the exclusive
+Vec parameter. It verifies the slot types and storage modes, paired header loads at
+their certified field ordinals, types and offsets, the length load from that same
+Vec, the element-size constant and the registered ABI. No new byte ownership representation or public byte copy is introduced.
+The runtime checks the live geometry and disjointness before the one
+representation copy. The checked runtime also verifies both live ranges
+against actual allocations. The source library owns occupancy:
+reserve exchanges the source storage only on success and disposes a refused fresh
+allocation without writing the original vector header.
 
 The vector's release walk asks a private typed primitive about the exact
 function value selected for `Release.release`. Lowering recognizes a directly

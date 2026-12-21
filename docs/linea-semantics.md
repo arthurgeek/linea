@@ -5761,16 +5761,16 @@ the settled element representation size and the live count, and interprets the
 registered runtime entry's nonzero result as success. It does not invoke
 a caller-defined body. Verification holds the emitted call to the two
 ordinary typed storage headers and exact paired address and extent fields,
-the concrete element size and the registered ABI.
+the owned local destination and exclusive Vec parameter's storage and length
+field projections, the concrete element size and the registered ABI.
 
 The runtime checks overflow against the signed address offset range, both
 complete live extents, eight-byte backing alignment, pointer wrap and
-disjointness before writing. The checking allocator also validates the actual
-extents. Zero-sized elements occupy logical slots but have no representation
+disjointness before writing. The checking allocator also validates the actual live ranges. Zero-sized elements occupy logical slots but have no representation
 bytes to move. No spare row is copied. Refusal leaves both ranges untouched.
 Reserve settles the old backing allocation only after its live prefix has
 moved; it calls no element release and publishes the original length.
-Refused replacement allocation or relocation restores the original vector.
+Refused replacement allocation or relocation leaves the original vector header untouched.
 The public borrow checker continues to prohibit a live observation of
 the old backing across reservation
 ([ADR 0459](adr/0459-ordinary-vector-growth-relocates-typed-live-prefixes.md)).

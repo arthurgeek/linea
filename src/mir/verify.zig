@@ -3755,6 +3755,66 @@ const Function = struct {
         return owner;
     }
 
+    /// The checked growth member may reach only its own exclusive Vec
+    /// parameter's named storage and length fields. This is a typed
+    /// projection of that incoming owner, not an arbitrary lending address.
+    fn relocationVectorField(self: *const Function, field: InstId, ordinal: u32, before: InstId) bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        if (mir.param_count != 2 or mir.slotRoleOf(.at(0)) != .managed_address or
+            !self.precedes(field, before) or mir.tagOf(field) != .field_addr or mir.storageOf(field).array != .ordinary) return false;
+        const signature = types.get(mir.signature).callable;
+        const parameters = types.callableParams(signature);
+        if (parameters.len != 2 or parameters[0].convention != .inout or parameters[1].ty != .u64) return false;
+        const projection = mir.fieldAddrOf(field);
+        if (projection.part != mir_mod.Inst.Part.at(ordinal) or projection.variant != .none or
+            !self.precedes(projection.base, field) or mir.tagOf(projection.base) != .load or
+            mir.localOf(projection.base) != mir_mod.LocalId.at(0) or mir.resultRoleOf(projection.base) != .managed_address) return false;
+        const owner = mir.slotStorageOf(.at(0));
+        if (!std.meta.eql(owner, mir.storageOf(projection.base)) or owner.array != .ordinary or
+            types.declOfType(owner.ty) != types.raw_accesses.vec or types.fieldCount(owner.ty) != 2 or
+            types.fieldType(owner.ty, ordinal) != mir.typeOf(field) or
+            !self.precedes(projection.offset, field) or mir.tagOf(projection.offset) != .constant or
+            mir.typeOf(projection.offset) != .u64 or mir.constantOf(projection.offset) != types.fieldOffset(owner.ty, ordinal)) return false;
+        return true;
+    }
+
+    /// The private growth member constructs its fresh Storage immediately
+    /// before reading the scalar relocation arguments. Walk only that
+    /// uninterrupted read sequence: the first effect must be the constructor's
+    /// certified initializer move into this exact owned local.
+    fn relocationDestinationInitialized(self: *const Function, id: InstId, local: LocalId, args: []const InstId) bool {
+        const mir = self.mir;
+        const constructor = self.module.types.raw_accesses.storage_from_buffer;
+        if (constructor == .none) return false;
+        const position = self.locations[id.index()];
+        const block = position.block orelse return false;
+        const instructions = mir.instsOf(block);
+        var order: usize = position.order;
+        if (order > instructions.len) return false;
+        while (order > 0) {
+            order -= 1;
+            const instruction = instructions[order];
+            switch (mir.tagOf(instruction)) {
+                .constant, .load, .addr_of, .field_addr, .load_indirect, .borrow, .observe => continue,
+                .move_value => {
+                    const source = mir.binaryOf(instruction).rhs;
+                    if (!self.precedes(source, instruction) or mir.tagOf(source) != .call) return false;
+                    const call = mir.callOf(source);
+                    const origin = self.module.originOf(call.func).body;
+                    if (origin != .declaration or origin.declaration != constructor or self.module.isExternal(call.func) or
+                        call.initializes != instruction or mir.callInitializationSlot(source) != local) return false;
+                    // Header snapshots or a live count taken before the
+                    // initializer cannot be substituted for the later reads.
+                    for (args) |argument| if (!self.precedes(instruction, argument)) return false;
+                    return true;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     fn validRowRelocation(self: *const Function, id: InstId, call: anytype) bool {
         const mir = self.mir;
         const types = &self.module.types;
@@ -3763,22 +3823,26 @@ const Function = struct {
             !self.module.isExternal(call.func) or call.args.len != 6) return false;
         const destination = self.relocationStorage(id, call.args[0], call.args[1]) orelse return false;
         const source = self.relocationStorage(id, call.args[2], call.args[3]) orelse return false;
-        if (mir.tagOf(destination) != .addr_of or mir.tagOf(source) != .addr_of or
-            mir.localOf(destination) == mir.localOf(source) or mir.typeOf(destination) != mir.typeOf(source)) return false;
-        // Verify the declared local slots as well as the instruction types.
-        // The two relocation roots are materialized owned value locals,
-        // never formal parameters or borrowed address slots.
-        for ([_]InstId{ destination, source }) |root| {
-            const local = mir.localOf(root);
-            if (local.index() < mir.param_count or local.index() >= mir.locals.len or
-                mir.slotRoleOf(local) != .value or !std.meta.eql(mir.slotStorageOf(local), mir.storageOf(root))) return false;
-        }
+        // A freshly allocated owned local is disjoint from the caller's
+        // exclusive Vec parameter. Its actual ordinary slot must agree with
+        // the projected source's settled Storage[T,A] type.
+        if (mir.tagOf(destination) != .addr_of or mir.typeOf(destination) != mir.typeOf(source)) return false;
+        const local = mir.localOf(destination);
+        if (local.index() < mir.param_count or local.index() >= mir.locals.len or
+            mir.slotRoleOf(local) != .value or !std.meta.eql(mir.slotStorageOf(local), mir.storageOf(destination))) return false;
+        if (!self.relocationDestinationInitialized(id, local, call.args)) return false;
+        if (!self.relocationVectorField(source, 0, id)) return false;
+        const owner = mir.slotStorageOf(.at(0));
         const elements = types.appliedTo(mir.typeOf(source));
-        if (elements.len != 2) return false;
+        if (elements.len != 2 or !std.mem.eql(TypeId, elements, types.appliedTo(owner.ty))) return false;
+        // The live element count is that same exclusive Vec's length, not
+        // an arbitrarily supplied extent or a count from another owner.
+        const live = call.args[4];
+        if (!self.precedes(live, id) or mir.tagOf(live) != .load_indirect or mir.typeOf(live) != .u64 or
+            !self.relocationVectorField(mir.unaryOf(live), 1, live)) return false;
         const size = call.args[5];
         return self.precedes(size, id) and mir.tagOf(size) == .constant and
-            mir.typeOf(size) == .u64 and mir.constantOf(size) == types.layoutOf(elements[0]).size and
-            self.precedes(call.args[4], id) and mir.typeOf(call.args[4]) == .u64;
+            mir.typeOf(size) == .u64 and mir.constantOf(size) == types.layoutOf(elements[0]).size;
     }
 
     fn typedArguments(self: *Function, id: InstId) std.mem.Allocator.Error!void {

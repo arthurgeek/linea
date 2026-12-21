@@ -464,6 +464,7 @@ pub fn lower(
     // handed over -- and what a written type settled to is one nothing below
     // here can work out again. The sealed copy preserves every handle.
     pool.written_types = try gpa.dupe(TypeId, typing.written_types);
+    pool.raw_accesses.vec = typing.raw_accesses.vec;
     pool.raw_accesses.vec_new = typing.raw_accesses.vec_new;
     pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
     pool.raw_accesses.vec_from_columns = typing.raw_accesses.vec_from_columns;
@@ -473,6 +474,7 @@ pub fn lower(
     pool.raw_accesses.vec_reserve = typing.raw_accesses.vec_reserve;
     pool.raw_accesses.vec_reserve_growing = typing.raw_accesses.vec_reserve_growing;
     pool.raw_accesses.row_relocate_runtime = typing.raw_accesses.row_relocate_runtime;
+    pool.raw_accesses.storage_from_buffer = typing.raw_accesses.storage_from_buffer;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;

@@ -3829,7 +3829,11 @@ impl[A: Allocator] Command[A] {
         matches.identity = self.identity
         matches.argument_fields = copy(self.argument_fields)
         matches.help_requested = help_here
-        matches.requested_version = if version_here { copy(self.version) } else { .None }
+        matches.requested_version = if version_here {
+            copy(self.version)
+        } else {
+            .None
+        }
         let stage_ancestor = defer_scope && self.priority_commands && self.can_defer_child() && child.is_some() && state.checks_requirements()
         matches.deferred_ancestor = stage_ancestor
         match child {

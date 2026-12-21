@@ -36,13 +36,17 @@ expression may call the runtime entry directly.
 
 The MIR verifier accepts this particular registered call only from
 ordinary vector reservation's exact private growth member. It checks paired address/extent loads of the
-exact certified Storage field ordinals and offsets, from two independently
-named ordinary owned local slots of the same settled Storage type. The local slot type and storage mode must match each address instruction; borrowed slots and formal parameters are refused. The
+exact certified Storage field ordinals and offsets, from an ordinary owned
+local initialized by the canonical `Storage.from_buffer` constructor immediately
+before the argument reads, and the canonical storage field of the private growth
+member's exclusive Vec parameter. The field type and storage mode must match
+the declared slots and the live count must load that same Vec's length field.
+Arbitrary local, borrowed or foreign parameter projections are refused. The
 source Storage certificate establishes `Address[T]`. The verifier checks
 that logical field identity and the lowered UInt64 representation of its
 scalar loads. It checks the settled size constant, the ordinary scalar ABI
-and references. The runtime performs the
-complete dynamic extent and disjointness checks. Source-level contracts
+and references. The runtime checks the live range against both declared
+extents and checks the disjointness of the two live ranges. Source-level contracts
 continue to determine the direction of the transfer and which count of
 elements is live; the implicit byte operation adds no public ownership
 capability.
@@ -56,16 +60,16 @@ constant includes the settled representation's padding; the positive slot
 stride remains at least one byte. The helper checks the live count times
 stride against the signed address offset range, both extents, nonzero and
 aligned addresses for nonempty logical extent, address wrap, and disjoint
-live ranges before copying. The checking allocator verifies both complete
-extents at the foreign seam. A zero-sized element has no representation bytes
+live ranges before copying. The checking allocator verifies the actual live
+ranges at the foreign seam. A zero-sized element has no representation bytes
 to copy; its logical occupancy is still checked. A refused operation does
 not write either range.
 
 Reservation acquires the replacement storage before the operation. On
-refusal it disposes that empty replacement and restores the original
-vector. On success it disposes the old backing without settling its slots,
-which have moved as a single typed prefix, then publishes the same live
-length in the new backing. No element release runs during relocation, no
+refusal it disposes that empty replacement, leaving the original vector
+header untouched. On success it exchanges the storage field and disposes
+the old backing without settling its slots, which have moved as a single
+typed prefix. The vector length remains unchanged. No element release runs during relocation, no
 spare row is moved, and no source view can remain live across the exclusive
 reservation. Allocation and release continue to use the original allocator.
 
