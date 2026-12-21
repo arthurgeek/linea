@@ -32,8 +32,11 @@ all adapters. Exercise each installed shell without changing its configuration.
   $ ./other --generate-completions bash other > other.bash
   $ ./other --generate-completions zsh other > other.zsh
   $ touch media-file
+  $ cp probe 'probe copy café-日本😀'
+  $ ./probe --generate-completions bash './probe copy café-日本😀' > probe-path.bash
   $ if command -v fish >/dev/null 2>&1; then fish --no-config "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/fish.fish"; fi
   $ if test -x /bin/bash; then /bin/bash "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/bash.bash"; fi
+  $ if command -v bash >/dev/null 2>&1 && bash -c 'type complete >/dev/null 2>&1'; then bash "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/bash.bash"; fi
   $ if command -v zsh >/dev/null 2>&1; then zsh -f "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/zsh.zsh"; fi
   $ ./probe --generate-completions zsh 'alpha=beta'
   error: Zsh completion cannot register an executable name containing =

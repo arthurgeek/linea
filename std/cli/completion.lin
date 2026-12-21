@@ -173,12 +173,27 @@ fn complete_value[A: Allocator](inout answer: Completion[A], prefix: Str, choice
 }
 
 // The parser retains the full tree of supplied matches, indexed by depth.
-fn supplied_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: Str) -> Bool {
+fn option_available_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: Str, repeatable: Bool) -> Bool {
     if depth == 0 {
-        return matches.is_supplied(name)
+        return matches.accepts_option(name, repeatable)
     }
     match matches.subcommand() {
-        Some(child) => supplied_at(borrow child.matches, depth - 1, name),
+        Some(child) => option_available_at(borrow child.matches, depth - 1, name, repeatable),
+        None => false,
+    }
+}
+
+fn alias_available_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, alias: FixedAliasBinding, spelling: Str) -> Bool {
+    if depth == 0 {
+        // A recorded alias proves the choice ordinal. A bare explicit
+        // value was already checked; do not invoke its Parse again here.
+        if matches.is_supplied(alias.name) && matches.choice_alias(alias.name).is_none() {
+            return false
+        }
+        return matches.accepts_choice_alias(alias, spelling)
+    }
+    match matches.subcommand() {
+        Some(child) => alias_available_at(borrow child.matches, depth - 1, alias, spelling),
         None => false,
     }
 }
@@ -224,7 +239,7 @@ impl[A: Allocator] ParseState[A] {
                 return .None
             }
             let option = self.long_option(name)?
-            if (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) && !command.completion_excludes(matches, option.depth, option.def.name, .Option) && (prefix.text.is_some() || option.native_bytes) {
+            if option_available_at(matches, option.depth, option.def.name, option.def.repeatable) && !command.completion_excludes(matches, option.depth, option.def.name, .Option) && (prefix.text.is_some() || option.native_bytes) {
                 let attachment = prefix.subspan(0, split + 1).require_text().unwrap()
                 return .Some((attachment, option))
             }
@@ -251,7 +266,7 @@ impl[A: Allocator] ParseState[A] {
             }
             let option = self.short_option(letter)?
             let flags = prefix.subspan(1, start).require_text().unwrap()
-            if end < prefix.bytes.length() && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) && !command.cluster_conflicts(matches, self, flags, option) && (prefix.text.is_some() || option.native_bytes) {
+            if end < prefix.bytes.length() && option_available_at(matches, option.depth, option.def.name, option.def.repeatable) && !command.cluster_conflicts(matches, self, flags, option) && (prefix.text.is_some() || option.native_bytes) {
                 let value_start = if equals {
                     end + 1
                 } else {
@@ -267,7 +282,7 @@ impl[A: Allocator] ParseState[A] {
     fn complete_switches(self: Self, command: Command[A], matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
         for read flag in self.flags {
             let excluded = match read flag.alias {
-                Some(alias) => supplied_at(matches, flag.depth, alias.name) || command.completion_excludes(matches, flag.depth, alias.name, .Option),
+                Some(alias) => !alias_available_at(matches, flag.depth, alias, flag.def.long) || command.completion_excludes(matches, flag.depth, alias.name, .Option),
                 None => command.completion_excludes(matches, flag.depth, flag.def.name, .Flag),
             }
             if excluded {
@@ -298,7 +313,7 @@ impl[A: Allocator] ParseState[A] {
             if long_spelling(long) && self.long_flag(long).is_none() {
                 match self.long_option(long) {
                     Some(scoped) => {
-                        if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
+                        if scoped.depth == option.depth && scoped.def.name == option.def.name && option_available_at(matches, scoped.depth, scoped.def.name, scoped.def.repeatable) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
                             complete_candidate(&answer, prefix, long)?
                         }
                     },
@@ -312,7 +327,7 @@ impl[A: Allocator] ParseState[A] {
                 if short_spelling(short) && self.short_flag(letter).is_none() {
                     match self.short_option(letter) {
                         Some(scoped) => {
-                            if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
+                            if scoped.depth == option.depth && scoped.def.name == option.def.name && option_available_at(matches, scoped.depth, scoped.def.name, scoped.def.repeatable) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
                                 complete_candidate(&answer, prefix, short)?
                             }
                         },
@@ -398,7 +413,13 @@ impl[A: Allocator] Command[A] {
 
     fn completion_choices(self: Self, matches: borrow Matches[A], depth: UInt64, name: Str) -> Option[mem.Slice[Str]] where borrows(self), carries(.Some: self) {
         if depth == 0 {
-            return self.field_choices(name, .Option)
+            let choices = self.field_choices(name, .Option) else {
+                return .None
+            }
+            match matches.choice_alias(name) {
+                Some(receipt) => return choices.subspan(receipt.ordinal, 1),
+                None => return .Some(choices),
+            }
         }
         match matches.subcommand() {
             Some(child) => match self.child_index(child.name) {
@@ -619,13 +640,20 @@ let bash_completion = [
     r#"# words whose raw spelling matches the line before the cursor exactly."#,
     r#"_linea_bash_words() {"#,
     r#"    local raw token space i last"#,
-    r#"    local LC_ALL=C"#,
     r#"    words=()"#,
     r#"    if [[ -z ${COMP_LINE+x} || -z ${COMP_POINT+x} ]]; then"#,
     r#"        words=("${COMP_WORDS[@]:0:COMP_CWORD+1}")"#,
     r#"        return 0"#,
     r#"    fi"#,
-    r#"    raw=${COMP_LINE:0:COMP_POINT}"#,
+    r#"    # Readline's legacy Bash 3 cursor is a byte offset. Modern Bash"#,
+    r#"    # reports the cursor in characters under the user's locale."#,
+    r#"    if (( BASH_VERSINFO[0] < 4 )); then"#,
+    r#"        local LC_ALL=C"#,
+    r#"        raw=${COMP_LINE:0:COMP_POINT}"#,
+    r#"    else"#,
+    r#"        raw=${COMP_LINE:0:COMP_POINT}"#,
+    r#"        local LC_ALL=C"#,
+    r#"    fi"#,
     r#"    for ((i=0; i<=COMP_CWORD; i++)); do"#,
     r#"        token=${COMP_WORDS[i]-}"#,
     r#"        space="#,
@@ -647,18 +675,40 @@ let bash_completion = [
     r#"    done"#,
     r#"    [[ -z $raw ]]"#,
     r#"}"#,
+    r#"# Enumerate literal filename prefixes as NUL-delimited data. No shell"#,
+    r#"# expansion or option change escapes this subshell."#,
+    r#"_linea_bash_files() ("#,
+    r#"    local prefix=$1 match home_prefix="#,
+    r#"    set +f"#,
+    r#"    unset GLOBIGNORE"#,
+    r#"    shopt -u failglob dotglob nocaseglob"#,
+    r#"    shopt -s nullglob"#,
+    r#"    if [[ $prefix == '~/'* && -n ${HOME-} ]]; then"#,
+    r#"        home_prefix=$HOME/"#,
+    r#"        prefix=$home_prefix${prefix:2}"#,
+    r#"    elif [[ $prefix == '~' && -d ${HOME-} ]]; then"#,
+    r#"        printf '%s\0' '~/'"#,
+    r#"        return 0"#,
+    r#"    fi"#,
+    r#"    for match in "$prefix"*; do"#,
+    r#"        if [[ -n $home_prefix ]]; then match="~/${match#"$home_prefix"}"; fi"#,
+    r#"        printf '%s\0' "$match""#,
+    r#"    done"#,
+    r#")"#,
     r#"_linea_complete() {"#,
     r#"    local -a words decoded"#,
     r#"    local cword cur fragment retained= mode item attachment= value REPLY i"#,
     r#"    COMPREPLY=()"#,
     r#"    decoded=()"#,
-    r#"    local LC_ALL=C"#,
-    r#"    if declare -F _get_comp_words_by_ref >/dev/null; then"#,
-    r#"        _get_comp_words_by_ref -n =: words cword cur"#,
+    r#"    # The optional bash-completion helper also needs the original"#,
+    r#"    # locale when locating the cursor in COMP_LINE."#,
+    r#"    if declare -F _get_comp_words_by_ref >/dev/null &&"#,
+    r#"        _get_comp_words_by_ref -n =: words cword cur; then"#,
     r#"        words=("${words[@]:0:cword}" "$cur")"#,
     r#"    else"#,
     r#"        _linea_bash_words || return 0"#,
     r#"    fi"#,
+    r#"    local LC_ALL=C"#,
     r#"    for ((i=0; i<${#words[@]}; i++)); do"#,
     r#"        _linea_unquote_word "${words[i]}" || return 0"#,
     r#"        decoded+=("$REPLY")"#,
@@ -692,10 +742,10 @@ let bash_completion = [
     r#"        if [[ -z $retained && -z $attachment ]] && type compopt >/dev/null 2>&1; then"#,
     r#"            compopt -o default 2>/dev/null || :"#,
     r#"        else"#,
-    r#"            while IFS= read -r item; do"#,
+    r#"            while IFS= read -r -d '' item; do"#,
     r#"                item=$attachment$item"#,
     r#"                if [[ $item == "$retained"* ]]; then COMPREPLY+=("${item:${#retained}}"); fi"#,
-    r#"            done < <(compgen -f -- "$value")"#,
+    r#"            done < <(_linea_bash_files "$value")"#,
     r#"        fi"#,
     r#"    else"#,
     r#"        compopt +o default 2>/dev/null || :"#,
