@@ -1,3 +1,4 @@
+import std.fmt
 import std.mem
 import std.testing
 
@@ -124,11 +125,11 @@ impl[A: Allocator] TypedDef[A] {
     }
 }
 
-fn checked_bound[T: Parse + RangeValue + Display + Release, A: Allocator](allocator: A, bound: RangeBound[T]) -> Result[RenderedRangeBound[A], CliError] where carries(.Ok: allocator) {
+fn checked_bound[T: Parse + RangeValue + fmt.CanonicalText + Release, A: Allocator](allocator: A, bound: RangeBound[T]) -> Result[RenderedRangeBound[A], CliError] where carries(.Ok: allocator) {
     if !bound.value.finite() {
         return .Err(.InvalidValue("range bound must be finite"))
     }
-    let text = checked_option_rendering[T, A](allocator, bound.value, "range bound cannot be parsed from its display", "range bound changes when parsed from its display")?
+    let text = checked_option_rendering[T, A](allocator, bound.value, "range bound cannot be parsed from its canonical text", "range bound changes when parsed from its canonical text")?
     .Ok(.{ text, inclusive = bound.inclusive })
 }
 
@@ -170,7 +171,7 @@ impl[A: Allocator] Command[A] {
     /// A typed range is attached to an existing field. Bounds use its own
     /// type's comparison and checked text rendering, preserving integers
     /// beyond the exact precision of floating-point arithmetic.
-    pub fn range[T: Parse + RangeValue + Display + Release](inout self: Self, field: Field[T], sink minimum: Option[RangeBound[T]], sink maximum: Option[RangeBound[T]]) -> Result[(), CliError] where carries() {
+    pub fn range[T: Parse + RangeValue + fmt.CanonicalText + Release](inout self: Self, field: Field[T], sink minimum: Option[RangeBound[T]], sink maximum: Option[RangeBound[T]]) -> Result[(), CliError] where carries() {
         defer let lower = minimum
         defer let upper = maximum
         let key = field.key()

@@ -7,7 +7,8 @@ Extended by [0423](0423-derived-argument-records-share-typed-command-schema.md) 
 
 Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md).
 
-Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
+Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md)
+and [0455](0455-canonical-text-preserves-typed-value-spellings.md).
 
 ## Context
 

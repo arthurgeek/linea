@@ -1,3 +1,4 @@
+import std.fmt
 import std.env
 import std.io
 import std.mem
@@ -277,7 +278,7 @@ pub struct DefaultOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentIn
     supplied: Bool,
 }
 
-impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultOption[T, D, I, A] {
+impl[T: Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultOption[T, D, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
@@ -298,7 +299,7 @@ impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: Argumen
     }
 }
 
-impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultOption[T, D, I, A] {
+impl[T: Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultOption[T, D, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
         mark_one_registered[T](&command, first)
     }
@@ -315,7 +316,7 @@ pub struct DefaultChoiceOption[T, phantom D: ArgumentDefault[T], phantom I: Argu
     supplied: Bool,
 }
 
-impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultChoiceOption[T, D, I, A] {
+impl[T: Choice + Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultChoiceOption[T, D, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
@@ -337,7 +338,7 @@ impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I
     }
 }
 
-impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultChoiceOption[T, D, I, A] {
+impl[T: Choice + Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultChoiceOption[T, D, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
         mark_one_registered[T](&command, first)
     }
@@ -2215,4 +2216,77 @@ test "deferred inline decoding proves exact type and cannot commit a parse refus
     testing.assert((&mismatched.inline_value[UInt64]("count")).is_err(), "deferred decode accepted a foreign schema")?
     mismatched.decoded = 1
     testing.assert(mismatched.finish().is_err(), "a deferred record with a foreign schema was published")
+}
+
+@(copyable, derive(Release, Display, Equatable, Comparable, text.Parse, fmt.CanonicalText))
+type CanonicalSteps = UInt64 where it in 1..=1000
+
+@(copyable, derive(Release, Display, Equatable, text.Parse, fmt.CanonicalText))
+type WrappedSteps = CanonicalSteps
+
+@derive(Release, Arguments)
+@cli(name: "canonical")
+struct CanonicalOptions {
+    @cli(option: "--steps", aliases: [("--quick", CanonicalSteps(12))])
+    steps: CanonicalSteps = CanonicalSteps(150),
+    @cli.option
+    wrapped: WrappedSteps = WrappedSteps(CanonicalSteps(20)),
+}
+
+test "canonical text preserves refined and nested nominal defaults aliases and help" {
+    defer let shown = fmt.render_owned(CanonicalSteps(150)).unwrap()
+    testing.assert_eq(shown.view(), "CanonicalSteps(150)", "the human Display changed")?
+    defer let schema: ArgumentSchema[CanonicalOptions] = ArgumentSchema.new("canonical").unwrap()
+    let empty: [Str; 0] = []
+    var initial = ArgCursor.from_slice(empty.as_slice())
+    defer let omitted = schema.parse(&initial).unwrap()
+    testing.assert(match read omitted {
+        Parsed(options) => options.steps == CanonicalSteps(150) && options.wrapped == WrappedSteps(CanonicalSteps(20)),
+        Help(_) => false,
+    }, "the canonical defaults changed")?
+    let supplied = ["--steps", "17", "--wrapped", "23"]
+    var cursor = ArgCursor.from_slice(supplied.as_slice())
+    defer let explicit = schema.parse(&cursor).unwrap()
+    testing.assert(match read explicit {
+        Parsed(options) => options.steps == CanonicalSteps(17) && options.wrapped == WrappedSteps(CanonicalSteps(23)),
+        Help(_) => false,
+    }, "explicit refined values changed")?
+    let alias_args = ["--quick"]
+    var alias_cursor = ArgCursor.from_slice(alias_args.as_slice())
+    defer let selected = schema.parse(&alias_cursor).unwrap()
+    testing.assert(match read selected {
+        Parsed(options) => options.steps == CanonicalSteps(12),
+        Help(_) => false,
+    }, "fixed nominal alias changed")?
+    for input in [["--steps", "0"], ["--wrapped", "1001"], ["--steps", "CanonicalSteps(150)"]] {
+        var invalid = ArgCursor.from_slice(input.as_slice())
+        defer let result = schema.parse(&invalid)
+        testing.assert(result.is_err(), "a refined or nonlexical value was admitted")?
+    }
+    let help_args = ["--help"]
+    var help_cursor = ArgCursor.from_slice(help_args.as_slice())
+    defer let result = schema.parse(&help_cursor).unwrap()
+    testing.assert(match read result {
+        Help(help) => help.view().find("default: 150").is_some() && help.view().find("default: 20").is_some() && help.view().find("Equivalent to --steps 12").is_some() && help.view().find("CanonicalSteps(").is_none(),
+        Parsed(_) => false,
+    }, "help used the human Display instead of the canonical spelling")
+}
+
+test "canonical text validates typed nominal bounds and alias relationships" {
+    defer var command = Command.new("canonical")
+    let count = &command.typed_option_default("count", "--count", default: CanonicalSteps(150)).unwrap()
+    testing.assert((&command.range(count, minimum: .None, maximum: .Some(.{ value = CanonicalSteps(149), inclusive = true }))).is_err(), "a bound admitted an invalid default")?
+    &command.range(count, minimum: .Some(.{ value = CanonicalSteps(10), inclusive = true }), maximum: .Some(.{ value = CanonicalSteps(200), inclusive = false })).unwrap()
+    testing.assert((&command.fixed_alias(count, "--small", CanonicalSteps(9))).is_err(), "an alias bypassed a nominal range")?
+    &command.fixed_alias(count, "--quick", CanonicalSteps(12)).unwrap()
+    let supplied = ["--quick"]
+    var cursor = ArgCursor.from_slice(supplied.as_slice())
+    defer let parsed = command.parse(&cursor).unwrap()
+    testing.assert(parsed.value(count).unwrap() == CanonicalSteps(12), "the nominal range rejected its in-range alias")?
+    for input in [["--count=9"], ["--count=200"]] {
+        var rejected = ArgCursor.from_slice(input.as_slice())
+        defer let result = command.parse(&rejected)
+        testing.assert(result.is_err(), "the nominal range admitted an excluded bound")?
+    }
+    .Ok(())
 }

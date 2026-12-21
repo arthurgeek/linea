@@ -434,14 +434,15 @@ ones most likely to be superseded as the compiler grows.
 | [0204](0204-mir-verification-re-derives-storage-safety.md) | MIR verification re-derives the storage safety ownership promised | Accepted; extends 0049 and 0050; extended by 0246 |
 | [0257](0257-the-driver-keeps-the-checked-standard-library-on-disk.md) | The driver keeps the checked standard library on disk | Accepted |
 | [0296](0296-a-command-answers-main-for-a-mistake-and-for-help.md) | A command answers `main` for a mistake and for help | Accepted |
-| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431; extended by 0443 |
+| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431; extended by 0443 and 0455 |
 | [0423](0423-derived-argument-records-share-typed-command-schema.md) | Derived argument records share the typed command schema | Accepted; extends 0414 and 0419; extended by 0428, 0429 and 0431; extended by 0443 |
 | [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
 | [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
-| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447 and 0450 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447, 0450 and 0455 |
 | [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255 |
 | [0450](0450-reflected-construction-can-prioritize-annotated-fields.md) | Reflected construction can prioritize annotated fields | Accepted; extends 0142 and 0443 |
+| [0455](0455-canonical-text-preserves-typed-value-spellings.md) | Canonical text preserves typed value spellings | Accepted; extends 0414 and 0443 |
 
 ## Open questions
 

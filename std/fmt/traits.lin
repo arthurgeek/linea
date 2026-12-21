@@ -49,6 +49,34 @@ template impl Display where reflect.components: Display {
     }
 }
 
+// CanonicalText writes a data spelling independently of human Display.
+// Callers that parse it again can check their own round-trip contract.
+// Display is the fallback for types that already use a parseable spelling.
+pub trait CanonicalText {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] where carries(.Err: w)
+}
+
+default impl[T: Display] CanonicalText for T {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        Display.fmt(self, &w)
+    }
+}
+
+// A nominal type whose parser accepts its base's grammar can opt in to
+// that same text without changing the type's structural Display.
+template impl CanonicalText where reflect.target: type, reflect.components: CanonicalText {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    CanonicalText.write_canonical(component.of(self), &w)?
+                }
+                .Ok(())
+            },
+        }
+    }
+}
+
 // Debug formats a value for diagnostics, including its structure and variant
 // payloads.
 pub trait Debug {

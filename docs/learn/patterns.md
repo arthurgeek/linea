@@ -328,7 +328,12 @@ help comes from the same declaration. Use `mutually_exclusive(first.key(),
 second.key())` to allow at most one field, and `together` to require both
 explicitly or neither. A default supplies the value without marking a field
 explicitly present. Custom types, including refined types, may implement
-`text.Parse` to apply their validation in typed declarations.
+`text.Parse` to apply their validation in typed declarations. A nominal type
+that derives `text.Parse` can also derive `fmt.CanonicalText` to use its base
+spelling for defaults, aliases and range bounds while keeping its derived
+`Display` for human output. A custom type may implement `CanonicalText`
+explicitly. The command checks that parsing the rendered text recovers the
+same typed value.
 
 ### Derived argument records
 

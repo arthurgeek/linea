@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2253 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2256 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -23,6 +23,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    bench.benchmark schedule validates counts and rotates measured and warmup rounds
   ok    bench.benchmark statistics sort elapsed times and use the upper median
   ok    cli.bounded float fields reject infinite bounds and nonfinite arguments
+  ok    cli.canonical text preserves refined and nested nominal defaults aliases and help
+  ok    cli.canonical text validates typed nominal bounds and alias relationships
   ok    cli.cli errors display what went wrong
   ok    cli.command identity exhaustion refuses the field without publishing zero
   ok    cli.completion allocation refusals settle the parser and candidate storage
@@ -115,6 +117,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.typed CLI rejects foreign handles even when names and schema coincide
   ok    cli.typed CLI settles every allocation failure in declarations defaults parsing and help
   ok    cli.typed CLI shows inherited global constraints in subcommand help
+  ok    cli.typed defaults admit an explicit canonical text implementation
   ok    cli.typed descriptor aliases share defaults choices and program metadata
   ok    cli.typed range publication validates previously registered aliases and later aliases
   ok    cli.typed ranges preserve integer precision and refuse invalid defaults and inputs
@@ -2258,4 +2261,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2219 passed, 0 failed
+  non-GPU: 2222 passed, 0 failed

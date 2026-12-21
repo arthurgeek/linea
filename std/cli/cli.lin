@@ -417,8 +417,9 @@ fn append_constraint[A: Allocator](inout out: String[A], constraint: ConstraintH
     .Ok(())
 }
 
-fn checked_option_rendering[T: Parse + Display + Equatable + Release, A: Allocator](allocator: A, value: T, syntax_error: Str, changed_error: Str) -> Result[String[A], CliError] where carries(.Ok: allocator), carries(.Err: syntax_error, changed_error) {
-    defer let text = fmt.render_owned_in(allocator, value)?
+fn checked_option_rendering[T: Parse + fmt.CanonicalText + Equatable + Release, A: Allocator](allocator: A, value: T, syntax_error: Str, changed_error: Str) -> Result[String[A], CliError] where carries(.Ok: allocator), carries(.Err: syntax_error, changed_error) {
+    defer var text = String.new_in(allocator)
+    fmt.CanonicalText.write_canonical(value, &text)?
     let parsed = text.view().parse[T]() else |_| {
         return .Err(.InvalidValue(copy(syntax_error)))
     }
@@ -2438,15 +2439,15 @@ impl[A: Allocator] Command[A] {
 
     /// Declare a typed option with a checked default. The typed value must
     /// survive display and parsing unchanged. Its rendering is owned here.
-    pub fn typed_option_default[T: Parse + Display + Equatable + Release](inout self: Self, sink name: Str, sink long: Str, sink default: T, sink about: Str = "", sink short: Option[Str] = .None, global: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
+    pub fn typed_option_default[T: Parse + fmt.CanonicalText + Equatable + Release](inout self: Self, sink name: Str, sink long: Str, sink default: T, sink about: Str = "", sink short: Option[Str] = .None, global: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
         defer let initial = default
-        let text = checked_option_rendering[T, A](self.allocator, initial, "typed default cannot be parsed from its display", "typed default changes when parsed from its display")?
+        let text = checked_option_rendering[T, A](self.allocator, initial, "typed default cannot be parsed from its canonical text", "typed default changes when parsed from its canonical text")?
         &self.register_typed_option[T](name, long, about: about, short: short, required: false, global: global, rendered: .Some(text), validates: parses_value[T])
     }
 
     /// Bind a long switch spelling to a typed option's fixed value. All
     /// spellings of the same option share its supplied state and constraints.
-    pub fn fixed_alias[T: Parse + Display + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T) -> Result[(), CliError] where retains(self: field, spelling), carries() {
+    pub fn fixed_alias[T: Parse + fmt.CanonicalText + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T) -> Result[(), CliError] where retains(self: field, spelling), carries() {
         defer let selected = value
         let key = field.key()
         let slot = self.field_slot(key) else {
@@ -2459,7 +2460,7 @@ impl[A: Allocator] Command[A] {
         let definition = self.typed_index(key) else {
             return .Err(.InvalidValue("alias requires a typed option"))
         }
-        defer let text = checked_option_rendering[T, A](self.allocator, selected, "typed alias cannot be parsed from its display", "typed alias changes when parsed from its display")?
+        defer let text = checked_option_rendering[T, A](self.allocator, selected, "typed alias cannot be parsed from its canonical text", "typed alias changes when parsed from its canonical text")?
         // Rendering already proved that Parse reconstructs the same T. Only
         // additional registered constraints require a second check here.
         if self.typed[definition].choices.length() != 0 || self.typed[definition].range.is_some() {
@@ -4940,6 +4941,32 @@ test "typed CLI refuses defaults that change through display and parsing" {
     var cursor = ArgCursor.from_slice(input.as_slice())
     defer let matches = command.parse(&cursor).unwrap()
     testing.assert_eq(matches.value(field), .Ok(UInt64(7)), "refused default poisoned schema")
+}
+
+@(copyable, derive(Release, Equatable, Display))
+struct CustomCanonicalText {
+    number: UInt64,
+}
+
+impl text.Parse for CustomCanonicalText {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        .Ok(.{ number = text.parse[UInt64]()? })
+    }
+}
+
+impl fmt.CanonicalText for CustomCanonicalText {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        Display.fmt(self.number, &w)
+    }
+}
+
+test "typed defaults admit an explicit canonical text implementation" {
+    defer var command = Command.new("tool")
+    let field = &command.typed_option_default("count", "--count", default: CustomCanonicalText { number = 7 }).unwrap()
+    let input: [Str; 0] = []
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    defer let matches = command.parse(&cursor).unwrap()
+    testing.assert(matches.value(field).unwrap().number == 7, "custom canonical text changed the default")
 }
 
 test "typed CLI settles every allocation failure in declarations defaults parsing and help" {

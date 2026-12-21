@@ -1,3 +1,4 @@
+import std.fmt
 import std.mem
 
 // A plain field's type determines required versus optional extraction. The
@@ -46,7 +47,7 @@ pub fn inline_option[T: InlineValue](inout command: ArgumentCommand, name: Str, 
     &command.defer_inline_field(field)
 }
 
-pub fn inline_default_option[T: Parse + Display + Equatable + Release](inout command: ArgumentCommand, name: Str, long: Str, sink default: T, about: Str, short: Option[Str], global: Bool) -> Result[Field[T], CliError] where retains(command: name, long, about, short), carries(.Ok: name) {
+pub fn inline_default_option[T: Parse + fmt.CanonicalText + Equatable + Release](inout command: ArgumentCommand, name: Str, long: Str, sink default: T, about: Str, short: Option[Str], global: Bool) -> Result[Field[T], CliError] where retains(command: name, long, about, short), carries(.Ok: name) {
     let field = &command.typed_option_default[T](copy(name), copy(long), default: default, about: copy(about), short: copy(short), global: global)?
     &command.defer_inline_field(field)
 }
@@ -122,7 +123,7 @@ pub fn inline_pair[T: InlinePositionalPair](inout command: ArgumentCommand, name
     T.register(&command, names[0], names[1], about)
 }
 
-pub fn inline_aliases[T: Parse + Display + Equatable + Copyable + Release, let n: UInt64](inout command: ArgumentCommand, field: Field[T], aliases: [(Str, T); n]) -> Result[(), CliError] where retains(command: field, aliases), carries() {
+pub fn inline_aliases[T: Parse + fmt.CanonicalText + Equatable + Copyable + Release, let n: UInt64](inout command: ArgumentCommand, field: Field[T], aliases: [(Str, T); n]) -> Result[(), CliError] where retains(command: field, aliases), carries() {
     for read (spelling, value) in aliases {
         &command.fixed_alias(field, copy(spelling), copy(value))?
     }
@@ -461,6 +462,6 @@ impl[T] ArgumentMatches[T] {
 
 // Supplying the declared field type settles the associated value type before
 // checking the optional bound literals in a generated schema call.
-pub fn inline_range[T: InlineValue](inout command: ArgumentCommand, field: Field[T.Value], sink minimum: Option[RangeBound[T.Value]], sink maximum: Option[RangeBound[T.Value]]) -> Result[(), CliError] where T.Value: RangeValue + Display, carries() {
+pub fn inline_range[T: InlineValue](inout command: ArgumentCommand, field: Field[T.Value], sink minimum: Option[RangeBound[T.Value]], sink maximum: Option[RangeBound[T.Value]]) -> Result[(), CliError] where T.Value: RangeValue + fmt.CanonicalText, carries() {
     &command.range[T.Value](field, minimum: minimum, maximum: maximum)
 }
