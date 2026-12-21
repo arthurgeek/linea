@@ -27,10 +27,6 @@ examples/guest-book/
 │   └── page.lin
 ├── store/
 │   └── store.lin
-├── sqlite/
-│   ├── linea.json
-│   ├── shim.c
-│   └── sqlite.lin
 └── templates/
     ├── entry.html
     └── page.html
@@ -38,7 +34,7 @@ examples/guest-book/
 
 It is split into five layers:
 
-- `sqlite/` is a standalone library project that wraps SQLite's C API in linear
+- [`packages/sqlite/`](../../packages/sqlite/) is a standalone library project that wraps SQLite's C API in linear
   `Database` and `Statement` handles and a value error `sqlite.Error`.
 - `book/book.lin` is the application's storage module: it embeds `schema.sql`,
   opens the guest book, inserts signatures, and reads the newest entries.
@@ -51,8 +47,8 @@ It is split into five layers:
 
 ## The library trusted with C
 
-Only `examples/guest-book/sqlite/` talks to C. Its manifest in
-`examples/guest-book/sqlite/linea.json` declares a library named `sqlite`,
+Only `packages/sqlite/` talks to C. Its manifest in
+`packages/sqlite/linea.json` declares a library named `sqlite`,
 grants `extern` to its root module, compiles `shim.c` beside it, and links the
 system's `libsqlite3`:
 
@@ -73,7 +69,7 @@ that dependency to consent to the C declarations inside the library:
 ```json
 {
     "dependencies": {
-        "sqlite": { "path": "sqlite", "extern": true }
+        "sqlite": { "path": "../../packages/sqlite", "extern": true }
     }
 }
 ```
@@ -86,21 +82,21 @@ compiler refuses the manifest before compiling any source:
 error[M-Dependency]: the manifest of `sqlite` grants it `extern`, and this entry does not consent to it
  --> app/linea.json:1:21
   |
-1 | { "dependencies": { "sqlite": { "path": "$LINEA_ROOT/examples/guest-book ...
+1 | { "dependencies": { "sqlite": { "path": "$LINEA_ROOT/packages/sqlite ...
   |                     ^^^^^^^^ write `"extern": true` in this entry to trust the signatures it declares
 ```
 
-Two small helpers in `examples/guest-book/sqlite/shim.c` bridge C idioms that
+Small helpers in `packages/sqlite/shim.c` bridge C idioms that
 do not cross an `extern fn` signature directly: `SQLITE_TRANSIENT` is `(void
 (*)(void *))-1`, a sentinel function pointer that asks SQLite to copy bound
-text before returning; and `sqlite3_prepare_v2` reports uncompiled trailing SQL
+text and blobs before returning; and `sqlite3_prepare_v2` reports uncompiled trailing SQL
 through a `const char **` tail pointer, which the shim turns into a byte count.
 
-Inside `examples/guest-book/sqlite/sqlite.lin`, the C pointers `sqlite3 *` and
+Inside `packages/sqlite/sqlite.lin`, the C pointers `sqlite3 *` and
 `sqlite3_stmt *` are wrapped in `@(opaque, linear)` handle types and private
 `extern fn` declarations:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // A `sqlite3 *` connection pointer C allocated. `@opaque` keeps the address
 // inside this module, and `@linear` makes every connection reach
@@ -115,6 +111,11 @@ type DatabaseHandle = UInt64
 // must reach `sqlite3_finalize`.
 @(opaque, linear)
 type StatementHandle = UInt64
+
+// Native managed-transaction observation state. Its storage belongs to the
+// exclusive Database loan; the authorizer does not retain its address.
+@(opaque, linear)
+type GuardHandle = UInt64
 
 // `sqlite3_open_v2` writes the new `sqlite3 *` into `database` even when
 // opening fails, so the address arrives as a `UInt64` and is wrapped in
@@ -131,16 +132,33 @@ extern fn sqlite3_close_v2(sink database: DatabaseHandle) -> Int32
 extern fn sqlite3_errmsg(read database: DatabaseHandle) -> ffi.CText where borrows(database)
 ```
 
-Callers outside `sqlite` see only `Database` and `Statement`, which wrap those
-handles in `@(opaque, linear)` structs in `examples/guest-book/sqlite/sqlite.lin`:
+Callers outside `sqlite` use `Database`, `Transaction` and `Statement`. Their
+`@(opaque, linear)` structs keep the native handles private in `packages/sqlite/sqlite.lin`:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // A connection to a SQLite database file, or to one in memory. It must be
 // closed.
 @(opaque, linear)
 struct Database {
     handle: DatabaseHandle,
+    guard: Option[GuardHandle],
+    recovery_required: Bool,
+}
+
+// The callback receives a private, scoped capability rather than the
+// replaceable connection owner. The scope observation makes Transaction
+// non-Owned; no caller can construct, close, or release one.
+@(opaque, linear)
+struct Transaction {
+    database: Database,
+    scope: borrow UInt64,
+}
+
+impl Release for GuardHandle {
+    fn release(sink self: Self) {
+        sqlite_shim_guard_release(self)
+    }
 }
 
 // One compiled SQL statement, stepped a row at a time. It must be finished.
@@ -198,7 +216,13 @@ write `defer var statement` and let the statement finish on every return path.
 The SQLite wrapper also offers `execute_bound` to check the exact parameter
 count and execute a statement, and `query` to bind parameters, decode each
 owned row, and release all partially decoded rows if a later step fails.
-The application supplies its domain decoder:
+For ordinary records, `@derive(sqlite.DecodeRow)` and `query_rows` check the
+prepared projection width before execution, even if the query returns no rows.
+Each current row is decoded through its exact stored types and width. A
+nullable field uses `Option[T]`. A handwritten `DecodeRow` declares an expected
+width or explicitly accepts a dynamic projection. The
+application supplies its own domain decoder here, which also checks the
+supported range of a timestamp:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
@@ -207,9 +231,9 @@ The application supplies its domain decoder:
 // three move into the returned `Entry`. Out-of-range timestamps return
 // `BookError.InvalidTimestamp` rather than fabricating a current time.
 fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
-    defer let name = select.text(0)?
-    defer let message = select.text(1)?
-    let seconds = select.integer(2)?
+    defer let name = select.get[String](0)?
+    defer let message = select.get[String](1)?
+    let seconds = select.get[Int64](2)?
     let signed = time.Timestamp.from_unix(seconds, 0) else {
         return .Err(.InvalidTimestamp(seconds))
     }
@@ -217,7 +241,28 @@ fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
 }
 ```
 
-and in `Book.newest`:
+The wrapper's `transaction` operation also owns commit and rollback around a
+callback. The callback receives an exclusive `Transaction` capability whose
+borrowed scope prevents replacement or escape. It exposes SQL operations while
+the wrapper owns the underlying connection, and its authorizer refuses
+transaction-control and savepoint SQL. SQLite can also roll back implicitly,
+for example through an `OR ROLLBACK` conflict or a trigger's `RAISE(ROLLBACK)`.
+The wrapper checks the native autocommit state before and after executing
+statements, including prepared statements. If SQLite has rolled back, further
+SQL in that managed callback is refused, even if the callback handled the
+original error. `TransactionError.Aborted` retains that first SQLite failure,
+any independent callback failure and any guard restoration failure. There is
+no redundant rollback when SQLite has already settled the transaction.
+
+The authorizer is removed before ordinary settlement, so manual transactions
+and savepoints outside the wrapper remain available. A failed restoration or
+rollback marks the connection as requiring recovery, which the caller can
+observe with `requires_recovery()`. SQL and timeout changes then fail with
+`RecoveryRequired`; close the connection to settle its native state. A clean
+implicit rollback remains reusable. `is_autocommit()` reports the native
+transaction state. A single signature is already one atomic INSERT.
+
+The query uses that decoder in `Book.newest`:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
@@ -235,10 +280,10 @@ and in `Book.newest`:
 
 When SQLite refuses an operation, `sqlite3_errmsg` points into memory owned by
 the connection. `sqlite.Error` copies that sentence into an owned `String` as
-soon as the failure happens, in `examples/guest-book/sqlite/sqlite.lin`, so the
+soon as the failure happens, in `packages/sqlite/sqlite.lin`, so the
 error value outlives the statement and connection:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // Why SQLite, or this wrapper, refused an operation. `Refused` carries a
 // `String` copied from `sqlite3_errmsg` when the failure happened, so the
@@ -247,6 +292,10 @@ error value outlives the statement and connection:
 pub enum Error {
     Refused(Int32, String[mem.SystemAllocator]),
     NullColumn(UInt32),
+    ColumnType(UInt32, ColumnKind, ColumnKind),
+    ColumnCount(UInt64, UInt64),
+    UnknownColumnType(Int32),
+    NaNParameter(UInt32),
     NotUtf8(UInt32),
     InteriorNul(UInt64),
     TooLong,
@@ -259,6 +308,8 @@ pub enum Error {
     EmptySql,
     SingleThreaded,
     InvalidName,
+    TransactionRolledBack,
+    RecoveryRequired,
 }
 ```
 
@@ -307,7 +358,7 @@ CREATE TABLE IF NOT EXISTS entries (
 In `examples/guest-book/page/page.lin`, the HTML templates `templates/page.html`
 and `templates/entry.html` are embedded the same way. Placeholders are written
 `{{name}}` with double braces so the CSS rules in `page.html` keep their single
-braces. Each field passed to `fill` is tagged as `Text`, `Timestamp`, or `Entries`,
+braces. Each field passed to `fill` is tagged as `Text`, `Path`, `Timestamp`, or `Entries`,
 and `Page` implements `Display` so `http.html(request, Page { ... })` streams
 the entire page and all entries in a single pass:
 
@@ -316,6 +367,7 @@ the entire page and all entries in a single pass:
 // What replaces a `{{field}}` placeholder in a template:
 // - `Text` is text a visitor wrote, a cookie, or a SQLite column; `fill` writes
 //   it through `html.escape`, so `<`, `>`, `&`, `"` and `'` become entities.
+// - `Path` is a checked local URL written safely into a quoted attribute.
 // - `Timestamp` is a UTC timestamp, formatted directly as RFC 3339.
 // - `Entries` is the slice of guest-book signatures; `fill` expands each row
 //   through `entry_template` directly into the writer, with every column
@@ -323,6 +375,7 @@ the entire page and all entries in a single pass:
 @(copyable, derive(Debug))
 enum Value {
     Text(Str),
+    Path(html.LocalPath),
     Timestamp(time.Timestamp),
     Entries(Slice[Entry]),
 }
@@ -355,6 +408,7 @@ fn fill[W: Writer](inout w: W, template: Str, fields: [Field; 3]) -> Result[(), 
                 found = true
                 match read field.value {
                     Text(text) => html.escape(&w, text)?,
+                    Path(path) => path.fmt(&w)?,
                     Timestamp(stamp) => stamp.fmt(&w)?,
                     Entries(entries) => for read entry in entries {
                         fill(
@@ -391,7 +445,7 @@ itself:
 // `Display` without building an intermediate `entries` string.
 @(copyable, derive(Debug))
 pub struct Page {
-    action: Str,
+    action: html.LocalPath,
     name: Str,
     entries: Slice[Entry],
 }
@@ -402,7 +456,7 @@ impl Display for Page {
             &w,
             page_template,
             [
-                Field { name = "action", value = .Text(copy(self.action)) },
+                Field { name = "action", value = .Path(copy(self.action)) },
                 Field { name = "name", value = .Text(copy(self.name)) },
                 Field { name = "entries", value = .Entries(copy(self.entries)) },
             ],
@@ -411,9 +465,10 @@ impl Display for Page {
 }
 ```
 
-Every visitor string — the name, the message, the timestamp read from SQLite,
-and the remembered `name` cookie — reaches `fill` as `Text`, so `html.escape`
-escapes it.
+The name, message and remembered `name` cookie reach `fill` as `Text`, with
+`html.escape` applying the quoted attribute and text rules. Timestamps use the
+UTC formatter. The action has the checked `html.LocalPath` type for a quoted
+URL attribute.
 
 ## One system-thread database owner
 
@@ -651,7 +706,7 @@ fn routes() -> Result[http.Router[()], Str] {
 }
 
 fn main() -> UInt8 {
-    let _ = http.listen_and_serve(net.loopback(8080), routes) else |_| {
+    let _ = http.listen_and_serve(net.Address.loopback(8080), routes) else |_| {
         return 1
     }
     0
@@ -662,7 +717,7 @@ fn main() -> UInt8 {
 error[T-Bound]: `R.Error` requires `Owned`, and `Str` can carry a borrow: it holds a view of storage it does not own
    --> routes_from_a_file.lin:9:18
     |
-9   |     let _ = http.listen_and_serve(net.loopback(8080), routes) else |_| {
+9   |     let _ = http.listen_and_serve(net.Address.loopback(8080), routes) else |_| {
     |                  ^^^^^^^^^^^^^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds
    ::: std/http/serve.lin
 987 | ... ler: Handler[(), mem.SystemAllocator] + Observer + Release, R.Error: Owned + Isolated + Release {
@@ -752,7 +807,7 @@ message comes from a `<textarea>`, so its line breaks and tabs are kept, and
 the page shows them with `white-space: pre-wrap`. Bidirectional controls such
 as U+202E, which would make a name display reversed, are refused in both. A
 browser sends each line break as CRLF but its `maxlength` counts it once, so
-`with_lf_line_breaks` turns every CRLF and lone CR into LF before the message
+`Str.normalized_lf_in` turns every CRLF and lone CR into LF before the message
 is counted and stored:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
@@ -760,7 +815,7 @@ is counted and stored:
 // Whether `text` holds a character that does not belong in a signature. A
 // name is one line, so it holds no control character. A message comes from a
 // `<textarea>`, whose tabs and line breaks are kept: `\t` and `\n` are allowed
-// there, after `with_lf_line_breaks` has turned every CR into LF. Refused in
+// there, after line ending normalization has turned every CR into LF. Refused in
 // both are the C0 controls below U+0020, DEL (U+007F), the C1 controls U+0080
 // to U+009F, the line and paragraph separators U+2028 and U+2029, the
 // bidirectional controls U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069,
@@ -781,30 +836,6 @@ fn holds_disallowed_character(text: Str, keeps_line_breaks: Bool) -> Bool {
     false
 }
 
-// A browser sends each line break in a `<textarea>` as CRLF, and the form's
-// `maxlength` counts it as one character. `with_lf_line_breaks` writes every
-// CRLF, and every lone CR, as LF, so a message is counted and stored with one
-// character per line break.
-fn with_lf_line_breaks[A: Allocator](allocator: A, text: Str) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
-    defer var written = String.new_in(allocator)
-    var start: UInt64 = 0
-    var at: UInt64 = 0
-    while at < text.length() {
-        if text.byte(at).unwrap() == 13 {
-            &written.append(text.slice(start, at).unwrap())?
-            &written.append("\n")?
-            at += 1
-            if at < text.length() && text.byte(at).unwrap() == 10 {
-                at += 1
-            }
-            start = at
-        } else {
-            at += 1
-        }
-    }
-    &written.append(text.slice(start, text.length()).unwrap())?
-    .Ok(written)
-}
 ```
 
 `sign` itself reads:
@@ -816,7 +847,7 @@ fn sign(inout ctx: Ctx, form: http.Form[Signature], request: http.Request) -> Re
         return .Err(http.error(request, .Forbidden, "a signature is accepted only from this guest book's own page"))
     }
     let name = form.value.name.trim_ascii()
-    let message_text = with_lf_line_breaks(request.allocator(), form.value.message.trim_ascii())?
+    let message_text = form.value.message.trim_ascii().normalized_lf_in(request.allocator())?
     let message = message_text.view()
     if name.length() == 0 || message.length() == 0 {
         return .Err(http.error(request, .UnprocessableContent, "a signature needs a name and a message"))
@@ -897,23 +928,18 @@ fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteErro
 
 
 The serving factory carries its captured client's dependency into every handler.
-`listen_and_serve` joins the workers before `Store` is released:
+`listen_and_serve` joins the workers before `Store` is released. The argument
+record derives `cli.Arguments` with one required UInt16 port, supplying generated
+help and usage through the standard argument parser:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
 fn main() -> UInt8 {
-    let port_arg = env.args().at(1) else {
-        io.eprintln("usage: guest-book PORT")
-        return 64
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
-    if env.args().count() > 2 {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
-    let port = port_arg.parse[UInt16]() else |_| {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
+    let port = options.port
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
     // Client sockets and readiness registrations need two descriptors each.
@@ -952,7 +978,7 @@ fn main() -> UInt8 {
             },
         )
     }
-    let _ = http.listen_and_serve(net.loopback(port), serving, limits: limits(), on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving, limits: limits(), on: execution) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
         return 1

@@ -340,12 +340,20 @@ pub const RawAccesses = struct {
     environment_count: DeclId = .none,
     environment_entry: DeclId = .none,
     stride: DeclId = DeclId.none,
+    slot_relocate_rows: DeclId = .none,
+    row_relocate_runtime: DeclId = .none,
+    /// A private, process-local witness for a concrete type. Lowering
+    /// uses the settled monomorphized TypeId without forming an address.
+    type_identity: DeclId = DeclId.none,
+    refinement_text: DeclId = DeclId.none,
     slot_column_extent: DeclId = .none,
     slot_relocate_columns: DeclId = .none,
     slot_take_columnar: DeclId = .none,
     slot_put_columnar: DeclId = .none,
     slot_empty_columnar: DeclId = .none,
     vec_reserve: DeclId = .none,
+    vec_reserve_growing: DeclId = .none,
+    vec_reserve_empty: DeclId = .none,
     vec_reserve_columnar: DeclId = .none,
     storage_reserve_columns: DeclId = .none,
     vec_push: DeclId = .none,
@@ -570,12 +578,18 @@ pub const RawAccesses = struct {
             .argument_span = rawAccessDecl(program, ast, "argument_span", 1),
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
+            .slot_relocate_rows = rawAccessDecl(program, ast, "slot_relocate_rows", 3),
+            .row_relocate_runtime = moduleFunction(program, ast, "mem", runtime_symbols.storage_relocate_rows),
+            .type_identity = rawAccessDecl(program, ast, "slot_type_identity", 1),
+            .refinement_text = rawAccessDecl(program, ast, "slot_refinement_text", 1),
             .slot_column_extent = rawAccessDecl(program, ast, "slot_column_extent", 2),
             .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
             .slot_take_columnar = rawAccessDecl(program, ast, "slot_take_columnar", 5),
             .slot_put_columnar = rawAccessDecl(program, ast, "slot_put_columnar", 5),
             .slot_empty_columnar = rawAccessDecl(program, ast, "slot_empty_columnar", 1),
             .vec_reserve = memberOf(program, ast, "mem", "Vec", "reserve"),
+            .vec_reserve_growing = memberOf(program, ast, "mem", "Vec", "reserve_growing"),
+            .vec_reserve_empty = memberOf(program, ast, "mem", "Vec", "reserve_empty"),
             .vec_reserve_columnar = memberOf(program, ast, "mem", "Vec", "_reserve_columnar"),
             .storage_reserve_columns = memberOf(program, ast, "mem", "Storage", "reserve_columns"),
             .vec_push = memberOf(program, ast, "mem", "Vec", "push"),
@@ -992,6 +1006,7 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"release_kept_bytes"}, .allowed = &.{"task_slot_start"}, .message = "a kept task body's bytes are released only through `task.Slot.start`'s release callback", .help = task_help },
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
+        .{ .decls = &.{"slot_relocate_rows"}, .allowed = &.{"vec_reserve_growing"}, .message = "only vector reservation transfers an entire live row prefix before retiring its old storage", .help = "use vector reserve" },
         .{ .decls = &.{"slot_release_is_empty"}, .allowed = &.{"release_from"}, .message = "only the vector's release walk uses a proof about its selected element release", .help = "use the vector's release or truncate operation" },
         .{ .decls = &.{ "take", "put", "place", "span", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
         .{ .decls = &.{"storage_dispose"}, .allowed = &slot_disposal_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the allocation owner's own operations" },
@@ -1166,7 +1181,7 @@ pub const RawAccesses = struct {
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_relocate_rows or d == self.type_identity or d == self.refinement_text or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

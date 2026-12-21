@@ -1,0 +1,16 @@
+import std.cli
+
+@derive(Release, cli.Commands)
+enum Action { Show }
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.subcommand
+    @cli.option("--command")
+    command: Action,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { command = .Show }
+    0
+}

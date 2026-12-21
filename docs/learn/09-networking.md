@@ -68,7 +68,7 @@ fn exchange(inout client: net.Connection, inout server: net.Connection) -> Resul
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -113,9 +113,9 @@ client received: pong
 
 ### What the program does
 
-- `net.listen(net.loopback(0))` listens on 127.0.0.1. Port 0 asks the
+- `net.listen(net.Address.loopback(0))` listens on 127.0.0.1. Port 0 asks the
   operating system for any free port, and `local_address()` says which one it
-  chose. `net.any(port)` listens on every interface instead, and
+  chose. `net.Address.any(port)` listens on every interface instead, and
   `net.Address.parse("10.0.0.5:80")` reads an address from text.
 - `net.connect(address)` connects. The operating system holds the new
   connection in a queue until the listener accepts it, which is why one
@@ -183,7 +183,7 @@ import std.io
 import std.net
 
 fn main() -> UInt8 {
-    let address = net.loopback(0)
+    let address = net.Address.loopback(0)
     let listener = net.listen(address) else |error| {
         io.eprintln("cannot listen on {address}: {error}")
         return 1
@@ -283,7 +283,7 @@ fn welcome(sink connection: net.Connection, peer: net.Address) {
 }
 
 fn main() -> UInt8 {
-    var listener = net.listen(net.loopback(0)) else |error| {
+    var listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -377,7 +377,7 @@ fn hang_up(sink connection: net.Connection, _: net.Address) {
 }
 
 test "serve stops after the connections it was given" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     // Both clients connect first; the kernel holds them until `serve` accepts.
     let first = net.connect(address).unwrap()
@@ -430,7 +430,10 @@ what a client sends, and the client that talks to it. `serve` listens, accepts
 one client at a time, echoes it and closes its connection. Each step that can
 fail has one `let ... else` that reports the failure and leaves, and each
 resource is closed in exactly one place: the listener in `serve`, and the
-connection in `accept_clients`, after `echo` has borrowed it.
+connection in `accept_clients`, after `echo` has borrowed it. This chapter
+writes the command schema using the imperative builder to demonstrate
+its variadic positional API. The shipped example's derived command record
+uses the same parser through `cli.VariadicTextPositional`.
 
 <!-- guide: check the program is a server and a client started from the command line -->
 ```linea
@@ -486,13 +489,8 @@ fn main() -> UInt8 {
             return cmd.report(env.args(), error)
         }
         // `clients` is optional: without it the server serves for ever.
-        let clients: UInt64 = if sub.matches.positional("clients").is_some() {
-            let count: UInt64 = sub.matches.get_positional("clients") else |error| {
-                return cmd.report(env.args(), error)
-            }
-            count
-        } else {
-            UInt64.max
+        let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
+            return cmd.report(env.args(), error)
         }
         return serve(port, clients)
     }
@@ -509,10 +507,10 @@ fn main() -> UInt8 {
     cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
 }
 
-fn serve(port: UInt16, clients: UInt64) -> UInt8 {
+fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -536,11 +534,11 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
 }
 
-// Echo clients one at a time until `clients` have been served, and answer
-// whether accepting never failed.
-fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
-    var served: UInt64 = 0
-    while served < clients {
+// Echo clients one at a time, optionally stopping after a fixed count.
+// This loop demonstrates accepting and closing connections explicitly.
+fn accept_clients[L: Acceptor](inout listener: L, clients: Option[UInt64]) -> Bool {
+    var remaining = copy(clients)
+    while remaining != .Some(0) {
         // `Accepted` holds the connection and the address of the client, and
         // the pattern takes both out of it as soon as `accept` succeeds.
         let Accepted { connection, address } = &listener.accept() else |error| {
@@ -551,7 +549,10 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
         match open.close() { _ => () }
-        served += 1
+        remaining = match read remaining {
+            Some(count) => .Some(count - 1),
+            None => .None,
+        }
     }
     true
 }
@@ -574,7 +575,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
 }
 
 fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -667,6 +668,10 @@ error: missing required argument 'message'
 usage: tcp_echo send <port> <message>...
 
 send messages to an echo server
+
+arguments:
+  <port>             server port to connect to
+  <message>...       messages to send
 ```
 
 An option `tcp_echo` does not declare, written before `send`, is refused before
@@ -708,7 +713,7 @@ of its connection handler:
 <!-- guide: excerpt examples/bounded_echo.lin -->
 ```linea
     var bounded = connection
-    &bounded.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(bounds.session_ms)))
+    &bounded.set_deadline(time.Deadline.after(bounds.session))
 ```
 
 Run it the same way. It takes its port with a `--port` flag, and its log goes
@@ -763,7 +768,7 @@ use io.Reader
 use net.Accepted
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
 
     // Nobody has connected yet, so this accept gives up once its deadline,
@@ -806,6 +811,14 @@ answers how long is left, zero once it has passed, and `.None` for
 deadlines comes first, for a step that has a limit of its own but must still
 finish when the whole exchange must.
 
+A `time.Duration` stores nanoseconds in a `UInt64`. Use
+`Duration.checked_from_seconds(value)` or `checked_from_milliseconds(value)`
+when reading a user-supplied duration. Each answers an `Option[Duration]`
+and refuses a length that cannot fit; the direct constructors trap on
+overflow. A checked duration can still extend past the monotonic clock's
+range, where `Deadline.after` answers `time.never`. Network and HTTP timeout
+settings treat zero or an unrepresentable duration as no limit.
+
 ### Retrying until the deadline
 
 A service that is still starting refuses connections for a moment, and a
@@ -823,7 +836,7 @@ import std.time
 
 fn main() -> Result[UInt8, io.IoError] {
     // Listen on a free port and close it, so nothing listens there.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let address = listener.local_address().unwrap()
     listener.close()?
 
@@ -903,8 +916,8 @@ test "a silent client is given up on after thirty seconds" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (arrived, waited) = &sim.run(
         |inout _| {
-            var listener = net.listen(net.loopback(80)).unwrap()
-            let client = net.connect(net.loopback(80)).unwrap()
+            var listener = net.listen(net.Address.loopback(80)).unwrap()
+            let client = net.connect(net.Address.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
             let started = time.Instant.now()
@@ -1074,7 +1087,7 @@ fn serve(port: UInt16) -> UInt8 {
     // whose router is refused ends serving before a connection is accepted.
     // One `else` handles a failure to listen, a refused route and a failure
     // while serving.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1188,7 +1201,7 @@ fn main() -> UInt8 {
     // at once until it fails, then joins every serving task and closes the
     // listener, whichever way it stopped. One `else` handles a failure to
     // listen, a refused route and a failure to serve.
-    let _ = http.listen_and_serve(net.loopback(8080), serving_router) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(8080), serving_router) else |error| {
         io.eprintln("{error}")
         return 1
     }
@@ -1697,7 +1710,7 @@ fn main() -> UInt8 {
     }
     // `listen_and_serve_with` keeps `App` in an owning task while serving and
     // hands it back when serving ends.
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -1779,13 +1792,52 @@ are its extractors, named in the handler's signature as axum names them.
 
 For a handler that only transforms a body into a JSON reply, the route can
 register `http.text_to_json(transform)` or `http.json_to_json(transform)`.
-The transform takes either text or a typed decoded document and returns a
-`json.Encode` value. The adapters preserve the request's body limits,
-settle the values they extract and encode, and report the existing body and
-JSON refusals before the transform runs. See
-[Word Count Server](../../examples/word_count_server.lin) and
-[Hello HTTP](../../examples/hello_http.lin). In tests, `&sent.send(&router)`
+For text, the transform reads a `Str`; for JSON, its input implements
+`json.Decode[mem.Handle[P]]` and `Release` for the router's arena parent `P`.
+Its output implements both `json.Encode` and `Release`. The output can own
+its storage or borrow the decoded input through a checked function contract.
+The adapter serializes the output before releasing it, then releases the
+input. Admission, body reads, UTF-8 and JSON refusals use the same checks as
+`http.Json`, and a JSON transform does not prepare form fields.
+
+`http.JsonTransform` gives an independent named callable and a callable
+borrowing its decoded input a common endpoint interface with explicit `Input`
+and `Output` types. A read-only transform object can implement the trait to
+retain configuration. A captured anonymous closure's concrete type does not
+implement this trait. The original `text_to_json` takes a function pointer,
+so it accepts independent and input-borrowing functions and refuses capturing
+closures. Both adapter wrapper types are opaque but can be returned by a
+factory and passed to a router.
+
+For a transform returning `Result[T, E]`, register `http.text_to_json_result`
+or `http.json_to_json_result` with an explicit `on_error` function mapping
+`E` to an HTTP `Status`. The mapper reads the error; the adapter releases it
+on return. A success is serialized as JSON, and a domain failure produces
+an HTTP error with the selected status. The fallible text adapter also accepts
+a generic read callable with safely retained captures. Use an exhaustive
+match in the mapper to select the status for each domain error. Transport and
+decoding failures take their existing statuses before the transform runs.
+
+The [Word Count Server](../../examples/word_count_server.lin) registers its
+ordinary counting function directly through the adapter:
+
+<!-- guide: excerpt examples/word_count_server.lin -->
+```linea
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /count", http.text_to_json(counted))?
+    .Ok(router)
+}
+```
+
+[Hello HTTP](../../examples/hello_http.lin) uses `json_to_json` for a reply
+that borrows the decoded input. In tests, `&sent.send(&router)`
 sends to a stateless router; use `send_to` when the test lends application state.
+`http.expect_response` checks the returned response's status and can check
+its text body and content type. `http.expect_handler_error` checks a handler's
+refusal and optionally its message. `http.expect_request_error` consumes the
+request-construction result to check a pre-dispatch refusal. A returned
+response with an error status and a handler refusal stay distinct.
 
 `http.Path`, `http.Query`, `http.Json` and `http.Form` wrap the value they
 read, so a handler writes `query.value.days`. A type that implements
@@ -2227,7 +2279,9 @@ may capture nothing that must be released.
 What `write` produces is buffered and sent 4 KiB at a time. A body that paces
 itself — a line now, the next a second later — calls `body.flush()` to send
 each line before it waits. The [countdown server](../../examples/countdown-server/main.lin)
-counts down to a launch this way. Its handler checks the count and streams:
+counts down to a launch this way. Its handler converts the path number to a
+refined countdown, preserving the HTTP error message if the value is out of
+range. Only a checked countdown reaches the streaming body:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
@@ -2235,11 +2289,10 @@ counts down to a launch this way. Its handler checks the count and streams:
 // number before `countdown` runs, and the router answers 400 when it is not
 // one. `.value` is the number.
 fn countdown(inout app: App, path: http.Path[UInt64], request: http.Request) -> Result[http.Response, http.Error] {
-    let seconds = path.value
-    if seconds < 1 || seconds > longest_countdown {
-        return .Err(http.error(request, .BadRequest, "{seconds} is not a count from 1 to {longest_countdown}"))
+    let seconds = CountdownSeconds?(path.value) else {
+        return .Err(http.error(request, .BadRequest, "{path.value} is not a count from 1 to 10"))
     }
-    app.logger.info("starting a countdown", log.field("seconds", seconds))
+    app.logger.info("starting a countdown", log.field("seconds", path.value))
     http.stream(request, [sink seconds] |inout body| count_down(seconds, &body))
 }
 ```
@@ -2248,9 +2301,10 @@ and the body writes one line a second:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
-fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.Error] {
+fn count_down(count: CountdownSeconds, inout body: http.BodyWriter) -> Result[(), http.Error] {
+    let read CountdownSeconds(seconds) = count
     let tick = time.Duration.from_seconds(1)
-    // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
+    // `seconds..0` counts down to 1.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
         let _ = &body.flush()?
@@ -2389,7 +2443,7 @@ standard ones, so struct update changes only what you write. In
 <!-- guide: edit stations.lin 162 let finished =… -->
 ```linea
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
-    let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
 ```
 
 Each request is served from an arena carved from the system allocator. To
@@ -2433,7 +2487,7 @@ fn stock(request: http.Request, inout incoming: http.RequestBody) -> Result[http
     let _ = borrow incoming
     let half_second = time.Deadline.after(time.Duration.from_milliseconds(500))
     let deadline = request.deadline().earlier(half_second)
-    match net.connect(net.loopback(7000), deadline: deadline) {
+    match net.connect(net.Address.loopback(7000), deadline: deadline) {
         Ok(connection) => {
             match connection.close() { _ => () }
             http.text(request, "the inventory service is up\n")
@@ -2584,7 +2638,7 @@ fn fetch(address: net.Address) -> String {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let client = task.start(
@@ -2676,7 +2730,7 @@ use tls.OpenFailure
 fn main() -> UInt8 {
     // The listener's queue completes the TCP connection, but nothing reads
     // the client's hello, so the server never answers it.
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let connection = net.connect(listener.local_address().unwrap()).unwrap()
     let client = tls.ClientConfig.open().unwrap()
     let opened = tls.Stream.connect(client, connection, server_name: "localhost", deadline: time.Deadline.after(time.Duration.from_milliseconds(100)))
@@ -2755,7 +2809,7 @@ fn main() -> UInt8 {
         return 1
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(8443), routed, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(8443), routed, tls: .Some(borrow config))
     config.close()
     let _ = served else |error| {
         io.eprintln("{error}")
@@ -2954,7 +3008,9 @@ Both run the same handler; what differs is who owns the process.
 
 The [party RSVP](../../examples/party_rsvp.lin) example is a complete CGI
 program: an HTML form, a reply checked and confirmed as JSON, and a date read
-with `env.variable`. [A guest book](12-a-guest-book.md) builds a complete web
+with `env.variable`. It checks and escapes its form action using
+[`html.LocalPath`](08-text.md#escaping-text-for-html) before writing the server's
+`SCRIPT_NAME` into the page. [A guest book](12-a-guest-book.md) builds a complete web
 application that runs both ways and stores its entries in SQLite.
 
 ## Calling a service with `http.Client`
@@ -3016,7 +3072,7 @@ fn ask(port: UInt16) -> Result[(), http.ClientError] {
 
 fn main() -> UInt8 {
     // Port 0 asks the operating system for any free port.
-    let listener = net.listen(net.loopback(0)) else |error| {
+    let listener = net.listen(net.Address.loopback(0)) else |error| {
         io.eprintln("cannot listen: {error}")
         return 1
     }
@@ -3054,6 +3110,20 @@ idle connections: 1
 ```
 
 Reading it from the top:
+
+For a URL built from application data, use the request's `with_path_segment`
+and `with_query` operations; both accept unencoded input and percent-encode
+it before it becomes part of the request. `with_scoped_bearer(origin, token)`
+adds a bearer credential only to its configured origin, and requires an
+explicit `allow_plaintext: true` for HTTP. A JSON response can be read with
+`&client.read_json[Reply](response, max_bytes: ...)`, after checking the
+status; this settles the response and distinguishes read and decode failures.
+The `http.LinkPages` cursor follows relative or absolute next links up to a
+page limit, using a request factory supplied at each `next`. It keeps one
+next URL, resolves it against the actual response URL, and returns a response
+for the caller to settle through its client. See the
+[GitHub Issues example](../../examples/github-issues/main.lin) for a complete
+report that uses these operations.
 
 - `http.ClientRequest.new("GET", url)` builds a request; the URL is any value
   that displays as one, so an interpolation names it. Each `with_header`
@@ -3236,7 +3306,7 @@ fn ask(port: UInt16) -> Result[String, http.ClientError] {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let config = tls.ServerConfig.open(certificate, private_key).unwrap()
     let asking = task.start(
@@ -3289,7 +3359,10 @@ The [GitHub issues](../../examples/github-issues/main.lin) example is a
 client for a real API: a token from the environment, pages followed through
 the `Link` header, the rate limit read from the response's headers, and tests
 that run against a local server answering recorded responses, over HTTP and
-over HTTPS. The [link
+over HTTPS. The environment token is scoped to GitHub’s HTTPS origin by
+default. A custom HTTPS origin needs `--trust-api`; HTTP cannot receive
+the environment token. A failed Link paginator reports the same terminal
+error until released. The [link
 checker](../../examples/link-checker/main.lin) checks many links at once, one
 client per task, through `task.lazy_map`, and reports each link as its check
 finishes with `order: .Completion`.
@@ -3357,7 +3430,9 @@ Handlers are ordinary functions, so they are tested by calling them:
 [Testing](10-testing.md#testing-a-server) shows how. The [JSON echo
 server](../../examples/http-json-echo/main.lin) puts everything here together,
 and the [calendar export](../../examples/calendar-export/main.lin) streams a
-year of dates as CSV.
+year of dates as CSV. Its checked `time.dates_in_year(year)` iterator visits
+each Gregorian date in order, including leap days, without allocating a
+collection of dates.
 
 Next: [Testing](10-testing.md) — tests, helpers, allocation failures and
 servers.

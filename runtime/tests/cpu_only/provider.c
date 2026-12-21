@@ -1,8 +1,13 @@
 #include "../../gpu.h"
 #include <assert.h>
 #include <errno.h>
+#include <stdint.h>
+
+unsigned long linea_claim_identity(void);
 
 int main(void) {
+    const uint64_t identity = linea_claim_identity();
+    assert(identity != 0 && linea_claim_identity() > identity);
     assert(linea_gpu_open() == -ENODEV);
     assert(linea_gpu_supports_int64(0) == 0);
     assert(linea_gpu_arena_new(0, 0) == -ENODEV);

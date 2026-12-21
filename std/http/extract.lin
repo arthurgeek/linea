@@ -421,27 +421,41 @@ impl[T] Extracted for Json[T] {
 
 impl[P: Allocator, T: json_format.Decode[mem.Handle[P]]] Extract[P] for Json[T] {
     fn extract(request: Request[P]) -> Result[Json[T], Error[P]] {
-        if !is_json(request.header("Content-Type")) {
-            return .Err(error(request, .UnsupportedMediaType, "expected a JSON body, sent with `Content-Type: application/json`"))
-        }
-        let body = request.text() else |_| {
-            return .Err(error(request, .BadRequest, "the body is not UTF-8"))
-        }
-        let decoded: Result[T, json_format.DecodeError[mem.Handle[P]]] = json_format.decode_in(request.allocator(), body)
-        match decoded {
-            Ok(value) => .Ok(.{ value }),
-            Err(failure) => {
-                let status = decode_status(failure)
-                let refused: Error[P] = if status == Status.InternalServerError {
-                    Error.new(status)
-                } else {
-                    error(request, status, failure)
-                }
-                failure.release()
-                return .Err(refused)
-            },
-        }
+        require_json_content_type(request)?
+        let value: T = decode_json_bytes(request, request.body())?
+        .Ok(.{ value })
     }
+}
+
+// Decode materialized bytes with the same UTF-8, syntax, shape and allocation
+// errors whether the caller is an extractor or a typed body adapter.
+fn decode_json_bytes[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request: Request[P], bytes: mem.Slice[UInt8]) -> Result[T, Error[P]] where carries(request) {
+    let body = Str.from_bytes(bytes) else |_| {
+        return .Err(error(request, .BadRequest, "the body is not UTF-8"))
+    }
+    let decoded: Result[T, json_format.DecodeError[mem.Handle[P]]] = json_format.decode_in(request.allocator(), body)
+    match decoded {
+        Ok(value) => .Ok(value),
+        Err(failure) => {
+            let status = decode_status(failure)
+            let refused: Error[P] = if status == Status.InternalServerError {
+                Error.new(status)
+            } else {
+                error(request, status, failure)
+            }
+            failure.release()
+            .Err(refused)
+        },
+    }
+}
+
+// Typed adapters never need form fields or a second request view. Read the
+// same cached body bytes once and retain the decoder's request-arena lifetime.
+fn read_json_body[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request: Request[P], inout body: RequestBody[P]) -> Result[T, Error[P]] where carries(request), retains(body: body) {
+    body.check_admission()?
+    require_json_content_type(request)?
+    let bytes = &body.read_all(request)?
+    decode_json_bytes(request, bytes)
 }
 
 test "json refuses a body that is not utf8" {
@@ -457,6 +471,15 @@ test "json refuses a body that is not utf8" {
     }
     testing.assert_eq(refused.status(), Status.BadRequest, "the refusal changed its status")?
     testing.assert_eq(refused.message(), Option.Some("the body is not UTF-8"), "the refusal changed its message")?
+    .Ok(())
+}
+
+// One media-type check serves both materialized extractors and typed adapters
+// that can refuse an unrelated body before reading or preparing it.
+fn require_json_content_type[P: Allocator](request: Request[P]) -> Result[(), Error[P]] where carries(.Err: request) {
+    if !is_json(request.header("Content-Type")) {
+        return .Err(error(request, .UnsupportedMediaType, "expected a JSON body, sent with `Content-Type: application/json`"))
+    }
     .Ok(())
 }
 

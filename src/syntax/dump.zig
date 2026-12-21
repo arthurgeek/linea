@@ -165,7 +165,16 @@ fn dumpDecl(
         try w.writeAll("\n");
     }
 
+    for (ast.siteAnnotations(ast.declAnnotationRange(id))) |annotation| {
+        try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
+    }
+
     for (ast.declVariants(id)) |v| {
+        if (v.display != .none) {
+            try indent(w, depth + 1);
+            try w.writeAll("@display\n");
+            try dumpExpr(w, ast, offsets, v.display, depth + 2);
+        }
         try indent(w, depth + 1);
         // The payload appears only where one was written, so an enum that
         // carries nothing prints what it always printed.
@@ -176,6 +185,7 @@ fn dumpDecl(
             try w.print("variant \"{s}\" :", .{ast.tokenText(v.name)});
             for (carried) |f| {
                 try w.writeByte(' ');
+                if (f.from_marker != .none) try w.writeAll("@from ");
                 try dumpWrittenType(w, ast, f.written);
             }
             try w.writeAll("\n");
@@ -251,10 +261,16 @@ fn dumpDecl(
     }
 
     for (ast.declFields(id)) |f| {
+        for (ast.siteAnnotations(f.annotations)) |annotation| try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         try indent(w, depth + 1);
         try w.print("field \"{s}\" : ", .{ast.tokenText(f.name)});
         try dumpWrittenType(w, ast, f.written);
         try w.writeAll("\n");
+        if (f.default_value != .none) {
+            try indent(w, depth + 2);
+            try w.writeAll("default\n");
+            try dumpExpr(w, ast, offsets, f.default_value, depth + 3);
+        }
     }
 
     for (ast.declParams(id)) |p| {
@@ -605,6 +621,18 @@ fn dumpStmt(
             try dumpExpr(w, ast, offsets, ast.stmtData(id).init, depth + 1);
         },
         .err => try w.writeByte('\n'),
+    }
+}
+
+fn dumpAnnotation(w: *std.Io.Writer, ast: *const Ast, offsets: Offsets, annotation: node.Annotation, depth: usize) std.Io.Writer.Error!void {
+    try indent(w, depth);
+    try w.print("annotation {s}", .{ast.tokenText(annotation.namespace)});
+    if (annotation.name != .none) try w.print(".{s}", .{ast.tokenText(annotation.name)});
+    try w.writeAll("\n");
+    for (ast.annotationArguments(annotation)) |argument| {
+        try indent(w, depth + 1);
+        if (argument.name != .none) try w.print("argument {s}\n", .{ast.tokenText(argument.name)}) else try w.writeAll("argument\n");
+        try dumpExpr(w, ast, offsets, argument.value, depth + 2);
     }
 }
 

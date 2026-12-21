@@ -1,4 +1,11 @@
 error: missing required argument 'port'
-usage: word_count_server <port>
+usage: word_count_server <port> [options]
 
 Count the lines, words and bytes of posted text.
+
+arguments:
+  <port>             TCP port to listen on
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

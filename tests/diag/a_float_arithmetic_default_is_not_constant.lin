@@ -1,0 +1,8 @@
+fn rate(value: Float32 = 0.5 + 0.25) -> Float32 {
+    value
+}
+
+fn main() -> UInt8 {
+    let _ = rate()
+    0
+}

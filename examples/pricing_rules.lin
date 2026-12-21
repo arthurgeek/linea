@@ -1,7 +1,7 @@
 // Price a shopping cart through a list of pricing rules and print a receipt.
 // Each rule is a closure that takes a total in cents and returns the new
-// total. The rules capture different numbers, so each closure has a type of
-// its own, yet one vector holds them all.
+// total or refuses an overflowing price. The rules capture different numbers,
+// so each closure has a type of its own, yet one vector holds them all.
 import std.io
 import std.mem
 import std.testing
@@ -9,8 +9,15 @@ import std.testing
 use mem.Closure
 
 // `alias` gives the rule's signature a name. `Pricing` is not a new type:
-// wherever it is written, it means `fn(cents: UInt64) -> UInt64`.
-alias Pricing = fn(cents: UInt64) -> UInt64
+// wherever it is written, it means a checked function from cents to a price.
+@(copyable, derive(Equatable, Debug))
+enum PricingError {
+    Overflow,
+}
+
+type Percent = UInt8 where it in 0..=100
+
+alias Pricing = fn(cents: UInt64) -> Result[UInt64, PricingError]
 
 // A rule has a name for the receipt and the change it makes to a total.
 // `Closure` keeps anything callable as `Pricing` behind one type, with what it
@@ -26,18 +33,20 @@ struct Rule {
 alias Rules = Vec[Rule]
 
 // Take `percent` off a total of at least `threshold` cents. `[sink threshold,
-// sink percent]` gives both numbers to the closure, so it keeps them after
+// sink rate]` gives both numbers to the closure, so it keeps them after
 // this function returns.
-fn percent_off(name: Str, threshold: UInt64, percent: UInt64) -> Result[Rule, mem.Oom] where carries(.Ok: name) {
+fn percent_off(name: Str, threshold: UInt64, sink percent: Percent) -> Result[Rule, mem.Oom] where carries(.Ok: name) {
+    let Percent(value) = percent
+    let rate = UInt64(value)
     .Ok(
         .{
             name = copy(name),
             apply = Closure.open(
-                [sink threshold, sink percent] |cents| {
+                [sink threshold, sink rate] |cents| -> Result[UInt64, PricingError] {
                     if cents >= threshold {
-                        cents - cents * percent / 100
+                        .Ok(cents - (cents / 100) * rate - ((cents % 100) * rate) / 100)
                     } else {
-                        cents
+                        .Ok(cents)
                     }
                 },
             )?,
@@ -47,12 +56,24 @@ fn percent_off(name: Str, threshold: UInt64, percent: UInt64) -> Result[Rule, me
 
 // Add a flat fee, such as shipping.
 fn flat_fee(name: Str, fee: UInt64) -> Result[Rule, mem.Oom] where carries(.Ok: name) {
-    .Ok(.{ name = copy(name), apply = Closure.open([sink fee] |cents| cents + fee)? })
+    .Ok(
+        .{
+            name = copy(name),
+            apply = Closure.open(
+                [sink fee] |cents| -> Result[UInt64, PricingError] {
+                    if cents > UInt64.max - fee {
+                        return .Err(.Overflow)
+                    }
+                    .Ok(cents + fee)
+                },
+            )?,
+        },
+    )
 }
 
 // A named function captures nothing, and it becomes a rule the same way.
-fn whole_dollars(cents: UInt64) -> UInt64 {
-    cents - cents % 100
+fn whole_dollars(cents: UInt64) -> Result[UInt64, PricingError] {
+    .Ok(cents - cents % 100)
 }
 
 // The rules a checkout applies, in order: a discount on large carts, shipping,
@@ -71,19 +92,37 @@ fn checkout_rules() -> Result[Rules, mem.Oom] {
 test "a large cart is discounted then shipped" {
     defer let rules = checkout_rules().unwrap()
     // 6000 less ten percent is 5400; shipping makes 5899, rounded down to 5800.
-    testing.assert_eq(price(rules, 6000), 5800, "the large cart's price changed")?
+    testing.assert_eq(price(rules, 6000), .Ok(UInt64(5800)), "the large cart's price changed")?
 }
 
 test "a small cart pays full price and shipping" {
     defer let rules = checkout_rules().unwrap()
     // 2000 is under the threshold; shipping makes 2499, rounded down to 2400.
-    testing.assert_eq(price(rules, 2000), 2400, "the small cart's price changed")?
+    testing.assert_eq(price(rules, 2000), .Ok(UInt64(2400)), "the small cart's price changed")?
+}
+
+test "discount rules preserve floor rounding at threshold and integer limits" {
+    defer let discount = percent_off("discount", threshold: 99, percent: Percent(10)).unwrap()
+    testing.assert_eq((discount.apply)(98), .Ok(UInt64(98)), "below threshold")?
+    testing.assert_eq((discount.apply)(99), .Ok(UInt64(90)), "threshold and rounding")?
+    testing.assert_eq((discount.apply)(UInt64.max), .Ok(UInt64.max - UInt64.max / 10), "largest cart")?
+    defer let free = percent_off("free", threshold: 0, percent: Percent(100)).unwrap()
+    testing.assert_eq((free.apply)(UInt64.max), .Ok(UInt64(0)), "full discount")?
+    defer let unchanged = percent_off("unchanged", threshold: 0, percent: Percent(0)).unwrap()
+    testing.assert_eq((unchanged.apply)(UInt64.max), .Ok(UInt64.max), "no discount")?
+    testing.assert(Percent?(101).is_none(), "invalid percentage")
+}
+
+test "shipping refuses addition overflow" {
+    defer let shipping = flat_fee("shipping", fee: 499).unwrap()
+    testing.assert_eq((shipping.apply)(UInt64.max - 499), .Ok(UInt64.max), "largest shipped total")?
+    testing.assert_eq((shipping.apply)(UInt64.max - 498), .Err(.Overflow), "overflowing shipping")
 }
 
 // A refused `push` hands the rule back inside its failure. `.settled()`
 // releases that rule and leaves only the allocator's refusal for `?` to return.
 fn add_rules(inout rules: Rules) -> Result[(), mem.Oom] {
-    &rules.push(percent_off("10% off over $50", threshold: 5000, percent: 10)?).settled()?
+    &rules.push(percent_off("10% off over $50", threshold: 5000, percent: Percent(10))?).settled()?
     &rules.push(flat_fee("shipping", fee: 499)?).settled()?
     &rules.push(.{ name = "whole dollars", apply = Closure.open(whole_dollars)? }).settled()?
     .Ok(())
@@ -91,12 +130,12 @@ fn add_rules(inout rules: Rules) -> Result[(), mem.Oom] {
 
 // Apply every rule to `cents`, in order. `(rule.apply)(total)` calls the
 // closure the rule holds.
-fn price(rules: Rules, cents: UInt64) -> UInt64 {
+fn price(rules: Rules, cents: UInt64) -> Result[UInt64, PricingError] {
     var total = cents
     for read rule in rules {
-        total = (rule.apply)(total)
+        total = (rule.apply)(total)?
     }
-    total
+    .Ok(total)
 }
 
 fn main() -> Result[UInt8, io.IoError] {
@@ -106,7 +145,11 @@ fn main() -> Result[UInt8, io.IoError] {
     var total: UInt64 = 6000
     io.println("cart: {total} cents")?
     for read rule in rules {
-        total = (rule.apply)(total)
+        let next = (rule.apply)(total) else |error| {
+            io.eprintln("{rule.name}: {error:?}")
+            return .Ok(1)
+        }
+        total = next
         io.println("{rule.name}: {total} cents")?
     }
     .Ok(0)

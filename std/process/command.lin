@@ -50,12 +50,13 @@ let pointer_bytes: UInt64 = 8
 
 // Whether `bytes` holds a NUL byte, which ends a C string early.
 fn holds_nul(bytes: mem.Slice[UInt8]) -> Bool {
-    for index in 0..bytes.length() {
-        if bytes[index] == 0 {
-            return true
-        }
-    }
-    false
+    copy(bytes).any(|sink byte| *byte == 0)
+}
+
+// An environment change uses '=' as the delimiter. The raw block writer
+// separately rejects NUL in every part before publishing the change.
+fn valid_environment_name(name: Str) -> Bool {
+    name.length() != 0 && name.find("=").is_none()
 }
 
 // The name of a variable change: the bytes before its first `=`, or all of it
@@ -255,7 +256,7 @@ impl[A: Allocator] Command[A] {
     // that is empty or holds `=` is refused when the command starts.
     pub fn env(sink self: Self, name: Str, value: Str) -> Self where carries(self) {
         var command = self
-        if name.length() == 0 || name.find("=").is_some() {
+        if !valid_environment_name(name) {
             &command.refuse(.InvalidArgument)
             return command
         }
@@ -285,7 +286,7 @@ impl[A: Allocator] Command[A] {
     // Leave the variable `name` out of the child's environment.
     pub fn env_remove(sink self: Self, name: Str) -> Self where carries(self) {
         var command = self
-        if name.length() == 0 || name.find("=").is_some() {
+        if !valid_environment_name(name) {
             &command.refuse(.InvalidArgument)
             return command
         }
@@ -297,6 +298,30 @@ impl[A: Allocator] Command[A] {
         let equal = output.stdout.as_slice() == "unset".as_bytes()
         output.release()
         testing.assert(equal, "a removed variable reached the child")?
+        .Ok(())
+    }
+
+    test "setting and removing a malformed environment name refuse before spawn" {
+        for name in ["", "A=B", "A\0B"] {
+            let set_result = Command.new("true").env(name, "value").spawn()
+            let set_refused = match set_result {
+                Ok(child) => {
+                    match child.wait() { _ => {} }
+                    false
+                },
+                Err(reason) => match read reason { InvalidArgument => true, _ => false },
+            }
+            testing.assert(set_refused, "invalid environment set name")?
+            let remove_result = Command.new("true").env_remove(name).spawn()
+            let remove_refused = match remove_result {
+                Ok(child) => {
+                    match child.wait() { _ => {} }
+                    false
+                },
+                Err(reason) => match read reason { InvalidArgument => true, _ => false },
+            }
+            testing.assert(remove_refused, "invalid environment remove name")?
+        }
         .Ok(())
     }
 

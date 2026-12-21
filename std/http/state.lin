@@ -28,10 +28,9 @@ test "with_state lends its state to every request" {
     // `serve` lends a `Stated` unit state, as `send` does.
 
     defer var first = exchange.request("GET", "/visit").unwrap()
-    let _ = &first.send(&server).unwrap()
+    expect_response(&first.send(&server), .Ok)?
     defer var second = exchange.request("GET", "/visit").unwrap()
-    let answered = &second.send(&server).unwrap()
-    testing.assert_ok_eq(answered.text(), "visit 2", "the state was not kept between requests")?
+    expect_response(&second.send(&server), .Ok, body: .Some("visit 2"))?
     .Ok(())
 }
 
@@ -50,7 +49,7 @@ impl[S, H] Stated[S, H] {
         defer let exchange = TestExchange.open()
 
         defer var sent = exchange.request("GET", "/visit").unwrap()
-        let _ = &sent.send(&server).unwrap()
+        expect_response(&sent.send(&server), .Ok)?
         testing.assert_eq(before, UInt64(0), "a new state changed")?
         testing.assert_eq(server.state().count, UInt64(1), "the state did not show the visit")?
         .Ok(())

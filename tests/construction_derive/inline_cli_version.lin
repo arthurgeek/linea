@@ -1,0 +1,27 @@
+import std.cli
+import std.testing
+
+@derive(Release, cli.Arguments)
+@cli(version: "demo 1.2.3")
+struct Options {
+    @cli.positional
+    target: UInt64,
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer let schema = cli.argument_schema[Options]().unwrap()
+    for args in [["--version"], ["-V"]] {
+        var cursor = cli.ArgCursor.from_slice(args.as_slice())
+        defer let result = schema.parse(&cursor).unwrap()
+        testing.assert(match read result { Version(text) => text.view() == "demo 1.2.3\n", _ => false }, "explicit version was not returned")?
+    }
+    let words = ["--help"]
+    var cursor = cli.ArgCursor.from_slice(words.as_slice())
+    defer let help = schema.parse(&cursor).unwrap()
+    testing.assert(match read help { Help(text) => text.view().find("-V, --version").is_some(), _ => false }, "version missing from help")?
+    let value = ["12"]
+    var plain = cli.ArgCursor.from_slice(value.as_slice())
+    defer let parsed = schema.parse(&plain).unwrap()
+    testing.assert(match read parsed { Parsed(options) => options.target == 12, _ => false }, "version changed ordinary parsing")?
+    .Ok(0)
+}

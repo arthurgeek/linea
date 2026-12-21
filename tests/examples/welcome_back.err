@@ -1,1 +1,11 @@
-usage: welcome_back PORT
+error: missing required argument 'port'
+usage: welcome_back <port> [options]
+
+Serve a greeting and track visits with a cookie.
+
+arguments:
+  <port>             TCP port on which to serve greetings.
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

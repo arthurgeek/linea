@@ -10,74 +10,65 @@ import std.mem
 import std.net
 import std.testing
 
+use io.Close
 use mem.Lender
 use net.Accepted
 use net.Acceptor
 
-// Build the command schema. A refused allocation is kept on the command and
-// reported when it parses or writes its usage.
-fn build_cli() -> cli.Command {
-    var cmd = cli.Command.new("tcp_echo", "Echo text over TCP")
-    var serve_cmd = cli.Command.new("serve", "listen for and echo connections")
-    &serve_cmd.positional("port", "port to listen on", required: true)
-    &serve_cmd.positional("clients", "number of clients to serve", required: false)
-    &cmd.subcommand(serve_cmd)
+@derive(Release, cli.Arguments)
+struct ServeArguments {
+    /// port to listen on
+    @cli.positional
+    port: UInt16,
+    /// number of clients to serve
+    @cli.positional
+    clients: Option[UInt64],
+}
 
-    var send_cmd = cli.Command.new("send", "send messages to an echo server")
-    &send_cmd.positional("port", "server port to connect to", required: true)
-    &send_cmd.positional("message", "messages to send", required: true, variadic: true)
-    &cmd.subcommand(send_cmd)
-    cmd
+@derive(Release, cli.Arguments)
+struct SendArguments {
+    /// server port to connect to
+    @cli.positional
+    port: UInt16,
+    /// messages to send
+    message: cli.VariadicTextPositional,
+}
+
+@derive(Release, cli.Commands)
+enum Command {
+    /// listen for and echo connections
+    Serve(ServeArguments),
+    /// send messages to an echo server
+    Send(SendArguments),
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "tcp_echo", about: "Echo text over TCP")
+struct Options {
+    @cli.subcommand
+    command: Option[Command],
 }
 
 fn main() -> UInt8 {
-    defer var cmd = build_cli()
-    var cursor = cli.ArgCursor.new(env.args())
-    // `cmd.report` writes the error and the help of the command it is about
-    // to standard error, and answers 64, the exit status for a program called
-    // wrongly. `cmd.print_help` answers `--help` with the help the schema
-    // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return cmd.report(env.args(), error)
+    let args = env.args()
+    defer let schema: cli.ArgumentSchema[Options] = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return 1
     }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
+    defer let options = schema.parse_process(args) else |status| {
+        return status
     }
-    let sub = matches.subcommand() else {
-        return cmd.usage_error(env.args(), "no command given")
+    match read options.command {
+        Some(Serve(options)) => serve(options.port, clients: options.clients),
+        Some(Send(options)) => send(options.port, options.message.values),
+        None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
-    if sub.name == "serve" {
-        let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(env.args(), error)
-        }
-        // `clients` is optional: without it the server serves for ever.
-        let clients: UInt64 = if sub.matches.positional("clients").is_some() {
-            let count: UInt64 = sub.matches.get_positional("clients") else |error| {
-                return cmd.report(env.args(), error)
-            }
-            count
-        } else {
-            UInt64.max
-        }
-        return serve(port, clients)
-    }
-    if sub.name == "send" {
-        let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(env.args(), error)
-        }
-        defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(env.args(), .Allocation(reason))
-        }
-        return send(port, messages)
-    }
-    // `parse` refuses a command the schema does not declare.
-    cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
 }
 
-fn serve(port: UInt16, clients: UInt64) -> UInt8 {
+fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
     // Each fallible step has one `let ... else`: report the failure and leave.
     // The listener is linear, so every way out of `serve` closes it.
-    var listener = net.listen(net.loopback(port)) else |error| {
+    var listener = net.listen(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot listen on port {port}: {error}")
         return 1
     }
@@ -87,7 +78,7 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
         return 1
     }
     io.eprintln("listening on {address}")
-    let accepted = accept_clients(&listener, clients)
+    let accepted = accept_clients(&listener, clients: clients)
     // The listener is closed here, once, whether or not accepting worked.
     let closed = listener.close()
     if closed.is_err() {
@@ -101,11 +92,11 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
 }
 
-// Echo clients one at a time until `clients` have been served, and answer
-// whether accepting never failed.
-fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
-    var served: UInt64 = 0
-    while served < clients {
+// Echo clients one at a time, optionally stopping after a fixed count.
+// This loop demonstrates accepting and closing connections explicitly.
+fn accept_clients[L: Acceptor](inout listener: L, clients: Option[UInt64]) -> Bool {
+    var remaining = copy(clients)
+    while remaining != .Some(0) {
         // `Accepted` holds the connection and the address of the client, and
         // the pattern takes both out of it as soon as `accept` succeeds.
         let Accepted { connection, address } = &listener.accept() else |error| {
@@ -116,7 +107,10 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
         match open.close() { _ => () }
-        served += 1
+        remaining = match read remaining {
+            Some(count) => .Some(count - 1),
+            None => .None,
+        }
     }
     true
 }
@@ -138,8 +132,8 @@ fn echo(inout connection: net.Connection, client: net.Address) {
     io.eprintln("echoed {received.length()} bytes to {client}")
 }
 
-fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    var connection = net.connect(net.loopback(port)) else |error| {
+fn send(port: UInt16, messages: Vec[String]) -> UInt8 {
+    var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
     }
@@ -159,10 +153,10 @@ fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 
 // Send the messages, one per line, and print what the server sends back. Report
 // the first step that fails and answer whether every step worked.
-fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
+fn exchange(inout connection: net.Connection, messages: Vec[String]) -> Bool {
     defer var text = String.new()
     for read message in messages {
-        let _ = io.line(message, &text) else |_| {
+        let _ = io.line(message.view(), &text) else |_| {
             io.eprintln("a message is too long to send")
             return false
         }
@@ -188,7 +182,7 @@ fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
 // `echo_text` connects a client to a fresh listener, sends `text`, echoes it
 // with `echo`, and returns what the client reads back.
 fn echo_text(text: Str) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, text.as_bytes()).unwrap()
     &client.shutdown_write().unwrap()
@@ -210,4 +204,20 @@ test "a client gets its lines back" {
 test "a client that sends nothing gets nothing back" {
     defer let echoed = echo_text("")
     testing.assert_eq(echoed.view(), "", "an empty message was answered")?
+}
+
+test "an omitted limit accepts until the first error and settles the connection" {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let bound = listener.local_address().unwrap()
+    var client = net.connect(bound).unwrap()
+    &client.shutdown_write().unwrap()
+    let failure = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
+    var accepting = net.scripted(listener, [.None, .Some(.Io(failure))], close_failure: .None)
+    let served = accept_clients(&accepting, clients: .None)
+    let closed = accepting.close()
+    defer let received = io.read_text(&client, max_bytes: 4096).unwrap()
+    client.close().unwrap()
+    testing.assert(!served, "an explicit accept loop must report its first failure")?
+    testing.assert(closed.is_ok(), "the listener did not close")?
+    testing.assert_eq(received.view(), "", "the empty connection was not settled")?
 }

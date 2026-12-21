@@ -1,0 +1,9 @@
+import std.cli
+
+fn main() -> UInt8 {
+    defer var command = cli.Command.new("demo")
+    let field = &command.typed_option[UInt64]("count", "--count").unwrap()
+    let wrong: cli.Field[Float32] = field
+    let _ = wrong
+    0
+}

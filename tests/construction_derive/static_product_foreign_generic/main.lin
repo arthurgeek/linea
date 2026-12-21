@@ -1,0 +1,14 @@
+import schema
+import record
+
+fn schema_of[T: schema.Schema]() -> UInt64 {
+    T.schema()
+}
+
+fn main() -> UInt8 {
+    if schema_of[record.Record[UInt8]]() == 7 {
+        0
+    } else {
+        1
+    }
+}

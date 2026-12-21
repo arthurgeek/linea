@@ -1,1 +1,12 @@
 error: missing required argument 'file'
+usage: link-checker <file> [options]
+
+Report the broken and moved links a file lists
+
+arguments:
+  <file>             a file listing one URL per line
+
+options:
+  --jobs <value>                    the most links fetched at once (automatic by default)
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

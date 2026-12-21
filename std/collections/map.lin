@@ -533,7 +533,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
         retains(self: key, value)
     {
         let code = key.hash()
-        match self.find(key, code, |candidate, query| candidate == query) {
+        match self.find(key, code, Equatable.equals) {
             Some(index) => {
                 let incoming: Bucket[K, V] = .Full(code, .{ key, value })
                 let old = mem.exchange(&self.slots[index], incoming)
@@ -717,7 +717,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
         retains(self: key, value, combine)
     {
         let code = key.hash()
-        match self.find(key, code, |candidate, query| candidate == query) {
+        match self.find(key, code, Equatable.equals) {
             Some(index) => {
                 let Resident { code: resident_code, entry: Entry { key: stored, value: current } } = &self.take_at(index)
                 &self.restore_at(index, resident_code, .{ key = stored, value = &combine(current, value) })
@@ -801,7 +801,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
 impl[K: Key, V, A: Allocator] Map[K, V, A] {
     // Borrow the value stored under the key that matches `key`.
     pub fn get(self: Self, key: K.Query) -> Option[borrow V] where borrows(.Some: self) {
-        let index = self.find(key, key.hash(), |candidate, query| candidate.matches(query))?
+        let index = self.find(key, key.hash(), Key.matches)?
         match read self.slots[index] {
             Full(_, entry) => .Some(borrow entry.value),
             _ => panic("map lookup selected an empty bucket"),
@@ -822,7 +822,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
     // Remove and return the entry whose key matches `key`. Its bucket becomes
     // a tombstone, so probes for keys filed after it still reach them.
     pub fn remove(inout self: Self, key: K.Query) -> Option[Entry[K, V]] where carries(.Some: self) {
-        let index = self.find(key, key.hash(), |candidate, query| candidate.matches(query))?
+        let index = self.find(key, key.hash(), Key.matches)?
         let tombstone: Bucket[K, V] = .Tombstone
         let old = mem.exchange(&self.slots[index], tombstone)
         self.len -= 1
@@ -871,7 +871,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
     // Transform the value under the key that matches `key` once, keeping its
     // key and allocating no storage. Return whether the key was present.
     pub fn update[F: inout fn(sink value: V) -> V](inout self: Self, key: K.Query, inout transform: F) -> Bool where retains(self: transform) {
-        let index = self.find(key, key.hash(), |candidate, query| candidate.matches(query)) else {
+        let index = self.find(key, key.hash(), Key.matches) else {
             return false
         }
         &self.transform_at(index, &transform)
@@ -1202,7 +1202,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         retains(self: make_entry, transform)
     {
         let code = query.hash()
-        match self.find(query, code, |candidate, query| candidate.matches(query)) {
+        match self.find(query, code, Key.matches) {
             Some(index) => {
                 &self.transform_at(index, &transform)
                 return .Ok(())

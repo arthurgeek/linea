@@ -25,9 +25,10 @@ pub trait Endpoint[S, P: Allocator] {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body)
 }
 
-// Adapt an ordinary function into a text-body, JSON-response endpoint.
-// The request body is bounded and validated by RequestBody.text. The result
-// is serialized before the borrowed input or the result is released.
+// Adapt an ordinary read callable into a text-body, JSON-response endpoint.
+// RequestBody.text enforces the body limit and checks UTF-8. The result must
+// implement JSON Encode and Release. It may borrow the input; serialization
+// finishes before the result is released or the request body can be retired.
 @(opaque, derive(Release))
 struct TextToJson[T] {
     transform: fn(input: Str) -> T where carries(input),
@@ -46,9 +47,10 @@ impl[S, P: Allocator, T: json_format.Encode + Release] Endpoint[S, P] for TextTo
     }
 }
 
-// A JSON body transformation names its own input and output types. Ordinary
-// independent results and results borrowing the decoded input have distinct
-// callable contracts; both are serialized while the input remains live.
+// A JSON body transformation names its input and output types. Independent
+// results and results borrowing the decoded input have distinct callable
+// contracts. The trait gives both one implementation path without weakening
+// either borrow contract; custom read-only transform objects may implement it.
 pub trait JsonTransform {
     type Input
     type Output
@@ -79,17 +81,68 @@ struct JsonToJson[F] {
     transform: F,
 }
 
-pub fn json_to_json[F: JsonTransform + Release](sink transform: F) -> JsonToJson[F] {
+// The decoded Input must implement Decode with the request arena's allocator
+// and Release. Output implements Encode and Release. The endpoint owns the
+// decoded input until serialization and output settlement have completed.
+pub fn json_to_json[F: JsonTransform + Release](sink transform: F) -> JsonToJson[F] where carries(transform) {
     .{ transform }
 }
 
 impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for JsonToJson[F] where F.Input: json_format.Decode[mem.Handle[P]] + Release, F.Output: json_format.Encode + Release {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
-        let request = &body.materialize(request)?
-        defer let input = request.extract[Json[F.Input]]()?
+        defer let input = read_json_body[P, F.Input](request, &body)?
         defer let answer = self.transform.transform(input)
         json(request, answer)
+    }
+}
+
+// A fallible transform must explicitly map its own error to an HTTP status.
+// The mapper reads the error; the caller remains responsible for settling the
+// Result after either serialization or status mapping.
+fn mapped_json_result[P: Allocator, T: json_format.Encode, E](request: Request[P], result: Result[T, E], on_error: fn(error: E) -> Status where carries()) -> Result[Response[P], Error[P]] where carries(request) {
+    match read result {
+        Ok(value) => json(request, value),
+        Err(error) => .Err(Error.new(on_error(error))),
+    }
+}
+
+@(opaque, derive(Release))
+struct TextToJsonResult[phantom T, E, F] {
+    transform: F,
+    on_error: fn(error: E) -> Status where carries(),
+}
+
+// Both outcomes are released after the adapter serializes or maps them.
+pub fn text_to_json_result[T: json_format.Encode + Release, E: Release, F: Release + fn(input: Str) -> Result[T, E] where carries(input)](sink transform: F, sink on_error: fn(error: E) -> Status where carries()) -> TextToJsonResult[T, E, F] where carries(transform, on_error) {
+    .{ transform, on_error }
+}
+
+impl[S, P: Allocator, T: json_format.Encode + Release, E: Release, F: Release + fn(input: Str) -> Result[T, E] where carries(input)] Endpoint[S, P] for TextToJsonResult[T, E, F] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let input = &body.text(request)?
+        defer let result = (self.transform)(input)
+        mapped_json_result(request, result, self.on_error)
+    }
+}
+
+@(opaque, derive(Release))
+struct JsonToJsonResult[F, phantom T, E] {
+    transform: F,
+    on_error: fn(error: E) -> Status where carries(),
+}
+
+pub fn json_to_json_result[F: JsonTransform + Release, T: json_format.Encode + Release, E: Release](sink transform: F, sink on_error: fn(error: E) -> Status where carries()) -> JsonToJsonResult[F, T, E] where F.Output == Result[T, E], carries(transform, on_error) {
+    .{ transform, on_error }
+}
+
+impl[S, P: Allocator, F: JsonTransform + Release, T: json_format.Encode + Release, E: Release] Endpoint[S, P] for JsonToJsonResult[F, T, E] where F.Input: json_format.Decode[mem.Handle[P]] + Release, F.Output == Result[T, E] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        defer let input = read_json_body[P, F.Input](request, &body)?
+        defer let result = self.transform.transform(input)
+        mapped_json_result(request, result, self.on_error)
     }
 }
 
@@ -452,7 +505,7 @@ struct First {
 
 impl[P: Allocator] Extract[P] for First {
     fn extract(request: Request[P]) -> Result[First, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "First", 1)? })
+        .Ok(.{ tag = probe_from_request(request, "First", 1)? })
     }
 }
 
@@ -463,7 +516,7 @@ struct Second {
 
 impl[P: Allocator] Extract[P] for Second {
     fn extract(request: Request[P]) -> Result[Second, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "Second", 2)? })
+        .Ok(.{ tag = probe_from_request(request, "Second", 2)? })
     }
 }
 
@@ -474,7 +527,7 @@ struct Third {
 
 impl[P: Allocator] Extract[P] for Third {
     fn extract(request: Request[P]) -> Result[Third, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "Third", 3)? })
+        .Ok(.{ tag = probe_from_request(request, "Third", 3)? })
     }
 }
 
@@ -485,7 +538,7 @@ struct Fourth {
 
 impl[P: Allocator] Extract[P] for Fourth {
     fn extract(request: Request[P]) -> Result[Fourth, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "Fourth", 4)? })
+        .Ok(.{ tag = probe_from_request(request, "Fourth", 4)? })
     }
 }
 
@@ -496,7 +549,7 @@ struct Fifth {
 
 impl[P: Allocator] Extract[P] for Fifth {
     fn extract(request: Request[P]) -> Result[Fifth, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "Fifth", 5)? })
+        .Ok(.{ tag = probe_from_request(request, "Fifth", 5)? })
     }
 }
 
@@ -507,7 +560,7 @@ struct Sixth {
 
 impl[P: Allocator] Extract[P] for Sixth {
     fn extract(request: Request[P]) -> Result[Sixth, Error[P]] {
-        .Ok(.{ tag = probe_tag(request, "Sixth", 6)? })
+        .Ok(.{ tag = probe_from_request(request, "Sixth", 6)? })
     }
 }
 
@@ -530,13 +583,19 @@ impl Release for ProbeTag {
 
 // Read the log the request names and tag it with `code`, or refuse when the
 // request asks `name` to refuse.
-fn probe_tag[P: Allocator](request: Request[P], name: Str, code: UInt64) -> Result[ProbeTag, Error[P]] {
+fn probe_from_request[P: Allocator](request: Request[P], name: Str, code: UInt64) -> Result[ProbeTag, Error[P]] {
     if request.header("X-Refuse") == Option.Some(copy(name)) {
         return .Err(error(request, .BadRequest, "{name} refused"))
     }
     let at = request.header("X-Log-At").unwrap_or("0").parse[UInt64]().unwrap_or(0)
     let extent = request.header("X-Log-Extent").unwrap_or("0").parse[UInt64]().unwrap_or(0)
-    .Ok(.{ at, extent, code })
+    .Ok(probe_tag(at, extent, code))
+}
+
+// Private release-log fixture constructor. A test passes the words of its
+// own live log through either request headers or a JSON probe body.
+fn probe_tag(at: UInt64, extent: UInt64, code: UInt64) -> ProbeTag {
+    .{ at, extent, code }
 }
 
 // `Greedy` asks the request's arena for more than a small arena holds, so it
@@ -761,11 +820,7 @@ test "the library extractors and a type that reads itself are arguments" {
     defer var sent = exchange.request("POST", "/orders/7?page=2", body: r#"{"quantity":3}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
 
-    let described = match &sent.send(&router) {
-        Ok(response) => response.text().unwrap() == "order 7 page 2 of 3",
-        Err(_) => false,
-    }
-    testing.assert(described, "a path, a query and a body were not read into the arguments")?
+    expect_response(&sent.send(&router), .Ok, body: .Some("order 7 page 2 of 3"))?
     .Ok(())
 }
 
@@ -781,8 +836,7 @@ test "an endpoint receives the same body through a stated router" {
     defer let exchange = TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", body: "streamed").unwrap()
     var state = ()
-    let response = &sent.send_to(&handler, &state).unwrap()
-    testing.assert_ok_eq(response.text(), "streamed", "the endpoint did not receive the body")?
+    expect_response(&sent.send_to(&handler, &state), .Ok, body: .Some("streamed"))?
     testing.assert_eq(sent.body.remaining_bytes(), UInt64(0), "the endpoint read a separate body")?
     .Ok(())
 }
@@ -797,7 +851,13 @@ fn text_adapter(input: Str) -> AdapterValue {
 }
 
 fn json_adapter(input: AdapterValue) -> AdapterValue {
-    .{ amount = input.amount + 1 }
+    .{
+        amount = if input.amount == UInt64.max {
+            UInt64.max
+        } else {
+            input.amount + 1
+        },
+    }
 }
 
 test "body adapters serialize independent typed results" {
@@ -806,12 +866,10 @@ test "body adapters serialize independent typed results" {
     &router.route("POST /json", json_to_json(json_adapter)).unwrap()
     defer let exchange = TestExchange.open()
     defer var request = exchange.request("POST", "/text", body: "hello").unwrap()
-    let response = &request.send(&router).unwrap()
-    testing.assert_eq(response.status(), Status.Ok, "status")?
-    testing.assert_ok_eq(response.text(), r#"{"amount":5}"#, "text transform changed")?
+    expect_response(&request.send(&router), .Ok, body: .Some(r#"{"amount":5}"#))?
     defer var json_request = exchange.request("POST", "/json", body: r#"{"amount":9}"#, content_type: "application/json").unwrap()
-    let json_response = &json_request.send(&router).unwrap()
-    testing.assert_ok_eq(json_response.text(), r#"{"amount":10}"#, "JSON transform changed")
+    expect_response(&json_request.send(&router), .Ok, body: .Some(r#"{"amount":10}"#))?
+    testing.assert_eq(json_adapter(AdapterValue { amount = UInt64.max }).amount, UInt64.max, "test transform must be total")
 }
 
 @derive(Release, json_format.Decode[mem.Handle])
@@ -833,6 +891,302 @@ test "a JSON endpoint serializes a borrowed reply while its input lives" {
     &router.route("POST /echo", json_to_json(adapter_borrowed_reply)).unwrap()
     defer let exchange = TestExchange.open()
     defer var request = exchange.request("POST", "/echo", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
-    let response = &request.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"echo":"hello"}"#, "borrowed reply changed")
+    expect_response(&request.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))
+}
+
+test "JSON body adapters reject wrong media before form parsing or materialization" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /echo", json_to_json(adapter_borrowed_reply)).unwrap()
+    let limits = Limits { max_form_pairs = 1, max_body_bytes = 1024, ..Limits.default() }
+    defer let exchange = TestExchange.open(limits: limits)
+    defer var sent = exchange.request("POST", "/echo", body: "a=1&b=2", content_type: "application/x-www-form-urlencoded").unwrap()
+    expect_handler_error(&sent.send(&router), .UnsupportedMediaType)?
+    testing.assert_eq(sent.body.remaining_bytes(), UInt64(7), "wrong media allocated or read its body")?
+    defer var malformed = exchange.request("POST", "/echo", body: "%Z", content_type: "application/x-www-form-urlencoded").unwrap()
+    expect_handler_error(&malformed.send(&router), .UnsupportedMediaType)
+}
+
+fn text_borrowed_reply(input: Str) -> AdapterReply where carries(input) {
+    .{ echo = copy(input) }
+}
+
+@derive(json_format.Encode, Release)
+struct AdapterOwnedReply {
+    echo: String,
+}
+
+fn text_owned_reply(input: Str) -> AdapterOwnedReply {
+    .{ echo = input.to_owned().unwrap() }
+}
+
+fn json_owned_reply(input: AdapterMessage) -> AdapterOwnedReply where carries() {
+    .{ echo = input.text.view().to_owned().unwrap() }
+}
+
+@derive(Release)
+enum AdapterRejection {
+    Missing,
+    Invalid(String),
+}
+
+fn adapter_rejection(error: AdapterRejection) -> Status where carries() {
+    match read error {
+        Missing => .BadRequest,
+        Invalid(_) => .UnprocessableContent,
+    }
+}
+
+fn text_fallible(input: Str) -> Result[AdapterReply, AdapterRejection] where carries(input) {
+    if input.length() == 0 {
+        return .Err(.Missing)
+    }
+    if input == "bad" {
+        return .Err(.Invalid(input.to_owned().unwrap()))
+    }
+    .Ok(.{ echo = copy(input) })
+}
+
+fn json_fallible(input: AdapterMessage) -> Result[AdapterReply, AdapterRejection] where carries(input), borrows(input) {
+    text_fallible(input.text.view())
+}
+
+@(copyable, derive(Release))
+struct CapturedJson {
+    amount: UInt64,
+}
+
+impl JsonTransform for CapturedJson {
+    type Input = AdapterValue
+    type Output = AdapterValue
+
+    fn transform(self: Self, input: AdapterValue) -> AdapterValue where carries(input), borrows(input) {
+        .{ amount = input.amount % self.amount }
+    }
+}
+
+@derive(Release, json_format.Decode[A])
+struct GenericAdapterMessage[A: Allocator] {
+    text: String[A],
+}
+
+fn generic_adapter_reply[P: Allocator](input: GenericAdapterMessage[mem.Handle[P]]) -> AdapterReply where carries(input), borrows(input) {
+    .{ echo = input.text.view() }
+}
+
+test "JSON adapters compose with a non-system request arena parent" {
+    defer let parent = mem.Arena.open(mem.system(), 131072)
+    defer var router: Router[(), mem.Handle] = Router.new_in(parent.handle())
+    &router.route("POST /", json_to_json(generic_adapter_reply[mem.Handle])).unwrap()
+    defer let exchange = TestExchange.open_in(parent.handle(), limits: Limits { request_arena_bytes = 65536, ..Limits.default() })
+    defer var sent = exchange.request("POST", "/", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
+    expect_response(&sent.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))
+}
+
+test "text and JSON adapters preserve independent owned borrowed and captured callables" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /text-view", text_to_json(text_borrowed_reply)).unwrap()
+    &router.route("POST /text-owned", text_to_json(text_owned_reply)).unwrap()
+    &router.route("POST /json-owned", json_to_json(json_owned_reply)).unwrap()
+    let amount = UInt64(3)
+    &router.route(
+        "POST /text-captured",
+        text_to_json_result(
+            [amount] |input: Str| -> Result[AdapterValue, AdapterRejection] {
+                .Ok(.{ amount = input.length() % amount })
+            },
+            on_error: adapter_rejection,
+        ),
+    ).unwrap()
+    &router.route("POST /json-captured", json_to_json(CapturedJson { amount })).unwrap()
+    defer let exchange = TestExchange.open()
+    for target in ["/text-view", "/text-owned"] {
+        defer var sent = exchange.request("POST", target, body: "hello").unwrap()
+        expect_response(&sent.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#), content_type: .Some("application/json"))?
+    }
+    defer var json_sent = exchange.request("POST", "/json-owned", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
+    expect_response(&json_sent.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))?
+    defer var text_capture = exchange.request("POST", "/text-captured", body: "hello").unwrap()
+    expect_response(&text_capture.send(&router), .Ok, body: .Some(r#"{"amount":2}"#))?
+    defer var json_capture = exchange.request("POST", "/json-captured", body: r#"{"amount":5}"#, content_type: "application/json").unwrap()
+    expect_response(&json_capture.send(&router), .Ok, body: .Some(r#"{"amount":2}"#))
+}
+
+test "fallible body adapters map domain failures and serialize borrowed success" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /text", text_to_json_result(text_fallible, on_error: adapter_rejection)).unwrap()
+    &router.route("POST /json", json_to_json_result(json_fallible, on_error: adapter_rejection)).unwrap()
+    defer let exchange = TestExchange.open()
+    defer var missing = exchange.request("POST", "/text").unwrap()
+    expect_handler_error(&missing.send(&router), .BadRequest)?
+    defer var invalid = exchange.request("POST", "/text", body: "bad").unwrap()
+    expect_handler_error(&invalid.send(&router), .UnprocessableContent)?
+    defer var text_sent = exchange.request("POST", "/text", body: "hello").unwrap()
+    expect_response(&text_sent.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))?
+    defer var bad_json = exchange.request("POST", "/json", body: r#"{"text":"bad"}"#, content_type: "application/json").unwrap()
+    expect_handler_error(&bad_json.send(&router), .UnprocessableContent)?
+    defer var good_json = exchange.request("POST", "/json", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
+    expect_response(&good_json.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))
+}
+
+@(copyable, derive(Release, json_format.Decode[mem.Handle]))
+struct AdapterProbeWire {
+    at: UInt64,
+    extent: UInt64,
+    mode: UInt64,
+}
+
+@derive(Release)
+struct AdapterProbeInput {
+    memory: mem.Handle,
+    wire: AdapterProbeWire,
+    tag: ProbeTag,
+}
+
+impl json_format.Decode[mem.Handle] for AdapterProbeInput {
+    fn decode[B: Allocator](value: json_format.Value[B], allocator: mem.Handle[mem.SystemAllocator]) -> Result[Self, json_format.DecodeError[mem.Handle[mem.SystemAllocator]]] {
+        let wire: AdapterProbeWire = json_format.from_value_in(allocator, value)?
+        defer let tag = probe_tag(wire.at, wire.extent, 1)
+        if wire.mode == 1 {
+            let too_large = allocator.acquire(65536)?
+            too_large.release()
+        }
+        .Ok(.{ memory = copy(allocator), wire, tag })
+    }
+
+    fn missing(allocator: mem.Handle) -> Result[Self, json_format.DecodeError[mem.Handle]] {
+        .Err(json_format.DecodeError.failure_in(allocator, .MissingField))
+    }
+}
+
+@derive(Release)
+struct AdapterProbeOutput {
+    memory: mem.Handle,
+    wire: AdapterProbeWire,
+    tag: ProbeTag,
+}
+
+// The arena does not reclaim individual allocations. Deliberately fill it
+// after recording an encoder phase, so the next write/header allocation fails.
+fn exhaust_adapter_arena(memory: mem.Handle) {
+    loop {
+        let byte = memory.acquire(1) else |_| {
+            break
+        }
+        byte.release()
+    }
+}
+
+impl json_format.Encode for AdapterProbeOutput {
+    fn encode[W: Writer](self: Self, inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        probe_tag(self.wire.at, self.wire.extent, 3).release()
+        if self.wire.mode == 2 {
+            exhaust_adapter_arena(self.memory)
+        }
+        &encoder.string(&writer, "ok")?
+        probe_tag(self.wire.at, self.wire.extent, 4).release()
+        if self.wire.mode == 3 {
+            exhaust_adapter_arena(self.memory)
+        }
+        .Ok(())
+    }
+}
+
+fn adapter_probe_output(input: AdapterProbeInput) -> AdapterProbeOutput where carries(input), borrows(input) {
+    .{ memory = copy(input.memory), wire = copy(input.wire), tag = probe_tag(input.wire.at, input.wire.extent, 2) }
+}
+
+@derive(Release)
+struct AdapterProbeFailure {
+    tag: ProbeTag,
+}
+
+fn adapter_probe_result(input: AdapterProbeInput) -> Result[AdapterProbeOutput, AdapterProbeFailure] where carries(input), borrows(input) {
+    if input.wire.mode == 4 {
+        return .Err(.{ tag = probe_tag(input.wire.at, input.wire.extent, 2) })
+    }
+    .Ok(adapter_probe_output(input))
+}
+
+fn map_probe_failure(error: AdapterProbeFailure) -> Status where carries() {
+    let _ = borrow error
+    .UnprocessableContent
+}
+
+test "body adapter settles decoded input and result on decode encode and header allocation refusals" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /", json_to_json(adapter_probe_output)).unwrap()
+    &router.route("POST /fallible", json_to_json_result(adapter_probe_result, on_error: map_probe_failure)).unwrap()
+    for mode in UInt64(0)..5 {
+        defer let log = mem.ReleaseLog.open(4)
+        let (at, extent) = log.words()
+        defer let body = fmt.render_owned("{{\"at\":{at},\"extent\":{extent},\"mode\":{mode}}}").unwrap()
+        defer let exchange = TestExchange.open(limits: Limits { request_arena_bytes = 4096, ..Limits.default() })
+        let path = if mode == 4 {
+            "/fallible"
+        } else {
+            "/"
+        }
+        defer var sent = exchange.request("POST", path, body: body.view(), content_type: "application/json").unwrap()
+        let answer = &sent.send(&router)
+        if mode == 0 {
+            expect_response(answer, .Ok, body: .Some(r#""ok""#), content_type: .Some("application/json"))?
+        } else if mode == 4 {
+            expect_handler_error(answer, .UnprocessableContent)?
+        } else {
+            expect_handler_error(answer, .InternalServerError)?
+        }
+        let released = match mode {
+            4 => log.holds([2, 1]),
+            1 => log.holds([1]),
+            2 => log.holds([3, 2, 1]),
+            _ => log.holds([3, 4, 2, 1]),
+        }
+        testing.assert(released, "body adapter release order or allocation phase changed")?
+    }
+    .Ok(())
+}
+
+struct RouteAdapterProbe {
+    log: borrow mem.ReleaseLog,
+}
+
+impl Release for RouteAdapterProbe {
+    fn release(sink self: Self) {
+        self.log.tag(6).release()
+    }
+}
+
+impl JsonTransform for RouteAdapterProbe {
+    type Input = UInt64
+    type Output = AdapterValue
+
+    fn transform(self: Self, input: UInt64) -> AdapterValue where carries(input), borrows(input) {
+        let _ = borrow self
+        .{ amount = input }
+    }
+}
+
+test "each allocation refusal during adapter route registration releases the transform once" {
+    let walked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), testing.Failure] {
+            let log = mem.ReleaseLog.open(1)
+            var router: Router[(), testing.TestHandle[mem.SystemAllocator]] = Router.new_in(allocator)
+            let outcome = &router.route(r"POST /nested/items/{id}", json_to_json(RouteAdapterProbe { log = borrow log }))
+            router.release()
+            let released = log.holds([6])
+            log.release()
+            testing.assert(released, "adapter registration did not release its transform exactly once")?
+            match outcome {
+                Ok(_) => .Ok(()),
+                Err(error) => if error.is_refusal() {
+                    .Err(testing.refused("route allocation refused"))
+                } else {
+                    testing.assert(false, "valid adapter route registration failed unexpectedly")
+                },
+            }
+        },
+        testing.Failure.is_refusal,
+    )
+    testing.assert(walked.is_ok(), "adapter registration allocation walk failed")
 }

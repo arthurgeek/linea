@@ -84,6 +84,7 @@ const Fold = union(enum) {
     string: []const u8,
     truth: bool,
     aggregate: constfold.ConstantId,
+    floating: u64,
 
     /// What the routine that folds a constant expression wherever one is read
     /// answered, preserving the value's domain.
@@ -92,6 +93,7 @@ const Fold = union(enum) {
             .not_constant => .not_constant,
             .absent => .absent,
             .integer => |n| .{ .value = n },
+            .floating => |bits| .{ .floating = bits },
             .truth => |b| .{ .truth = b },
             .string => |literal| .{ .string = literal },
             .aggregate => |id| .{ .aggregate = id },
@@ -719,7 +721,7 @@ fn typecheckInternal(
             .location_decl = preludeDecl(ast, resolution, "Location"),
             .result_decl = preludeDecl(ast, resolution, "Result"),
             .benchmark_measurement = program.libraryDeclIn("bench", "Measurement"),
-            .benchmark_error_release = program.libraryDeclIn("release", "Release"),
+            .failure_release = program.libraryDeclIn("release", "Release"),
             .display_decl = formatting.display.trait,
             .formatting = formatting,
             .equatable_decl = equatableDecl(ast, resolution),
@@ -6788,7 +6790,7 @@ const Checker = struct {
     location_decl: ?node.DeclId = null,
     result_decl: ?node.DeclId = null,
     benchmark_measurement: ?DeclId = null,
-    benchmark_error_release: ?DeclId = null,
+    failure_release: ?DeclId = null,
     /// The trait a failure leaving the entry point must implement, so that it
     /// can be rendered on the way out. Named by the prelude, as `Result` is.
     display_decl: ?node.DeclId = null,
@@ -11751,7 +11753,7 @@ const Checker = struct {
                 _ = try self.refuseUncountedLength(length);
                 return null;
             } else v,
-            .truth, .string, .aggregate => {
+            .truth, .string, .aggregate, .floating => {
                 _ = try self.refuseUncountedLength(length);
                 return null;
             },
@@ -15818,13 +15820,16 @@ const Checker = struct {
         for (self.open_types.pending.items[start..]) |waiting| {
             const t = self.open_types.settled(waiting.v).?;
             if (waiting.rule == .float_literal) {
-                const literal = self.literalSpelling(waiting.expr, .float_literal).?.literal;
+                const literal = self.ast.literalSpelling(waiting.expr, .float_literal).?.literal;
                 const text = self.ast.tokenText(self.ast.exprMain(literal));
                 const rounded = roundFloatLiteral(text, t.floatBits().?).?;
                 if (rounded.refusal) |refusal| {
                     if ((try reported.getOrPut(self.gpa, waiting.expr)).found_existing) continue;
                     _ = try self.reportFloatLiteralRange(waiting.expr, t, refusal, try self.chosenLabel(waiting.v));
-                } else try self.literal_values.put(self.gpa, literal, .{ .float = rounded.value });
+                } else {
+                    try self.literal_values.put(self.gpa, literal, .{ .float = rounded.value });
+                    self.folds.set(literal, .{ .floating = @bitCast(rounded.value) });
+                }
                 continue;
             }
             if (self.waitingFits(waiting, t)) continue;
@@ -16010,7 +16015,7 @@ const Checker = struct {
     fn waitingFits(self: *const Checker, waiting: open_types_mod.Pending, t: TypeId) bool {
         if (waiting.rule == .float_literal) {
             const bits = t.floatBits() orelse return false;
-            const literal = self.literalSpelling(waiting.expr, .float_literal).?.literal;
+            const literal = self.ast.literalSpelling(waiting.expr, .float_literal).?.literal;
             const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(literal)), bits).?;
             return rounded.refusal == null;
         }
@@ -19214,7 +19219,28 @@ const Checker = struct {
         var names = self.res.nameSites();
         names.scalar_ctx = self;
         names.bitwise_max = bitwiseMaximum;
+        names.float_literal = checkedFloatLiteral;
         return constfold.foldConstant(self.gpa, self.ast, names, &self.folded, id);
+    }
+
+    fn checkedFloatLiteral(context: *const anyopaque, id: ExprId) ?u64 {
+        const self: *Checker = @ptrCast(@alignCast(@constCast(context)));
+        const ty = self.builder.exprType(id);
+        if (ty.isFloat()) {
+            const value = self.literal_values.get(id) orelse return null;
+            return @as(u64, @bitCast(value.float));
+        }
+        // An open literal may already have a chosen width while finishing
+        // its pending range check. Round its written text at that width,
+        // never the provisional binary64 approximation.
+        const variable = switch (self.builder.get(ty)) {
+            .open_float => |open| open,
+            else => return null,
+        };
+        const settled = self.open_types.settled(variable) orelse return null;
+        const rounded = roundFloatLiteral(self.ast.tokenText(self.ast.exprMain(id)), settled.floatBits().?) orelse return null;
+        if (rounded.refusal != null) return null;
+        return @as(u64, @bitCast(rounded.value));
     }
 
     fn bitwiseMaximum(context: *const anyopaque, id: ExprId) ?i128 {
@@ -19268,6 +19294,7 @@ const Checker = struct {
         errdefer self.gpa.free(plan.fields);
         switch (stored) {
             .integer => if (ty.integerInfo() == null) return .refused,
+            .floating => if (!ty.isFloat()) return .refused,
             .truth => if (shape != .boolean) return .refused,
             .string => {},
             .unit => if (shape != .unit) return .refused,
@@ -19785,8 +19812,11 @@ const Checker = struct {
                 }
 
                 const t = self.binding_types.get(target);
+                // Context can settle an inferred numeric binding before its
+                // reference asks for the checked constant value.
+                const settled = try self.expect(id, t, expected);
                 self.folds.set(id, .of(try self.worth(id)));
-                break :blk try self.expect(id, t, expected);
+                break :blk settled;
             },
 
             .grouped => blk: {
@@ -20136,9 +20166,9 @@ const Checker = struct {
     /// type holds it. A literal an expected float type reaches is checked now;
     /// any other is open, settled by its uses, and checked by
     /// `checkSettledRanges` once its type is final. Its rounded value is
-    /// retained for emission without admitting floats as constant expressions.
+    /// retained for emission and checked constant expressions.
     fn checkFloatLiteral(self: *Checker, id: ExprId, expected: ?Expected) std.mem.Allocator.Error!TypeId {
-        self.folds.set(id, .not_constant);
+        self.folds.set(id, .absent);
         const written = if (self.negated_float != ExprId.none) self.negated_float else id;
         self.negated_float = .none;
 
@@ -20158,6 +20188,7 @@ const Checker = struct {
                 return try self.record(id, .poison);
             }
             try self.literal_values.put(self.gpa, id, .{ .float = rounded.value });
+            self.folds.set(id, .{ .floating = @bitCast(rounded.value) });
             return try self.record(id, want);
         };
 
@@ -20183,7 +20214,7 @@ const Checker = struct {
     /// infinity, or a nonzero one that rounds to zero. `written` is the
     /// literal or a negation of it, and the report names the signed value.
     fn reportFloatLiteralRange(self: *Checker, written: ExprId, t: TypeId, refusal: FloatLiteralRefusal, origin: ?Label) std.mem.Allocator.Error!TypeId {
-        const spelling = self.literalSpelling(written, .float_literal).?;
+        const spelling = self.ast.literalSpelling(written, .float_literal).?;
         const message = try std.fmt.allocPrint(self.sink.arena, "`{s}` cannot hold {s}{s}", .{
             (try self.typeName(t)),
             if (spelling.negated) "-" else "",
@@ -20346,7 +20377,7 @@ const Checker = struct {
         // has to happen before the range check, not after.
         // A float literal under negations is reported as the whole written
         // value, so `--1e39` names 1e39 and spans both signs, as `--128` does.
-        const outermost = self.negated_float == ExprId.none and self.literalSpelling(id, .float_literal) != null;
+        const outermost = self.negated_float == ExprId.none and self.ast.literalSpelling(id, .float_literal) != null;
         if (outermost) self.negated_float = id;
         defer if (outermost) {
             self.negated_float = .none;
@@ -20485,7 +20516,7 @@ const Checker = struct {
         // again to the target. Any other operand keeps its own type, so a
         // binding or a sum of literals converted to `Float32` is a `Float64`
         // narrowed.
-        const literal_target: ?Expected = if (target.isFloat() and self.literalSpelling(operand, .float_literal) != null) .{
+        const literal_target: ?Expected = if (target.isFloat() and self.ast.literalSpelling(operand, .float_literal) != null) .{
             .ty = target,
             .at = .{ .file = self.ast.fileOfExpr(self.ast.call(id).callee), .span = self.ast.exprSpan(self.ast.call(id).callee) },
             .reason = .conversion,
@@ -20522,11 +20553,19 @@ const Checker = struct {
             return self.expect(id, target, expected);
         }
 
-        // A conversion to a float is defined for every value and may round,
-        // so there is no range to test. It also never folds: the table holds
-        // an integer, and the result is not one.
+        // A conversion naming a float literal settles it at the target
+        // width, without another rounding. Other numeric conversions involving
+        // floats retain their runtime semantics.
         if (target.isFloat()) {
-            self.foldFailed(id, &.{operand});
+            if (literal_target != null) {
+                self.folds.set(id, self.folds.get(operand));
+            } else {
+                try self.markNotConstant(id);
+            }
+            return self.expect(id, target, expected);
+        }
+        if (from.isFloat()) {
+            try self.markNotConstant(id);
             return self.expect(id, target, expected);
         }
 
@@ -23860,6 +23899,14 @@ const Checker = struct {
     fn checkStorageAddresses(self: *Checker) std.mem.Allocator.Error!void {
         const raw = &self.raw_accesses;
         if (raw.storage == .none) return;
+        for (self.function_values.items) |value| {
+            const target = switch (value.target) {
+                .declared => |decl| decl,
+                else => continue,
+            };
+            if (target != raw.slot_relocate_rows and target != raw.row_relocate_runtime) continue;
+            _ = try self.report(.t_raw_address, value.at, "typed row relocation can only be called directly by vector reservation", .{}, "use vector reserve");
+        }
         var layer = try RawLayer.init(self);
         defer layer.deinit();
         // A callee the checker resolved to a declaration names a method, not
@@ -24063,6 +24110,10 @@ const Checker = struct {
             // at an address trusts the extent passed beside it, whichever
             // symbol the table adds later.
             if (c.ast.declIsExtern(d)) if (runtime_symbols.signatureOf(c.ast.tokenText(c.ast.declName(d)))) |signature| {
+                if (std.mem.eql(u8, signature.symbol, runtime_symbols.storage_relocate_rows)) {
+                    _ = try c.report(.t_raw_address, id, "row relocation's runtime entry is called only by the checked typed intrinsic", .{}, "use vector reserve");
+                    return;
+                }
                 for (signature.parameters) |parameter| if (parameter.address) {
                     const passers = RawAccesses.byte_operations;
                     if (raw.admits(passers, owner, self)) return;
@@ -24418,6 +24469,15 @@ const Checker = struct {
 
     fn checkStorageCertificates(self: *Checker, declarations: types_mod.Returns) !void {
         const raw = self.raw_accesses;
+        if (self.program.libraryDeclIn("mem", "slot_relocate_rows")) |decl| {
+            if (decl != raw.slot_relocate_rows or !self.ast.declIsExtern(decl))
+                try self.reportAtToken(.t_extern, self.ast.declName(decl), "a typed row relocation must be the private compiler intrinsic", "restore the extern declaration without a body", null);
+        }
+        if (raw.slot_relocate_rows != .none and raw.row_relocate_runtime == .none)
+            try self.reportAtToken(.t_extern, self.ast.declName(raw.slot_relocate_rows), "the typed row relocation has no registered runtime declaration", "restore the private runtime extern", null);
+        if (raw.row_relocate_runtime != .none and
+            (!self.ast.declIsExtern(raw.row_relocate_runtime) or self.ast.declVisibility(raw.row_relocate_runtime) != .private))
+            try self.reportAtToken(.t_extern, self.ast.declName(raw.row_relocate_runtime), "the row relocation runtime entry must have its registered foreign ABI", "restore the private extern declaration", null);
         if (raw.buffer != .none) {
             // A buffer keeps its bytes' address as a plain `UInt64` the
             // storage primitives read, an address carrier and not a claim of
@@ -24577,7 +24637,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.refinement_text or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24589,6 +24649,8 @@ const Checker = struct {
         if (contracts.len != 1) return false;
         const effect = contracts[0];
         if (effect.target.len != 0 or effect.source.fields.len != 0 or effect.borrows_source) return false;
+        if (d == raw.slot_relocate_rows) return effect.kind == .retains and effect.source.root == .parameter and effect.source.root.parameter == 1 and
+            effect.destination != null and effect.destination.?.root == .parameter and effect.destination.?.root.parameter == 0 and effect.destination.?.fields.len == 0;
         if (d == raw.put) return effect.kind == .retains and effect.source.root == .parameter and effect.source.root.parameter == 2 and
             effect.destination != null and effect.destination.?.root == .parameter and effect.destination.?.root.parameter == 0 and effect.destination.?.fields.len == 0;
         // A span and the address of a buffer's bytes borrow their owner, so
@@ -24620,6 +24682,27 @@ const Checker = struct {
         if (self.raw_accesses.erasure(d)) return self.validErasureSignature(d);
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
+        if (d == raw.type_identity or d == raw.refinement_text) {
+            const parameters = self.ast.declTypeParams(d);
+            const ps = self.ast.declParams(d);
+            if (self.ast.declVisibility(d) != .private or parameters.len != 1 or
+                parameters[0].kind != .type or parameters[0].bounds.len() != 0 or
+                parameters[0].default.wasWritten() or parameters[0].phantom or
+                self.ast.declWherePredicates(d).len != 0 or ps.len != 1 or
+                ps[0].convention != .read or ps[0].default != .none) return false;
+            const result = try self.declaredResultType(d);
+            if (d == raw.type_identity) {
+                if (result != .u64) return false;
+            } else {
+                const str_decl = self.str_decl orelse return false;
+                if (self.builder.view().declOfType(result) != str_decl) return false;
+            }
+            const shape = try self.declaredParamType(d, 0);
+            const declared = self.program.libraryDeclIn("mem", "SlotType") orelse return false;
+            const applied = self.builder.appliedTo(shape);
+            return self.builder.view().declOfType(shape) == declared and applied.len == 1 and
+                applied[0] == self.param_types[d.index()][0];
+        }
         if (d == raw.span or d == raw.buffer_span or d == raw.subspan or d == raw.slice_place or d == raw.view_place or raw.processText(d) != null) return self.validSpanSignature(d);
         const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.slice_address or d == raw.number_address) 1 else 2;
         const tps = self.ast.declTypeParams(d);
@@ -24744,6 +24827,11 @@ const Checker = struct {
         if (raw.storage == .none or self.builder.view().declOfType(owner) != raw.storage or
             applied.len != 2 or applied[0] != element or applied[1] != allocator or
             ps[0].convention != (if (d == raw.place) node.Convention.read else .inout)) return false;
+        if (d == raw.slot_relocate_rows) return ps.len == 3 and result == .bool_ and
+            tps[0].kind == .type and tps[1].kind == .type and
+            ps[0].default == .none and ps[1].default == .none and ps[2].default == .none and
+            ps[1].convention == .inout and try self.declaredParamType(d, 1) == owner and
+            ps[2].convention == .read and try self.declaredParamType(d, 2) == .u64;
         // The slots' address and extent are the storage's own; what follows
         // it is a slot's offset, and for a place the live extent before it.
         const scalar_end: usize = if (d == raw.place) 3 else 2;
@@ -32280,23 +32368,6 @@ const Checker = struct {
         return true;
     }
 
-    const LiteralSpelling = struct { literal: ExprId, negated: bool };
-
-    /// The literal of the kind `literal` names that an expression is under
-    /// any parentheses and negations, which the literal and negation checks
-    /// type from the position alone, and whether an odd number of negations
-    /// applies to it. Null where the expression is not one.
-    fn literalSpelling(self: *const Checker, id: ExprId, literal: node.Expr.Tag) ?LiteralSpelling {
-        var at = self.ast.withoutGroups(id);
-        var negated = false;
-        while (self.ast.exprTag(at) == .negate) {
-            negated = !negated;
-            at = self.ast.withoutGroups(self.ast.unaryOperand(at));
-        }
-        if (self.ast.exprTag(at) != literal) return null;
-        return .{ .literal = at, .negated = negated };
-    }
-
     /// A bracket over a container: the place that type's `Index` implementation
     /// projects, and the element that implementation bound.
     ///
@@ -32329,7 +32400,7 @@ const Checker = struct {
         // none the literal keeps `UInt64`, and the missing implementation is
         // reported as for any other key. Anything else settles on its own,
         // and what it settled to is the key.
-        const spelling = self.literalSpelling(b.rhs, .int_literal);
+        const spelling = self.ast.literalSpelling(b.rhs, .int_literal);
         const literal_key: ?Expected = if (spelling != null) blk: {
             const inferred = try self.integerIndexKey(self.generic, head);
             const key: TypeId = switch (inferred) {
@@ -33271,11 +33342,31 @@ const Checker = struct {
             );
         }
 
-        try self.checkFailureRenders(
-            d,
-            at,
-            held.variantFieldType(answers, carrier.failure, 0),
-            "a failure leaving the program is rendered, so it implements `Display`",
+        const failure = held.variantFieldType(answers, carrier.failure, 0);
+        try self.checkFailureRenders(d, at, failure, "a failure leaving the program is rendered, so it implements `Display`");
+        try self.checkFailureSettles(d, at, failure, "a program's linear error must implement `Release`", "the entry point releases this error after reporting it");
+
+        // The executable entry adapts the declared Result to a process status.
+        // Calling that body with the declared Result ABI would read a payload
+        // the callee did not return. Bare UInt8 entries and imported functions
+        // named main still use their ordinary callable ABI.
+        for (self.calls.items) |call| {
+            if (call.target == .declared and call.target.declared == d)
+                try self.refuseResultEntryUse(call.at);
+        }
+        for (self.function_values.items) |value| {
+            if (value.target == .declared and value.target.declared == d)
+                try self.refuseResultEntryUse(value.at);
+        }
+    }
+
+    fn refuseResultEntryUse(self: *Checker, at: ExprId) std.mem.Allocator.Error!void {
+        try self.sink.addError(
+            .s_entry,
+            self.ast.fileOfExpr(at),
+            self.ast.exprSpan(at),
+            "a Result-returning executable `main` is only called by the runtime",
+            "move the callable work into a separate function",
         );
     }
 
@@ -33309,6 +33400,20 @@ const Checker = struct {
         );
     }
 
+    fn checkFailureSettles(
+        self: *Checker,
+        d: DeclId,
+        at: TokenId,
+        failure: TypeId,
+        lead: []const u8,
+        help: []const u8,
+    ) std.mem.Allocator.Error!void {
+        if (failure == .poison or (try self.builder.capabilityOf(failure)) != .linear) return;
+        const release = self.failure_release orelse return;
+        if (!try implementsAnyOf(self.gpa, &self.impl_index, self.implementations, &self.builder, release, failure))
+            try self.sink.addError(.t_bound, self.ast.fileOfDecl(d), self.ast.tokenSpan(at), lead, help);
+    }
+
     fn checkBenchmarkAnswer(self: *Checker, d: DeclId) !void {
         const at = self.ast.declName(d);
         const measurement = self.benchmark_measurement orelse
@@ -33323,11 +33428,7 @@ const Checker = struct {
         }
         const failure = self.view().variantFieldType(answer, carrier.?.failure, 0);
         try self.checkFailureRenders(d, at, failure, "a benchmark's error must implement `Display`");
-        if (failure != .poison and (try self.builder.capabilityOf(failure)) == .linear) {
-            const release = self.benchmark_error_release orelse return;
-            if (!try implementsAnyOf(self.gpa, &self.impl_index, self.implementations, &self.builder, release, failure))
-                try self.sink.addError(.t_bound, self.ast.fileOfDecl(d), self.ast.tokenSpan(at), "a benchmark's linear error must implement `Release`", "the runner releases this error after reporting it");
-        }
+        try self.checkFailureSettles(d, at, failure, "a benchmark's linear error must implement `Release`", "the runner releases this error after reporting it");
     }
 
     /// What a test answers.
@@ -33413,12 +33514,9 @@ const Checker = struct {
                 );
             }
 
-            try self.checkFailureRenders(
-                d,
-                at,
-                held.variantFieldType(answers, carrier.failure, 0),
-                "a test's failure is rendered when it fails, so it implements `Display`",
-            );
+            const failure = held.variantFieldType(answers, carrier.failure, 0);
+            try self.checkFailureRenders(d, at, failure, "a test's failure is rendered when it fails, so it implements `Display`");
+            try self.checkFailureSettles(d, at, failure, "a test's linear error must implement `Release`", "the runner releases this error after reporting it");
         }
     }
 
@@ -42687,7 +42785,7 @@ const Checker = struct {
 
     fn checkArrayArithmeticConstant(self: *Checker, id: ExprId, ty: TypeId) std.mem.Allocator.Error!TypeId {
         const array = self.builder.get(ty).array;
-        if (self.isSymbolicInteger(array.element)) {
+        if (self.isSymbolicInteger(array.element) or self.isFloatType(array.element)) {
             try self.markNotConstant(id);
             return ty;
         }
@@ -43206,7 +43304,7 @@ const Checker = struct {
 
         if (self.builder.get(result_type) == .array)
             return self.expect(id, try self.checkArrayArithmeticConstant(id, result_type), expected);
-        if (self.isSymbolicInteger(lhs)) {
+        if (self.isSymbolicInteger(lhs) or self.isFloatType(element)) {
             try self.markNotConstant(id);
             return self.expect(id, result_type, expected);
         }

@@ -1,0 +1,12 @@
+import std.text
+
+@derive(text.Parse)
+enum Example {
+    Empty,
+    Value(UInt64),
+}
+
+fn main() -> UInt8 {
+    let _example: Example = .Empty
+    0
+}

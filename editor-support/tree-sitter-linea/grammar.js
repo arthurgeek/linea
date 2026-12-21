@@ -101,7 +101,20 @@ module.exports = grammar({
     visibility: _ => choice('pub', 'internal'),
 
     // Attributes precede ordinary visibility and attach only to nominal types.
-    attribute: $ => seq('@', choice($._attribute_item, $.attribute_group)),
+    attribute: $ => choice(seq('@', choice($._attribute_item, $.attribute_group)), $.site_annotation),
+
+    site_annotation: $ => seq(
+      '@',
+      choice(
+        seq(field('namespace', choice($.identifier, alias('cli', $.identifier))), '.', field('name', $.identifier), optional(seq('(', commaSep($.annotation_argument), ')'))),
+        seq(field('namespace', alias('cli', $.identifier)), '(', commaSep($.annotation_argument), ')'),
+      ),
+    ),
+
+    annotation_argument: $ => choice(
+      prec(1, seq(field('name', $.identifier), choice(':', '='), field('value', $._expression))),
+      field('value', $._expression),
+    ),
 
     attribute_group: $ => seq('(', commaSep1($._attribute_item), ')'),
 
@@ -279,9 +292,12 @@ module.exports = grammar({
     variant_list: $ => seq('{', commaSep($.variant), '}'),
 
     variant: $ => seq(
+      repeat(seq('@', 'display', '(', alias(choice($._quoted_string, $._raw_string), $.string_literal), ')')),
       field('name', alias($.identifier, $.type_identifier)),
-      optional(seq('(', commaSep($._type), ')')),
+      optional(seq('(', commaSep($._variant_payload), ')')),
     ),
+
+    _variant_payload: $ => seq(optional(seq('@', 'from')), $._type),
 
     struct_declaration: $ => seq(
       repeat($.attribute),
@@ -296,10 +312,12 @@ module.exports = grammar({
     field_list: $ => seq('{', commaSep($.field), '}'),
 
     field: $ => seq(
+      repeat($.site_annotation),
       optional($.visibility),
       field('name', choice($.identifier, $.integer_literal)),
       ':',
       field('type', $._type),
+      optional(seq('=', field('default', $._expression))),
     ),
 
     // `type Name = Base`, `type Name[T] = Base`, and `type Name = Base where

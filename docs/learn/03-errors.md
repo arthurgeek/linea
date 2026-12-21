@@ -61,6 +61,11 @@ If you know Rust, you already know most of this chapter: `Option`, `Result`,
 
 ## `?`: pass the failure up
 
+When a failure reaches a Result-returning `main` or an ordinary test, the
+generated reporting code renders it with `Display`. If the error owns a
+linear resource, it must implement `Release`, and the reporting code releases
+it after rendering. An ordinary caller receiving an error still owns it.
+
 Most of the time, when a step fails, the function should fail too. `?` says
 exactly that. After an `Option`, it returns `.None` from the function if the
 value is missing, and otherwise hands you what was inside:
@@ -398,13 +403,48 @@ noon: NoColon
 ```
 
 The output is the same as with the written `impl`, because the derive writes
-that `impl` for you. This is what `derive_more`'s `#[derive(From)]` and
-`thiserror`'s `#[from]` do in Rust, except that Linea asks for the conversion by
-the source's type on the enum, not by marking the variant. Write one entry per
-source: `@derive(From[text.ParseError], From[io.IoError])` converts both. Each
-entry is a request. Converting every variant that holds one field would give
+that `impl` for you. Write one entry per source:
+`@derive(From[text.ParseError], From[io.IoError])` converts both. Each entry is
+an explicit request. Converting every variant that holds one field would give
 `TimeError` a `From[Str]` the moment it gained a `Key(Str)` variant, and then a
 `?` on any `Str` error anywhere would convert into it without a word.
+
+You can put that request beside the field instead. `Number(@from
+text.ParseError)` requests the same conversion as `@derive(From[text.ParseError])`.
+The error type still declares which failures it permits.
+
+```linea
+import std.io
+import std.text
+
+@(copyable, derive(Debug))
+enum ConfigError {
+    Number(@from text.ParseError),
+    Missing(Str),
+}
+
+fn port(value: Str) -> Result[UInt16, ConfigError] {
+    .Ok(value.parse[UInt16]()?)
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    match port("8080") {
+        Ok(value) => io.println("Port: {value}")?,
+        Err(error) => io.println("{error:?}")?,
+    }
+    .Ok(0)
+}
+```
+
+```
+Port: 8080
+```
+
+The unmarked `Missing(Str)` can still be constructed explicitly. A new call
+returning a `Str` error cannot use `?` in `port` unless the programmer adds a
+conversion. Two variants holding the same source type still make a wrapping
+conversion ambiguous; use a written implementation when the choice requires
+context. A variant with multiple fields cannot be marked `@from`.
 
 A source that is an array is matched by what its length counts, not by how it
 is written. Here the entry names the length with a constant and the variant
@@ -752,6 +792,44 @@ error[T-Discard]: this expression produces a `Result[(), Str]` that is discarded
 `main` answers with an `io.IoError`, and a `Str` failure does not convert to
 one, so `?` is not offered: the help names the `let _ = … else` the loop above
 already uses.
+
+## Giving a derived error a message
+
+`Display` ordinarily prints an enum variant's name and payload. A variant may
+supply its own message with `@display`. Each placeholder names a payload
+position, starting at zero, and accepts the same format spec as an ordinary
+interpolation. A variant without an annotation keeps its structural display.
+
+```linea
+import std.io
+
+@(copyable, derive(Display, Debug))
+enum ReadError {
+    @display("the file is missing")
+    Missing,
+    @display("invalid byte at offset {0}")
+    Invalid(UInt64),
+    Interrupted,
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(ReadError.Missing)?
+    io.println(ReadError.Invalid(42))?
+    io.println(ReadError.Interrupted)?
+    .Ok(0)
+}
+```
+
+```text
+the file is missing
+invalid byte at offset 42
+Interrupted
+```
+
+Each payload type still implements `Display`, and the compiler checks the
+placeholder positions as part of derivation. `Debug` keeps its structural
+meaning. A handwritten `Display` implementation remains available for messages
+that require computation or conditional formatting.
 
 ## Converting at one call with `map_err`, and reporting from `main`
 
@@ -1132,7 +1210,7 @@ type Percent = UInt8 where it in 0..=100
 
 fn discounted(price_cents: UInt64, discount: Percent) -> UInt64 {
     let read Percent(rate) = discount
-    price_cents - price_cents * UInt64(rate) / 100
+    price_cents - (price_cents / 100) * UInt64(rate) - (price_cents % 100) * UInt64(rate) / 100
 }
 
 fn main() -> Result[UInt8, io.IoError] {
@@ -1208,12 +1286,13 @@ type Percent = UInt8 where it in 0..=100
 
 fn price_after(price_cents: UInt64, discount: Percent = Percent(10)) -> UInt64 {
     let read Percent(rate) = discount
-    price_cents - price_cents * UInt64(rate) / 100
+    price_cents - (price_cents / 100) * UInt64(rate) - (price_cents % 100) * UInt64(rate) / 100
 }
 
 fn main() -> Result[UInt8, io.IoError] {
     io.println("Usual price: {price_after(5000)} cents.")?
     io.println("Sale price: {price_after(5000, discount: Percent(25))} cents.")?
+    io.println("Full discount on the largest price: {price_after(UInt64.max, discount: Percent(100))} cents.")?
     .Ok(0)
 }
 ```
@@ -1221,6 +1300,7 @@ fn main() -> Result[UInt8, io.IoError] {
 ```
 Usual price: 4500 cents.
 Sale price: 3750 cents.
+Full discount on the largest price: 0 cents.
 ```
 
 A default built from a type's parts — `Percent(10)`, or a struct literal such
@@ -1557,6 +1637,49 @@ UTF-8 still opens the file; `args.at(i)` would answer `.None` for it, as if
 the argument were missing. An argument ends at its first NUL byte, the one
 byte a path cannot hold, so every argument is a path.
 
+When a path must outlive the storage from which it was read, `path.to_owned()`
+copies its validated bytes into an `fs.OwnedPath`. Use `path.to_owned_in(allocator)`
+to select another allocator. Neither operation depends on UTF-8. Release the
+owner when finished, and use its borrowed `view()` with the same filesystem
+operations that accept an `fs.Path`. A view cannot outlive its owner.
+
+For a command with a structured argument schema, the `std.cli.path` module
+supplies required and optional path options and positionals. Its descriptors
+own the validated native bytes. The command generates help and reports
+invalid arguments before the application opens a file.
+
+<!-- guide: check requires a file argument -->
+```linea
+import std.cli
+import std.cli.path
+import std.fs
+import std.io
+
+@derive(Release, cli.Arguments)
+struct Options {
+    file: path.RequiredPositional,
+}
+
+fn main() -> UInt8 {
+    defer let options = cli.read_arguments[Options]("show", "Print a text file.") else |status| {
+        return status
+    }
+    defer let text = fs.read_text(options.file.value.view(), max_bytes: 4096) else |error| {
+        io.eprintln("{error}")
+        return 1
+    }
+    let _ = io.print(text.view()) else |_| {
+        return 1
+    }
+    0
+}
+```
+
+The path's bytes are preserved, whether or not the name is UTF-8. Supply a
+file name that begins with a dash after `--`. See the
+[arguments guide](patterns.md#derived-argument-records) for other typed
+fields and their generated help.
+
 ### Loading JSON from a file
 
 `json.read_file(path)` reads a file, parses it into a `json.Value` document and
@@ -1623,6 +1746,77 @@ decode, which the decoder allocated, so the `else` releases it with
 allocator. `fs.remove_file(path)` removes the file the program wrote, and
 reports a file that is not there as `NotFound`.
 
+### JSON record presence and defaults
+
+A derived decoder checks the names and types of fields. `json.Presence`
+records whether a member exists, including an explicit JSON `null`.
+`json.Defaulted[T]` uses `T.default()` for an absent member and decodes a
+present member through `T`. A record may explicitly implement
+`json.ObjectPolicy` to accept extra fields from an external API:
+
+```linea
+import std.io
+import std.json
+import std.mem
+
+@derive(Release, json.Decode[A])
+struct Event[A: Allocator = mem.SystemAllocator] {
+    label: String[A],
+    attempts: json.Defaulted[UInt8],
+    attachment: json.Presence,
+}
+
+impl[A: Allocator] json.ObjectPolicy for Event[A] {
+    fn unknown_fields() -> json.UnknownFields {
+        .Ignore
+    }
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let input = r#"{"label":"ready","attachment":null,"extra":true}"#
+    defer let event: Event = json.decode(input).unwrap()
+    io.println("{event.label.view()}: {event.attempts.value} attempts")?
+    io.println("attachment present: {event.attachment.is_present()}")?
+    .Ok(0)
+}
+```
+
+```
+ready: 0 attempts
+attachment present: true
+```
+
+Every decoded member still follows its own type's policy. `json.Defaulted`
+passes a supplied `null` through to its inner decoder, which may reject it.
+Records whose policy is `.Reject` refuse additional members. A nominal or
+refined newtype can derive its JSON codecs when its base provides those codecs.
+The newtype uses the base representation and decoding errors. A decoded value
+outside a refinement returns `OutOfRange`.
+
+```linea
+import std.io
+import std.json
+
+@(copyable, derive(Release, json.Encode))
+@derive[A: Allocator](json.Decode[A])
+type Percent = UInt8 where it in 0..=100
+
+fn main() -> Result[UInt8, io.IoError] {
+    let value: Percent = json.decode("73").unwrap()
+    defer var output = String.new()
+    json.encode(&output, value).unwrap()
+    io.println(output.view())?
+    defer let refused: Result[Percent, json.DecodeError] = json.decode("101")
+    io.println("Out of range input refused: {refused.is_err()}")?
+    .Ok(0)
+}
+```
+
+```
+73
+Out of range input refused: true
+```
+
 ## What you have seen
 
 | You want | Write |
@@ -1630,7 +1824,7 @@ reports a file that is not there as `NotFound`.
 | a value that may be missing | `Option[T]`: `.Some(value)` or `.None` |
 | a failure that says why | `Result[T, E]`: `.Ok(value)` or `.Err(error)` |
 | to pass a failure up | `value?` |
-| `?` to wrap another module's error in yours | `@derive(From[TheirError])` on your enum, or `impl From[TheirError] for YourError` |
+| `?` to wrap another module's error in yours | `Variant(@from TheirError)`, `@derive(From[TheirError])` on your enum, or `impl From[TheirError] for YourError` |
 | to wrap the error of one call | `call().map_err(.Variant)?` |
 | to convert with a known destination | `let x: Target = value.into()` |
 | a conversion that may not fit | `impl TryFrom[Source] for Target`, then `value.try_into()` |

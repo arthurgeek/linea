@@ -22,77 +22,68 @@ use net.Accepted
 use net.Acceptor
 
 // A server answers one connection at a time, so each connection is bounded:
-// `session_ms` is how long the whole session may take, and `max_echo_bytes`
+// `session` is how long the whole session may take, and `max_echo_bytes`
 // is how much text it may send to be echoed.
 @copyable
 struct Bounds {
-    session_ms: UInt64,
+    session: time.Duration,
     max_echo_bytes: UInt64,
 }
 
-struct ServeOptions {
+@derive(Release, cli.Arguments)
+struct ServeArguments {
+    /// port to listen on
+    @cli(option: "--port")
     port: UInt16,
+    /// maximum connections to accept
+    @cli(option: "--connections")
     connections: Option[UInt64],
 }
 
-// Build the command schema. A refused allocation is kept on the command and
-// reported when it parses or writes its usage.
-fn build_cli() -> cli.Command {
-    var cmd = cli.Command.new("bounded_echo", "Bounded echo server and client")
-    var serve_cmd = cli.Command.new("serve", "run the bounded echo server")
-    &serve_cmd.option("port", "--port", "port to listen on", required: true)
-    &serve_cmd.option("connections", "--connections", "maximum connections to accept")
-    &cmd.subcommand(serve_cmd)
+@derive(Release, cli.Arguments)
+struct SendArguments {
+    /// server port to connect to
+    @cli(option: "--port")
+    port: UInt16,
+    /// messages to send
+    message: cli.VariadicTextPositional,
+}
 
-    var send_cmd = cli.Command.new("send", "send lines to an echo server")
-    &send_cmd.option("port", "--port", "server port to connect to", required: true)
-    &send_cmd.positional("message", "messages to send", required: true, variadic: true)
-    &cmd.subcommand(send_cmd)
-    cmd
+@derive(Release, cli.Commands)
+enum Command {
+    /// run the bounded echo server
+    Serve(ServeArguments),
+    /// send lines to an echo server
+    Send(SendArguments),
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "bounded_echo", about: "Bounded echo server and client")
+struct Options {
+    @cli.subcommand
+    command: Option[Command],
 }
 
 fn main() -> UInt8 {
-    defer var cmd = build_cli()
-    var cursor = cli.ArgCursor.new(env.args())
-    // `cmd.report` writes the error and the help of the command it is about
-    // to standard error, and answers 64, the exit status for a program called
-    // wrongly. `cmd.print_help` answers `--help` with the help the schema
-    // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return cmd.report(env.args(), error)
+    let args = env.args()
+    defer let schema: cli.ArgumentSchema[Options] = cli.argument_schema[Options]() else |error| {
+        io.eprintln("error: {error}")
+        return 1
     }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
+    defer let options = schema.parse_process(args) else |status| {
+        return status
     }
-    let sub = matches.subcommand() else {
-        return cmd.usage_error(env.args(), "no command given")
+    match read options.command {
+        Some(Serve(options)) => run_serve(options),
+        Some(Send(options)) => run_send(options.port, options.message.values),
+        None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
-    if sub.name == "serve" {
-        let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(env.args(), error)
-        }
-        let connections: Option[UInt64] = sub.matches.get_optional("connections") else |error| {
-            return cmd.report(env.args(), error)
-        }
-        return run_serve(.{ port, connections })
-    }
-    if sub.name == "send" {
-        let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(env.args(), error)
-        }
-        defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(env.args(), .Allocation(reason))
-        }
-        return run_send(port, messages)
-    }
-    // `parse` refuses a command the schema does not declare.
-    cmd.report(env.args(), .UnknownCommand(copy(sub.name)))
 }
 
-fn run_serve(options: ServeOptions) -> UInt8 {
+fn run_serve(options: ServeArguments) -> UInt8 {
     // The server's logger writes lines at `Info` and above to standard error.
     let logger = log.to_stderr(minimum: .Info)
-    let address = net.loopback(options.port)
+    let address = net.Address.loopback(options.port)
     // A port another program holds makes `listen` fail; the error is logged
     // with the address and the server stops.
     var listener = net.listen(address) else |error| {
@@ -111,8 +102,10 @@ fn run_serve(options: ServeOptions) -> UInt8 {
     // `net.serve` hands each accepted connection to the handler, one at a
     // time, and closes the listener when it returns. With no `--connections`
     // limit it serves until the program is stopped.
-    var handler = [sink logger = copy(logger)] |sink connection: net.Connection, peer: net.Address| {
-        echo_connection(connection, peer, logger, standard_bounds)
+    // A connection may take ten seconds and send 64 KiB of text.
+    let bounds = Bounds { session = time.Duration.from_seconds(10), max_echo_bytes = 65536 }
+    var handler = [sink logger = copy(logger), sink bounds] |sink connection: net.Connection, peer: net.Address| {
+        echo_connection(connection, peer, logger, bounds)
     }
     match net.serve(listener, &handler, connections: options.connections) {
         Ok(_) => 0,
@@ -131,9 +124,9 @@ fn run_serve(options: ServeOptions) -> UInt8 {
 fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: log.Logger[io.Descriptor], bounds: Bounds) {
     // `set_deadline` bounds every read and write together, so a client that
     // stays silent, sends a byte at a time, or never reads its echo cannot hold
-    // the server past `session_ms`.
+    // the server past the session's duration.
     var bounded = connection
-    &bounded.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(bounds.session_ms)))
+    &bounded.set_deadline(time.Deadline.after(bounds.session))
     // A refused buffer hands the connection back. `settled()` closes it and
     // keeps why the buffer was refused, together with a failed close, so the
     // log line reports both.
@@ -180,8 +173,8 @@ fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: l
     match conn.close() { _ => () }
 }
 
-fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
-    let target = net.loopback(port)
+fn run_send(port: UInt16, messages: Vec[String]) -> UInt8 {
+    let target = net.Address.loopback(port)
     // One deadline covers the whole exchange: the connect, sending the lines
     // and reading them back share ten seconds, however that time divides
     // between them.
@@ -224,9 +217,9 @@ fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 
 // Send each message as a line. Report the first message that cannot be sent
 // and answer whether every one was.
-fn send_messages(messages: Vec[Str], inout connection: net.Connection) -> Bool {
+fn send_messages(messages: Vec[String], inout connection: net.Connection) -> Bool {
     for read message in messages {
-        let _ = io.line(message, &connection) else |error| {
+        let _ = io.line(message.view(), &connection) else |error| {
             io.eprintln("bounded_echo: cannot send a message: {error}")
             return false
         }
@@ -259,15 +252,12 @@ let read_capacity: UInt64 = 1024
 // Refuse a line longer than this many bytes.
 let max_line_bytes: UInt64 = 4096
 
-// A connection may take ten seconds and send 64 KiB of text.
-let standard_bounds: Bounds = .{ session_ms = 10000, max_echo_bytes = 65536 }
-
 // `serve_one` connects a client to a fresh listener, sends `lines`, serves the
 // accepted connection with `echo_connection` under `bounds`, and returns what
 // the client reads back once the server has closed the connection. A client
 // that is `silent` never stops writing, so the server waits for it.
 fn serve_one(bounds: Bounds, lines: Str, silent: Bool) -> String {
-    var listener = net.listen(net.loopback(0)).unwrap()
+    var listener = net.listen(net.Address.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let _ = io.write_all(&client, lines.as_bytes()).unwrap()
     if !silent {
@@ -282,13 +272,13 @@ fn serve_one(bounds: Bounds, lines: Str, silent: Bool) -> String {
 }
 
 test "a connection gets its lines back" {
-    defer let echoed = serve_one(Bounds { session_ms = 5000, max_echo_bytes = 1024 }, "one\ntwo\n", silent: false)
+    defer let echoed = serve_one(Bounds { session = time.Duration.from_milliseconds(5000), max_echo_bytes = 1024 }, "one\ntwo\n", silent: false)
     testing.assert_eq(echoed.view(), "one\ntwo\n", "the lines were not echoed")?
 }
 
 test "a client that sends nothing is dropped when its session ends" {
     let start = time.Instant.now()
-    defer let echoed = serve_one(Bounds { session_ms = 100, max_echo_bytes = 1024 }, "partial", silent: true)
+    defer let echoed = serve_one(Bounds { session = time.Duration.from_milliseconds(100), max_echo_bytes = 1024 }, "partial", silent: true)
     testing.assert_eq(echoed.view(), "", "a connection that never finished a line was echoed")?
     testing.assert(start.elapsed() >= time.Duration.from_milliseconds(100), "the server gave up before the session ended")?
 }
@@ -299,6 +289,6 @@ test "a client that sends more than the limit is dropped unanswered" {
     for _ in 0..4 {
         &many.append(lines).unwrap()
     }
-    defer let echoed = serve_one(Bounds { session_ms = 5000, max_echo_bytes = 200 }, many.view(), silent: false)
+    defer let echoed = serve_one(Bounds { session = time.Duration.from_milliseconds(5000), max_echo_bytes = 200 }, many.view(), silent: false)
     testing.assert_eq(echoed.view(), "", "more than the limit was echoed")?
 }

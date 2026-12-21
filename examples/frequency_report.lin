@@ -1,6 +1,6 @@
 // Count how often each line appears in a file, or in a built-in sample.
 import std.collections
-import std.env
+import std.cli
 import std.fs
 import std.io
 import std.mem
@@ -121,35 +121,40 @@ let sample =
     \\tea
     \\
 
-// Print this when more than one path is given.
-let usage_text =
-    \\usage: frequency_report [path]
-    \\counts trimmed nonempty UTF-8 lines; no path uses a built-in sample
+@derive(Release, cli.Arguments)
+@cli(name: "frequency_report", about: "Count trimmed nonempty UTF-8 lines, or a sample.")
+struct Options {
+    /// UTF-8 lines to count. Omit to use the sample.
+    @cli.positional
+    file: Option[fs.OwnedPath],
+}
 
 fn main() -> Result[UInt8, io.IoError] {
-    let args = env.args()
-    if args.count() > 2 {
-        io.eprintln(usage_text)
-        return .Ok(1)
-    }
-    let counted = if args.count() <= 1 {
-        count_lines(sample)
-    } else {
-        // `from_arg` makes the path from the argument's original bytes, which
-        // need not be UTF-8, though file contents must be.
-        let path = fs.Path.from_arg(args, 1) else {
-            io.eprintln(usage_text)
-            return .Ok(1)
-        }
-        // `read_text` reads the file and decodes it as UTF-8. Its error says
-        // whether reading, closing the file, or decoding failed.
-        let input = fs.read_text(path, max_bytes: max_input_bytes) else |error| {
-            io.eprintln("{error}")
-            return .Ok(1)
-        }
-        let counted = count_lines(input.view())
-        input.release()
-        counted
+    let status = cli.run[Options, io.IoError](run)?
+    .Ok(
+        if status == cli.usage_status {
+            1
+        } else {
+            status
+        },
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, io.IoError] {
+    defer let options = arguments
+    let counted = match read options.file {
+        None => count_lines(sample),
+        Some(file) => {
+            // `read_text` reads the file and decodes it as UTF-8. Its error says
+            // whether reading, closing the file, or decoding failed.
+            let input = fs.read_text(file.view(), max_bytes: max_input_bytes) else |error| {
+                io.eprintln("{error}")
+                return .Ok(1)
+            }
+            let counted = count_lines(input.view())
+            input.release()
+            counted
+        },
     }
     defer let counts = counted else |refusal| {
         return .Ok(refusal.report("the line frequencies"))

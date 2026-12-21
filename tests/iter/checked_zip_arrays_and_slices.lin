@@ -1,0 +1,44 @@
+import std.iter
+
+fn main() -> UInt8 {
+    let names = ["left", "right"]
+    let counts = [UInt8(1), 2]
+    var total: UInt8 = 0
+    for (name, count) in iter.zip_arrays(names, counts) {
+        if *name == "left" || *name == "right" {
+            total += *count
+        }
+    }
+    if total != 3 {
+        return 1
+    }
+    defer var values: Vec[UInt8] = Vec.new()
+    &values.push(3).unwrap()
+    &values.push(4).unwrap()
+    let pairs = values.as_slice().zip_exact(counts.as_slice()).unwrap()
+    let sum = pairs.fold(
+        UInt8(0),
+        |sink result, sink pair| {
+            result + *pair.0 + *pair.1
+        },
+    )
+    if sum != 10 {
+        return 2
+    }
+    let failed = values.as_slice().zip_exact(names.as_slice().subspan(start: 0, count: 1).unwrap())
+    match failed {
+        Err(mismatch) => {
+            let { first, second, left_length, right_length } = mismatch
+            first.release()
+            second.release()
+            if left_length != 2 || right_length != 1 {
+                return 3
+            }
+        },
+        Ok(pairs) => {
+            pairs.release()
+            return 4
+        },
+    }
+    0
+}

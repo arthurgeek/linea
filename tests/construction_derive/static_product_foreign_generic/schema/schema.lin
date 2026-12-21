@@ -1,0 +1,27 @@
+pub trait Kind {
+    fn code() -> UInt64
+}
+
+impl Kind for UInt8 {
+    fn code() -> UInt64 {
+        1
+    }
+}
+
+pub fn field_code[T: Kind]() -> UInt64 {
+    T.code()
+}
+
+pub trait Schema {
+    fn schema() -> UInt64
+}
+
+template impl Schema where reflect.target: struct, reflect.components: Kind {
+    fn schema() -> UInt64 {
+        var count = UInt64(0)
+        for component in reflect.product.components {
+            count += field_code[component.Type]()
+        }
+        count
+    }
+}

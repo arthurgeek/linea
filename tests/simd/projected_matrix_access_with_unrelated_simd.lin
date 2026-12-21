@@ -1,0 +1,17 @@
+import std.num
+
+fn main() -> UInt8 {
+    let lanes: @simd [UInt8; 2] = [UInt8(1), 2]
+    let doubled = lanes + lanes
+    if doubled[0] != 2 || doubled[1] != 4 {
+        return 1
+    }
+    let matrix = num.matrix([[UInt8(1), 2], [3, 4]])
+    var sum: UInt8 = 0
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..2 {
+            sum += matrix[row, column]
+        }
+    }
+    sum - 10
+}

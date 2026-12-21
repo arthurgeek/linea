@@ -2,7 +2,7 @@
 // prints it. With no argument it reads the sample below; with one it reads
 // that file. Each step that can fail uses `let … else`: on success the value is
 // bound to the name, and on failure the `else` block reports why and returns.
-import std.env
+import std.cli
 import std.fs
 import std.io
 import std.testing
@@ -40,21 +40,17 @@ test "a setting is read from the line that names it" {
 
 // Read the named file, or copy the sample when no file is given. On a failure
 // each `else` block prints the reason and returns `None`.
-fn load(args: env.Args) -> Option[String] {
-    if args.count() == 1 {
+fn load(path: Option[fs.Path]) -> Option[String] {
+    let file = copy(path) else {
         let copied = sample.to_owned() else |_| {
             io.eprintln("cannot allocate the sample settings")
             return .None
         }
         return .Some(copied)
     }
-    let path = fs.Path.from_arg(args, 1) else {
-        io.eprintln("usage: server_settings [settings-file]")
-        return .None
-    }
     // `read_text` reads the file and decodes it as UTF-8; its error says which
     // step failed.
-    let settings = fs.read_text(path, max_bytes: max_settings_bytes) else |error| {
+    let settings = fs.read_text(file, max_bytes: max_settings_bytes) else |error| {
         io.eprintln("cannot load the settings file: {error}")
         return .None
     }
@@ -63,15 +59,34 @@ fn load(args: env.Args) -> Option[String] {
 
 // `main` returns an exit status in `Ok`. The `?` after `io.println` returns
 // the printing error instead when writing to standard output fails.
+@derive(Release, cli.Arguments)
+@cli(name: "server_settings", about: "Read the server settings file, or a sample.")
+struct Options {
+    /// Settings file. Omit to use the built-in sample.
+    @cli.positional
+    settings_file: Option[fs.OwnedPath],
+}
+
 fn main() -> Result[UInt8, io.IoError] {
-    let args = env.args()
-    if args.count() > 2 {
-        io.eprintln("usage: server_settings [settings-file]")
-        return .Ok(2)
+    let status = cli.run[Options, io.IoError](run)?
+    .Ok(
+        if status == cli.usage_status {
+            2
+        } else {
+            status
+        },
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, io.IoError] {
+    defer let options = arguments
+    let file: Option[fs.Path] = match read options.settings_file {
+        Some(value) => .Some(value.view()),
+        None => .None,
     }
     // `load` has already printed why it failed, so this `else` block only
     // chooses the exit status.
-    defer let settings = load(args) else {
+    defer let settings = load(file) else {
         return .Ok(1)
     }
     let view = settings.view()

@@ -1,0 +1,5 @@
+error[N-Undefined]: undefined name `_`
+ --> tests/decl/an_error_hole_is_not_an_ordinary_type.lin:1:30
+  |
+1 | fn helper() -> Result[UInt8, _] {
+  |                              ^ no type with this name is declared here

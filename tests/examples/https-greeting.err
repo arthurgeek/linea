@@ -1,1 +1,12 @@
 error: missing required option '--port'
+usage: https-greeting [options]
+
+Greetings over HTTPS
+
+options:
+  --port <value>                    port to listen on
+  --requests <value>                number of requests to serve
+  --certificate <value>             PEM certificate chain
+  --key <value>                     PEM private key
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

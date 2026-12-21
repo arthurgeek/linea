@@ -1,0 +1,16 @@
+import std.cli
+import std.env
+import std.text
+
+@derive(Release, Equatable, text.Parse, cli.Choice)
+enum Mode {
+    Local,
+    Remote,
+}
+
+fn main() -> UInt8 {
+    defer var command = cli.Command.new("other")
+    let mode = &command.typed_option[Mode]("mode", "--mode").unwrap()
+    &command.choices(mode).unwrap()
+    command.completion_action(env.args()).unwrap_or(0)
+}

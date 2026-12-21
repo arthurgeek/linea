@@ -3,16 +3,15 @@ import std.env
 import std.fs
 import std.mem
 import std.testing
-
-use cli.Command
+import std.text
 
 // Subcommand actions.
 @derive(Release)
 pub enum Action {
     Add(AddOptions),
     List(ListOptions),
-    Done(UInt64),
-    Remove(UInt64),
+    Done(NoteId),
+    Remove(NoteId),
     Show(SingleOptions),
     Help(String),
 }
@@ -32,14 +31,14 @@ pub struct ListOptions {
 
 @derive(Release)
 pub struct SingleOptions {
-    id: UInt64,
+    id: NoteId,
 }
 
 @derive(Release)
 pub struct CliInvocation {
     action: Action,
     format: Option[OutputFormat],
-    config_path: Option[fs.Path],
+    config_path: Option[fs.OwnedPath[mem.SystemAllocator]],
 }
 
 // `parse_tags_in` splits comma-separated tags into owned strings from
@@ -47,20 +46,14 @@ pub struct CliInvocation {
 // is returned, so a note is never added with fewer tags than were asked for.
 fn parse_tags_in[A: Allocator](allocator: A, tags_str: Str) -> Result[Vec[String[A], A], mem.Oom] where carries(.Ok: allocator) {
     defer var tags: Vec[String[A], A] = Vec.new_in(allocator)
-    var cursor = tags_str.split(",") else |_| {
+    let parts = tags_str.split(",") else |_| {
         return .Ok(tags)
     }
-    while true {
-        let part_opt = &cursor.next()
-        match part_opt {
-            Some(part) => {
-                let trimmed = part.trim_ascii()
-                if trimmed.length() > 0 {
-                    let owned = trimmed.to_owned_in(allocator)?
-                    &tags.push(owned).settled()?
-                }
-            },
-            None => break,
+    for part in parts {
+        let trimmed = part.trim_ascii()
+        if trimmed.length() > 0 {
+            let owned = trimmed.to_owned_in(allocator)?
+            &tags.push(owned).settled()?
         }
     }
     .Ok(tags)
@@ -81,53 +74,150 @@ test "parse_tags_in keeps every tag or reports the refusal" {
     .Ok(())
 }
 
-// Build the declarative CLI command schema for notes. A refused allocation
-// is kept on the command and reported when it parses or writes its help.
-pub fn build_cli() -> Command {
-    var cmd = Command.new("notes", "Manage personal notes")
+@(copyable, derive(Release, Equatable))
+enum StatusFilter {
+    All,
+    Only(Status),
+}
 
-    &cmd.flag("json", "--json", "shortcut for --format json", global: true)
-    &cmd.flag("table", "--table", "shortcut for --format table", global: true)
-    &cmd.option("format", "--format", "output format: table or json", global: true)
-    &cmd.option("config", "--config", "path to configuration file", default: .Some("notes.cfg"), global: true)
+impl text.Parse for StatusFilter {
+    fn parse(text: Str) -> Result[StatusFilter, text.ParseError] where carries() {
+        if text.equals_ascii_folded("all") {
+            return .Ok(.All)
+        }
+        let status = text.parse[Status]() else |_| {
+            return .Err(.Syntax(0))
+        }
+        .Ok(.Only(status))
+    }
+}
 
-    var add_cmd = Command.new("add", "add a new note")
-    &add_cmd.positional("title", "note title", required: true)
-    &add_cmd.option("tags", "--tags", "comma-separated list of tags")
-    &add_cmd.option("priority", "--priority", "note priority (low, normal, high)")
-    &cmd.subcommand(add_cmd)
+impl text.Choice for StatusFilter {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries() {
+        match index {
+            0 => .Some(("all", .All)),
+            1 => .Some(("open", .Only(.Open))),
+            2 => .Some(("done", .Only(.Done))),
+            _ => .None,
+        }
+    }
+}
 
-    var list_cmd = Command.new("list", "list matching notes")
-    &list_cmd.option("status", "--status", "filter by status (open, done, all)")
-    &list_cmd.option("tag", "--tag", "filter by tag")
-    &cmd.subcommand(list_cmd)
+@derive(Release, cli.Arguments)
+struct AddArguments {
+    /// note title
+    @cli.positional
+    title: String,
+    /// comma-separated list of tags
+    @cli(option: "--tags")
+    tags: Option[String],
+    /// note priority (low, normal, high)
+    @cli(option: "--priority", choice: true)
+    priority: Option[Priority],
+}
 
-    var done_cmd = Command.new("done", "mark a note as completed")
-    &done_cmd.positional("id", "note id", required: true)
-    &cmd.subcommand(done_cmd)
+@derive(Release, cli.Arguments)
+struct ListArguments {
+    /// filter by status (open, done, all)
+    @cli(option: "--status", choice: true)
+    status: Option[StatusFilter],
+    /// filter by tag
+    @cli(option: "--tag")
+    tag: Option[String],
+}
 
-    var remove_cmd = Command.new("remove", "delete a note by ID")
-    &remove_cmd.positional("id", "note id", required: true)
-    &cmd.subcommand(remove_cmd)
+@derive(Release, cli.Arguments)
+struct IdArguments {
+    /// note id
+    @cli.positional
+    id: NoteId,
+}
 
-    var show_cmd = Command.new("show", "display single note details")
-    &show_cmd.positional("id", "note id", required: true)
-    &cmd.subcommand(show_cmd)
+@derive(Release, cli.Commands)
+enum NotesCommand {
+    /// add a new note
+    Add(AddArguments),
+    /// list matching notes
+    List(ListArguments),
+    /// mark a note as completed
+    Done(IdArguments),
+    /// delete a note by ID
+    Remove(IdArguments),
+    /// display single note details
+    Show(IdArguments),
+}
 
-    // Registering a subcommand named `help` makes `notes help add` ask for
-    // the help of `add`.
-    let help_cmd = Command.new("help", "display this help message")
-    &cmd.subcommand(help_cmd)
+@derive(Release, cli.Arguments)
+struct OutputArguments {
+    /// output format: table or json
+    @cli(option: "--format", global: true, choice: true, aliases: [("--json", OutputFormat.Json), ("--table", OutputFormat.Table)], consistent_aliases: true)
+    format: Option[OutputFormat],
+}
 
-    cmd
+@derive(Release, cli.Arguments)
+@cli(name: "notes", about: "Manage personal notes")
+struct NotesArguments {
+    @cli.flatten
+    output: OutputArguments,
+    /// path to configuration file (default: notes.cfg)
+    @cli(option: "--config", global: true)
+    config: Option[fs.OwnedPath],
+    @cli.subcommand
+    command: Option[NotesCommand],
+}
+
+alias NotesCli = cli.ArgumentSchema[NotesArguments]
+
+pub fn build_cli() -> Result[NotesCli, cli.CliError] where carries() {
+    cli.argument_schema[NotesArguments]()
+}
+
+// Convert parsed input to the domain action once. CSV tags and filter
+// shorthand have application semantics beyond token parsing.
+fn decoded_action(sink command: NotesCommand) -> Result[Action, cli.CliError] where carries() {
+    match command {
+        Add(args) => {
+            let { title, tags, priority } = args
+            defer let owned_title = title
+            defer let tag_input = tags
+            if owned_title.view().trim_ascii().length() == 0 {
+                return .Err(.InvalidValue("note title cannot be empty"))
+            }
+            let tags = match read tag_input {
+                Some(input) => parse_tags_in(mem.system(), input.view())?,
+                None => Vec.new(),
+            }
+            .Ok(.Add(.{ title = owned_title, priority = priority, tags }))
+        },
+        List(args) => {
+            let { status, tag } = args
+            let filter: Option[Status] = match read status {
+                Some(Only(value)) => .Some(value),
+                _ => .None,
+            }
+            .Ok(.List(.{ status = filter, tag = tag }))
+        },
+        Done(args) => {
+            let { id } = args
+            .Ok(.Done(id))
+        },
+        Remove(args) => {
+            let { id } = args
+            .Ok(.Remove(id))
+        },
+        Show(args) => {
+            let { id } = args
+            .Ok(.Show(.{ id }))
+        },
+    }
 }
 
 pub struct CliParser {}
 
 impl CliParser {
-    pub fn usage() -> Result[String, mem.Oom] {
-        defer var cmd = build_cli()
-        cmd.usage()
+    pub fn usage() -> Result[String, cli.CliError] {
+        defer let schema = build_cli()?
+        .Ok(schema.usage()?)
     }
 
     test "usage contains all command names" {
@@ -142,116 +232,135 @@ impl CliParser {
         .Ok(())
     }
 
-    pub fn parse(args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: args), carries(.Err: args) {
-        var cursor = cli.ArgCursor.new(args)
-        defer var cmd = build_cli()
-        defer let matches = cmd.parse(&cursor)?
+    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.ArgumentRefusal] where carries(.Err: schema, args) {
+        let result = schema.parse_args_detailed(args).map_err(|sink refusal| refusal.map_reason(cli_error))?
+        let parsed = match result {
+            Parsed(options) => options,
+            Help(help) => return .Ok(.{ action = .Help(help), format = .None, config_path = .None }),
+            Version(version) => return .Ok(.{ action = .Help(version), format = .None, config_path = .None }),
+        }
+        let { output, config, command } = parsed
+        let { format } = output
+        defer let config_path = config
+        let action = command
 
-        if matches.is_help() {
-            let help_text = cmd.format_help(borrow matches)?
-            return .Ok(.{ action = .Help(help_text), format = .None, config_path = .None })
+        let decoded = match action {
+            Some(command) => decoded_action(command)?,
+            None => Action.Help(schema.usage()?),
         }
-
-        // Determine global format with conflict checking
-        var format: Option[OutputFormat] = .None
-        if matches.flag("json") && matches.flag("table") {
-            return .Err(cli.CliError.InvalidValue("conflicting output format options: cannot specify both --json and --table"))
-        }
-        if matches.flag("json") {
-            format = .Some(.Json)
-        } else if matches.flag("table") {
-            format = .Some(.Table)
-        }
-        if matches.is_supplied("format") {
-            let fmt_str = matches.option("format").unwrap()
-            let parsed_fmt = OutputFormat.parse(fmt_str) else {
-                return .Err(cli.CliError.InvalidValue("unknown format, expected 'table' or 'json'"))
-            }
-            if format.is_some() && format.unwrap() != parsed_fmt {
-                return .Err(cli.CliError.InvalidValue("conflicting output format options"))
-            }
-            format = .Some(parsed_fmt)
-        }
-
-        // Determine global config path
-        var config_path: Option[fs.Path] = .None
-        if matches.is_supplied("config") {
-            let path_str = matches.option("config").unwrap()
-            let parsed_p = fs.Path.from_str(path_str) else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid config path"))
-            }
-            config_path = .Some(parsed_p)
-        }
-
-        let sub = match matches.subcommand() {
-            Some(s) => s,
-            None => {
-                let help_text = cmd.usage()?
-                return .Ok(.{ action = .Help(help_text), format, config_path })
-            },
-        }
-
-        let action = if sub.name == "add" {
-            let title_str = sub.matches.required_positional("title")?
-            if title_str.trim_ascii().length() == 0 {
-                return .Err(cli.CliError.InvalidValue("note title cannot be empty"))
-            }
-            let parse_prio = |s: Str| -> Option[Priority] {
-                Priority.parse(s)
-            }
-            let prio = sub.matches.optional_parsed("priority", parse_prio) else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid priority, expected 'low', 'normal', or 'high'"))
-            }
-            let tags = match sub.matches.option("tags") {
-                Some(t_str) => parse_tags_in(mem.system(), t_str)?,
-                None => Vec.new(),
-            }
-            let title = title_str.to_owned() else |reason| {
-                tags.release()
-                return .Err(.Allocation(reason))
-            }
-            Action.Add(.{ title, priority = prio, tags })
-        } else if sub.name == "list" {
-            let status = match sub.matches.option("status") {
-                Some(s_str) => {
-                    if s_str.equals_ascii_folded("all") {
-                        Option.None
-                    } else {
-                        let parsed = Status.parse(s_str) else {
-                            return .Err(cli.CliError.InvalidValue("unknown status, expected 'open', 'done', or 'all'"))
-                        }
-                        Option.Some(parsed)
-                    }
-                },
-                None => .None,
-            }
-            let tag: Option[String] = match sub.matches.option("tag") {
-                Some(t_str) => {
-                    let owned_t = t_str.to_owned()?
-                    .Some(owned_t)
-                },
-                None => .None,
-            }
-            Action.List(.{ status, tag })
-        } else if sub.name == "done" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
-            Action.Done(id)
-        } else if sub.name == "remove" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
-            Action.Remove(id)
-        } else if sub.name == "show" {
-            let id = sub.matches.get_positional[UInt64]("id") else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid note ID, expected a number"))
-            }
-            Action.Show(.{ id })
-        } else {
-            return .Err(.UnknownCommand(copy(sub.name)))
-        }
-
-        .Ok(.{ action, format, config_path })
+        .Ok(.{ action = decoded, format, config_path })
     }
+}
+
+// Preserve the example's domain-specific diagnostics while schema validation
+// checks typed fields before any configuration or storage is opened.
+fn cli_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
+    match read error {
+        InvalidOptionValue(flag, _) => {
+            if flag == "--format" {
+                .InvalidValue("unknown format, expected 'table' or 'json'")
+            } else if flag == "--priority" {
+                .InvalidValue("invalid priority, expected 'low', 'normal', or 'high'")
+            } else if flag == "--status" {
+                .InvalidValue("unknown status, expected 'open', 'done', or 'all'")
+            } else {
+                error
+            }
+        },
+        InvalidArgumentValue(name, value) => if name == "id" {
+            if value.parse[UInt64]().is_ok() {
+                .InvalidValue("invalid note ID, expected a positive number")
+            } else {
+                .InvalidValue("invalid note ID, expected a number")
+            }
+        } else {
+            error
+        },
+        ConflictingFields(first, second) => if (first == "--json" && second == "--table") || (first == "--table" && second == "--json") {
+            .InvalidValue("conflicting output format options: cannot specify both --json and --table")
+        } else if (first == "--format" && (second == "--json" || second == "--table")) || (second == "--format" && (first == "--json" || first == "--table")) {
+            .InvalidValue("conflicting output format options")
+        } else {
+            error
+        },
+        _ => error,
+    }
+}
+
+test "note ID CLI enforces the stored domain" {
+    defer let schema = build_cli().unwrap()
+    let zero = ["done", "0"]
+    var cursor = cli.ArgCursor.from_slice(zero.as_slice())
+    let refused = schema.parse(&cursor)
+    testing.assert(
+        match refused {
+            Err(error) => match read error {
+                InvalidArgumentValue(name, value) => name == "id" && value == "0",
+                _ => false,
+            },
+            Ok(parsed) => {
+                parsed.release()
+                false
+            },
+        },
+        "zero ID passed the argument schema",
+    )?
+    let highest = ["show", "18446744073709551615"]
+    var high_cursor = cli.ArgCursor.from_slice(highest.as_slice())
+    defer let parsed = schema.parse(&high_cursor).unwrap()
+    testing.assert(match read parsed {
+        Parsed(options) => match read options.command {
+            Some(Show(args)) => args.id.number() == UInt64.max,
+            _ => false,
+        },
+        _ => false,
+    }, "highest ID was refused by the argument schema")
+}
+
+test "notes output aliases agree with explicit typed formats across command scope" {
+    defer let schema = build_cli().unwrap()
+    for read inputs in [
+        ["--json", "list", "--format", "JSON"],
+        ["--format", "json", "list", "--json"],
+        ["--table", "list", "--format", "TABLE"],
+        ["--format", "table", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let parsed = schema.parse(&cursor).unwrap()
+        testing.assert(
+            match read parsed {
+                Parsed(options) => options.output.format == .Some(
+                    if inputs[0] == "--json" || inputs[1] == "json" {
+                        OutputFormat.Json
+                    } else {
+                        OutputFormat.Table
+                    },
+                ),
+                _ => false,
+            },
+            "consistent global output format did not decode",
+        )?
+    }
+    for read inputs in [
+        ["--json", "list", "--format", "table"],
+        ["--format", "table", "list", "--json"],
+        ["--table", "list", "--format", "json"],
+        ["--format", "json", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let refused = schema.parse(&cursor)
+        testing.assert(match read refused { Err(ConflictingFields(_, _)) => true, _ => false }, "conflicting output aliases accepted")?
+    }
+    for read inputs in [
+        ["--json", "list", "--json"],
+        ["--table", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let refused = schema.parse(&cursor)
+        testing.assert(match read refused { Err(DuplicateOption(_)) => true, _ => false }, "duplicate output alias accepted")?
+    }
+    let duplicate = ["--format", "JSON", "list", "--format", "json"]
+    var cursor = cli.ArgCursor.from_slice(duplicate.as_slice())
+    defer let refused = schema.parse(&cursor)
+    testing.assert(match read refused { Err(DuplicateOption(_)) => true, _ => false }, "duplicate explicit format accepted")
 }

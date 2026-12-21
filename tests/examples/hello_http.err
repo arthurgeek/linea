@@ -1,4 +1,11 @@
 error: missing required argument 'port'
-usage: hello_http <port>
+usage: hello_http <port> [options]
 
 Serve a health check and a JSON echo endpoint.
+
+arguments:
+  <port>             TCP port to listen on
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

@@ -133,9 +133,7 @@ impl SortPlan {
 }
 
 fn sort_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Option[SortPlan] {
-    let lines = axis_line_plan(shape, axis) else {
-        return .None
-    }
+    let lines = axis_line_plan(shape, axis)?
     .Some(.{ count = lines.length(), width = lines.width(), stride = lines.stride() })
 }
 
@@ -155,6 +153,8 @@ test "ordering plans preserve the interior stride and distinguish output length"
     testing.assert_eq(empty.axis_width(), UInt64.max, "empty input lost its width")?
     testing.assert_eq(empty.axis_stride(), UInt64(1), "empty input used a live stride")?
     testing.assert(sort_plan([UInt64.max, 2], 1).is_none(), "overflowing input was accepted")?
+    testing.assert(sort_plan([UInt64(2), 3], 2).is_none(), "out-of-range axis was accepted")?
+    testing.assert(sort_plan([], 0).is_none(), "rank-zero input admitted an axis")?
 }
 
 @opaque
@@ -255,12 +255,8 @@ fn window_plan[let rank: UInt64](input: [UInt64; rank], window: [UInt64; rank], 
             output[axis] = (input[axis] - window[axis]) / steps[axis] + 1
         }
     }
-    let source_count = element_count(input) else {
-        return .None
-    }
-    let count = element_count(output) else {
-        return .None
-    }
+    let source_count = element_count(input)?
+    let count = element_count(output)?
     var source_strides: [UInt64; rank] = mem.filled(0)
     var taps = UInt64(0)
     if count != 0 {
@@ -340,12 +336,8 @@ fn pad_plan[let rank: UInt64](input: [UInt64; rank], low: [UInt64; rank], high: 
         }
         output[axis] = input[axis] + low[axis] + high[axis]
     }
-    let count = element_count(output) else {
-        return .None
-    }
-    let source_count = element_count(input) else {
-        return .None
-    }
+    let count = element_count(output)?
+    let source_count = element_count(input)?
     .Some(.{ input = copy(input), output, low = copy(low), source_count, count })
 }
 
@@ -394,9 +386,7 @@ fn concat_plan[let rank: UInt64](left: [UInt64; rank], right: [UInt64; rank], ax
     }
     var shape = copy(left)
     shape[axis] += right[axis]
-    let lines = axis_line_plan(shape, axis) else {
-        return .None
-    }
+    let lines = axis_line_plan(shape, axis)?
     let count = lines.length()
     if count == 0 {
         return .Some(.{ shape, count, blocks = 0, left_block = 0, right_block = 0 })
@@ -457,9 +447,7 @@ test "argmax plan counts strided lines across an interior axis" {
 }
 
 fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank], axis: UInt64, keep_dims: Bool) -> Option[ArgmaxPlan[output_rank]] {
-    let lines = axis_line_plan(input, axis) else {
-        return .None
-    }
+    let lines = axis_line_plan(input, axis)?
     if (keep_dims && output_rank != rank) || (!keep_dims && output_rank != rank - 1) {
         return .None
     }
@@ -471,9 +459,7 @@ fn argmax_plan[let rank: UInt64, let output_rank: UInt64](input: [UInt64; rank],
             shape[index] = input[index + 1]
         }
     }
-    let count = element_count(shape) else {
-        return .None
-    }
+    let count = element_count(shape)?
     if count != 0 && lines.width() == 0 {
         return .None
     }
@@ -566,12 +552,8 @@ fn broadcast_plan[let input_rank: UInt64, let output_rank: UInt64](input: [UInt6
     if input_rank > output_rank {
         return .None
     }
-    let count = element_count(output) else {
-        return .None
-    }
-    let source_count = element_count(input) else {
-        return .None
-    }
+    let count = element_count(output)?
+    let source_count = element_count(input)?
     var strides: [UInt64; output_rank] = mem.filled(0)
     var stride = UInt64(1)
     for offset in UInt64(0)..input_rank {
@@ -633,9 +615,7 @@ fn permutation_plan[let rank: UInt64](input: [UInt64; rank], axes: [UInt64; rank
         used[source] = true
         shape[axis] = input[source]
     }
-    let count = element_count(input) else {
-        return .None
-    }
+    let count = element_count(input)?
     var strides: [UInt64; rank] = mem.filled(0)
     if count != 0 {
         let input_strides = row_major_strides(input)
@@ -707,9 +687,7 @@ fn axis_reduction_plan[let rank: UInt64, let axes_count: UInt64](input: [UInt64;
         selected[axis] = true
         output[axis] = 1
     }
-    let count = element_count(output) else {
-        return .None
-    }
+    let count = element_count(output)?
     var strides: [UInt64; rank] = mem.filled(0)
     if count != 0 {
         var stride = UInt64(1)
@@ -943,9 +921,7 @@ fn axis_line_plan[let rank: UInt64](shape: [UInt64; rank], axis: UInt64) -> Opti
     if axis >= rank {
         return .None
     }
-    let count = element_count(shape) else {
-        return .None
-    }
+    let count = element_count(shape)?
     var stride = UInt64(1)
     if count != 0 {
         for index in axis + 1..rank {
@@ -1286,6 +1262,7 @@ fn add_elements(left: Float32, right: Float32) -> Float32 {
 // Owned storage determines settlement: system and device allocations are
 // linear, while an arena-backed tensor may be abandoned with its arena.
 @opaque
+@derive(Release)
 struct Tensor[T, let rank: UInt64, S: Storage[T]] {
     data: S,
     shape: [UInt64; rank],
@@ -1880,13 +1857,6 @@ test "tensor numerical operations share shapes and complete their values" {
     testing.assert_eq(product.dimensions(), [UInt64(2), 2], "matrix product lost its shape")?
     testing.assert_eq(reduced.dimensions().length(), UInt64(0), "reduction did not produce a scalar")?
     testing.assert_eq(reduced.values()[0], Float32(31.0), "reduction lost a value")?
-}
-
-impl[T, let rank: UInt64, S: Storage[T]] Release for Tensor[T, rank, S] {
-    fn release(sink self: Self) {
-        let Tensor { data, shape: _ } = self
-        data.release()
-    }
 }
 
 // Check zero dimensions before multiplying: [MAX, 2, 0] is empty. The empty

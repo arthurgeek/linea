@@ -534,11 +534,11 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[tensor.CpuError], From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum PipelineError {
-    Cpu(tensor.CpuError),
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Cpu(@from tensor.CpuError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
 fn scale(value: Float32, factor: Float32) -> Float32 {
@@ -1021,13 +1021,15 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum MatrixError {
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
-fn half(value: Float32) -> Float32 { value * 0.5 }
+fn half(value: Float32) -> Float32 {
+    value * 0.5
+}
 
 test "halving preserves small Float32 readings" {
     let smallest = Float32.from_bits(2)
@@ -1041,10 +1043,28 @@ fn main() -> Result[UInt8, MatrixError] {
     defer let product = left.matmul(right)?
     defer let result = product.map(half)?
     defer let host = gpu.download(result)?
-    if host.length() != 4 { return .Ok(1) }
+    if host.length() != 4 {
+        return .Ok(1)
+    }
     println("[{host[0]}, {host[1]}]")?
     println("[{host[2]}, {host[3]}]")?
     .Ok(0)
+}
+
+test "GPU computation returns the expected values" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    defer let left = device.matrix([[Float32(1.0), 2.0], [3.0, 4.0]]).unwrap()
+    defer let right = device.matrix([[Float32(2.0), 0.0], [0.0, 3.0]]).unwrap()
+    defer let product = left.matmul(right).unwrap()
+    defer let result = product.map(half).unwrap()
+    defer let host = gpu.download(result).unwrap()
+    testing.assert_eq(host.as_slice(), [Float32(1.0), 3.0, 3.0, 6.0].as_slice(), "GPU matrix product and map")?
 }
 ```
 

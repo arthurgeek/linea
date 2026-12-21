@@ -1,0 +1,47 @@
+import std.cli
+import std.env
+import std.io
+import std.text
+
+@linear
+struct Held {
+    text: String,
+}
+
+impl text.Parse for Held {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        io.println("parse {text}").unwrap()
+        if text == "!" {
+            return .Err(.Syntax(0))
+        }
+        // Instrumentation owns one allocation on each successful parse.
+        // The checked runtime verifies every owned allocation is retired.
+        .Ok(.{ text = text.to_owned().unwrap() })
+    }
+}
+
+impl Release for Held {
+    fn release(sink self: Self) {
+        let Held { text } = self
+        defer let storage = text
+        io.println("release {storage.view()}").unwrap()
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(positional: ["A", "B"])
+    bits: Option[(Held, Held)],
+}
+
+fn main() -> UInt8 {
+    io.println("schema begin").unwrap()
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("pair").unwrap()
+    io.println("arguments begin").unwrap()
+    defer let held = schema.parse_process(env.args()) else |status| {
+        io.println("exit {status}").unwrap()
+        return status
+    }
+    io.println("run {held.bits.is_some()}").unwrap()
+    0
+}

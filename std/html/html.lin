@@ -125,3 +125,41 @@ test "an attribute value cannot end its quotes" {
     testing.assert_eq(quoted.view(), "<a title='&#39; onmouseover=&#39;alert(1)'>", "an apostrophe ended the attribute")?
     .Ok(())
 }
+
+// A checked origin-local path for a quoted URL attribute. The leading slash
+// starts a path on the document's trusted base origin. Network-relative paths,
+// backslashes and ASCII whitespace/control characters are refused. Display
+// escapes the path for quoted HTML attributes. Base selection, routing and
+// percent decoding follow the application's own policy.
+@(opaque, copyable, derive(Debug))
+type LocalPath = Str
+
+impl LocalPath {
+    pub fn parse(path: Str) -> Option[Self] where carries(path) {
+        if !path.starts_with("/") || path.starts_with("//") {
+            return .None
+        }
+        for byte in path.as_bytes() {
+            if *byte <= 32 || *byte == 92 || *byte == 127 {
+                return .None
+            }
+        }
+        .Some(LocalPath(copy(path)))
+    }
+}
+
+impl Display for LocalPath {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let read LocalPath(path) = self
+        escape(&w, path)
+    }
+}
+
+test "local paths refuse active schemes and origin changes before attribute escaping" {
+    for path in ["javascript:alert(1)", "https://example.test/", "//example.test/", "/\\example.test/", "/\n/example.test/", "/\t/example.test/", "/\u{0}example.test/", "/\u{7f}example.test/", " /sign", ""] {
+        testing.assert(LocalPath.parse(path).is_none(), "non-local URL was accepted")?
+    }
+    let path = LocalPath.parse("/search?q=a&name=\"b\"").unwrap()
+    defer let rendered = fmt.render_owned("<form action=\"{path}\">").unwrap()
+    testing.assert_eq(rendered.view(), "<form action=\"/search?q=a&amp;name=&quot;b&quot;\">", "local path did not escape the quoted attribute")?
+}

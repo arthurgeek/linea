@@ -1,0 +1,10 @@
+error[T-Reflection]: remove the transfer or target an ordinary nested loop
+ --> tests/construction_derive/static_sum_loop_transfer.lin:9:17
+  |
+9 |                 break
+  |                 ^^^^^ `break` cannot target a reflected loop
+error[T-Reflection]: remove the transfer or target an ordinary nested loop
+  --> tests/construction_derive/static_sum_loop_transfer.lin:15:21
+   |
+15 |                     break
+   |                     ^^^^^ `break` cannot target a reflected loop

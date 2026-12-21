@@ -3,7 +3,7 @@
 // the program builds a small sample project in a temporary directory, reports
 // on it and removes it again.
 import std.collections
-import std.env
+import std.cli
 import std.fmt
 import std.fs
 import std.io
@@ -30,8 +30,8 @@ struct Totals {
 
 // A file the report lists among the largest, by its path below the directory.
 @derive(Release)
-struct LargeFile {
-    path: String,
+struct LargeFile[A: Allocator = mem.SystemAllocator] {
+    path: String[A],
     bytes: UInt64,
 }
 
@@ -49,10 +49,10 @@ struct Report {
     files: UInt64,
 }
 
-@derive(Display, Release, From[fs.FsError], From[mem.Oom])
+@derive(Display, Release)
 enum MeasureError {
-    Filesystem(fs.FsError),
-    Allocation(mem.Oom),
+    Filesystem(@from fs.FsError),
+    Allocation(@from mem.Oom),
     Overflow,
     AggregationKey,
 }
@@ -105,7 +105,7 @@ fn count_file[A: Allocator](inout totals: collections.Map[String[A], Totals, A],
 }
 
 // Keep `file` if it is among the largest seen so far.
-fn keep_if_large(inout largest: Vec[LargeFile], sink file: LargeFile) -> Result[(), mem.Oom] {
+fn keep_if_large[A: Allocator](inout largest: Vec[LargeFile[A], A], sink file: LargeFile[A]) -> Result[(), mem.Oom] where retains(largest: file) {
     &largest.push(file).settled()?
     &largest.sort_by(|left, right| left.bytes > right.bytes || (left.bytes == right.bytes && left.path.view() < right.path.view()))
     if largest.length() > largest_kept {
@@ -212,33 +212,123 @@ let sample_files = [
 
 let sample_directories = ["src", "src/parse", "assets", "assets/fonts"]
 
-// Build the sample project under `root`.
-fn build_sample(root: Str) -> Result[(), fs.FsFailure] {
-    fs.create_dir(fs.Path.from_str(root).unwrap())?
-    for directory in sample_directories {
-        defer let path = fmt.render_owned("{root}/{directory}").unwrap()
-        fs.create_dir(fs.Path.from_str(path.view()).unwrap())?
-    }
-    for (name, size) in sample_files {
-        defer let path = fmt.render_owned("{root}/{name}").unwrap()
-        defer let contents = Vec.filled(count: size, value: UInt8(120)).unwrap()
-        let _ = fs.write_file(fs.Path.from_str(path.view()).unwrap(), contents.as_slice(), policy: .CreateNew)?
-    }
-    .Ok(())
+@(copyable, derive(Display, Release))
+enum SampleError {
+    Filesystem(@from fs.FsFailure),
+    InvalidPath(@from fs.PathError),
+    Allocation(@from mem.Oom),
 }
 
-// Remove the sample project: its files, then each directory after what it
-// holds.
-fn remove_sample(root: Str) -> Result[(), fs.FsFailure] {
-    for (name, _) in sample_files {
-        defer let path = fmt.render_owned("{root}/{name}").unwrap()
-        fs.remove_file(fs.Path.from_str(path.view()).unwrap())?
+@(copyable, derive(Release))
+enum SampleKind {
+    Directory,
+    File(UInt64),
+}
+
+@derive(Release)
+struct SampleEntry[A: Allocator] {
+    path: String[A],
+    kind: SampleKind,
+}
+
+// Own every path before creating anything. The first entry is the fresh
+// root; all later entries can be removed in reverse construction order.
+@derive(Release)
+struct SampleProject[A: Allocator] {
+    entries: Vec[SampleEntry[A], A],
+}
+
+impl[A: Allocator] SampleProject[A] {
+    fn prepare(allocator: A, root: Str) -> Result[Self, SampleError] where carries(.Ok: allocator) {
+        let _ = fs.Path.from_str(root)?
+        defer var entries: Vec[SampleEntry[A], A] = Vec.new_in(allocator)
+        &entries.reserve(1 + sample_directories.length() + sample_files.length())?
+        &entries.push(.{ path = root.to_owned_in(allocator)?, kind = .Directory }).settled()?
+        for directory in sample_directories {
+            &entries.push(.{ path = fmt.render_owned_in(allocator, "{root}/{directory}")?, kind = .Directory }).settled()?
+        }
+        for (name, bytes) in sample_files {
+            &entries.push(.{ path = fmt.render_owned_in(allocator, "{root}/{name}")?, kind = .File(bytes) }).settled()?
+        }
+        .Ok(.{ entries })
     }
-    for directory in ["assets/fonts", "assets", "src/parse", "src"] {
-        defer let path = fmt.render_owned("{root}/{directory}").unwrap()
-        fs.remove_dir(fs.Path.from_str(path.view()).unwrap())?
+
+    fn root(self: Self) -> fs.Path where borrows(self) {
+        fs.Path.from_str(self.entries[0].path.view()).unwrap()
     }
-    fs.remove_dir(fs.Path.from_str(root).unwrap())
+
+    fn create_entry(self: Self, index: UInt64, allocator: A) -> Result[(), SampleError] where carries() {
+        let entry = borrow self.entries[index]
+        let path = fs.Path.from_str(entry.path.view()).unwrap()
+        match copy(entry.kind) {
+            Directory => .Ok(fs.create_dir_in(allocator, path)?),
+            File(bytes) => {
+                defer let contents = Vec.filled_in(allocator, count: bytes, value: UInt8(120))?
+                let _ = fs.write_file_in(allocator, path, contents.as_slice(), policy: .CreateNew)?
+                .Ok(())
+            },
+        }
+    }
+
+    fn build(self: Self, allocator: A) -> Result[(), SampleError] where carries() {
+        for index in UInt64(0)..self.entries.length() {
+            let _ = self.create_entry(index, allocator) else |failure| {
+                // A failed write can have created its file. A directory
+                // can also be created before closing its parent fails.
+                // Never remove an existing entry when creation collided.
+                let attempted = match read failure {
+                    Filesystem(error) => match read error.primary {
+                        Some(Io(reason)) => reason.category != .AlreadyExists && index != 0,
+                        None => true,
+                        _ => index != 0,
+                    },
+                    _ => false,
+                }
+                let count = index + if attempted {
+                    UInt64(1)
+                } else {
+                    0
+                }
+                let _ = self.remove(count, missing_ok: true) else |cleanup| {
+                    io.eprintln("cannot remove the partial sample project: {cleanup}")
+                    cleanup.release()
+                }
+                return .Err(failure)
+            }
+        }
+        .Ok(())
+    }
+
+    // Keep removing all owned entries even when one cleanup fails.
+    fn remove(self: Self, count: UInt64, missing_ok: Bool = false) -> Result[(), SampleError] where carries() {
+        var first: Option[SampleError] = .None
+        for offset in UInt64(0)..count {
+            let entry = borrow self.entries[count - offset - 1]
+            let path = fs.Path.from_str(entry.path.view()).unwrap()
+            let removed = match copy(entry.kind) {
+                Directory => fs.remove_dir(path),
+                File(_) => fs.remove_file(path),
+            }
+            let _ = removed else |reason| {
+                let missing = match read reason.primary {
+                    Some(Io(error)) => error.category == .NotFound && reason.close.is_none() && reason.remove.is_none() && reason.parent_close.is_none(),
+                    _ => false,
+                }
+                if missing_ok && missing {
+                    continue
+                }
+                if first.is_none() {
+                    first = .Some(.Filesystem(reason))
+                } else {
+                    io.eprintln("cannot remove {path}: {reason}")
+                }
+            }
+        }
+        match first {
+            Some(error) => .Err(error),
+            None => .Ok(()),
+        }
+    }
 }
 
 // Report on the directory `root`, naming it `shown` in the report.
@@ -253,33 +343,55 @@ fn report_on(root: fs.Path, shown: fs.Path) -> UInt8 {
     0
 }
 
-fn main() -> UInt8 {
-    let args = env.args()
-    if args.count() > 2 {
-        io.eprintln("usage: disk_usage [directory]")
-        return 1
-    }
-    if args.count() == 2 {
-        let root = fs.Path.from_arg(args, 1) else {
-            io.eprintln("usage: disk_usage [directory]")
-            return 1
-        }
-        return report_on(root, shown: root)
+@derive(Release, cli.Arguments)
+@cli(name: "disk_usage", about: "Report storage used by a directory, or a sample project.")
+struct Options {
+    /// Directory to measure. Omit to use the sample project.
+    @cli.positional
+    directory: Option[fs.OwnedPath],
+}
+
+fn main() -> Result[UInt8, Never] {
+    let status = cli.run[Options, Never](run)?
+    .Ok(
+        if status == cli.usage_status {
+            1
+        } else {
+            status
+        },
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
+    match read options.directory {
+        Some(directory) => return .Ok(report_on(directory.view(), shown: directory.view())),
+        None => (),
     }
     // A fresh name keeps two runs of the program from meeting in /tmp.
-    defer let sample = fmt.render_owned("/tmp/disk-usage-{uuid.Uuid.v4()}").unwrap()
-    let _ = build_sample(sample.view()) else |error| {
+    defer let sample = fmt.render_owned("/tmp/disk-usage-{uuid.Uuid.v4()}") else |_| {
+        io.eprintln("cannot allocate the sample project name")
+        return .Ok(1)
+    }
+    defer let project = SampleProject.prepare(mem.system(), sample.view()) else |error| {
         io.eprintln("cannot build the sample project: {error}")
-        return 1
+        error.release()
+        return .Ok(1)
+    }
+    let _ = project.build(mem.system()) else |error| {
+        io.eprintln("cannot build the sample project: {error}")
+        error.release()
+        return .Ok(1)
     }
     // The sample's place in /tmp changes with every run, so the report names
     // it by what it is.
-    let status = report_on(fs.Path.from_str(sample.view()).unwrap(), shown: fs.Path.from_str("sample-project").unwrap())
-    let _ = remove_sample(sample.view()) else |error| {
+    let status = report_on(project.root(), shown: fs.Path.from_str("sample-project").unwrap())
+    let _ = project.remove(project.entries.length()) else |error| {
         io.eprintln("cannot remove the sample project: {error}")
-        return 1
+        error.release()
+        return .Ok(1)
     }
-    status
+    .Ok(status)
 }
 
 test "a path below a root ending in a slash keeps its first letter" {
@@ -297,6 +409,10 @@ test "disk usage aggregation settles allocation refusal" {
             count_file(&totals, "docs", 10)?
             count_file(&totals, "src", 20)?
             count_file(&totals, "docs", 30)?
+            defer var largest: Vec[LargeFile[testing.TestHandle[mem.SystemAllocator]], testing.TestHandle[mem.SystemAllocator]] = Vec.new_in(allocator)
+            for index in UInt64(0)..5 {
+                keep_if_large(&largest, LargeFile[testing.TestHandle[mem.SystemAllocator]] { path = "entry".to_owned_in(allocator)?, bytes = index })?
+            }
             .Ok(())
         },
         |error| match read error { Allocation(_) => true, _ => false },
@@ -326,9 +442,10 @@ test "an overflowing entry count refuses publication" {
 
 test "the report adds up each entry's files and keeps the largest" {
     defer let root = fmt.render_owned("/tmp/disk-usage-test-{uuid.Uuid.v4()}").unwrap()
-    build_sample(root.view()).unwrap()
-    defer let report = measure(fs.Path.from_str(root.view()).unwrap()).unwrap()
-    remove_sample(root.view()).unwrap()
+    defer let project = SampleProject.prepare(mem.system(), root.view()).unwrap()
+    project.build(mem.system()).unwrap()
+    defer let report = measure(project.root()).unwrap()
+    project.remove(project.entries.length()).unwrap()
     testing.assert_eq(report.usages.length(), UInt64(3), "the report did not have one line per entry of the root")?
     testing.assert_eq(report.usages[0].name.view(), "assets", "the largest entry was not first")?
     testing.assert_eq(report.usages[0].bytes, UInt64(50000), "the assets did not add up")?
@@ -336,4 +453,49 @@ test "the report adds up each entry's files and keeps the largest" {
     testing.assert_eq(report.largest[0].path.view(), "assets/fonts/body.woff", "the largest file was another")?
     testing.assert_eq(report.largest.length(), largest_kept, "the report kept another number of large files")?
     testing.assert_eq(report.skipped, UInt64(0), "a file of the sample could not be read")?
+}
+
+test "sample project allocation refusal cleans every created entry" {
+    defer let root = fmt.render_owned("/tmp/disk-usage-refusal-{uuid.Uuid.v4()}").unwrap()
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        [read root] |allocator| -> Result[(), testing.Failure] {
+            let prepared = SampleProject.prepare(allocator, root.view())
+            match prepared {
+                Ok(project) => {
+                    defer let owned = project
+                    let built = owned.build(allocator)
+                    match built {
+                        Ok(_) => testing.assert(owned.remove(owned.entries.length()).is_ok(), "the complete sample was left behind")?,
+                        Err(error) => {
+                            let refusal = match read error {
+                                Allocation(_) => true,
+                                Filesystem(reason) => match read reason.primary { Some(Allocation(_)) => true, _ => false },
+                                _ => false,
+                            }
+                            error.release()
+                            testing.assert(refusal, "building a sample failed without an allocation refusal")?
+                        },
+                    }
+                },
+                Err(error) => {
+                    let refusal = match read error { Allocation(_) => true, _ => false }
+                    error.release()
+                    testing.assert(refusal, "preparing a sample failed without an allocation refusal")?
+                },
+            }
+            let path = fs.Path.from_str(root.view()).unwrap()
+            match fs.Walk.open(path) {
+                Ok(walk) => {
+                    match walk.close() { _ => () }
+                    return testing.assert(false, "a sample directory survived allocation refusal")
+                },
+                Err(Io(reason)) => testing.assert(reason.category == .NotFound, "the sample directory could not be checked")?,
+                Err(_) => return testing.assert(false, "unexpected sample directory error"),
+            }
+            .Ok(())
+        },
+        |error| error.is_refusal(),
+    )
+    testing.assert(checked.is_ok(), "sample allocation walk did not settle")
 }

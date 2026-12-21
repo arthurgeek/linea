@@ -1,0 +1,138 @@
+import std.cli
+import std.testing
+import std.mem
+import std.text
+
+@derive(Release, Equatable, Display, text.Parse, cli.Choice)
+enum Device {
+    Cpu,
+    Metal,
+    Vulkan,
+}
+
+@derive(Release, text.Parse)
+enum Ambiguous {
+    Cpu,
+    CPU,
+}
+
+@derive(Release, Equatable, text.Parse)
+enum Partial {
+    Allowed,
+    Hidden,
+}
+
+impl text.Choice for Partial {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries() {
+        if index == 0 {
+            .Some(("allowed", .Allowed))
+        } else {
+            .None
+        }
+    }
+}
+
+struct DefaultDevice {}
+
+impl cli.ArgumentDefault[Device] for DefaultDevice {
+    fn argument_default() -> Device where carries() {
+        .Cpu
+    }
+}
+
+struct PositionalHelp {}
+
+impl cli.ArgumentInfo for PositionalHelp {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(about: "target device")
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    device: cli.DefaultChoiceOption[Device, DefaultDevice],
+    target: cli.OptionalChoicePositional[Device, PositionalHelp],
+}
+
+fn has(answer: cli.Completion, value: Str) -> Bool {
+    answer.candidates.as_slice().any([value] |sink candidate| *candidate == value)
+}
+
+fn verify_membership() -> Result[(), testing.Failure] {
+    defer var command = cli.Command.new("subset")
+    let field = &command.typed_option[Partial]("subset", "--subset").unwrap()
+    &command.choices(field).unwrap()
+    let hidden = ["--subset", "hidden"]
+    var cursor = cli.ArgCursor.from_slice(hidden.as_slice())
+    defer let refused = command.parse(&cursor)
+    testing.assert(refused.is_err() && "hidden".parse[Partial]().is_ok(), "a parsed but unoffered choice was accepted")?
+    defer var foreign = cli.Command.new("other")
+    testing.assert((&foreign.choices(field)).is_err(), "foreign field acquired choices")?
+    .Ok(())
+}
+
+fn verify_allocations() -> Result[(), testing.Failure] {
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), cli.CliError] {
+            defer var command = cli.Command.new_in(allocator, "choice")
+            let field = &command.typed_option[Device]("device", "--device")?
+            &command.choices(field)?
+            defer let help = command.usage()?
+            .Ok(())
+        },
+        |error| match read error { Allocation(_) => true, _ => false },
+    )
+    testing.assert(checked.is_ok(), "choice schema or help concealed refused allocation")?
+    .Ok(())
+}
+
+fn verify() -> Result[(), testing.Failure] {
+    testing.assert("METAL".parse[Device]().unwrap() == Device.Metal, "derived parser must accept canonical names without ASCII case sensitivity")?
+    testing.assert("cpu".parse[Ambiguous]().is_err(), "case-fold ambiguity silently selected a variant")?
+    testing.assert("other".parse[Device]().is_err(), "unknown choice accepted")?
+
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("demo").unwrap()
+    let given = ["--device", "VULKAN", "metal"]
+    var cursor = cli.ArgCursor.from_slice(given.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    testing.assert(match read parsed { Parsed(record) => record.device.value == Device.Vulkan && record.device.supplied && record.target.value == .Some(Device.Metal), _ => false }, "derived fields did not parse choices")?
+    let no_args: [Str; 0] = []
+    var empty = cli.ArgCursor.from_slice(no_args.as_slice())
+    defer let defaulted = schema.parse(&empty).unwrap()
+    testing.assert(match read defaulted { Parsed(record) => record.device.value == Device.Cpu && !record.device.supplied && record.target.value.is_none(), _ => false }, "checked default or optional choice differed")?
+    let help = ["--help"]
+    var help_cursor = cli.ArgCursor.from_slice(help.as_slice())
+    defer let documented = schema.parse(&help_cursor).unwrap()
+    testing.assert(match read documented { Help(value) => value.view().find("target device").is_some() && value.view().find("cpu, metal, vulkan").is_some(), _ => false }, "choice and positional help omitted metadata")?
+
+    defer var command = cli.Command.new("demo")
+    let option = &command.typed_option[Device]("device", "--device", short: .Some("-d"), global: true).unwrap()
+    &command.choices(option).unwrap()
+    var child = cli.Command.new("run")
+    let positional = &child.typed_positional[Device]("target", about: "target device").unwrap()
+    &child.choices(positional).unwrap()
+    &command.subcommand(child)
+    let partial = ["run", "--device"]
+    var pending = cli.ArgCursor.from_slice(partial.as_slice())
+    defer let completion = command.complete(&pending, "me").unwrap()
+    testing.assert(!completion.free_argument && completion.candidates.length() == 1 && has(completion, "metal"), "global option choice was not completed")?
+    let run = ["run"]
+    var attached = cli.ArgCursor.from_slice(run.as_slice())
+    defer let attached_result = command.complete(&attached, "--device=vu").unwrap()
+    testing.assert(!attached_result.free_argument && attached_result.attachment == .Some("--device=") && has(attached_result, "vulkan"), "attached value did not retain its literal prefix")?
+    var short = cli.ArgCursor.from_slice(run.as_slice())
+    defer let short_result = command.complete(&short, "-dm").unwrap()
+    testing.assert(!short_result.free_argument && short_result.attachment == .Some("-d") && has(short_result, "metal"), "short option choice missing")?
+    var next = cli.ArgCursor.from_slice(run.as_slice())
+    defer let target = command.complete(&next, "cp").unwrap()
+    testing.assert(!target.free_argument && has(target, "cpu"), "positional choice missing")?
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    verify()?
+    verify_membership()?
+    verify_allocations()?
+    .Ok(0)
+}

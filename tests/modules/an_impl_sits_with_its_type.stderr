@@ -3,13 +3,8 @@ error[M-Impl]: `Cell` is declared in `inner`
    |
 10 | impl Cell {
    |      ^^^^ write the `impl` in the module that declares the type
-error[N-Variant]: this name refers to a type, and a type has no parts to select
+error[N-Undefined]: `Cell` declares no `make`
   --> tests/modules/an_impl_sits_with_its_type/main.lin:17:19
    |
 17 |     let c: Cell = Cell.make(9)
-   |                   ^^^^ only an enum has variants
-error[N-Unused]: `make` is never used
-  --> tests/modules/an_impl_sits_with_its_type/main.lin:11:8
-   |
-11 |     fn make(sink x: UInt8) -> Cell {
-   |        ^^^^ call it, or name it with a leading `_`
+   |                   ^^^^^^^^^ and no trait it implements declares one

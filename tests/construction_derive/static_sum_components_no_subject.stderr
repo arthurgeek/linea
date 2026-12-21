@@ -1,0 +1,5 @@
+error[T-Reflection]: use static case component metadata `name`, `ordinal` or written `Type`
+  --> tests/construction_derive/static_sum_components_no_subject.lin:10:25
+   |
+10 |                 let _ = component.of(value)
+   |                         ^^^^^^^^^^^^^^^^^^^ a static case component has no observed subject

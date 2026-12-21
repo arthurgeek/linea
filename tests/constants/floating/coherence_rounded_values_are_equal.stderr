@@ -1,0 +1,7 @@
+error[T-Impl]: these two both answer `Select[fn(read Float32 = 8.999999761581421e-1) -> UInt8]` for `Holder`
+  --> tests/constants/floating/coherence_rounded_values_are_equal.lin:11:6
+   |
+9  | impl Select[fn(read value: Float32 = chosen) -> UInt8] for Holder {}
+   |      ------ the other implementation
+11 | impl Select[fn(read value: Float32 = 0.9) -> UInt8] for Holder {}
+   |      ^^^^^^ no instantiation may answer to two implementations of one trait

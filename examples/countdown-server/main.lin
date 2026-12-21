@@ -18,8 +18,9 @@ import std.time
 // needs no `use`.
 use io.ByteWriter
 
-// A countdown runs for at most ten seconds.
-let longest_countdown: UInt64 = 10
+// Only a positive countdown of at most ten seconds reaches the stream.
+@(copyable, derive(Release))
+type CountdownSeconds = UInt64 where it in 1..=10
 
 // `App` is what each serving task lends its route on every request, through
 // `http.with_state`, as `inout app`. It holds only a logger, which owns
@@ -40,11 +41,10 @@ struct App {
 // number before `countdown` runs, and the router answers 400 when it is not
 // one. `.value` is the number.
 fn countdown(inout app: App, path: http.Path[UInt64], request: http.Request) -> Result[http.Response, http.Error] {
-    let seconds = path.value
-    if seconds < 1 || seconds > longest_countdown {
-        return .Err(http.error(request, .BadRequest, "{seconds} is not a count from 1 to {longest_countdown}"))
+    let seconds = CountdownSeconds?(path.value) else {
+        return .Err(http.error(request, .BadRequest, "{path.value} is not a count from 1 to 10"))
     }
-    app.logger.info("starting a countdown", log.field("seconds", seconds))
+    app.logger.info("starting a countdown", log.field("seconds", path.value))
     http.stream(request, [sink seconds] |inout body| count_down(seconds, &body))
 }
 
@@ -62,12 +62,11 @@ test "a count out of range is refused before streaming" {
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var long = exchange.request("GET", "/countdown/11").unwrap()
-    let refused = match &long.send_to(&router, &app) {
-        Ok(_) => return testing.assert(false, "a count past 10 was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.BadRequest, "the status changed")?
-    testing.assert_eq(refused.message(), Option.Some("11 is not a count from 1 to 10"), "the message changed")?
+    http.expect_handler_error(&long.send_to(&router, &app), .BadRequest, message: .Some("11 is not a count from 1 to 10"))?
+    defer var zero = exchange.request("GET", "/countdown/0").unwrap()
+    http.expect_handler_error(&zero.send_to(&router, &app), .BadRequest, message: .Some("0 is not a count from 1 to 10"))?
+    defer var maximum = exchange.request("GET", "/countdown/10").unwrap()
+    http.expect_response(&maximum.send_to(&router, &app), .Ok)?
 }
 
 // `recorded_body` runs the streamed body into the request's arena, so a test
@@ -90,9 +89,10 @@ test "a countdown ends with liftoff" {
 // line arrives before the pause that follows it rather than with the last one.
 // `flush` returns how many bytes it sent. The loop discards the count. `time.sleep`
 // blocks for at least the duration it is given.
-fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.Error] {
+fn count_down(count: CountdownSeconds, inout body: http.BodyWriter) -> Result[(), http.Error] {
+    let read CountdownSeconds(seconds) = count
     let tick = time.Duration.from_seconds(1)
-    // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
+    // `seconds..0` counts down to 1.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
         let _ = &body.flush()?
@@ -117,8 +117,9 @@ fn routed() -> Result[http.Router[App], http.RouteError] {
 }
 
 fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
     let execution = io.Loop.open(carriers: env.available_parallelism()) else |error| {
         io.eprintln("countdown-server: cannot open a task loop: {error}")
@@ -152,7 +153,7 @@ fn main() -> UInt8 {
     // chose.
     // Countdown timers suspend their fibers so other requests can use the
     // carriers. Eligible ready fibers can resume on an idle carrier.
-    let _ = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -162,33 +163,15 @@ fn main() -> UInt8 {
 // `Options` holds what the command line asked for: the port to listen on,
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
+@derive(Release, cli.Arguments)
+@cli(name: "countdown-server", about: "Countdown server")
 struct Options {
+    /// port to listen on
+    @cli(option: "--port")
     port: UInt16,
+    /// number of requests to serve
+    @cli(option: "--requests")
     requests: Option[UInt64],
-}
-
-// Read `--port PORT` and an optional `--requests N`, in either order, or
-// return the exit status to stop with: a request for help is answered, and a
-// mistake is printed with the help.
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("countdown-server", "Countdown server")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
-
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    if matches.is_help() {
-        return .Err(cmd.print_help(borrow matches))
-    }
-    let port: UInt16 = matches.get("port") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    .Ok(.{ port, requests })
 }
 
 // The tests hand the handler a state whose logger writes only errors, so the

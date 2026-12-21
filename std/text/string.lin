@@ -9,6 +9,7 @@ use mem.Lender
 // A String owns valid UTF-8 text in storage from `A` and grows as text is
 // appended.
 @opaque
+@derive(Release)
 struct String[A: Allocator = mem.SystemAllocator] {
     bytes: Vec[UInt8, A],
 }
@@ -31,10 +32,10 @@ pub struct Utf8Failure[A: Allocator] {
 // A TextError says why appending bytes failed: they were not UTF-8, or the
 // allocator refused the storage. `?` wraps invalid UTF-8 in `TextError.Encoding`
 // and a refused allocation in `TextError.Allocation`.
-@derive(Debug, Release, From[Utf8Error], From[Oom])
+@derive(Debug, Release)
 pub enum TextError {
-    Encoding(Utf8Error),
-    Allocation(Oom),
+    Encoding(@from Utf8Error),
+    Allocation(@from Oom),
 }
 
 impl TextError {
@@ -122,31 +123,8 @@ impl[A: Allocator] String[A] {
     // no partial text. When every part and separator is empty,
     // nothing is allocated.
     pub fn join_in[T: AsStr](allocator: A, parts: mem.Slice[T], separator: Str) -> Result[String[A], Oom] where carries(.Ok: allocator) {
-        // A length the sum cannot hold is more storage than any allocator can
-        // hand out, so it is refused as exhaustion before anything is copied.
-        var total: UInt64 = 0
-        for read part in parts {
-            let length = part.as_str().length()
-            if length > UInt64.max - total {
-                return .Err(Oom.Exhausted)
-            }
-            total += length
-        }
-        if parts.length() > 1 && separator.length() > 0 {
-            let separators = parts.length() - 1
-            if separators > (UInt64.max - total) / separator.length() {
-                return .Err(Oom.Exhausted)
-            }
-            total += separators * separator.length()
-        }
         defer var joined = String.new_in(allocator)
-        &joined.bytes.reserve(total)?
-        for index in 0..parts.length() {
-            if index > 0 {
-                &joined.append(separator)?
-            }
-            &joined.append(parts[index].as_str())?
-        }
+        &joined.append_joined(parts, separator)?
         .Ok(joined)
     }
 
@@ -301,6 +279,30 @@ impl[A: Allocator] String[A] {
         defer let text = "olá".to_owned().unwrap()
         testing.assert_eq(text.view(), "olá", "the view changed the text")?
         .Ok(())
+    }
+
+    /// Truncate at a UTF-8 byte boundary, retaining allocated capacity.
+    /// None leaves the text unchanged when length is past the end or inside
+    /// an encoded character.
+    pub fn truncate(inout self: Self, length: UInt64) -> Option[()] where carries() {
+        if !starts_a_character(self.view(), length) {
+            return .None
+        }
+        &self.bytes.truncate(length)
+        .Some(())
+    }
+
+    test "truncate preserves UTF-8 boundaries and allows storage reuse" {
+        defer var text = "café.名字".to_owned().unwrap()
+        testing.assert(&text.truncate(4).is_none(), "truncate split an encoded scalar")?
+        testing.assert(&text.truncate(100).is_none(), "truncate grew the text")?
+        testing.assert_eq(text.view(), "café.名字", "refusal changed text")?
+        &text.truncate(5).unwrap()
+        testing.assert_eq(text.view(), "café", "truncate removed the wrong suffix")?
+        &text.append(".child").unwrap()
+        testing.assert_eq(text.view(), "café.child", "append reused an invalid boundary")?
+        &text.truncate(0).unwrap()
+        testing.assert_eq(text.view(), "", "truncating to empty left bytes")
     }
 
     // Empty the text and keep its storage, so text written next reuses it.
@@ -532,6 +534,59 @@ impl[A: Allocator] String[A] {
         &self.bytes.append_slice(text.as_bytes())
     }
 
+    /// Append parts joined by a separator, without changing the existing
+    /// prefix on refusal. Reserve the full added length before copying.
+    pub fn append_joined[T: AsStr](inout self: Self, parts: mem.Slice[T], separator: Str = "") -> Result[(), Oom] where carries() {
+        let separator_length = separator.length()
+        var total: UInt64 = 0
+        for read part in parts {
+            let length = part.as_str().length()
+            if length > UInt64.max - total {
+                return .Err(Oom.Exhausted)
+            }
+            total += length
+        }
+        if parts.length() > 1 && separator_length > 0 {
+            let separators = parts.length() - 1
+            if separators > (UInt64.max - total) / separator_length {
+                return .Err(Oom.Exhausted)
+            }
+            total += separators * separator_length
+        }
+        let before = self.length()
+        &self.bytes.reserve(total)?
+        // AsStr is a user-implementable trait. If a second observation
+        // exposes a different extent, rollback still preserves the prefix.
+        for index in 0..parts.length() {
+            if index > 0 && separator_length > 0 {
+                let _ = &self.append(separator) else |error| {
+                    &self.bytes.truncate(before)
+                    return .Err(error)
+                }
+            }
+            let part = parts[index].as_str()
+            if part.length() == 0 {
+                continue
+            }
+            let _ = &self.append(part) else |error| {
+                &self.bytes.truncate(before)
+                return .Err(error)
+            }
+        }
+        .Ok(())
+    }
+
+    test "append_joined keeps the old prefix on allocation refusal" {
+        defer let arena = mem.Arena.open(mem.system(), 96)
+        defer var text = "café".to_owned_in(arena.handle()).unwrap()
+        testing.assert(&text.append_joined(["abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"].as_slice(), ".").is_err(), "joined append should exceed the arena")?
+        testing.assert_eq(text.view(), "café", "refusable append changed prefix")?
+        &text.append_joined([".", "child"].as_slice()).unwrap()
+        testing.assert_eq(text.view(), "café.child", "joined append added a separator before the first part")?
+        &text.append_joined([".", "a", "b"].as_slice(), "/").unwrap()
+        testing.assert_eq(text.view(), "café.child./a/b", "joined append separators changed")
+    }
+
     test "owned text copies appends and transfers bytes" {
         var text = "olá".to_owned().unwrap()
         &text.append(" 😀").unwrap()
@@ -634,13 +689,6 @@ test "owned text as text is its view" {
     defer let text = "olá".to_owned().unwrap()
     testing.assert_eq(AsStr.as_str(text), "olá", "owned text changed when viewed as text")?
     .Ok(())
-}
-
-impl[A: Allocator] Release for String[A] {
-    fn release(sink self: Self) {
-        let String { bytes: bytes } = self
-        bytes.release()
-    }
 }
 
 fn release_failures[A: Allocator](sink failures: Vec[Utf8Failure[A], A]) {

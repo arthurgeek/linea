@@ -27,7 +27,7 @@ fn unopened() -> Result[http.Router[()], Unopened] {
 }
 
 fn main() -> UInt8 {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let served = http.serve(listener, unopened, policy: .Threads(2))
     match served {
         Err(Handler(reason)) => {

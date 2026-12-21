@@ -2,6 +2,7 @@
 // often the browser has come back. GET /hello/{name} answers an HTML page and
 // remembers the count in a `visits` cookie. The service listens on 127.0.0.1 at
 // the port its first argument names.
+import std.cli
 import std.env
 import std.fmt
 import std.html
@@ -75,8 +76,7 @@ test "a cookie that is not a count starts over" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=lots").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1.</p>", "a bad cookie was counted")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, ada!</h1><p>Visit 1.</p>"))?
 }
 
 test "the count stops at its limit" {
@@ -85,8 +85,7 @@ test "the count stops at its limit" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=4294967295").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1000.</p>", "the count passed its limit")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, ada!</h1><p>Visit 1000.</p>"))?
 }
 
 test "a name with markup is shown as text" {
@@ -94,26 +93,33 @@ test "a name with markup is shown as text" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>", "the name was not escaped")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>"))?
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "welcome_back", about: "Serve a greeting and track visits with a cookie.")
+struct Options {
+    /// TCP port on which to serve greetings.
+    @cli.positional
+    port: UInt16,
+}
+
+@derive(Display, Release)
+enum ServerError {
+    @display("{0}")
+    Loop(@from io.IoError),
+    @display("{0}")
+    Server(@from http.ListenAndServeError[http.RouteError]),
 }
 
 fn main() -> UInt8 {
-    match port_argument() {
-        Some(port) => serve(port),
-        None => {
-            io.eprintln("usage: welcome_back PORT")
-            64
+    match cli.run[Options, ServerError](serve) {
+        Ok(status) => status,
+        Err(error) => {
+            defer error.release()
+            io.eprintln("{error}")
+            1
         },
-    }
-}
-
-// Read the first command-line argument as a port number.
-fn port_argument() -> Option[UInt16] {
-    let text = env.args().at(1)?
-    match text.parse[UInt16]() {
-        Ok(port) => .Some(port),
-        Err(_) => .None,
     }
 }
 
@@ -121,29 +127,23 @@ fn port_argument() -> Option[UInt16] {
 // function answers with the router or with the reason, and releases the
 // router it could not finish.
 fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    var router: http.Router[()] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+    defer var router: http.Router[()] = http.Router.new()
+    routes(&router)?
+    .Ok(router)
 }
 
-fn serve(port: UInt16) -> UInt8 {
+fn announce(address: net.Address) {
+    io.eprintln("listening on http://127.0.0.1:{address.port}")
+}
+
+fn serve(sink options: Options) -> Result[UInt8, ServerError] {
+    let { port } = options
     // Idle connections park their fibers while other requests use the carriers.
-    let execution = io.Loop.open(carriers: env.available_parallelism()) else |error| {
-        io.eprintln("{error}")
-        return 1
-    }
-    io.eprintln("listening on http://127.0.0.1:{port}")
+    let execution = io.Loop.open(carriers: env.available_parallelism())?
     // Each serving task builds its own router with `serving_router`, and a
     // task whose router is refused ends serving before a connection is
     // accepted.
-    let _ = http.listen_and_serve(net.loopback(port), serving_router, on: execution) else |error| {
-        io.eprintln("{error}")
-        return 1
-    }
-    0
+    let make = || serving_router().map(|sink router: http.Router[()]| http.on_listening(router, announce))
+    http.listen_and_serve(net.Address.loopback(port), make, on: execution)?
+    .Ok(0)
 }

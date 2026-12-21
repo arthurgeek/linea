@@ -1,0 +1,5 @@
+error[T-Derive]: switch '--alias' is already declared
+ --> tests/construction_derive/inline_cli_duplicate_alias.lin:7:41
+  |
+7 |     @cli(option: "--second", aliases: [("--alias", UInt64(2))])
+  |                                         ^^^^^^^^^ choose a unique CLI switch spelling

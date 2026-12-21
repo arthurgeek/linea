@@ -1,0 +1,7 @@
+error[T-Derive]: required CLI positional follows an optional positional in a flattened schema
+  --> tests/construction_derive/inline_cli_flatten_positional_order.lin:12:5
+   |
+6  |     first: Option[UInt64],
+   |     ----- the enclosing schema already declares this argument here
+12 |     second: UInt64,
+   |     ^^^^^^ this flattened schema conflicts with the earlier declaration

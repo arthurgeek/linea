@@ -7,10 +7,10 @@ import std.testing
 // persist across iterations. Output allocation, increasing-k multiplication and
 // addition, one opaque result observation, and output release are all timed.
 // A candidate may vectorize columns, but must not change any cell's k order.
-@derive(Display, Release, From[tensor.CpuError], From[bench.SampleError[tensor.CpuError]])
+@derive(Display, Release)
 enum MatmulError {
-    Cpu(tensor.CpuError),
-    Sample(bench.SampleError[tensor.CpuError]),
+    Cpu(@from tensor.CpuError),
+    Sample(@from bench.SampleError[tensor.CpuError]),
 }
 
 // An independent scalar reference: one explicitly rounded product followed by

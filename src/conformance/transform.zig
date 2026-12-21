@@ -189,6 +189,12 @@ pub fn materializeDerives(
     const omitted_traits = try gpa.alloc(bool, program.ast.derive_traits.len);
     defer gpa.free(omitted_traits);
     @memset(omitted_traits, false);
+    const omitted_display = try gpa.alloc(bool, program.ast.declCount());
+    defer gpa.free(omitted_display);
+    @memset(omitted_display, false);
+    const omitted_site_metadata = try gpa.alloc(bool, program.ast.declCount());
+    defer gpa.free(omitted_site_metadata);
+    @memset(omitted_site_metadata, false);
 
     var has_attached = false;
     for (selected) |chosen| {
@@ -199,6 +205,17 @@ pub fn materializeDerives(
         if (!selected[implementation.target.index()]) continue;
         const index = implementation.derive_trait.index();
         omitted_traits[index] = true;
+        const binding = resolution.writtenAt(program.ast.declTrait(implementation.template));
+        if (binding != .none and resolution.kindOf(binding) == .trait and
+            resolve_mod.isStandardDisplay(program, resolution.declaredBy(binding)))
+        {
+            omitted_display[implementation.target.index()] = true;
+        }
+        if (binding != .none and resolution.kindOf(binding) == .trait and
+            resolve_mod.isStandardArguments(program, resolution.declaredBy(binding)))
+        {
+            omitted_site_metadata[implementation.target.index()] = true;
+        }
         const range = program.ast.derive_traits[index].tokens;
         @memset(omitted_tokens[range.start.index()..range.end.index()], true);
     }
@@ -266,7 +283,7 @@ pub fn materializeDerives(
             if (!removed[raw]) {
                 var formatted: std.Io.Writer.Allocating = .init(gpa);
                 defer formatted.deinit();
-                try fmt.formatDecl(gpa, &program.ast, &indexes.?, .{ .omit_derive_traits = omitted_traits }, declaration, &formatted.writer);
+                try fmt.formatDecl(gpa, &program.ast, &indexes.?, .{ .omit_derive_traits = omitted_traits, .omit_variant_display = omitted_display[raw], .omit_site_metadata = omitted_site_metadata[raw] }, declaration, &formatted.writer);
                 try rewritten.appendSlice(gpa, std.mem.trimEnd(u8, formatted.written(), "\r\n"));
             }
             cursor = end;

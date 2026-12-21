@@ -7,12 +7,12 @@ import std.testing
 // or `Status`, which the server alone decides, with `ControlByte` when its value holds a
 // control byte other than a tab, and with `Allocation` when the list could not
 // grow to hold it. `?` turns a refused allocation into `HeaderError.Allocation`.
-@(copyable, derive(Equatable, Debug, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug))
 pub enum HeaderError {
     NotAToken,
     Framing,
     ControlByte,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for HeaderError {

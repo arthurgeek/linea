@@ -1,6 +1,7 @@
 // Compute color on the CPU or GPU and present the image in SDL.
 import fractal
 import sdl
+import std.cli
 import std.env
 import std.gpu
 import std.io
@@ -30,12 +31,12 @@ struct Dimensions {
     height: UInt64,
 }
 
-@derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[sdl.WindowError])
+@derive(Display, Release)
 enum DemoError {
-    Allocation(mem.Oom),
-    Device(gpu.GpuError),
-    Output(io.IoError),
-    Window(sdl.WindowError),
+    Allocation(@from mem.Oom),
+    Device(@from gpu.GpuError),
+    Output(@from io.IoError),
+    Window(@from sdl.WindowError),
 }
 
 @derive(Release)
@@ -635,23 +636,48 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
 }
 
 fn main() -> Result[UInt8, DemoError] {
+    defer var command = cli.Command.new("mandelbrot", "Render the Mandelbrot set.")
+    &command.flag("ascii", "--ascii", "Print an ASCII image")
+    &command.flag("headless", "--headless", "Render without a window")
+    &command.flag("once", "--once", "Present one frame")
+    &command.flag("profile", "--profile", "Report interactive render timings")
     let args = env.args()
-    var presentation: Option[sdl.Presentation] = .None
-    var profile = false
-    for index in UInt64(1)..args.count() {
-        let flag = args.at(index)
-        if flag == .Some("--ascii") {
-            return .Ok(show_ascii()?)
-        } else if flag == .Some("--headless") {
-            presentation = .Some(.Headless)
-        } else if flag == .Some("--once") {
-            presentation = .Some(.Once)
-        } else if flag == .Some("--profile") {
-            profile = true
-        } else {
-            io.eprintln("Usage: mandelbrot [--profile] [--once | --headless | --ascii]")
-            return .Ok(2)
-        }
+    defer let matches = command.parse_args(args) else |error| {
+        let status = command.report(args, error)
+        return .Ok(
+            if status == cli.usage_status {
+                UInt8(2)
+            } else {
+                status
+            },
+        )
+    }
+    if matches.is_help() {
+        return .Ok(command.print_help(borrow matches))
+    }
+    let ascii = matches.flag("ascii")
+    let headless = matches.flag("headless")
+    let once = matches.flag("once")
+    let profile = matches.flag("profile")
+    if (ascii && (headless || once)) || (headless && once) {
+        let status = command.usage_error(args, "Select at most one presentation mode.")
+        return .Ok(
+            if status == cli.usage_status {
+                UInt8(2)
+            } else {
+                status
+            },
+        )
+    }
+    if ascii {
+        return .Ok(show_ascii()?)
+    }
+    let presentation: Option[sdl.Presentation] = if headless {
+        .Some(.Headless)
+    } else if once {
+        .Some(.Once)
+    } else {
+        .None
     }
     let output = presentation else {
         show_window(profile)?

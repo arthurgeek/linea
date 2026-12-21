@@ -1,1 +1,12 @@
-usage: wait_for_service PORT [SECONDS]
+error: missing required argument 'PORT'
+usage: wait_for_service <PORT> [SECONDS] [options]
+
+Wait for a local service to accept connections (default wait: 30 seconds).
+
+arguments:
+  <PORT>             port to connect to
+  [SECONDS]          maximum wait (default 30)
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

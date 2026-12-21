@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2169 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2276 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -22,11 +22,34 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    bench.benchmark report scales large per iteration durations
   ok    bench.benchmark schedule validates counts and rotates measured and warmup rounds
   ok    bench.benchmark statistics sort elapsed times and use the upper median
+  ok    cli.bounded float fields reject infinite bounds and nonfinite arguments
+  ok    cli.canonical text preserves refined and nested nominal defaults aliases and help
+  ok    cli.canonical text validates typed nominal bounds and alias relationships
   ok    cli.cli errors display what went wrong
+  ok    cli.command identity exhaustion refuses the field without publishing zero
+  ok    cli.completion allocation refusals settle the parser and candidate storage
+  ok    cli.completion distinguishes missing option values end of options and help paths
+  ok    cli.completion does not resurrect a shadowed nonrepeatable option
+  ok    cli.completion follows nested parser scope aliases and supplied option cardinality
+  ok    cli.completion honors typed constraints and supplied values across commands
+  ok    cli.completion offers only configured command versions
+  ok    cli.completion scripts quote registration names and share one parser protocol
+  ok    cli.consistent choice aliases settle allocation refusal paths
+  ok    cli.consistent choice aliases share one option across command scopes
   ok    cli.custom_usage overrides usage output
+  ok    cli.deferred inline decoding proves exact type and cannot commit a parse refusal
+  ok    cli.derived help exposes the actual field and paired refinement bounds
+  ok    cli.dynamic typed schemas preserve global refinement expectations in contextual help
   ok    cli.expect_end verifies all tokens consumed
+  ok    cli.explicit argument metadata name takes precedence over invocation name
+  ok    cli.explicit versions follow command scope and declared spellings
   ok    cli.find_flag searches hierarchically
   ok    cli.find_option searches hierarchically
+  ok    cli.fixed alias matches own their checked values independently of the schema
+  ok    cli.fixed aliases complete only when their typed option may be supplied
+  ok    cli.fixed aliases respect choices independently of declaration order
+  ok    cli.fixed aliases settle all allocation refusal paths
+  ok    cli.fixed option aliases share the typed field and reject repeated spellings
   ok    cli.flag registers boolean switches
   ok    cli.flag reports presence of flags
   ok    cli.format_help returns subcommand or root help
@@ -34,6 +57,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.get parses typed option values
   ok    cli.get_optional parses present and absent options
   ok    cli.get_positional parses typed positionals
+  ok    cli.global fixed aliases apply at subcommand depth and appear in its help
   ok    cli.has_next reports available tokens
   ok    cli.help_command reports active help target
   ok    cli.help_for_arguments shows the command a refused parse reached
@@ -41,12 +65,19 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.help_for_arguments shows the command that declares a refused value
   ok    cli.help_for_arguments shows the command whose argument was refused
   ok    cli.help_for_arguments shows the command whose value was refused when names repeat
+  ok    cli.inferred command name keeps the last nonempty path segment
   ok    cli.is_help reports help request
   ok    cli.is_supplied distinguishes user options from defaults
+  ok    cli.native byte completion accepts an undecodable prefix only in native fields
+  ok    cli.native byte fields preserve separated and attached arguments
+  ok    cli.native byte input never bypasses text field validation
+  ok    cli.native byte option omission is distinct from empty input
+  ok    cli.native byte options keep their declaring command and constraint identity
   ok    cli.new creates cursor from args
   ok    cli.new creates system command
   ok    cli.new_in creates a custom allocator command
   ok    cli.next advances and returns tokens
+  ok    cli.one-way argument requirement uses explicit supply including aliases
   ok    cli.option registers valued options
   ok    cli.option retrieves matched option value
   ok    cli.optional_parsed converts present option or none
@@ -68,6 +99,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.parse takes a negative number as a value unless a short switch spells it
   ok    cli.parse takes an attached long option value
   ok    cli.parse_args parses process arguments
+  ok    cli.path.declarative native path owns bytes independently of its cursor
+  ok    cli.path.declarative native path rejects a synthetic NUL with its byte offset
+  ok    cli.path.direct native paths and conventional option names retain exact argument bytes
+  ok    cli.path.native path copies settle every allocation for certificate and key
+  ok    cli.path.native path record settles a successful first field when the second is refused
   ok    cli.peek inspects token without advancing
   ok    cli.positional registers positional arguments
   ok    cli.positional retrieves positional arguments
@@ -82,6 +118,21 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.subcommand returns matched subcommand record
   ok    cli.subcommand_matches returns child matches
   ok    cli.subcommand_name returns subcommand identifier
+  ok    cli.typed CLI defaults and supplied values share parser and help
+  ok    cli.typed CLI global option keeps declaring command identity in subcommand
+  ok    cli.typed CLI groups check presence, not default, and preserve help
+  ok    cli.typed CLI refuses defaults that change through display and parsing
+  ok    cli.typed CLI rejects duplicate spellings and ambiguous positional declarations
+  ok    cli.typed CLI rejects foreign handles even when names and schema coincide
+  ok    cli.typed CLI settles every allocation failure in declarations defaults parsing and help
+  ok    cli.typed CLI shows inherited global constraints in subcommand help
+  ok    cli.typed defaults admit an explicit canonical text implementation
+  ok    cli.typed descriptor aliases share defaults choices and program metadata
+  ok    cli.typed range publication validates previously registered aliases and later aliases
+  ok    cli.typed ranges preserve integer precision and refuse invalid defaults and inputs
+  ok    cli.typed repeated values settle every allocation refusal and preserve argument order
+  ok    cli.unknown option suggestions are scoped unique and keep the error contract
+  ok    cli.unused fixed aliases share transient schema views
   ok    cli.usage aligns columns by characters
   ok    cli.usage formats aligned help documentation
   ok    cli.usage lists positionals before the subcommand
@@ -216,6 +267,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    env.args start with the executable path
   ok    env.at reads an argument as text and refuses an index past the end
   ok    env.available_parallelism is positive
+  ok    env.checked variable lookup distinguishes absence from existing text
   ok    env.every entry has a name
   ok    env.every variable has a name and no equals sign in it
   ok    env.raw arguments preserve existing storage and missing indices
@@ -337,6 +389,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.an entry's path joins the root to the names below it
   ok    fs.an entry's permissions give its owner what created it took
   ok    fs.an entry's size counts a file's bytes
+  ok    fs.an owned path preserves undecodable bytes after its source is released
   ok    fs.as_bytes returns the bytes the path was made from
   ok    fs.atomic cleanup retains primary close remove and parent errors
   ok    fs.atomic parent close failure preserves publication and skips removal
@@ -440,10 +493,13 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    html.escape writes into any writer and appends
   ok    html.escaped text reads in an interpolation
   ok    html.every special character in a row is replaced
+  ok    html.local paths refuse active schemes and origin changes before attribute escaping
   ok    html.special characters are written as entities
   ok    html.special characters beside multi byte text keep the text whole
   ok    html.text that is already escaped is escaped again
   ok    html.text without special characters is written unchanged
+  ok    http.JSON adapters compose with a non-system request arena parent
+  ok    http.JSON body adapters reject wrong media before form parsing or materialization
   ok    http.a JSON endpoint serializes a borrowed reply while its input lives
   ok    http.a bare lf ends a line
   ok    http.a body cut short after the answer is observed as unread
@@ -518,7 +574,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.a header is spelled from its variable
   ok    http.a header_value is found by its folded name
   ok    http.a held body follows the head
-  ok    http.a hexadecimal digit is its lowercase ASCII byte
   ok    http.a json body is encoded and described
   ok    http.a json body within the default limits decodes in the default arena
   ok    http.a json response holds its encoded value
@@ -731,10 +786,13 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.an upsert reason answers with its cause
   ok    http.any text is written percent encoded
   ok    http.arena arithmetic stops at the largest integer
+  ok    http.body adapter settles decoded input and result on decode encode and header allocation refusals
   ok    http.body adapters serialize independent typed results
   ok    http.bodyless statuses are recognised
   ok    http.bodyless statuses emit no content type and no body
   ok    http.buffers in an arena last for any number of requests
+  ok    http.bulk path construction avoids rebuilding each prefix
+  ok    http.canonical query appends reuse the stored target
   ok    http.cgi reserves full body storage while http streams it
   ok    http.closing a client closes its idle connections
   ok    http.codings and connection tokens are read from comma-separated values
@@ -752,6 +810,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.each allocation failure covers every acquisition from the parent
   ok    http.each allocation failure covers every buffer identifying grows
   ok    http.each allocation failure covers every table a route grows
+  ok    http.each allocation refusal during adapter route registration releases the transform once
   ok    http.each limit answers its status at one past the bound
   ok    http.each request gets a time ordered uuid
   ok    http.each task routes path parameters through its own router
@@ -759,6 +818,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.every connection is answered 503 while the parent refuses the arena
   ok    http.every exchange returns its arena to the parent
   ok    http.every shape releases its extractors last first and stops at a refusal
+  ok    http.exchange assertions distinguish a returned response from a refusal and request rejection
+  ok    http.fallible body adapters map domain failures and serialize borrowed success
   ok    http.finishing a short unread body keeps its connection
   ok    http.form reads borrowed fields from the explicit body
   ok    http.get answers head
@@ -772,11 +833,20 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.identical shapes are a duplicate
   ok    http.interim heads are skipped and a response to HEAD has no body
   ok    http.into_state returns the state and releases the handler
+  ok    http.invalid next link retains the failure and settles its response
+  ok    http.joined URL reference assembly settles every allocation refusal
   ok    http.json decodes the body or names what is wrong
   ok    http.json is named by its media type
   ok    http.json reads the explicit body instead of the metadata payload
   ok    http.json refuses a body that is not utf8
   ok    http.limits beyond every arena are refused without overflowing
+  ok    http.link page preparation failure remains distinguishable from exhaustion
+  ok    http.link page send failure does not retry a consumed cursor
+  ok    http.link pages follow a relative cycle only to the page limit
+  ok    http.link pagination honors the first relation and skips malformed entries
+  ok    http.link pagination recognizes relative targets and quoted delimiters
+  ok    http.link pagination restores scoped credentials only on return to its origin
+  ok    http.link resolution allocation refusal settles the response and retains the error
   ok    http.listening in the system allocator serves nothing when told to
   ok    http.materializing a body keeps its bytes for repeated readers
   ok    http.more idle connections than workers can all make another request
@@ -785,6 +855,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.one connection is served and serve returns
   ok    http.only a timed out wait is a timeout
   ok    http.only reads the single value whatever its name
+  ok    http.owned request builders release allocations when an operation is refused
+  ok    http.path segments preserve the result of successive appends
   ok    http.path values belong to the request answered
   ok    http.percent decoding reads escapes in either case and keeps plus
   ok    http.percent decoding refuses an escape that is not two hexadecimal digits
@@ -803,9 +875,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.removing a header leaves the others in order
   ok    http.request is_https checks forwarded headers and env
   ok    http.request is_https reads a quoted Forwarded value whole
+  ok    http.request path segments and query pairs encode their delimiters
   ok    http.resolve_url resolves with the system allocator
   ok    http.running out of memory answers 500
   ok    http.same_origin policy validates requests
+  ok    http.scoped bearer replaces credentials and requires plaintext opt in
   ok    http.sequential routing with path parameters
   ok    http.serve_opened defaults to concurrent worker execution
   ok    http.serving answers each client on its own task
@@ -818,6 +892,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.setting a header replaces every value
   ok    http.status returns the status the error answers with
   ok    http.streaming body limits do not reserve the body in the arena
+  ok    http.successive query appends preserve canonicalization and redirect targets
+  ok    http.text and JSON adapters preserve independent owned borrowed and captured callables
   ok    http.text that does not decode answers 400
   ok    http.the bound address is logged as listening
   ok    http.the default arena holds every request the default limits admit
@@ -837,10 +913,13 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.transient accept failures are retried until a connection is served
   ok    http.two requests to one origin share a pooled connection
   ok    http.two tasks failing with owned reasons report one and release the other
+  ok    http.typed JSON decoding failure leaves no outstanding response
   ok    http.typed cgi endpoints keep the configured form limit
   ok    http.unescaping keeps bytes that are not utf8
+  ok    http.unrepresentable HTTP timeouts preserve a loopback connection
   ok    http.whitespace around pairs is tolerated and names match exactly
   ok    http.with_state lends its state to every request
+  ok    http.zero link pages do not open a request
   ok    index.a from end index displays its source notation
   ok    index.derived from end debug renders the offset
   ok    index.derived from end equality compares the offset
@@ -1005,6 +1084,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    iter.chain asks an ended first sequence nothing more
   ok    iter.chain recovers both sources as far as each advanced
   ok    iter.chain yields the first sequence then the second
+  ok    iter.checked zip borrows fixed arrays and partly consumed dynamic adapters
+  ok    iter.checked zip consumes exactly the validated count and recovers both sources
+  ok    iter.checked zip refuses unequal lengths without drawing either source
+  ok    iter.checked zip yields linear items on both sides and releases early in reverse order
   ok    iter.collect empty input succeeds with an exhausted allocator
   ok    iter.collect first push refusal returns the item and advanced linear captures
   ok    iter.collect preserves result items and returns exhausted state
@@ -1164,6 +1247,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    json.decoded yields typed values
   ok    json.decoding a file keeps read and decode failures distinct
   ok    json.decoding a file that is not utf8 fails to parse
+  ok    json.derived JSON honors shared declared defaults only for absent fields
+  ok    json.derived JSON record policies distinguish absence null and explicit values
+  ok    json.derived JSON record policies preserve nested strictness and malformed input errors
+  ok    json.derived JSON record policies settle fields and error paths on allocation refusal
   ok    json.derived record encoding uses field order and null option values
   ok    json.derived records own text and apply optional field policy
   ok    json.document output escapes every control byte
@@ -1181,6 +1268,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    json.failure starts a value error at the root
   ok    json.failure starts a value error in the system allocator
   ok    json.field takes the missing value of an absent member
+  ok    json.field_or settles owned defaults on present and refused paths
   ok    json.finish refuses a member no field read
   ok    json.float observations are independent of the document
   ok    json.float64 writes the shortest digits and refuses nan
@@ -1455,6 +1543,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.releasing a closure returns its bytes
   ok    mem.releasing a drain stopped early releases only what remains
   ok    mem.releasing a slice leaves its storage owned
+  ok    mem.replace returns the previous owner and installs the new one
   ok    mem.report answers status 1
   ok    mem.rewinding gives back every chunk but the first
   ok    mem.settling a refused push releases the value and keeps the reason
@@ -1481,6 +1570,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.store traps past the end
   ok    mem.store_byte traps past the end
   ok    mem.take leaves the default behind
+  ok    mem.type identities distinguish nominal types of identical layout
   ok    mem.typed slots move an aggregate to independent storage
   ok    mem.vec allocator preserves the arena after the original vector ends
   ok    mem.vec append_slice copies the elements after the live ones
@@ -1527,6 +1617,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.vec split lends disjoint halves
   ok    mem.vec truncate releases the tail last first and keeps capacity
   ok    mem.vec unallocated byte storage has no buffer
+  ok    mem.vector growth transfers nested owners and carried release dependencies
   ok    mem.vector relayout publishes verified columns only after acquiring backing
   ok    mem.vector relayout returns the original columns on reverse refusal
   ok    mem.windows yield each run of consecutive elements
@@ -1565,6 +1656,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    net.a silent peer times out the read
   ok    net.a simulated connection kept past its simulation closes
   ok    net.a write times out when the peer reads nothing
+  ok    net.an accept schedule stops at its limit before trying the listener
   ok    net.an accept whose connection is ready at its deadline takes it
   ok    net.an accept whose deadline has passed times out with no client
   ok    net.an accept whose deadline is never waits as accept does
@@ -1657,6 +1749,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    process.output captures both streams and the status
   ok    process.output too long kills and reaps the child
   ok    process.raising the open file limit twice answers the same limit
+  ok    process.setting and removing a malformed environment name refuse before spawn
   ok    process.standard error is read apart from standard output
   ok    process.standard output is there only when it was piped
   ok    process.streams have the runtime's codes
@@ -1758,6 +1851,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    task.a client reaches the state its owner holds
   ok    task.a copied key names the same registration
   ok    task.a failed preparation settles to its reason
+  ok    task.a fallible worker factory retains its failure across assigned items
   ok    task.a handle is delivered once its body has returned
   ok    task.a key is refused by another set and after its slot is reused
   ok    task.a lazy_map hands linear results to their owner
@@ -1793,8 +1887,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    task.a value that is ready now is delivered at once
   ok    task.a value that is writable at once is delivered
   ok    task.a view worker moves an unshareable result when it joins
+  ok    task.a worker-local map reuses state in sequential and bounded parallel work
+  ok    task.a worker-local map settles resources on early release
   ok    task.all runs sequentially and on threads
   ok    task.all_in takes its results and tasks from its allocator
+  ok    task.allocation refusal keeps caller-local state within the worker limit
   ok    task.an errand answers its number once the errands it waits for have run
   ok    task.an offering endpoint is delivered once its peer chooses
   ok    task.an owning task hands its state back when closed
@@ -1962,6 +2059,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.an argument past the count is nothing
   ok    text.an empty allocator refuses owned text
   ok    text.an empty str has no bytes
+  ok    text.append_joined keeps the old prefix on allocation refusal
   ok    text.as_bytes views the encoded bytes
   ok    text.ascii folding agrees with the letter pair relation at chunk boundaries
   ok    text.ascii folding ignores case and nothing else
@@ -1969,6 +2067,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.clear empties the text and keeps its storage
   ok    text.copied text outlives its source owner
   ok    text.copied text outlives the source allocation owner
+  ok    text.derived nominal parsing preserves the base value and generic identity
+  ok    text.derived refined parsing checks bounds and retains native errors
   ok    text.each allocation failure covers every byte append
   ok    text.each allocation failure covers every growth step in a multi append text
   ok    text.empty owned text needs no allocator capacity
@@ -1989,6 +2089,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.hex decoding reads two digits a byte in either case
   ok    text.hex decoding refuses an odd count or a letter past f
   ok    text.hex decoding reports a full allocator
+  ok    text.hex digit bytes match text digits and refuse every larger value
   ok    text.hex encoding writes two digits a byte
   ok    text.hex_encoded bytes read in an interpolation
   ok    text.initial copy refusal releases the empty owner
@@ -2007,6 +2108,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.join_in builds the text in an arena
   ok    text.length counts encoded bytes
   ok    text.length counts the encoded bytes of owned text
+  ok    text.line ending normalization preserves UTF-8 and every logical break
   ok    text.lines have no empty final line
   ok    text.lines split at newlines and drop the terminator
   ok    text.new owned text is empty system text
@@ -2036,6 +2138,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.parse selects its implementation from a named type argument
   ok    text.parse selects its implementation from a result annotation
   ok    text.parsed values and errors outlive their input text
+  ok    text.refinement expectations reflect exact inclusive bounds through nominal wrappers
   ok    text.refused conversions held in a vector release in generic code
   ok    text.scalar iteration preserves nul bom and scalar extrema
   ok    text.scalar iteration reports values and byte positions
@@ -2048,8 +2151,10 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.text equality and order are total by bytes
   ok    text.text hashes preserve utf8 bytes and length
   ok    text.text queries compare contents
+  ok    text.text statistics count byte lengths newlines and runs independently
   ok    text.trim_ascii removes only ascii whitespace at the ends
   ok    text.trim_unicode removes white space at the ends
+  ok    text.truncate preserves UTF-8 boundaries and allows storage reuse
   ok    text.two hex digits spell one byte
   ok    text.uint16 parse checks limits
   ok    text.uint32 parse checks limits
@@ -2090,6 +2195,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    time.the monotonic clock never moves back
   ok    time.the runtime is given never as no deadline
   ok    time.unix_seconds counts from the epoch
+  ok    time.year dates refuse unsupported years before traversal
+  ok    time.year dates visit every Gregorian day and stop at the year boundary
   ok    tls.a TLS error becomes an I/O error by category
   ok    tls.a TLS error displays what failed
   ok    tls.a client accepting any certificate connects to an unknown server
@@ -2174,4 +2281,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2135 passed, 0 failed
+  non-GPU: 2242 passed, 0 failed

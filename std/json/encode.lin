@@ -10,9 +10,9 @@ use collections.Map
 // invalid sequence of values, containers nested past hard_depth, or a number
 // was not finite. A writer's own error is an encoding failure of that writer,
 // so an encoder propagates a direct write with `?`.
-@derive(From[E], Release, Debug)
+@derive(Release, Debug)
 pub enum EncodeError[E] {
-    Writer(E),
+    Writer(@from E),
     InvalidState,
     DepthLimit,
     NonFiniteNumber,
@@ -61,6 +61,23 @@ template impl Encode where
             },
         }
         Encoder.end_object(&encoder, &writer)
+    }
+}
+
+// A nominal or refined value has exactly the wire representation of its base.
+template impl Encode where
+    reflect.target: type,
+    reflect.components: Encode,
+{
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    Encoder.value(&encoder, &writer, component.of(self))?
+                }
+            },
+        }
+        .Ok(())
     }
 }
 
@@ -607,7 +624,7 @@ impl Encoder {
 
     // Open an array as the next value.
     pub fn begin_array[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.begin(&writer, false)
+        &self.begin(&writer, object: false)
     }
 
     test "encoder bounds nested containers at 128" {
@@ -635,7 +652,7 @@ impl Encoder {
     // Open an object as the next value; its members follow as a key and a
     // value each.
     pub fn begin_object[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.begin(&writer, true)
+        &self.begin(&writer, object: true)
     }
 
     test "begin_object opens an object that takes members" {
@@ -689,7 +706,7 @@ impl Encoder {
 
     // Close the innermost container, which must be an array.
     pub fn end_array[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.end(&writer, false)
+        &self.end(&writer, object: false)
     }
 
     test "end_array closes only an array" {
@@ -707,7 +724,7 @@ impl Encoder {
     // Close the innermost container, which must be an object that is not
     // waiting for a member's value.
     pub fn end_object[W: Writer](inout self: Self, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        &self.end(&writer, true)
+        &self.end(&writer, object: true)
     }
 
     test "end_object refuses an object waiting for a value" {

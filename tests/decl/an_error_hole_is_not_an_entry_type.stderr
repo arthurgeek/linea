@@ -1,0 +1,5 @@
+error[N-Undefined]: undefined name `_`
+ --> tests/decl/an_error_hole_is_not_an_entry_type.lin:1:28
+  |
+1 | fn main() -> Result[UInt8, _] {
+  |                            ^ no type with this name is declared here

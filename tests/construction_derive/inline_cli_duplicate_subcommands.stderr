@@ -1,0 +1,5 @@
+error[T-Derive]: a CLI record declares more than one subcommand group
+  --> tests/construction_derive/inline_cli_duplicate_subcommands.lin:11:5
+   |
+11 |     second: Option[Action],
+   |     ^^^^^^ choose one command field

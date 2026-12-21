@@ -1,0 +1,13 @@
+trait Count {
+    fn count()
+}
+
+template impl Count {
+    fn count() {
+        for _variant in reflect.sum.cases {}
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

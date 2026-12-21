@@ -1,0 +1,13 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    max_count: Option[UInt64],
+    @cli(option: "--max-count")
+    other: UInt64 = 8,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { max_count = .None, other = 8 }
+    0
+}

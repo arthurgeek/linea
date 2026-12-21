@@ -1,0 +1,11 @@
+import std.text
+
+struct NoParser {}
+
+@derive(text.Parse)
+type Wrapped = NoParser
+
+fn main() -> UInt8 {
+    let _ = Wrapped(NoParser {})
+    0
+}

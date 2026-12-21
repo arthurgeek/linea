@@ -1,0 +1,5 @@
+error[T-Reflection]: use product metadata `name`, `ordinal` or written `Type`
+ --> tests/construction_derive/static_product_component_not_a_value.lin:8:21
+  |
+8 |             let _ = component
+  |                     ^^^^^^^^^ a component descriptor is not a runtime value

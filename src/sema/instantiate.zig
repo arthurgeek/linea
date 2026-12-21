@@ -277,6 +277,7 @@ pub fn ProjectionSlots(comptime Under: type, comptime Value: type) type {
         const Self = @This();
 
         items: std.ArrayList(Slot) = .empty,
+        visible: usize = 0,
 
         pub const Slot = struct {
             /// The parameter the path names.
@@ -316,7 +317,16 @@ pub fn ProjectionSlots(comptime Under: type, comptime Value: type) type {
         }
 
         pub fn close(self: *Self, at: usize) void {
+            for (self.items.items[at..]) |slot| std.debug.assert(slot.hidden == 0);
+            self.visible -= self.items.items.len - at;
             self.items.shrinkRetainingCapacity(at);
+        }
+
+        /// Whether the current expression belongs to a spliced implementation
+        /// path, rather than the source site. Entering a slot's original
+        /// operand hides every intervening path, even through nesting.
+        pub fn insidePath(self: *const Self) bool {
+            return self.visible != 0;
         }
 
         /// Opens a slot for `binding`, filled at a site whose own slots begin
@@ -324,6 +334,7 @@ pub fn ProjectionSlots(comptime Under: type, comptime Value: type) type {
         pub fn open(self: *Self, gpa: std.mem.Allocator, site: usize, binding: BindingId, wrote: ExprId, instance: Under, value: Value) std.mem.Allocator.Error!usize {
             const at = self.items.items.len;
             try self.items.append(gpa, .{ .binding = binding, .wrote = wrote, .instance = instance, .value = value, .site = site });
+            self.visible += 1;
             return at;
         }
 
@@ -357,15 +368,49 @@ pub fn ProjectionSlots(comptime Under: type, comptime Value: type) type {
             slot.read = true;
             const entered: Entered = .{ .from = slot.site, .until = self.items.items.len, .instance = instance.* };
             instance.* = slot.instance;
-            for (self.items.items[entered.from..entered.until]) |*hidden| hidden.hidden += 1;
+            for (self.items.items[entered.from..entered.until]) |*hidden| {
+                if (hidden.hidden == 0) self.visible -= 1;
+                hidden.hidden += 1;
+            }
             return entered;
         }
 
         pub fn leave(self: *Self, entered: Entered, instance: *Under) void {
-            for (self.items.items[entered.from..entered.until]) |*hidden| hidden.hidden -= 1;
+            for (self.items.items[entered.from..entered.until]) |*hidden| {
+                hidden.hidden -= 1;
+                if (hidden.hidden == 0) self.visible += 1;
+            }
             instance.* = entered.instance;
         }
     };
+}
+
+test "projection slot visibility follows nested source operands" {
+    const gpa = std.testing.allocator;
+    var slots: ProjectionSlots(u8, u8) = .{};
+    defer slots.deinit(gpa);
+    var instance: u8 = 1;
+    const outer = slots.mark();
+    const first = try slots.open(gpa, outer, .at(1), .at(1), 1, 0);
+    try std.testing.expect(slots.insidePath());
+    const inner = slots.mark();
+    const second = try slots.open(gpa, inner, .at(2), .at(2), 2, 0);
+    const entered_second = slots.enter(second, &instance);
+    try std.testing.expect(slots.insidePath());
+    const entered_first = slots.enter(first, &instance);
+    try std.testing.expect(!slots.insidePath());
+    const nested = slots.mark();
+    _ = try slots.open(gpa, nested, .at(3), .at(3), 1, 0);
+    try std.testing.expect(slots.insidePath());
+    slots.close(nested);
+    try std.testing.expect(!slots.insidePath());
+    slots.leave(entered_first, &instance);
+    try std.testing.expect(slots.insidePath());
+    slots.leave(entered_second, &instance);
+    slots.close(inner);
+    try std.testing.expect(slots.insidePath());
+    slots.close(outer);
+    try std.testing.expect(!slots.insidePath());
 }
 
 /// Where a delegated projection's path leads at one concrete receiver: the
@@ -1905,8 +1950,10 @@ fn instantiateWithReceipts(
             if (view.failureVariantOf(answer)) |bad| {
                 if (view.variantFieldCount(answer, bad) > 0) {
                     const held = view.variantFieldType(answer, bad, 0);
-                    const report = generatedCall(program, "report");
-                    if (report != DeclId.none) _ = try internRoot(&out, program, report, &.{held});
+                    if (held != .never) {
+                        const report = EntryReporters.init(program).select(try out.pool.capabilityOf(held));
+                        if (report != DeclId.none) _ = try internRoot(&out, program, report, &.{held});
+                    }
                 }
             }
         }
@@ -2378,9 +2425,17 @@ const ArrayResultFlow = struct {
                         } else switch (step) {
                             .whole => if (projection == .whole) try self.value(instance, source) else continue,
                             .payload => try self.value(instance, source),
-                            .element => element: {
+                            .element, .index => element: {
                                 const carrier = try scope.through(pool, self.typing.exprType(source));
-                                if (pool.get(carrier) != .array or pool.get(carrier).array.element != concrete) continue;
+                                const types = pool.view();
+                                const array = types.observedReceiver(carrier).receiver;
+                                const row = types.observedReceiver(concrete).receiver;
+                                // A lending fixed-array walk observes the same
+                                // physical element as a consuming walk. Match
+                                // the checked row, ignoring its borrow wrapper.
+                                if (types.get(array) != .array) continue;
+                                const element_type = types.get(array).array.element;
+                                if (element_type != concrete and element_type != row) continue;
                                 break :element try self.value(instance, source);
                             },
                             else => continue,
@@ -3321,11 +3376,32 @@ fn internRoot(
     return target.id;
 }
 
-/// Generated entry functions are resolved once per dispatcher. A linear
-/// benchmark error is released after formatting. A discardable error can
-/// be reported without imposing a Release implementation.
+/// The entry and case dispatchers both settle linear failures after rendering.
+fn selectFailureReporter(capability: types_mod.Capability, ordinary: DeclId, owned: DeclId) DeclId {
+    return if (capability == .linear) owned else ordinary;
+}
+
+pub const EntryReporters = struct {
+    ordinary: DeclId = .none,
+    owned: DeclId = .none,
+
+    pub fn init(program: *const ExpandedProgram) EntryReporters {
+        return .{
+            .ordinary = generatedCall(program, "report"),
+            .owned = generatedCall(program, "report_owned"),
+        };
+    }
+
+    pub fn select(self: EntryReporters, capability: types_mod.Capability) DeclId {
+        return selectFailureReporter(capability, self.ordinary, self.owned);
+    }
+};
+
+/// Generated case functions are resolved once per dispatcher. Canonical
+/// testing failures have their own status protocol.
 pub const CaseReporters = struct {
     ordinary: DeclId,
+    owned: DeclId,
     failure: DeclId,
     failure_type: DeclId,
     measurement: DeclId,
@@ -3334,6 +3410,7 @@ pub const CaseReporters = struct {
     pub fn init(program: *const ExpandedProgram) CaseReporters {
         return .{
             .ordinary = generatedCall(program, "ran"),
+            .owned = generatedCall(program, "ran_owned"),
             .failure = generatedCall(program, "ran_failure"),
             .failure_type = @import("intrinsics.zig").structIn(program, &program.ast, "testing", "Failure"),
             .measurement = generatedCall(program, "report_measurement"),
@@ -3350,8 +3427,11 @@ pub const CaseReporters = struct {
     }
 
     pub fn select(self: CaseReporters, benchmark: bool, typing: *const Typing, failure: TypeId) DeclId {
-        if (!benchmark) return if (self.isFailure(typing, failure)) self.failure else self.ordinary;
-        return if (typing.capabilityOf(failure) == .linear) self.owned_measurement else self.measurement;
+        if (!benchmark and self.isFailure(typing, failure)) return self.failure;
+        return if (benchmark)
+            selectFailureReporter(typing.capabilityOf(failure), self.measurement, self.owned_measurement)
+        else
+            selectFailureReporter(typing.capabilityOf(failure), self.ordinary, self.owned);
     }
 };
 
@@ -4214,6 +4294,9 @@ const Discovery = struct {
                 _ = try self.reference(.{ .body = .{ .declaration = runtime_decl }, .args = &.{}, .self_ty = .poison });
             }
         }
+        if (decl == self.raw_accesses.slot_relocate_rows) {
+            _ = try self.reference(.{ .body = .{ .declaration = self.raw_accesses.row_relocate_runtime }, .args = &.{}, .self_ty = .poison });
+        }
         // A call to an `extern` answering `ffi.Errno` is followed by the
         // runtime's read of `errno`.
         if (self.ast.declIsExtern(decl) and self.raw_accesses.errno_read != .none and
@@ -4348,7 +4431,8 @@ const Discovery = struct {
         const bad = view.failureVariantOf(answer) orelse return;
         if (view.variantFieldCount(answer, bad) == 0) return;
         const held = view.variantFieldType(answer, bad, 0);
-        const report = generatedCall(self.program, "report");
+        if (held == .never) return;
+        const report = EntryReporters.init(self.program).select(try self.pool.capabilityOf(held));
         if (report == DeclId.none) return;
         _ = try self.reference(.{ .body = .{ .declaration = report }, .args = &.{held}, .self_ty = .poison });
     }
@@ -6990,14 +7074,21 @@ const RequestBody = struct {
                         if (source != .none) try self.writePlace(operations.items(.expression)[ordinal], try self.expr(source));
                     } else {
                         const fact = try self.flow.createValue(try self.through(self.flow.typing.bindingType(binding)), false);
-                        if (source != .none) try self.join(try self.executionSource(source, operations.items(.projection)[ordinal]), fact);
+                        if (source != .none) {
+                            if (try self.executionSource(source, operations.items(.projection)[ordinal], fact)) |projected|
+                                try self.join(projected, fact);
+                        }
                         try self.seedLocalConstruction(binding, fact);
                         try self.define(binding, fact);
                     }
                 },
                 .returned => {
                     const source = operations.items(.source)[ordinal];
-                    if (source != .none) try self.join(try self.executionSource(source, operations.items(.projection)[ordinal]), self.facts.results.items[0]);
+                    if (source != .none) {
+                        const result = self.facts.results.items[0];
+                        if (try self.executionSource(source, operations.items(.projection)[ordinal], result)) |projected|
+                            try self.join(projected, result);
+                    }
                     try self.publishWritebacks();
                 },
                 .value => {
@@ -7066,29 +7157,61 @@ const RequestBody = struct {
         return result;
     }
 
-    fn executionSource(self: *RequestBody, expression: ExprId, projection: @import("../ownership/cfg.zig").Projection) !FactId {
+    fn executionSource(self: *RequestBody, expression: ExprId, projection: @import("../ownership/cfg.zig").Projection, destination: FactId) !?FactId {
         const source = try self.expr(expression);
-        if (projection == .field) {
-            const flow = self.flow;
-            const parent = flow.values.by_fact.get(source).?;
-            var typing = flow.out.pool.view();
-            // Concrete layout and the checker's retained spelling index answer
-            // the same canonical field lookup; no pattern/name matcher is added.
-            typing.field_name_spellings = flow.typing.field_name_spellings;
-            const field = typing.fieldIndexByName(RequestValues.ordinaryType(flow, flow.values.typeOf(parent)), projection.field) orelse
-                @panic("compiler defect: checked pattern field has no concrete layout");
-            return self.projectExecutionSource(source, .{ .field = @enumFromInt(field) });
-        }
-        const selected: ComponentProjection = if (projection == .payload)
-            .{ .payload = .{ .variant = @enumFromInt(projection.payload.variant), .index = projection.payload.index } }
-        else if (projection == .element) {
-            const answer = self.protocol_results.get(.{ .expression = expression, .placement = self.placement, .role = .next }) orelse return source;
-            const flow = self.flow;
+        // A whole-value operation preserves the existing transport relation.
+        // A component operation must establish its own typed source; the
+        // containing value is never an approximation of the component.
+        const selected: ?FactId = switch (projection) {
+            .whole => return source,
+            .field => |name| try self.executionField(source, name),
+            .payload => |payload| try self.projectExecutionSource(source, .{ .payload = .{ .variant = @enumFromInt(payload.variant), .index = payload.index } }),
+            .element, .element_component => walked: {
+                const element = try self.executionElement(expression, source) orelse return null;
+                break :walked if (projection == .element_component)
+                    try self.executionField(element, projection.element_component)
+                else
+                    element;
+            },
+            // The retained projection has no represented route in this
+            // consumer yet. Leave the checked destination's facts unknown.
+            .index, .part => return null,
+        };
+        const projected = selected orelse return null;
+        const flow = self.flow;
+        const actual = flow.values.typeOf(flow.values.by_fact.get(projected).?);
+        const expected = flow.values.typeOf(flow.values.by_fact.get(destination).?);
+        if (RequestValues.ordinaryType(flow, actual) != RequestValues.ordinaryType(flow, expected)) return null;
+        return projected;
+    }
+
+    fn executionField(self: *RequestBody, source: FactId, name: @import("../support/interner.zig").StringId) !FactId {
+        const flow = self.flow;
+        const parent = flow.values.by_fact.get(source).?;
+        var typing = flow.out.pool.view();
+        // Concrete layout and the checker's retained spelling index answer
+        // the same canonical field lookup; no pattern/name matcher is added.
+        typing.field_name_spellings = flow.typing.field_name_spellings;
+        const field = typing.fieldIndexByName(RequestValues.ordinaryType(flow, flow.values.typeOf(parent)), name) orelse
+            @panic("compiler defect: checked pattern field has no concrete layout");
+        return self.projectExecutionSource(source, .{ .field = @enumFromInt(field) });
+    }
+
+    fn executionElement(self: *RequestBody, expression: ExprId, source: FactId) !?FactId {
+        const flow = self.flow;
+        if (self.protocol_results.get(.{ .expression = expression, .placement = self.placement, .role = .next })) |answer| {
             const parent = flow.values.by_fact.get(answer).?;
-            const variant = flow.out.pool.view().successVariantOf(flow.values.typeOf(parent)) orelse return source;
-            return self.projectExecutionSource(answer, .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } });
-        } else return source;
-        return self.projectExecutionSource(source, selected);
+            const variant = flow.out.pool.view().successVariantOf(flow.values.typeOf(parent)) orelse return null;
+            return try self.projectExecutionSource(answer, .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } });
+        }
+        // Arrays and certified standard collections have an actual element
+        // projection. A general Sequence may compute an unrelated item;
+        // without its recorded protocol result, there is no such transfer.
+        const parent = flow.values.by_fact.get(source).?;
+        const ty = RequestValues.ordinaryType(flow, flow.values.typeOf(parent));
+        const typing = flow.out.pool.view();
+        if (typing.get(ty) != .array and flow.typing.raw_accesses.collectionOf(&typing, ty) == null) return null;
+        return try self.projectExecutionSource(source, .element);
     }
 
     fn projectExecutionSource(self: *RequestBody, source: FactId, selected: ComponentProjection) !FactId {

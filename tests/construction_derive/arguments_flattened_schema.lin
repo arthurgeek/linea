@@ -1,0 +1,158 @@
+import std.cli
+import std.testing
+
+@derive(Release, cli.Arguments)
+@cli(name: "ignored-group-name", about: "ignored-group-description")
+struct Common {
+    /// Shared timeout.
+    @cli(option: "--timeout", aliases: [("--quick", UInt64(1))], global: true)
+    timeout: UInt64 = 5,
+    /// Optional credential.
+    @cli(option: "--token")
+    token: Option[String],
+}
+
+@derive(Release, cli.Arguments)
+struct ChildFields {
+    /// Output name.
+    @cli.positional
+    output: String,
+    @cli.option
+    count: UInt64 = 2,
+}
+
+@derive(Release, cli.Arguments)
+struct ChildArgs {
+    @cli.flatten
+    args: ChildFields,
+}
+
+@derive(Release, cli.Commands)
+enum Action {
+    Start(ChildArgs),
+    Stop,
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "flattened", about: "root description")
+struct Root {
+    @cli.flatten
+    common: Common,
+    @cli.subcommand
+    action: Action,
+}
+
+@derive(Release, cli.Arguments)
+struct CommandsGroup {
+    @cli.subcommand
+    action: Action,
+}
+
+@derive(Release, cli.Arguments)
+struct NestedRoot {
+    @cli.option
+    trace: Bool = false,
+    @cli.flatten
+    nested: CommandsGroup,
+}
+
+@derive(Release, cli.Arguments)
+struct DuplicateName {
+    @cli.flatten
+    first: Common,
+    timeout: cli.Switch[cli.NoArgumentInfo],
+}
+
+struct QuickInfo {}
+
+impl cli.ArgumentInfo for QuickInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(long: .Some("--quick"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct DuplicateAlias {
+    @cli.flatten
+    first: Common,
+    different: cli.Switch[QuickInfo],
+}
+
+@derive(Release, cli.Arguments)
+struct OptionalPosition {
+    maybe: cli.OptionalPositional[UInt64],
+}
+
+@derive(Release, cli.Arguments)
+struct RequiredPosition {
+    @cli.positional
+    required: UInt64,
+}
+
+@derive(Release, cli.Arguments)
+struct AmbiguousPositions {
+    @cli.flatten
+    first: OptionalPosition,
+    @cli.flatten
+    second: RequiredPosition,
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Root] = cli.ArgumentSchema.new("root").unwrap()
+    let words = ["--token", "secret", "start", "--quick", "owned text"]
+    var cursor = cli.ArgCursor.from_slice(words.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    testing.assert(match read parsed {
+        Parsed(options) => options.common.timeout == 1 && match read options.common.token {
+            Some(value) => value.view() == "secret",
+            None => false,
+        } && match read options.action {
+            Start(child) => child.args.output.view() == "owned text" && child.args.count == 2,
+            _ => false,
+        },
+        _ => false,
+    }, "flattened fields or aliases changed")?
+    let defaults = ["stop"]
+    var default_cursor = cli.ArgCursor.from_slice(defaults.as_slice())
+    defer let default_result = schema.parse(&default_cursor).unwrap()
+    testing.assert(match read default_result {
+        Parsed(options) => options.common.timeout == 5 && options.common.token.is_none(),
+        _ => false,
+    }, "flattened defaults or absence changed")?
+    let help = ["--help"]
+    var help_cursor = cli.ArgCursor.from_slice(help.as_slice())
+    defer let help_result = schema.parse(&help_cursor).unwrap()
+    testing.assert(match read help_result {
+        Help(message) => message.view().find("root description").is_some() && message.view().find("Shared timeout.").is_some() && message.view().find("--quick").is_some() && message.view().find("ignored-group-description").is_none() && message.view().find("ignored-group-name").is_none(),
+        _ => false,
+    }, "group metadata replaced the root help")?
+    let nested_help = ["help", "start"]
+    var nested_help_cursor = cli.ArgCursor.from_slice(nested_help.as_slice())
+    defer let nested_help_result = schema.parse(&nested_help_cursor).unwrap()
+    testing.assert(match read nested_help_result {
+        Help(message) => message.view().find("Output name.").is_some() && message.view().find("--count").is_some(),
+        _ => false,
+    }, "child help omitted flattened fields")?
+    let bad = ["start", "--timeout", "bad", "name"]
+    var bad_cursor = cli.ArgCursor.from_slice(bad.as_slice())
+    defer let bad_result = schema.parse(&bad_cursor)
+    testing.assert(bad_result.is_err(), "malformed flattened value accepted")?
+    defer let nested: cli.ArgumentSchema[NestedRoot] = cli.ArgumentSchema.new("nested").unwrap()
+    let nested_words = ["--trace", "start", "data"]
+    var nested_cursor = cli.ArgCursor.from_slice(nested_words.as_slice())
+    defer let nested_result = nested.parse(&nested_cursor).unwrap()
+    testing.assert(match read nested_result {
+        Parsed(options) => options.trace && match read options.nested.action {
+            Start(child) => child.args.output.view() == "data",
+            _ => false,
+        },
+        _ => false,
+    }, "flattened command group did not decode")?
+    defer let duplicate: Result[cli.ArgumentSchema[DuplicateName], cli.CliError] = cli.ArgumentSchema.new("duplicate")
+    testing.assert(duplicate.is_err(), "duplicate flattened identity accepted")?
+    defer let duplicate_alias: Result[cli.ArgumentSchema[DuplicateAlias], cli.CliError] = cli.ArgumentSchema.new("alias")
+    testing.assert(duplicate_alias.is_err(), "duplicate flattened alias accepted")?
+    defer let positional: Result[cli.ArgumentSchema[AmbiguousPositions], cli.CliError] = cli.ArgumentSchema.new("positional")
+    testing.assert(positional.is_err(), "ambiguous flattened positional schema accepted")?
+    .Ok(0)
+}

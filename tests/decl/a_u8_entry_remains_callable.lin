@@ -1,0 +1,16 @@
+fn other() -> UInt8 {
+    let entry: fn() -> UInt8 = main
+    if false {
+        entry()
+    } else {
+        0
+    }
+}
+
+fn main() -> UInt8 {
+    if false {
+        main()
+    } else {
+        other()
+    }
+}

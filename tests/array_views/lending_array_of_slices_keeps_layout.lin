@@ -1,0 +1,30 @@
+import std.mem
+
+fn extent(rows: mem.Slice[mem.Slice[UInt8]]) -> UInt64 {
+    rows.length()
+}
+
+fn main() -> UInt8 {
+    let bytes = [UInt8(7), 8]
+    let rows = [bytes.as_slice()]
+    if extent(rows.as_slice()) != 1 {
+        return 1
+    }
+    for arguments in [rows.as_slice(), rows.as_slice()] {
+        if extent(arguments) != 1 {
+            return 2
+        }
+    }
+    for read arguments in [rows.as_slice(), rows.as_slice()] {
+        if extent(arguments) != 1 {
+            return 3
+        }
+    }
+    let views = [rows.as_slice(), rows.as_slice()]
+    for read arguments in views {
+        if extent(arguments) != 1 {
+            return 4
+        }
+    }
+    0
+}

@@ -24,6 +24,7 @@ fn runtime_error(code: Int64) -> GpuError {
 }
 
 @(opaque, linear)
+@derive(Release)
 struct Device {
     resource: mem.GpuDevice,
 }
@@ -150,15 +151,9 @@ impl tensor.RandomDomain for Device {
     }
 }
 
-impl Release for Device {
-    fn release(sink self: Self) {
-        let Device { resource } = self
-        resource.release()
-    }
-}
-
 // Arenas retain their device and own their descriptors until reset or release.
 @(opaque, linear)
+@derive(Release)
 struct Arena {
     resource: mem.GpuArena,
 }
@@ -238,13 +233,6 @@ impl Arena {
         let second = tensor.matrix_in(arena.handle(), [[Float32(7.0)]]).unwrap()
         defer let host = download(second).unwrap()
         testing.assert_eq(host[0], Float32(7.0), "reset left the previous epoch's value")?
-    }
-}
-
-impl Release for Arena {
-    fn release(sink self: Self) {
-        let Arena { resource } = self
-        resource.release()
     }
 }
 
@@ -356,19 +344,13 @@ fn element_count[T: Element, let rank: UInt64](shape: [UInt64; rank]) -> Option[
 
 // Storage owns a device allocation; shape and operations belong to std.tensor.
 @opaque
+@derive(Release)
 struct Resident[B: mem.GpuResidentBuffer, phantom T: Element = Float32] {
     buffer: B,
 }
 
 pub alias Storage[T: Element = Float32] = Resident[mem.GpuBuffer, T]
 pub alias ArenaStorage[T: Element = Float32] = Resident[mem.GpuArenaView, T]
-
-impl[B: mem.GpuResidentBuffer, T: Element] Release for Resident[B, T] {
-    fn release(sink self: Self) {
-        let Resident { buffer } = self
-        buffer.release()
-    }
-}
 
 fn completed[B: mem.GpuResidentBuffer, T: Element](sink job: mem.GpuJob[B]) -> Result[Resident[B, T], GpuError] where carries(.Ok: job) {
     match job.wait() {

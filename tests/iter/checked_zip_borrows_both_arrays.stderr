@@ -1,0 +1,14 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/iter/checked_zip_borrows_both_arrays.lin:8:5
+   |
+8  |     left[0] = 8
+   |     ^^^^^^^ keep this place available until the last use of its observation
+10 |     *a + *b
+   |     -- the observation is still used here
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+  --> tests/iter/checked_zip_borrows_both_arrays.lin:9:5
+   |
+9  |     right[0] = 9
+   |     ^^^^^^^^ keep this place available until the last use of its observation
+10 |     *a + *b
+   |     -- the observation is still used here

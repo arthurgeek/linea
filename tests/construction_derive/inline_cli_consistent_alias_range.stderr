@@ -1,0 +1,5 @@
+error[T-Derive]: consistent choice aliases cannot combine a numerical range
+ --> tests/construction_derive/inline_cli_consistent_alias_range.lin:5:82
+  |
+5 |     @cli(option: "--count", aliases: [("--one", UInt64(1))], consistent_aliases: true, min: 1)
+  |                                                                                  ^^^^ use fixed aliases or remove the range

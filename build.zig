@@ -1581,22 +1581,30 @@ const HeavySteps = struct {
         return run;
     }
 
-    /// `linea test` on every root beneath `examples/`, including a library
-    /// nested under an application, which the application's own run does not
+    /// `linea test` on every root beneath `examples/` and `packages/`,
+    /// including nested libraries which an application's own run does not
     /// reach. The suite runs some of these as cases and compares a transcript,
     /// which `-Dupdate` can rewrite to hold a failure; this step asserts the
     /// exit status, which cannot be accepted.
     fn exampleTests(self: *const HeavySteps, installed: *std.Build.Step) *std.Build.Step.Run {
         const b = self.b;
-        const run = b.addRunArtifact(self.example_tests);
-        shareLibraryCache(run);
-        run.addArg(b.pathFromRoot("examples"));
-        run.addArg(b.getInstallPath(.bin, "linea"));
-        run.step.dependOn(installed);
-        if (toolchain.sanitizeVariable(self.sanitize.flag())) |variable| run.setEnvironmentVariable(variable.name, variable.value);
-        if (self.walkers) |n| run.addArg(b.fmt("{d}", .{n}));
-        run.has_side_effects = true;
-        return run;
+        var previous = installed;
+        var last: *std.Build.Step.Run = undefined;
+        for ([_][]const u8{ "examples", "packages" }) |directory| {
+            const run = b.addRunArtifact(self.example_tests);
+            shareLibraryCache(run);
+            run.addArg(b.pathFromRoot(directory));
+            run.addArg(b.getInstallPath(.bin, "linea"));
+            // Keep the two walks serial: the walker limit applies to both
+            // directories, rather than allowing each to use a separate pool.
+            run.step.dependOn(previous);
+            if (toolchain.sanitizeVariable(self.sanitize.flag())) |variable| run.setEnvironmentVariable(variable.name, variable.value);
+            if (self.walkers) |n| run.addArg(b.fmt("{d}", .{n}));
+            run.has_side_effects = true;
+            previous = &run.step;
+            last = run;
+        }
+        return last;
     }
 
     /// Fresh copies of the heavy steps `order` names, each waiting for the
@@ -3457,7 +3465,7 @@ pub fn build(b: *std.Build) void {
     // The loader's rule for a manifest's `source`, which the check of what
     // each example root reaches applies too.
     heavy.example_tests.root_module.addAnonymousImport("manifest_source", .{ .root_source_file = b.path("src/support/manifest_source.zig") });
-    const example_tests_step = b.step("example-tests", "Run `linea test` on every root beneath examples/");
+    const example_tests_step = b.step("example-tests", "Run `linea test` on every root beneath examples/ and packages/");
     example_tests_step.dependOn(&heavy.exampleTests(b.getInstallStep()).step);
 
     // Fidelity, as a checked claim rather than an impression. Reserved-word
@@ -3853,7 +3861,7 @@ fn addCorpusPaths(b: *std.Build, run: *std.Build.Step.Run) void {
     // The library too. Its files are Linea, they are compiled into every
     // binary the compiler produces, and leaving them out meant the grammar was
     // never asked to parse the code every program depends on.
-    for ([_][]const u8{ "examples", "tests", "std", "bench" }) |root| {
+    for ([_][]const u8{ "examples", "packages", "tests", "std", "bench" }) |root| {
         var dir = b.build_root.handle.openDir(io, root, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         var walker = dir.walk(b.allocator) catch @panic("OOM");

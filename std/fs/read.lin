@@ -229,10 +229,10 @@ test "a file open failure has no partial allocation" {
 
 // ReadTextError says whether reading the file or decoding it as UTF-8 failed.
 // It owns nothing: `read_text` and `read_text_in` release the bytes of either failure.
-@(copyable, derive(Debug, Release, From[ReadFileReason], From[text.Utf8Error]))
+@(copyable, derive(Debug, Release))
 pub enum ReadTextError {
-    Read(ReadFileReason),
-    Encoding(text.Utf8Error),
+    Read(@from ReadFileReason),
+    Encoding(@from text.Utf8Error),
 }
 
 impl ReadTextError {

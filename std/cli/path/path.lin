@@ -1,0 +1,254 @@
+import std.cli
+import std.fs
+import std.mem
+import std.testing
+
+@derive(Release)
+pub struct RequiredPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: fs.OwnedPath[mem.SystemAllocator],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredPositional[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, _long: Str) -> Result[(), cli.CliError] where retains(command: name, _long), carries() {
+        let info = I.details()
+        info.positional()?
+        let spelling = info.positional_spelling(name)
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), invalid_byte: .Some(cli.invalid_path_byte))?
+        info.positional_relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        let spelling = I.details().positional_spelling(name)
+        .Ok(.{ value = cli.owned_path(matches.required_byte_positional(spelling)?, spelling)? })
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for RequiredPositional[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: I.details().positional_spelling(name), positional: true)
+    }
+}
+
+@derive(Release)
+pub struct OptionalPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: Option[fs.OwnedPath[mem.SystemAllocator]],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalPositional[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, _long: Str) -> Result[(), cli.CliError] where retains(command: name, _long), carries() {
+        let info = I.details()
+        info.positional()?
+        let spelling = info.positional_spelling(name)
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), required: false, invalid_byte: .Some(cli.invalid_path_byte))?
+        info.positional_relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        let spelling = I.details().positional_spelling(name)
+        match matches.byte_positional(spelling) {
+            Some(bytes) => .Ok(.{ value = .Some(cli.owned_path(bytes, spelling)?) }),
+            None => .Ok(.{ value = .None }),
+        }
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for OptionalPositional[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: I.details().positional_spelling(name), positional: true)
+    }
+}
+
+@derive(Release)
+pub struct RequiredOption[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: fs.OwnedPath[mem.SystemAllocator],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredOption[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
+        let info = I.details()
+        info.option()?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global, invalid_byte: .Some(cli.invalid_path_byte))?
+        info.relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = cli.owned_path(matches.required_byte_option(name)?, name)? })
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for RequiredOption[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: name, positional: false)
+    }
+}
+
+@derive(Release)
+pub struct OptionalOption[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: Option[fs.OwnedPath[mem.SystemAllocator]],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalOption[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
+        let info = I.details()
+        info.option()?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global, invalid_byte: .Some(cli.invalid_path_byte))?
+        info.relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        match matches.byte_option(name) {
+            Some(bytes) => .Ok(.{ value = .Some(cli.owned_path(bytes, name)?) }),
+            None => .Ok(.{ value = .None }),
+        }
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for OptionalOption[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: name, positional: false)
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct NativeOptions {
+    path: RequiredPositional,
+}
+
+test "declarative native path owns bytes independently of its cursor" {
+    defer let schema: cli.ArgumentSchema[NativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    var bytes: Vec[UInt8] = Vec.new()
+    &bytes.append_slice([UInt8(255), 97].as_slice()).unwrap()
+    let input = [bytes.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    bytes.release()
+    match read parsed {
+        Parsed(options) => testing.assert_eq(options.path.value.view().as_bytes(), [UInt8(255), 97].as_slice(), "native path owner borrowed the cursor")?,
+        Version(_) => return testing.assert(false, "path argument unexpectedly became help"),
+        Help(_) => return testing.assert(false, "path argument unexpectedly became help"),
+    }
+    .Ok(())
+}
+
+test "declarative native path rejects a synthetic NUL with its byte offset" {
+    defer let schema: cli.ArgumentSchema[NativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    let bytes = [UInt8(97), 0, 98]
+    let input = [bytes.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    testing.assert(
+        match schema.parse(&cursor) {
+            Err(InvalidNativeValue(name, offset)) => name == "path" && offset == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "native path decoder lost invalid byte diagnostic",
+    )?
+    .Ok(())
+}
+
+@derive(Release, cli.Arguments)
+struct NativeTlsOptions {
+    certificate: RequiredOption,
+    key: RequiredOption,
+}
+
+test "native path record settles a successful first field when the second is refused" {
+    defer let schema: cli.ArgumentSchema[NativeTlsOptions] = cli.ArgumentSchema.new("tls").unwrap()
+    let invalid = [UInt8(107), 0, 121]
+    let input = ["--certificate".as_bytes(), "cert.pem".as_bytes(), "--key".as_bytes(), invalid.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    testing.assert(
+        match schema.parse(&cursor) {
+            Err(InvalidNativeValue(name, offset)) => name == "key" && offset == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(result) => {
+                result.release()
+                false
+            },
+        },
+        "the second native field did not retain its diagnostic",
+    )?
+    let valid = ["--certificate", "cert.pem", "--key", "key.pem"]
+    var next = cli.ArgCursor.from_slice(valid.as_slice())
+    defer let parsed = schema.parse(&next).unwrap()
+    match read parsed {
+        Parsed(options) => {
+            testing.assert_eq(options.certificate.value.view().as_bytes(), "cert.pem".as_bytes(), "certificate path changed")?
+            testing.assert_eq(options.key.value.view().as_bytes(), "key.pem".as_bytes(), "key path changed")?
+        },
+        Version(_) => return testing.assert(false, "valid certificate and key became help"),
+        Help(_) => return testing.assert(false, "valid certificate and key became help"),
+    }
+    .Ok(())
+}
+
+test "native path copies settle every allocation for certificate and key" {
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), cli.CliError] {
+            defer let _certificate = cli.owned_path_in(allocator, "cert.pem".as_bytes(), "certificate")?
+            defer let _key = cli.owned_path_in(allocator, "key.pem".as_bytes(), "key")?
+            .Ok(())
+        },
+        |error| match read error { Allocation(_) => true, _ => false },
+    )
+    testing.assert_eq(checked.unwrap_or(0), UInt64(2), "a native path allocation refusal escaped")
+}
+
+@derive(Release, cli.Arguments)
+struct DirectNativeOptions {
+    config_file: Option[fs.OwnedPath[mem.SystemAllocator]],
+    @cli.positional
+    input_file: fs.OwnedPath[mem.SystemAllocator],
+    max_count: UInt64 = 4,
+}
+
+test "direct native paths and conventional option names retain exact argument bytes" {
+    defer let schema: cli.ArgumentSchema[DirectNativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    let config = [UInt8(255), 97]
+    let input = [UInt8(10), 128]
+    let args = ["--config-file".as_bytes(), config.as_slice(), "--max-count".as_bytes(), "8".as_bytes(), input.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(args.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    match read parsed {
+        Parsed(options) => {
+            match read options.config_file {
+                Some(path) => testing.assert_eq(path.view().as_bytes(), config.as_slice(), "option bytes changed")?,
+                None => return testing.assert(false, "native path was omitted"),
+            }
+            testing.assert_eq(options.input_file.view().as_bytes(), input.as_slice(), "positional bytes changed")?
+            testing.assert_eq(options.max_count, UInt64(8), "inferred option spelling changed")?
+        },
+        _ => return testing.assert(false, "native arguments became an informational request"),
+    }
+    .Ok(())
+}

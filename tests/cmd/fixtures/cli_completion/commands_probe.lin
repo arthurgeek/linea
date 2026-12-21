@@ -1,0 +1,28 @@
+import std.cli
+import std.io
+
+@derive(Release, cli.Arguments)
+struct EchoArguments {
+    message: cli.RequiredTextPositional,
+}
+
+@derive(Release, cli.Commands)
+enum Command {
+    Echo(EchoArguments),
+    Version,
+}
+
+fn main() -> UInt8 {
+    defer let command = cli.read_commands[Command]("commands-probe", "Demonstrate a command enum.") else |status| {
+        return status
+    }
+    let printed = match read command {
+        Echo(options) => io.println(options.message.value.view()),
+        Version => io.println("version 1"),
+    }
+    if printed.is_err() {
+        1
+    } else {
+        0
+    }
+}

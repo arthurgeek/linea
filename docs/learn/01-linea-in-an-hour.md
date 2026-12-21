@@ -504,6 +504,32 @@ A caller can name an argument, as in `tiles_needed(kitchen, tile: 1)`.
 Positional arguments come first; named ones follow in any order. A parameter
 with a default, like `tile: UInt64 = 4`, may be left out.
 
+Floating-point literals can also be defaults or named constants. Here the
+literal rounds directly to `Float32` and the caller may supply a different
+factor with a named argument.
+
+```linea
+import std.io
+
+let standard_factor: Float32 = 0.5
+
+fn scale(value: Float32, factor: Float32 = standard_factor) -> Float32 {
+    value * factor
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println("{scale(8.0)}, {scale(8.0, factor: 0.25)}")?
+    .Ok(0)
+}
+```
+
+```
+4.0, 2.0
+```
+
+The defaults hold literal values. Arithmetic involving floats is evaluated
+when the function runs.
+
 ### Requiring valid inputs
 
 A function can state a relation between its inputs with `where requires(...)`:

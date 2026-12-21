@@ -4,6 +4,8 @@ Status: Accepted - 2026-09-05; erasure of `reflect.wrap` before checking superse
 
 Partially superseded by [0142](0142-construction-derives-expand-to-ordinary-source.md):
 parameterized templates admit explicit construction with ordinary source cleanup.
+The one-template clause is superseded by
+[0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md).
 
 Extends ADR 0035, ADR 0045, ADR 0049 and ADR 0093.
 
@@ -14,6 +16,8 @@ Extended by [0209](0209-a-from-derive-converts-the-variant-the-source-names.md)
 for a template that wraps a parameter in the enum variant its type names.
 Extended by [0258](0258-a-template-decides-what-its-descriptors-settle.md)
 for literals and conditions a template's descriptors settle.
+Extended by [0419](0419-type-only-product-components-expand-without-a-subject.md)
+for type-only traversal of a struct product, reusing written component types.
 
 ## Context
 

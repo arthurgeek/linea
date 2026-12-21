@@ -1,0 +1,16 @@
+trait Inspect {
+    fn inspect(self: Self)
+}
+
+template impl Inspect where reflect.target: struct {
+    fn inspect(self: Self) {
+        let _ = borrow self
+        for component in reflect.product.components {
+            let _ = component.of(self)
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

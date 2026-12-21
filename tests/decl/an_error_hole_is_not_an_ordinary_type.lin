@@ -1,0 +1,7 @@
+fn helper() -> Result[UInt8, _] {
+    .Ok(0)
+}
+
+fn main() -> UInt8 {
+    helper().unwrap()
+}

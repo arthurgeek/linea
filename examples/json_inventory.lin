@@ -8,7 +8,7 @@
 // unchanged. Decoding into a struct refuses a member the struct does not
 // declare, so it suits input of a known shape; a `json.Value` keeps every
 // member, so it suits editing a document.
-import std.env
+import std.cli
 import std.fs
 import std.io
 import std.json
@@ -19,26 +19,17 @@ import std.testing
 // matching derived `From` implementation. The one written below keeps nothing
 // of a refused allocation.
 @copyable
-@derive(
-    Debug,
-    Release,
-    From[json.ParseFileError],
-    From[json.ParseError],
-    From[json.NumberAccessError],
-    From[json.MutationReason],
-    From[io.IoError],
-)
+@derive(Debug, Release)
 enum InventoryError {
-    Usage,
-    File(json.ParseFileError),
-    Json(json.ParseError),
+    File(@from json.ParseFileError),
+    Json(@from json.ParseError),
     Products,
     Product,
-    Units(json.NumberAccessError),
+    Units(@from json.NumberAccessError),
     Overflow,
     Allocation,
-    Mutation(json.MutationReason),
-    Output(io.IoError),
+    Mutation(@from json.MutationReason),
+    Output(@from io.IoError),
 }
 
 // A refused allocation becomes `Allocation`. `mem.Oom` has the one case
@@ -139,21 +130,11 @@ test "summaries replace the previous owned value" {
     testing.assert_eq(count, 5, "summary replacement changed the total")?
 }
 
-fn load_inventory() -> Result[json.Value, InventoryError] {
-    let args = env.args()
-    if args.count() == 1 {
-        return .Ok(json.parse(sample)?)
+fn load_inventory(file: Option[fs.Path]) -> Result[json.Value, InventoryError] {
+    match read file {
+        Some(path) => .Ok(json.read_file(path)?),
+        None => .Ok(json.parse(sample)?),
     }
-    if args.count() != 2 {
-        return .Err(.Usage)
-    }
-    let path = fs.Path.from_arg(args, 1) else {
-        return .Err(.Usage)
-    }
-    // `read_file` reads the file no further than the parser accepts, parses
-    // it and releases the text. Its error says whether reading or parsing
-    // failed.
-    .Ok(json.read_file(path)?)
 }
 
 @copyable
@@ -189,8 +170,8 @@ test "inventory output propagates failure without consuming the inventory" {
     testing.assert_eq(inventory_total(document).unwrap(), 5, "failed output changed the inventory")?
 }
 
-fn summarize() -> Result[(), InventoryError] {
-    defer var document = load_inventory()?
+fn summarize(file: Option[fs.Path]) -> Result[(), InventoryError] {
+    defer var document = load_inventory(file)?
     attach_summary(mem.system(), &document)?
     var output = io.stdout()
     // `json.write_line` writes the whole document on one line, the members
@@ -200,15 +181,38 @@ fn summarize() -> Result[(), InventoryError] {
     .Ok(())
 }
 
-fn main() -> UInt8 {
-    match summarize() {
-        Ok(_) => 0,
-        Err(error) => {
-            match read error {
-                Usage => io.eprintln("usage: json_inventory [path]"),
-                _ => io.eprintln("inventory failed: {error:?}"),
-            }
+@derive(Release, cli.Arguments)
+@cli(name: "json_inventory", about: "Summarize an inventory JSON document, or use a sample.")
+struct Options {
+    /// Inventory document. Omit to use the sample.
+    @cli.positional
+    file: Option[fs.OwnedPath],
+}
+
+fn main() -> Result[UInt8, Never] {
+    let status = cli.run[Options, Never](run)?
+    .Ok(
+        if status == cli.usage_status {
             1
+        } else {
+            status
         },
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
+    let file: Option[fs.Path] = match read options.file {
+        Some(value) => .Some(value.view()),
+        None => .None,
     }
+    .Ok(
+        match summarize(file) {
+            Ok(_) => 0,
+            Err(error) => {
+                io.eprintln("inventory failed: {error:?}")
+                1
+            },
+        },
+    )
 }

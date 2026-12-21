@@ -1,0 +1,46 @@
+import std.cli
+import std.io
+import std.text
+
+@(copyable, derive(Release, text.Parse))
+type Bit = UInt8 where it in 0..=1
+
+@(copyable, derive(Release, Equatable, Display, text.Parse, text.Choice))
+enum Device {
+    Cpu,
+    Gpu,
+}
+
+@derive(Release, cli.Arguments)
+@cli.about("Train a small classifier.")
+struct Options {
+    /// Device request.
+    @cli(option: "--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    device: Device = .Cpu,
+
+    /// Training updates.
+    @cli(short: "-n", long: "--steps", min: 1)
+    steps: UInt64 = 150,
+    @cli.positional(["A", "B"])
+    inputs: Option[(Bit, Bit)],
+    @cli(option: "--verbose")
+    verbose: Bool = false,
+}
+
+fn train(sink options: Options) -> Result[UInt8, io.IoError] {
+    defer let args = options
+    io.println("{args.device} {args.steps} {args.verbose}")?
+    match read args.inputs {
+        Some((a, b)) => {
+            let read Bit(left) = a
+            let read Bit(right) = b
+            io.println("{left} {right}")?
+        },
+        None => (),
+    }
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    cli.run[Options, io.IoError](train)
+}

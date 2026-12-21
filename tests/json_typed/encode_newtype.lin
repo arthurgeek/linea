@@ -1,0 +1,17 @@
+import std.json
+
+@derive(json.Encode)
+type Count = UInt8
+
+fn main() -> UInt8 {
+    let value = Count(1)
+    var output = String.new()
+    json.encode(&output, value).unwrap()
+    let correct = output.view() == "1"
+    output.release()
+    return if correct {
+        0
+    } else {
+        1
+    }
+}

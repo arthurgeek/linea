@@ -12,6 +12,31 @@ struct Path {
     bytes: mem.Slice[UInt8],
 }
 
+// An independently owned, validated native path. The byte representation is
+// unchanged by copying, including names that are not valid UTF-8.
+@(opaque, derive(Release))
+struct OwnedPath[A: Allocator = mem.SystemAllocator] {
+    bytes: Vec[UInt8, A],
+}
+
+impl[A: Allocator] OwnedPath[A] {
+    pub fn view(self: Self) -> Path where borrows(self) {
+        Path { bytes = self.bytes.as_slice() }
+    }
+}
+
+impl[A: Allocator] Display for OwnedPath[A] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        self.view().fmt(&w)
+    }
+}
+
+impl[A: Allocator] Debug for OwnedPath[A] {
+    fn debug[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        self.view().debug(&w)
+    }
+}
+
 // Nul carries the byte offset of the first NUL. InvalidFinalComponent means
 // the path does not end in a file name.
 @(copyable, derive(Debug, Release))
@@ -112,6 +137,39 @@ impl Path {
         let path = Path.from_str(text).unwrap()
         testing.assert_eq(path.as_bytes(), text.as_bytes(), "a path changed its bytes")?
         .Ok(())
+    }
+
+    /// Copy the validated path bytes into an independent owner.
+    pub fn to_owned_in[A: Allocator](self: Self, allocator: A) -> Result[OwnedPath[A], mem.Oom] where carries(.Ok: allocator) {
+        defer var bytes: Vec[UInt8, A] = Vec.new_in(allocator)
+        &bytes.append_slice(self.bytes)?
+        .Ok(OwnedPath[A] { bytes })
+    }
+
+    pub fn to_owned(self: Self) -> Result[OwnedPath[mem.SystemAllocator], mem.Oom] where carries() {
+        self.to_owned_in(mem.system())
+    }
+
+    test "an owned path preserves undecodable bytes after its source is released" {
+        var source: Vec[UInt8] = Vec.new()
+        &source.append_slice([UInt8(255), 47, 120].as_slice()).unwrap()
+        let path = Path.from_bytes(source.as_slice()).unwrap()
+        let owned = path.to_owned().unwrap()
+        source.release()
+        defer owned.release()
+        testing.assert_eq(owned.view().as_bytes(), [UInt8(255), 47, 120].as_slice(), "copy changed the native path bytes")?
+        defer let arena = mem.Arena.open(mem.system(), 0)
+        let refused = owned.view().to_owned_in(arena.handle())
+        testing.assert(
+            match refused {
+                Err(_) => true,
+                Ok(value) => {
+                    value.release()
+                    false
+                },
+            },
+            "allocator refusal was ignored",
+        )?
     }
 
     // Split the path at its last slash into a parent directory and a final

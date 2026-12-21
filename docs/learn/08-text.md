@@ -128,7 +128,7 @@ error[T-Mismatch]: expected `Str`, found `{interpolation Str}`
 7   |     if &line.append("weather in {city}").is_err() {
     |                     ^^^^^^^^^^^^^^^^^^^ expected `Str`, found `{interpolation Str}`
    ::: std/text/string.lin
-531 |     pub fn append(inout self: Self, text: Str) -> Result[(), Oom] where carries() {
+532 |     pub fn append(inout self: Self, text: Str) -> Result[(), Oom] where carries() {
     |                                     ---- expected because of this parameter
 ```
 
@@ -668,6 +668,15 @@ choose, such as an arena ([Memory](07-memory.md)). A part can be any type that
 implements `text.AsStr`, the trait that views a value as a `Str`; `Str` and
 every `String` implement it.
 
+When you already own a `String`, `&text.append_joined(parts, separator: ", ")`
+appends the joined sequence after its existing contents. The separator defaults
+to the empty string and appears only between the supplied parts. The operation
+reserves their entire byte length first, and an allocation refusal leaves the
+original prefix intact. Use `&text.truncate(length)` to shorten a string by
+byte offset while keeping its allocated capacity. It answers `.None` and
+leaves the text unchanged if the offset is beyond its end or bisects a UTF-8
+scalar.
+
 ## Reading text as a value
 
 `parse` goes the other way: `"8080".parse[UInt16]()` reads text as a number
@@ -748,6 +757,39 @@ So one name does two jobs in `parse`. In a type, such as `text.ParseError` in
 the signature, `text` names the `std.text` module. As a value, inside the
 body, `text` is the parameter, which shadows the module there: `text.split_once(":")`
 cuts the text being parsed.
+
+A nominal type can derive `text.Parse` from its base type. For a refinement,
+the derived implementation also checks the range before returning the
+nominal value. The base's grammar and its parsing errors are preserved;
+a value that parses successfully but fails the refinement yields
+`OutOfRange`.
+
+```linea
+import std.io
+import std.text
+
+@derive(text.Parse)
+type Percent = UInt8 where it in 0..=100
+
+fn main() -> Result[UInt8, io.IoError] {
+    for offered in ["15", "101", "1x"] {
+        match offered.parse[Percent]() {
+            Ok(rate) => {
+                let Percent(value) = rate
+                io.println("{offered}: {value}%")?
+            },
+            Err(error) => io.println("{offered}: {error:?}")?,
+        }
+    }
+    .Ok(0)
+}
+```
+
+```
+15: 15%
+101: OutOfRange
+1x: Syntax(1)
+```
 
 ## Raw literals: text exactly as written
 
@@ -1070,12 +1112,36 @@ untrusted text out of those places. An HTTP handler answers a page with
 ([Networking](09-networking.md#handlers-return-responses)). The [welcome-back
 server](../../examples/welcome_back.lin) escapes a name taken from the address.
 
+For a quoted URL attribute that accepts a path on the document's trusted base
+origin, construct an `html.LocalPath`. It checks the leading slash and rejects
+network-relative paths, backslashes and ASCII spaces and control characters.
+Its Display implementation writes the checked path through HTML escaping:
+
+```linea
+import std.html
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    let path = html.LocalPath.parse("/search?q=a&name=\"b\"").unwrap()
+    io.println("<form action=\"{path}\">")?
+    let outside = html.LocalPath.parse("//example.test/").is_none()
+    io.println("Network-relative path refused: {outside}")?
+    .Ok(0)
+}
+```
+
+```
+<form action="/search?q=a&amp;name=&quot;b&quot;">
+Network-relative path refused: true
+```
+
 ## What you have seen
 
 | You want | Write |
 | --- | --- |
 | a view of text | `Str`; slice with `line.slice(from, to)` |
 | text you own and can grow | `String.new_in(allocator)`, then `&s.append(…)` |
+| a copy with CRLF and CR normalized to LF | `text.normalized_lf()`, or `normalized_lf_in(allocator)` |
 | to count Unicode scalars (code points) | `text.scalars().count()` |
 | a value inside text | `"{value}"`, or `"{value:?}"` for `Debug` |
 | an interpolation in a `String` | `Display.fmt("…{value}…", &string)` |
@@ -1090,6 +1156,8 @@ server](../../examples/welcome_back.lin) escapes a name taken from the address.
 | the parts of a line around a separator | `let (name, value) = line.split_once("=") else { … }` |
 | one text from several parts, with a separator between them | `String.join(parts.as_slice(), ", ")`, or `String.join_in(allocator, …)` |
 | several parts side by side | `String.from_parts(parts.as_slice())`, or `String.from_parts_in(allocator, …)` |
+| append multiple parts to existing text | `&text.append_joined(parts.as_slice(), separator: ", ")` |
+| shorten owned text at a UTF-8 byte boundary | `&text.truncate(length)` |
 | a number or your own type from text | `"80".parse[UInt16]()`, `impl text.Parse for T` |
 | braces or backslashes as text | `r"…"`, or `r#"…"#` when the text has a `"` |
 | several lines | a run of `\\` lines |

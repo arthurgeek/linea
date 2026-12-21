@@ -1,0 +1,20 @@
+error[T-Bound]: `F` requires `ArgumentDecode`, and `UInt64` does not implement it
+ --> tests/construction_derive/arguments_require_field_descriptor.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `ArgumentDecode`; wrap it in a type this program declares that implements `ArgumentDecode`
+5 |     count: UInt64,
+  |     ----- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |             } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "o ...
+  |                    ----------------------------------------------------------------------------------------------------- generated from this template code for `Options.count`
+error[T-Bound]: `F` requires `ArgumentDecode`, and `UInt64` does not implement it
+ --> tests/construction_derive/arguments_require_field_descriptor.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `ArgumentDecode`; wrap it in a type this program declares that implements `ArgumentDecode`
+5 |     count: UInt64,
+  |     ----- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |                 } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli" ...
+  |                        ------------------------------------------------------------------------------------------------- generated from this template code for `Options.count`

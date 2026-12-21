@@ -1116,9 +1116,17 @@ same-case, component-loop, component-place, metadata and ordinal rows retain
 resolved binding identity and are sorted once by source expression ID. The
 renderer consumes them before the expanded tree freezes: structs and newtypes
 become one ordinary case, enums become one ordinary arm per variant,
-component loops become one ordinary block per component of the active case,
-and `component.of(subject)` becomes the binding introduced for that subject.
-Metadata becomes ordinary literals and `reflect.ordinal_of` becomes one
+observed component loops become one ordinary block per component of the active
+case, and `component.of(subject)` becomes the binding introduced for that
+subject. Type-only product loops require a struct target and expand its one
+product's fields without a subject binding. Their written component types use
+the same substituted source ranges as construction recipes. Site annotation
+and field-default expressions have typed source IDs. Reflection selects them
+during expansion, collects requested expressions once per derive, and copies
+them through the same binding/import replacement as component type text.
+Presence/count/shape descriptors become ordinary literals. The canonical CLI
+schema's literal validation occurs before generated-body checking.
+`reflect.ordinal_of` becomes one
 ordinary match that evaluates its operand once. An uninhabited enum produces an
 ordinary empty match. `reflect.wrap(parameter)` becomes the contextual
 variant reference `.wrap(parameter)`, which names no variant, and expansion
@@ -1910,6 +1918,10 @@ once per compilation. The checker retains those `DeclId`s in
 `Typing.raw_accesses` and validates typed storage signatures independently of
 the foreign ABI. Instantiation discovery and MIR lowering read that record;
 they neither rescan library names nor maintain a second identity cache.
+The private storage type-identity selector uses the same checked intrinsic
+identity table and lowers its substituted concrete TypeId to a process-local
+integer constant. It neither materializes a value of that type nor reveals
+an address.
 
 After bodies are checked, `settleExternSymbols` groups every `extern`
 declaration, retained library ones included, by the symbol it names. A later
@@ -2410,6 +2422,27 @@ checks the recorded predicates and their order. Indirect loads and stores
 handle scalar values. Aggregate moves copy into independent destination
 storage. The library decides
 which slots are live and when ownership moves between them.
+
+Ordinary vector reserve transfers a contiguous live prefix through the
+private compiler-lowered `slot_relocate_rows` declaration (ADR 0459).
+Resolution identifies the declarations; type checking verifies matching
+typed storage, two exclusive parameters and the source dependency retention
+contract, confines invocation to reserve and refuses direct source invocation
+of the runtime entry. Ownership verifies the ordinary call contracts.
+Discovery retains the one registered external entry, and lowering reads both
+Storage header field pairs and the concrete element size. It supplies the
+live count to that direct call and compares the byte result to zero.
+The MIR verifier checks its private reserve growth origin, the ordinary owned
+local destination initialized by the canonical storage constructor immediately
+before the argument reads, and the canonical storage projection from the exclusive
+Vec parameter. It verifies the slot types and storage modes, paired header loads at
+their certified field ordinals, types and offsets, the length load from that same
+Vec, the element-size constant and the registered ABI. No new byte ownership representation or public byte copy is introduced.
+The runtime checks the live geometry and disjointness before the one
+representation copy. The checked runtime also verifies both live ranges
+against actual allocations. The source library owns occupancy:
+reserve exchanges the source storage only on success and disposes a refused fresh
+allocation without writing the original vector header.
 
 The vector's release walk asks a private typed primitive about the exact
 function value selected for `Release.release`. Lowering recognizes a directly

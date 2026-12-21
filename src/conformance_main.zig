@@ -1853,7 +1853,7 @@ test "the two corpus tallies account for the corpus exactly" {
 /// Answers whether the case gave the property anything to read: a case with
 /// no selected float literal is the caller's to pass over.
 ///
-/// Source literals outside function declarations retain their own obligations.
+/// Runtime source literals outside function declarations retain their own obligations.
 /// A function's literals are checked only where discovery materialized its body;
 /// tests, benchmarks and their private helpers may be checked without being
 /// emitted by an ordinary build. Generated bodies use the expanded tree's IDs
@@ -1863,6 +1863,7 @@ fn checkFloatRoundTrip(
     failures: *std.ArrayList(Failure),
     display_path: []const u8,
     program: *const ExpandedProgram,
+    typing: *const Typing,
     module: *const MirModule,
     case: *const Case,
     ir_text: []const u8,
@@ -1881,6 +1882,10 @@ fn checkFloatRoundTrip(
     // Function ranges are disjoint. Each is cleared once and restored at most
     // once, regardless of how many concrete instances discovery materialized.
     // Storage is linear in this program's tokens and declarations.
+    const DeclId = node_mod.DeclId;
+    const source_owner = try gpa.alloc(DeclId, ast.tokenCount());
+    defer gpa.free(source_owner);
+    @memset(source_owner, .none);
     var seen = try ast.declTable(gpa, bool, false);
     defer seen.deinit(gpa);
     for (0..ast.declCount()) |d| {
@@ -1894,58 +1899,294 @@ fn checkFloatRoundTrip(
         if (decl == .none or seen.get(decl)) continue;
         seen.set(decl, true);
         if (ast.declTag(decl) != .function) continue;
-        const source_decl = if (program.originOf(decl)) |origin|
-            (if (origin.template_member != .none) origin.template_member else origin.target)
+        const source_ast = &program.source.ast;
+        const source_decl = if (program.originOf(decl)) |origin| origin.target else decl;
+        const source_path = source_ast.partOf(source_ast.declTokens(source_decl).start).path;
+        // A generated method may hold literals written at either end of a
+        // derive: its template body, or the target's copied metadata.
+        const own_template = if (program.originOf(decl)) |origin|
+            origin.template_member != .none and own_paths.contains(source_ast.partOf(source_ast.declTokens(origin.template_member).start).path)
         else
-            decl;
-        const source_path = program.source.ast.partOf(program.source.ast.declTokens(source_decl).start).path;
-        if (!own_paths.contains(source_path)) continue;
+            false;
+        if (!own_paths.contains(source_path) and !own_template) continue;
         const range = ast.declTokens(decl);
         @memset(materialized[range.start.index()..range.end.index()], true);
+        @memset(source_owner[range.start.index()..range.end.index()], decl);
     }
 
-    var any = false;
+    // A checked constant is materialized where it is used. Parameter
+    // defaults may be present only in type identity, and module constants
+    // may have no reachable read. Their declarations need not emit a value.
+    // Runtime body literals retain their source-to-emission check; static
+    // float values are checked separately against their typed MIR parts.
+    for (0..ast.declCount()) |d| {
+        const decl = node_mod.DeclId.at(@intCast(d));
+        if (ast.declTag(decl) != .constant or ast.declInit(decl) == .none) continue;
+        const range = ast.exprTokens(ast.declInit(decl));
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+    for (ast.params) |param| {
+        if (param.default == .none) continue;
+        const range = ast.exprTokens(param.default);
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+    // A structural field default or annotation supplies source metadata, not
+    // a runtime declaration. A derive that consumes it emits ordinary
+    // generated expressions, whose own materialized sites are checked above.
+    for (ast.fields) |field| {
+        if (field.default_value == .none) continue;
+        const range = ast.exprTokens(field.default_value);
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+    for (ast.annotations) |annotation| {
+        const range = annotation.tokens;
+        @memset(materialized[range.start.index()..range.end.index()], false);
+    }
+
+    // Source literals have an exact authored span and, where the checked type
+    // is concrete, an independent destination width. A spliced instruction
+    // may instead name its call site; the supplemental source check below
+    // preserves the original population for those locations.
+    const Loc = @import("support/span.zig").Loc;
+    const Literal = struct { token: TokenId, width: ?u8 };
+    var literals = std.AutoHashMap(Loc, Literal).init(gpa);
+    defer literals.deinit();
+    for (0..ast.exprCount()) |raw| {
+        const expr = ExprId.at(@intCast(raw));
+        if (ast.exprTag(expr) != .float_literal) continue;
+        const literal_token = ast.exprMain(expr);
+        if (!materialized[literal_token.index()]) continue;
+        const width: ?u8 = switch (typing.exprType(expr)) {
+            .f32 => 32,
+            .f64 => 64,
+            else => null,
+        };
+        try literals.put(.{ .file = ast.fileOf(literal_token), .span = ast.exprSpan(expr) }, .{ .token = literal_token, .width = width });
+    }
+
+    var sites = FloatSites.init(gpa);
+    defer sites.deinit();
+    var owners: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (owners.items) |name| gpa.free(name);
+        owners.deinit(gpa);
+    }
+    var bound = try gpa.alloc(bool, ast.tokenCount());
+    defer gpa.free(bound);
+    @memset(bound, false);
+    for (module.functions, 0..) |*function, raw| {
+        const id = @import("mir/mir.zig").FunctionId.at(@intCast(raw));
+        if (module.isExternal(id)) continue;
+        const decl = module.originOf(id).decl;
+        const case_body = decl != .none and ast.declTag(decl) == .function and materialized[ast.declTokens(decl).start.index()];
+        var name: ?[]const u8 = null;
+        for (function.block_insts) |instruction| {
+            if (function.tagOf(instruction) != .constant) continue;
+            const width = switch (module.representationOf(function.typeOf(instruction)).computation) {
+                .float => |bits| bits,
+                else => continue,
+            };
+            const authored = literals.get(function.instructionLocation(instruction));
+            if (!case_body and authored == null) continue;
+            if (name == null) {
+                var out: std.Io.Writer.Allocating = .init(gpa);
+                defer out.deinit();
+                try mlir_backend.writeSymbol(&out.writer, module, id);
+                const owned = try out.toOwnedSlice();
+                errdefer gpa.free(owned);
+                try owners.append(gpa, owned);
+                name = owned;
+            }
+            var wanted = floatValueBits(function.floatConstantOf(instruction), width, false);
+            if (authored) |literal| {
+                if (literalBits(ast.tokenText(literal.token), literal.width orelse width)) |bits| {
+                    wanted = bits;
+                    bound[literal.token.index()] = true;
+                }
+            }
+            try sites.put(.{ .owner = name.?, .id = instruction.index(), .static = false }, .{ .wanted = wanted, .decl = decl });
+        }
+    }
+    // Independently derive a packed element's index from its byte offset and
+    // the gaps between MIR parts. Reusing the emitter's layout iterator would
+    // hide an error in its ordering or the number of padding elements.
+    for (module.statics, 0..) |entry, index| {
+        var element: u32 = 0;
+        var end: u32 = 0;
+        var name: ?[]const u8 = null;
+        for (entry.parts) |part| {
+            if (part.offset > end) element += 1;
+            const part_index = element;
+            element += 1;
+            end = part.offset + module.layoutOf(part.ty).size;
+            const width = switch (module.representationOf(part.ty).storage) {
+                .float => |bits| bits,
+                else => continue,
+            };
+            if (name == null) {
+                const owned = try std.fmt.allocPrint(gpa, "linea_static{d}", .{index});
+                errdefer gpa.free(owned);
+                try owners.append(gpa, owned);
+                name = owned;
+            }
+            const widened: f64 = @bitCast(@as(u64, @intCast(part.value.constant)));
+            try sites.put(.{ .owner = name.?, .id = part_index, .static = true }, .{ .wanted = floatValueBits(widened, width, true) });
+        }
+    }
     const tags = ast.tokens.items(.tag);
+    const unbound_source = for (tags, 0..) |tag, i| {
+        if (tag == .float_literal and materialized[i] and !bound[i]) break true;
+    } else false;
+    if (sites.count() == 0 and !unbound_source) return false;
+    try observeFloatSites(ir_text, &sites);
+    var any = sites.count() != 0;
+    const DeclBits = struct { decl: DeclId, value: FloatBits };
+    var declared_bits = std.AutoHashMap(DeclBits, void).init(gpa);
+    defer declared_bits.deinit();
+    var observations = sites.iterator();
+    while (observations.next()) |site| {
+        const expected = site.value_ptr.*;
+        if (expected.count == 1 and expected.actual != null and std.meta.eql(expected.actual.?, expected.wanted) and
+            (!site.key_ptr.static or expected.inserted))
+        {
+            if (expected.decl != .none) try declared_bits.put(.{ .decl = expected.decl, .value = expected.actual.? }, {});
+            continue;
+        }
+        const key = site.key_ptr.*;
+        try failures.append(gpa, .{
+            .path = display_path,
+            .what = if (key.static) "a static float's constant reaches the backend changed" else "a float literal's constant reaches the backend changed",
+            .expected = try std.fmt.allocPrint(gpa, "@{s} %{c}{d}: f{d} bits 0x{X} in exactly one definition{s}", .{ key.owner, if (key.static) @as(u8, 'e') else 'v', key.id, expected.wanted.width, expected.wanted.bits, if (key.static) " inserted into its own packed element" else "" }),
+            .actual = if (expected.actual) |actual| try std.fmt.allocPrint(gpa, "{d} definition(s), f{d} bits 0x{X}{s}", .{ expected.count, actual.width, actual.bits, if (key.static and !expected.inserted) "; missing or changed packed insertion" else "" }) else "no definition at that symbol and SSA value",
+        });
+    }
     for (tags, 0..) |tag, i| {
-        if (tag != .float_literal or !materialized[i]) continue;
+        if (tag != .float_literal or !materialized[i] or bound[i]) continue;
         const text = ast.tokenText(TokenId.at(@intCast(i)));
-        const wide = std.fmt.parseFloat(f64, text) catch continue;
-        const narrow = std.fmt.parseFloat(f32, text) catch continue;
+        const wide = literalBits(text, 64) orelse continue;
+        const narrow = literalBits(text, 32) orelse continue;
         any = true;
-        if (!irHoldsFloat(ir_text, @bitCast(wide), "f64") and !irHoldsFloat(ir_text, @as(u32, @bitCast(narrow)), "f32")) {
+        const decl = source_owner[i];
+        const literal_token = TokenId.at(@intCast(i));
+        const literal = literals.get(.{ .file = ast.fileOf(literal_token), .span = ast.tokenSpan(literal_token) });
+        const width = if (literal) |metadata| metadata.width else null;
+        const found = decl != .none and
+            ((width == null or width == 64) and declared_bits.contains(.{ .decl = decl, .value = wide }) or
+                (width == null or width == 32) and declared_bits.contains(.{ .decl = decl, .value = narrow }));
+        if (!found) {
             try failures.append(gpa, .{
                 .path = display_path,
                 .what = "a float literal's constant reaches the backend changed",
-                .expected = try std.fmt.allocPrint(gpa, "an `f64` or `f32` constant holding the bits of `{s}`", .{text}),
-                .actual = "no emitted constant holds those bits",
+                .expected = try std.fmt.allocPrint(gpa, "an emitted constant holding the bits of source literal `{s}` at an unbound span", .{text}),
+                .actual = "no verified constant in the literal’s materialized declaration holds those bits",
             });
         }
     }
     return any;
 }
 
-/// Whether any constant of MLIR float type `float_type` in the emitted text
-/// has exactly the bits `want_bits`.
-fn irHoldsFloat(ir_text: []const u8, want_bits: u64, float_type: []const u8) bool {
-    // A float constant is spelled as its bits in hex, typed by its width, so
-    // the comparison is bit equality with no parsing of a rounded decimal.
-    // Only lines defining a value are read: a string literal passes user bytes
-    // into a `@linea_str` blob verbatim, so a spelling found anywhere else in
-    // the text is a spelling a program can forge.
+const FloatBits = struct { width: u8, bits: u64, static: bool = false };
+
+fn floatValueBits(wide: f64, width: u8, static: bool) FloatBits {
+    return .{ .width = width, .bits = if (width == 32) @as(u32, @bitCast(@as(f32, @floatCast(wide)))) else @bitCast(wide), .static = static };
+}
+
+fn literalBits(text: []const u8, width: u8) ?FloatBits {
+    if (width == 32) {
+        if (std.fmt.parseFloat(f32, text)) |value| return .{ .width = 32, .bits = @as(u32, @bitCast(value)) } else |_| return null;
+    }
+    if (std.fmt.parseFloat(f64, text)) |value| return .{ .width = 64, .bits = @bitCast(value) } else |_| return null;
+}
+
+const FloatSite = struct { owner: []const u8, id: u32, static: bool };
+const FloatObservation = struct {
+    wanted: FloatBits,
+    decl: node_mod.DeclId = .none,
+    actual: ?FloatBits = null,
+    count: u32 = 0,
+    inserted: bool = false,
+};
+const FloatSiteContext = struct {
+    pub fn hash(_: @This(), key: FloatSite) u64 {
+        var h = std.hash.Wyhash.init(key.id);
+        h.update(key.owner);
+        h.update(&.{@intFromBool(key.static)});
+        return h.final();
+    }
+    pub fn eql(_: @This(), a: FloatSite, b: FloatSite) bool {
+        return a.id == b.id and a.static == b.static and std.mem.eql(u8, a.owner, b.owner);
+    }
+};
+const FloatSites = std.HashMap(FloatSite, FloatObservation, FloatSiteContext, std.hash_map.default_max_load_percentage);
+
+fn definitionSymbol(line: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const text = line[prefix.len..];
+    if (text.len == 0) return null;
+    const end = if (text[0] == '"')
+        (std.mem.indexOf(u8, text, "\"(") orelse return null) + 1
+    else
+        std.mem.indexOfScalar(u8, text, '(') orelse return null;
+    return text[0..end];
+}
+
+/// The emitted owner and SSA name are part of the observation. Values in
+/// another function, static or SSA slot cannot discharge an expected value.
+/// Index physical constant definitions once, and validate each static's use
+/// immediately following its definition. Only the old independent source
+/// check for a span with no direct MIR identity consults the successfully
+/// verified values of that exact materialized declaration, never the module.
+fn observeFloatSites(ir_text: []const u8, sites: *FloatSites) !void {
     var lines = std.mem.splitScalar(u8, ir_text, '\n');
+    var owner: ?[]const u8 = null;
+    var static = false;
+    var pending: ?FloatSite = null;
     while (lines.next()) |line| {
         const op = std.mem.trimStart(u8, line, " ");
-        if (!std.mem.startsWith(u8, op, "%")) continue;
-        const at = std.mem.indexOf(u8, op, " = arith.constant 0x") orelse continue;
-        const start = at + " = arith.constant 0x".len;
+        if (pending) |site| {
+            pending = null;
+            var buffer: [160]u8 = undefined;
+            const number = site.owner["linea_static".len..];
+            const insert = try std.fmt.bufPrint(&buffer, "%s{d} = llvm.insertvalue %e{d}, %s{d}[{d}] : !linea_static{s}", .{ site.id + 1, site.id, site.id, site.id, number });
+            if (std.mem.eql(u8, op, insert)) sites.getPtr(site).?.inserted = true;
+        }
+        if (definitionSymbol(line, "  func.func private @")) |name| {
+            owner = name;
+            static = false;
+            continue;
+        }
+        if (definitionSymbol(line, "  llvm.mlir.global internal constant @")) |name| {
+            owner = name;
+            static = true;
+            continue;
+        }
+        if (std.mem.eql(u8, line, "  }")) {
+            owner = null;
+            continue;
+        }
+        const symbol = owner orelse continue;
+        const marker = if (static) " = llvm.mlir.constant(0x" else " = arith.constant 0x";
+        const value_prefix = if (static) "%e" else "%v";
+        if (!std.mem.startsWith(u8, op, value_prefix)) continue;
+        const position = std.mem.indexOf(u8, op, marker) orelse continue;
+        if (position <= value_prefix.len) continue;
+        const id = if (std.fmt.parseInt(u32, op[value_prefix.len..position], 10)) |value| value else |_| continue;
+        const start = position + marker.len;
         var end = start;
         while (end < op.len and std.ascii.isHex(op[end])) end += 1;
         const typed = op[end..];
-        if (!std.mem.startsWith(u8, typed, " : ") or !std.mem.startsWith(u8, typed[3..], float_type)) continue;
-        const bits = std.fmt.parseInt(u64, op[start..end], 16) catch continue;
-        if (bits == want_bits) return true;
+        const f32_type = if (static) " : f32) : f32" else " : f32";
+        const f64_type = if (static) " : f64) : f64" else " : f64";
+        const width: u8 = if (std.mem.startsWith(u8, typed, f32_type) and (typed.len == f32_type.len or typed[f32_type.len] == ' ')) 32 else if (std.mem.startsWith(u8, typed, f64_type) and (typed.len == f64_type.len or typed[f64_type.len] == ' ')) 64 else continue;
+        const bits = if (std.fmt.parseInt(u64, op[start..end], 16)) |value| value else |_| continue;
+        const actual: FloatBits = .{ .width = width, .bits = bits, .static = static };
+        const site: FloatSite = .{ .owner = symbol, .id = id, .static = static };
+        if (sites.getPtr(site)) |observed| {
+            observed.count += 1;
+            observed.actual = actual;
+            if (static) pending = site;
+        }
     }
-    return false;
 }
 
 test "float round trip follows materialized helpers and detects changed reachable constants" {
@@ -1958,6 +2199,9 @@ test "float round trip follows materialized helpers and detects changed reachabl
         \\export fn ordinary() -> Float64 { reachable(UInt8(0)) }
         \\fn reachable[T](_value: T) -> Float64 { 0.5 }
         \\export fn narrow() -> Float64 { Float64(Float32(0.375)) }
+        \\let fixed: [Float32; 2] = [0.875, -0.0]
+        \\fn stored() -> borrow [Float32; 2] where carries() { borrow fixed }
+        \\export fn first() -> Float64 { let values = stored(); Float64((*values)[0]) }
         \\trait Valued { fn value(self: Self) -> Float64 }
         \\template impl Valued { fn value(_self: Self) -> Float64 { 0.625 } }
         \\@derive(Valued)
@@ -1975,20 +2219,63 @@ test "float round trip follows materialized helpers and detects changed reachabl
     try testing.expect(try emitMlir(gpa, &ir.writer, &module, &checked.table, &checked.sink, .{}));
     const case: Case = .{ .display_path = "project", .stem = "project", .entry = "project", .files = &files };
     var failures: std.ArrayList(Failure) = .empty;
-    try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &module, &case, ir.written()));
+    try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, ir.written()));
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     for ([_][2][]const u8{
         .{ "0x3FE0000000000000", "0x3FD0000000000000" }, // Generic helper: 0.5 -> 0.25.
         .{ "0x3EC00000", "0x3E800000" }, // Float32: 0.375 -> 0.25.
-        .{ "0x3FE4000000000000", "0x3FEC000000000000" }, // Generated member: 0.625 -> 0.875.
+        .{ "0x3FE4000000000000", "0x3FE8000000000000" }, // Generated member: 0.625 -> 0.75.
+        .{ "0x3F600000", "0x3F400000" }, // Static Float32: 0.875 -> 0.75.
     }) |mutation| {
         const changed = try std.mem.replaceOwned(u8, gpa, ir.written(), mutation[0], mutation[1]);
         try testing.expect(!std.mem.eql(u8, ir.written(), changed));
         failures.clearRetainingCapacity();
-        try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &module, &case, changed));
-        try testing.expectEqual(@as(usize, 1), failures.items.len);
-        try testing.expectEqualStrings("a float literal's constant reaches the backend changed", failures.items[0].what);
+        try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, changed));
+        try testing.expect(failures.items.len > 0);
+        const what = if (std.mem.eql(u8, mutation[0], "0x3F600000")) "a static float's constant reaches the backend changed" else "a float literal's constant reaches the backend changed";
+        var diagnosed = false;
+        for (failures.items) |failure| {
+            if (std.mem.eql(u8, failure.what, what) and std.mem.startsWith(u8, failure.expected, "@")) diagnosed = true;
+        }
+        try testing.expect(diagnosed);
     }
+    // Both bit patterns survive, merely under the other function's SSA key.
+    const swapped_left = try std.mem.replaceOwned(u8, gpa, ir.written(), "0x3FE0000000000000", "SWAP_FLOAT_VALUE");
+    const swapped_right = try std.mem.replaceOwned(u8, gpa, swapped_left, "0x3FE4000000000000", "0x3FE0000000000000");
+    const swapped = try std.mem.replaceOwned(u8, gpa, swapped_right, "SWAP_FLOAT_VALUE", "0x3FE4000000000000");
+    failures.clearRetainingCapacity();
+    try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, swapped));
+    try testing.expect(failures.items.len >= 2);
+
+    const zero_slot = try std.mem.replaceOwned(u8, gpa, ir.written(), "0x3F600000", "SWAP_STATIC_VALUE");
+    const other_slot = try std.mem.replaceOwned(u8, gpa, zero_slot, "0x80000000", "0x3F600000");
+    const swapped_static = try std.mem.replaceOwned(u8, gpa, other_slot, "SWAP_STATIC_VALUE", "0x80000000");
+    failures.clearRetainingCapacity();
+    try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, swapped_static));
+    try testing.expect(failures.items.len >= 2);
+
+    // Changing only the concrete width, signed zero, or packed destination
+    // cannot pass because another constant or global contains the old bits.
+    for ([_][2][]const u8{
+        .{ "0x3EC00000 : f32", "0x3EC00000 : f64" },
+        .{ "0x80000000 : f32", "0x0 : f32" },
+        .{ "llvm.insertvalue %e0, %s0[0]", "llvm.insertvalue %e0, %s0[1]" },
+    }) |mutation| {
+        const changed = try std.mem.replaceOwned(u8, gpa, ir.written(), mutation[0], mutation[1]);
+        try testing.expect(!std.mem.eql(u8, ir.written(), changed));
+        failures.clearRetainingCapacity();
+        try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, changed));
+        try testing.expect(failures.items.len > 0);
+    }
+    // A second identical SSA definition is still a defect, even though set
+    // membership and the observed bits alone would both agree.
+    const position = std.mem.indexOf(u8, ir.written(), "0x3FE0000000000000").?;
+    const begin = std.mem.lastIndexOfScalar(u8, ir.written()[0..position], '\n').? + 1;
+    const finish = position + std.mem.indexOfScalar(u8, ir.written()[position..], '\n').? + 1;
+    const duplicated = try std.mem.concat(gpa, u8, &.{ ir.written()[0..finish], ir.written()[begin..finish], ir.written()[finish..] });
+    failures.clearRetainingCapacity();
+    try testing.expect(try checkFloatRoundTrip(gpa, &failures, "project", &checked.semantics.expanded, &checked.semantics.typing, &module, &case, duplicated));
+    try testing.expect(failures.items.len > 0);
 }
 
 /// Whether a node was written in the text a property is holding.
@@ -13429,6 +13716,17 @@ fn settledRefsWritten(ast: *const Ast, program: *const Program, in_library: []co
                     if (ownSettledRef(ast, in_library, f.written)) n += 1;
                 }
             }
+            // A from marker makes a synthetic derive entry whose argument
+            // copies the payload's written head into type_refs. Its nested
+            // arguments already share the original field's rows. Remove
+            // only the copied head from the flat census: the source wrote
+            // the payload once, and all its original references still count.
+            for (ast.attachedDeriveTraits(d)) |entry| {
+                if (!entry.from_marker) continue;
+                for (ast.typeArgs(entry.ref.args)) |argument| {
+                    if (ownSettledRef(ast, in_library, argument)) n -= 1;
+                }
+            }
             if (ownSettledRef(ast, in_library, ast.declReturnRef(d))) n += 1;
             // An equality's right-hand side is a written type no other type
             // holds, as a signature's are.
@@ -13893,6 +14191,8 @@ fn checkSettledRefs(
             // A derive item's clause is read once, at its first trait.
             var clause_keyword = TokenId.none;
             for (ast.attachedDeriveTraits(d)) |entry| {
+                // A from marker reuses a payload already visited above.
+                if (entry.from_marker) continue;
                 for (ast.typeArgs(entry.ref.args)) |argument| {
                     try heldToWhatSettles(gpa, &work, ast, program, typing, in_library, d, argument);
                 }
@@ -15059,6 +15359,7 @@ fn writeSourceConstant(
     };
     switch (folded) {
         .integer => |n| try out.print(gpa, "int[{d}]", .{n}),
+        .floating => |bits| try out.print(gpa, "float[{x:0>16}]", .{bits}),
         .truth => |t| try out.print(gpa, "truth[{}]", .{t}),
         .string => |bytes| try out.print(gpa, "string[{s}]", .{bytes}),
         .aggregate => |constant| try out.print(gpa, "aggregate[{d}]", .{@intFromEnum(constant)}),
@@ -15667,6 +15968,7 @@ fn askAt(
     id.* += 1;
 }
 
+// Original structural recipe syntax is checked at its generated sites.
 const StructuralTemplateExtents = struct {
     items: []token.TokenRange,
 
@@ -15675,7 +15977,17 @@ const StructuralTemplateExtents = struct {
         for (0..ast.declCount()) |i| {
             if (ast.declTag(node_mod.DeclId.at(@intCast(i))) == .template_impl) count += 1;
         }
+        for (ast.fields) |field| {
+            if (field.default_value != .none) count += 1;
+        }
+        for (ast.annotation_arguments) |argument| {
+            if (argument.value != .none) count += 1;
+        }
+        for (ast.variants) |variant| {
+            if (variant.display != .none) count += 1;
+        }
         const items = try gpa.alloc(token.TokenRange, count);
+        errdefer gpa.free(items);
         var at: usize = 0;
         for (0..ast.declCount()) |i| {
             const declaration = node_mod.DeclId.at(@intCast(i));
@@ -15683,12 +15995,39 @@ const StructuralTemplateExtents = struct {
             items[at] = ast.declTokens(declaration);
             at += 1;
         }
+        for (ast.fields) |field| {
+            if (field.default_value == .none) continue;
+            items[at] = ast.exprTokens(field.default_value);
+            at += 1;
+        }
+        for (ast.annotation_arguments) |argument| {
+            if (argument.value == .none) continue;
+            items[at] = ast.exprTokens(argument.value);
+            at += 1;
+        }
+        for (ast.variants) |variant| {
+            if (variant.display == .none) continue;
+            items[at] = ast.exprTokens(variant.display);
+            at += 1;
+        }
+        std.debug.assert(at == items.len);
         std.mem.sortUnstable(token.TokenRange, items, {}, struct {
             fn before(_: void, lhs: token.TokenRange, rhs: token.TokenRange) bool {
                 return lhs.start.index() < rhs.start.index();
             }
         }.before);
-        return .{ .items = items };
+        // A metadata recipe may occur inside a template. Merge overlapping
+        // ranges so lookup still finds the enclosing recipe after an inner one.
+        var used: usize = 0;
+        for (items) |item| {
+            if (used != 0 and item.start.index() <= items[used - 1].end.index()) {
+                if (item.end.index() > items[used - 1].end.index()) items[used - 1].end = item.end;
+            } else {
+                items[used] = item;
+                used += 1;
+            }
+        }
+        return .{ .items = try gpa.realloc(items, used) };
     }
 
     fn deinit(self: *StructuralTemplateExtents, gpa: std.mem.Allocator) void {
@@ -23775,9 +24114,10 @@ fn checkCase(
     }
     transforms_zone.end();
 
-    // Property: every expression has exactly one type, and it is poison
-    // if and only if something was reported. Poison with a clean sink
-    // means a pass swallowed an error.
+    // Property: every expression outside original structural recipe syntax
+    // has exactly one type, and it is poison if and only if something
+    // was reported. Generated copies remain subject to this check.
+    // Poison with a clean sink means a pass swallowed an error.
     const semantic_properties_zone = tracy.beginZone(@src(), "case.semantic-properties");
     if (env.corpus_properties) {
         {
@@ -24041,7 +24381,7 @@ fn checkCase(
                     resumed_emission_compared = true;
                 }
 
-                float_literals_survive = try checkFloatRoundTrip(gpa, &w.failures, display_path, &settled.expanded, &mir, &case, ir.written());
+                float_literals_survive = try checkFloatRoundTrip(gpa, &w.failures, display_path, &settled.expanded, &settled.typing, &mir, &case, ir.written());
 
                 // Which streams this case records, read once: the same answer
                 // says whether the case is built at all, which of its goldens
@@ -24554,6 +24894,34 @@ test "body type annotations receive every settled-reference oracle visit" {
     const in_library = try libraryFiles(gpa, &checked.program);
     const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
     try testing.expectEqual(@as(u32, 10), written);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "from markers count original payload type references exactly once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\import std.io
+        \\import std.fs
+        \\@derive(Release)
+        \\enum _Failure {
+        \\    Prompt(@from io.PromptError[io.IoError, io.IoError]),
+        \\    Save(@from fs.FsFailure),
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
+    try testing.expectEqual(@as(u32, 4), written);
     try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));

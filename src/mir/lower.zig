@@ -157,7 +157,7 @@ pub fn lower(
     const library: LibraryDecls = .{
         .raw = typing.raw_accesses,
         .float_math = typing.float_math,
-        .report = generatedCall(program, "report"),
+        .entry_reporters = instantiate_mod.EntryReporters.init(program),
         .selected = generatedCall(program, "selected"),
         .no_such_test = generatedCall(program, "no_such_test"),
         .formatting = FormattingDecls.init(ast, resolution),
@@ -464,12 +464,18 @@ pub fn lower(
     // handed over -- and what a written type settled to is one nothing below
     // here can work out again. The sealed copy preserves every handle.
     pool.written_types = try gpa.dupe(TypeId, typing.written_types);
+    pool.raw_accesses.vec = typing.raw_accesses.vec;
     pool.raw_accesses.vec_new = typing.raw_accesses.vec_new;
     pool.raw_accesses.vec_new_in = typing.raw_accesses.vec_new_in;
     pool.raw_accesses.vec_from_columns = typing.raw_accesses.vec_from_columns;
     pool.raw_accesses.vec_to_rows = typing.raw_accesses.vec_to_rows;
     pool.raw_accesses.vec_into_columnar_allocation = typing.raw_accesses.vec_into_columnar_allocation;
     pool.raw_accesses.columnar_allocation = typing.raw_accesses.columnar_allocation;
+    pool.raw_accesses.vec_reserve = typing.raw_accesses.vec_reserve;
+    pool.raw_accesses.vec_reserve_growing = typing.raw_accesses.vec_reserve_growing;
+    pool.raw_accesses.vec_reserve_empty = typing.raw_accesses.vec_reserve_empty;
+    pool.raw_accesses.row_relocate_runtime = typing.raw_accesses.row_relocate_runtime;
+    pool.raw_accesses.storage_from_buffer = typing.raw_accesses.storage_from_buffer;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
     pool.raw_accesses.storage_reserve_columns = typing.raw_accesses.storage_reserve_columns;
     pool.raw_accesses.vec_push_columnar = typing.raw_accesses.vec_push_columnar;
@@ -673,6 +679,11 @@ const Mono = struct {
     /// which no program can observe: a borrow's address is not comparable.
     statics: std.ArrayList(mir_mod.Static) = .empty,
     statics_at: std.HashMapUnmanaged(StaticKey, u32, StaticKey.Context, std.hash_map.default_max_load_percentage) = .empty,
+    /// Type equality witnesses reached by this emitted module. Concrete type
+    /// handles identify the keys, but their numeric indices depend on whether
+    /// checking resumed from a library snapshot. Use first emission order,
+    /// as for interned bytes, so independent checks emit the same constants.
+    type_witnesses: std.AutoHashMapUnmanaged(TypeId, u64) = .empty,
     /// Scratch for laying out a scalar constant, whose one part is its value
     /// and which needs no static.
     scratch_parts: std.ArrayList(mir_mod.StaticPart) = .empty,
@@ -730,8 +741,17 @@ const Mono = struct {
         return self.internBytes(written.items);
     }
 
+    fn typeWitness(self: *Mono, ty: TypeId) std.mem.Allocator.Error!u64 {
+        std.debug.assert(ty != .poison);
+        const next = self.type_witnesses.count();
+        const found = try self.type_witnesses.getOrPut(self.gpa, ty);
+        if (!found.found_existing) found.value_ptr.* = @intCast(next);
+        return found.value_ptr.*;
+    }
+
     fn deinit(self: *Mono) void {
         self.gpu_adapters.deinit(self.gpa);
+        self.type_witnesses.deinit(self.gpa);
         self.column_layouts.deinit(self.gpa);
         for (self.bytes.items) |bytes| self.gpa.free(bytes);
         self.bytes.deinit(self.gpa);
@@ -769,6 +789,25 @@ const Mono = struct {
         return FunctionId.at(found.index());
     }
 };
+
+test "type equality witnesses survive different type-pool numbering" {
+    const gpa = testing.allocator;
+    // The witness table consults only canonical keys and encounter order.
+    // These two lowerings represent the same encounters in different pools.
+    var fresh: Mono = .{ .gpa = gpa, .pool = undefined, .instances = undefined };
+    defer fresh.type_witnesses.deinit(gpa);
+    var resumed: Mono = .{ .gpa = gpa, .pool = undefined, .instances = undefined };
+    defer resumed.type_witnesses.deinit(gpa);
+    const fresh_first = try fresh.typeWitness(TypeId.at(17));
+    const fresh_second = try fresh.typeWitness(TypeId.at(18));
+    const resumed_first = try resumed.typeWitness(TypeId.at(26401));
+    const resumed_second = try resumed.typeWitness(TypeId.at(26400));
+    try testing.expectEqual(fresh_first, resumed_first);
+    try testing.expectEqual(fresh_second, resumed_second);
+    try testing.expect(fresh_first != fresh_second);
+    try testing.expectEqual(fresh_first, try fresh.typeWitness(TypeId.at(17)));
+    try testing.expectEqual(resumed_second, try resumed.typeWitness(TypeId.at(26400)));
+}
 
 /// Materializes a stored value in its canonical MIR representation.
 fn readStoredValue(b: *Mir.Builder, block: BlockId, typing: Typing, address: InstId, ty: TypeId, span: Span) !InstId {
@@ -1055,7 +1094,7 @@ pub const checked_access_width: u64 = 8;
 const LibraryDecls = struct {
     raw: RawAccesses,
     float_math: @import("../sema/intrinsics.zig").FloatMath,
-    report: DeclId = DeclId.none,
+    entry_reporters: instantiate_mod.EntryReporters = .{},
     /// What a test binary's generated entry point reaches: whether a name was
     /// selected, what its answer becomes, and what an unusable command line
     /// says. Found by module and name exactly as `report` is, because they are
@@ -2624,7 +2663,11 @@ const Lowerer = struct {
     /// into an ordinary destination; neither destination type nor RHS syntax
     /// is evidence that the source request disappeared.
     fn requestLoopForElement(self: *Lowerer, expression: ExprId) !void {
-        if (self.loops.items.len == 0 or !self.hasRepresentationFacts()) return;
+        // Discovery records the source projection and the operands written
+        // there, never the implementation's spliced address-expression IDs.
+        // Reading an actual slot operand restores its source scope, so its
+        // own qualified indexed operations still request the enclosing loop.
+        if (self.loops.items.len == 0 or !self.hasRepresentationFacts() or self.splices.insidePath()) return;
         if (try self.requestedLaneElement(expression) != null)
             self.loops.items[self.loops.items.len - 1].requested = true;
     }
@@ -3083,6 +3126,10 @@ const Lowerer = struct {
         var parts = self.ast.patternParts(pattern);
         while (parts.next()) |each| {
             const part = each.node;
+            // A bare discard has no source binding to materialize. Ownership
+            // already checked whether discarding this part is permitted.
+            // Keep the existing unreachable read for an uninhabited part.
+            if (isCatchAll(self.ast, part) and try self.typeAt(part) != .never) continue;
             if (!self.ast.partBinds(part)) {
                 switch (self.ast.patternForm(part)) {
                     .call, .tuple, .struct_ => try self.bindPattern(part, try self.matchedPart(part, m, span), lending, span),
@@ -3367,6 +3414,26 @@ const Lowerer = struct {
         const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = aligned, .rhs = limit } });
         try self.branchOn(fits, fail, span);
         return aligned;
+    }
+
+    fn rowStorageField(self: *Lowerer, owner: InstId, field: RawAccesses.StorageField, span: Span) !InstId {
+        const ty = self.b.insts.items(.ty)[owner.index()];
+        const ordinal = field.index();
+        const field_ty = self.types().fieldType(ty, ordinal);
+        return self.readThrough(try self.fieldAddr(owner, field_ty, self.types().fieldOffset(ty, ordinal), .at(ordinal), span), field_ty, span);
+    }
+
+    fn relocateRowSlots(self: *Lowerer, row: TypeId, args: [3]InstId, span: Span) !InstId {
+        const destination, const source, const live = args;
+        const at = try self.rowStorageField(destination, .at, span);
+        const extent = try self.rowStorageField(destination, .len, span);
+        const old_at = try self.rowStorageField(source, .at, span);
+        const old_extent = try self.rowStorageField(source, .len, span);
+        const size = try self.emit(.constant, .u64, span, .{ .constant = self.types().layoutOf(row).size });
+        const runtime = self.mono.idFor(self.library.raw.row_relocate_runtime, &.{}, .poison, &.{});
+        const moved = try self.directCall(.u8, span, runtime, &.{ at, extent, old_at, old_extent, live, size });
+        const zero = try self.emit(.constant, .u8, span, .{ .constant = 0 });
+        return self.emit(.cmp_ne, .bool_, span, .{ .binary = .{ .lhs = moved, .rhs = zero } });
     }
 
     fn relocateColumnarSlots(self: *Lowerer, row: TypeId, args: [5]InstId, span: Span) std.mem.Allocator.Error!InstId {
@@ -4417,8 +4484,11 @@ const Lowerer = struct {
         // message would be a second place that decides what a program says.
         self.block = arms.leaves;
         const held = self.types().variantFieldType(carrier, bad, 0);
+        // An infallible Result carries no failure value and needs no reporter.
+        if (held == .never) return self.finishNever(span);
         const carried = try self.carriedAt(carrier, value, bad, 0, held, span);
-        const answered = try self.callLibrary(self.library.report, &.{held}, &.{carried}, .u8, span);
+        const reporter = self.library.entry_reporters.select(view.capabilityOf(held));
+        const answered = try self.callLibrary(reporter, &.{held}, &.{carried}, .u8, span);
         _ = try self.b.setTerminator(self.block, .{
             .tag = .ret,
             .ty = .unit,
@@ -6361,7 +6431,7 @@ const Lowerer = struct {
         // no implementation lookup or path runs after control stops.
         if (self.calls.projectionOf(self.typing, id)) |found| {
             const address = try self.projectedAddress(id, found, span);
-            if (self.loops.items.len != 0 and address != .none and
+            if (self.loops.items.len != 0 and !self.splices.insidePath() and address != .none and
                 self.b.insts.items(.tag)[address.index()] == .storage_addr and
                 self.representationMode(self.ast.withoutGroups(b.lhs)))
             {
@@ -6943,8 +7013,38 @@ const Lowerer = struct {
         if (d == self.library.raw.stride) {
             return self.emit(.constant, .u64, span, .{ .constant = @max(self.types().layoutOf(settled[0]).size, 1) });
         }
+        if (d == self.library.raw.type_identity) {
+            std.debug.assert(settled.len == 1 and settled[0] != .poison);
+            return self.emit(.constant, .u64, span, .{ .constant = try self.mono.typeWitness(settled[0]) });
+        }
+        if (d == self.library.raw.refinement_text) {
+            std.debug.assert(settled.len == 1 and settled[0] != .poison);
+            // Use the same folded inclusive intervals as checked construction.
+            // An ordinary nominal wrapper inherits its base's restriction.
+            var nominal = settled[0];
+            var bounds: ?types_mod.Refinement = null;
+            const typing = self.types();
+            while (typing.get(nominal) == .newtype) {
+                if (typing.isRefined(nominal)) {
+                    const interval = typing.refinementOf(nominal);
+                    bounds = if (bounds) |earlier| .{
+                        .lo = @max(earlier.lo, interval.lo),
+                        .hi = @min(earlier.hi, interval.hi),
+                    } else interval;
+                }
+                nominal = typing.get(nominal).newtype.base;
+            }
+            const blob = if (bounds) |interval| resolved: {
+                const message = try std.fmt.allocPrint(self.gpa, "value in {d}..={d}", .{ interval.lo, interval.hi });
+                defer self.gpa.free(message);
+                break :resolved try self.mono.internBytes(message);
+            } else try self.mono.internBytes("");
+            return self.strValue(blob, ty, span, null);
+        }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
+        if (d == self.library.raw.slot_relocate_rows)
+            return self.relocateRowSlots(settled[0], args.items[0..3].*, span);
         if (d == self.library.raw.slot_relocate_columns)
             return self.relocateColumnarSlots(settled[0], args.items[1..6].*, span);
         if (self.library.raw.columnarSlotTransfer(d)) |transfer| {
@@ -6986,6 +7086,11 @@ const Lowerer = struct {
             const buffer = args.items[0];
             const buffer_ty = self.b.insts.items(.ty)[buffer.index()];
             const start = try self.fieldValue(buffer, buffer_ty, "at", span);
+            const offset = args.items[1];
+            // Argument evaluation already finished. UInt64 zero is within
+            // every byte extent (including an empty buffer), and adding zero
+            // cannot overflow. Preserve the same representation as number_address.
+            if (self.literalUInt64Zero(offset)) return start;
             const len = try self.fieldValue(buffer, buffer_ty, "len", span);
             const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = args.items[1], .rhs = len } });
             _ = try self.check(fits, .bool_, span, .index_out_of_bounds);
@@ -7133,6 +7238,13 @@ const Lowerer = struct {
         return base;
     }
 
+    /// A lowered UInt64 constant, with no source operand evaluation omitted.
+    fn literalUInt64Zero(self: *const Lowerer, id: InstId) bool {
+        return self.b.insts.items(.tag)[id.index()] == .constant and
+            self.b.insts.items(.ty)[id.index()] == .u64 and
+            self.b.insts.items(.data)[id.index()].constant == 0;
+    }
+
     fn spanIntrinsic(self: *Lowerer, d: DeclId, ty: TypeId, type_args: []const TypeId, args: []const InstId, span: Span) !InstId {
         const raw = self.library.raw;
         if (raw.processText(d)) |source| {
@@ -7173,19 +7285,29 @@ const Lowerer = struct {
             return self.checkedStorageAddress(element, .{ address, extent, offset }, span);
         }
         const count = if (d == raw.span) args[3] else args[2];
-        const start_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = start, .rhs = live } });
-        _ = try self.check(start_fits, .bool_, span, .index_out_of_bounds);
-        const remaining = try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = live, .rhs = start } });
+        // A literal zero start is within every unsigned live extent;
+        // remaining is live, its byte offset is zero, and the address is
+        // unchanged. Still certify the count and physical storage extent.
+        const zero_start = self.literalUInt64Zero(start);
+        const remaining = if (zero_start) live else blk: {
+            const start_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = start, .rhs = live } });
+            _ = try self.check(start_fits, .bool_, span, .index_out_of_bounds);
+            break :blk try self.emit(.sub, .u64, span, .{ .binary = .{ .lhs = live, .rhs = start } });
+        };
         const count_fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = count, .rhs = remaining } });
         _ = try self.check(count_fits, .bool_, span, .index_out_of_bounds);
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = start, .rhs = stride } });
-        _ = try self.check(offset, .u64, span, .overflow);
+        const offset = if (zero_start) InstId.none else blk: {
+            const bytes = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = start, .rhs = stride } });
+            _ = try self.check(bytes, .u64, span, .overflow);
+            break :blk bytes;
+        };
         if (d == raw.span) {
             const initialized = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = live, .rhs = stride } });
             _ = try self.check(initialized, .u64, span, .overflow);
             const fits = try self.emit(.cmp_le, .bool_, span, .{ .binary = .{ .lhs = initialized, .rhs = physical_len } });
             _ = try self.check(fits, .bool_, span, .index_out_of_bounds);
         }
+        if (zero_start) return self.buildSpan(ty, address, count, span);
         const at = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = address, .rhs = offset } });
         _ = try self.check(at, .u64, span, .overflow);
         return self.buildSpan(ty, at, count, span);
@@ -7530,6 +7652,7 @@ const Lowerer = struct {
         if (!self.carriesBytes(ty)) return;
         switch (value) {
             .integer => |integer| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = integer } }),
+            .floating => |bits| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = bits } }),
             .truth => |truth| try parts.append(gpa, .{ .offset = offset, .ty = ty, .value = .{ .constant = @intFromBool(truth) } }),
             .string => |bytes| {
                 const fields = self.types().textFields(ty).?;
@@ -7554,6 +7677,7 @@ const Lowerer = struct {
         const node_value = self.typing.constant_pool.get(id);
         switch (node_value) {
             .integer => |value| return self.layOutConstant(parts, .{ .integer = value }, ty, offset),
+            .floating => |bits| return self.layOutConstant(parts, .{ .floating = bits }, ty, offset),
             .truth => |value| return self.layOutConstant(parts, .{ .truth = value }, ty, offset),
             .string => |value| return self.layOutConstant(parts, .{ .string = value }, ty, offset),
             .unit => return,
@@ -7600,7 +7724,7 @@ const Lowerer = struct {
                     try self.layOutNode(parts, child, .{ .ty = field, .array = .ordinary }, offset + self.types().variantFieldOffset(ty, ordinal, @intCast(i)));
                 }
             },
-            .integer, .truth, .string, .unit => unreachable,
+            .integer, .truth, .string, .unit, .floating => unreachable,
         }
     }
 
@@ -8716,6 +8840,31 @@ test "a tuple pattern binds each component by position" {
         }
     }
     try testing.expectEqual(@as(usize, 4), field_addresses);
+}
+
+test "discarded pattern parts need no slot but named underscore binders do" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAsPrelude(gpa,
+        \\@copyable
+        \\pub struct Tuple2[A, B] { first: A, second: B }
+        \\fn pair() -> (UInt8, UInt8) { (1, 2) }
+        \\fn main() -> UInt8 {
+        \\    let (_, _named) = pair()
+        \\    _named
+        \\}
+    );
+    defer module.deinit(gpa);
+    // Two construction projections and one real binder, with the initializer
+    // still called in full. The bare discard projects and stores nothing.
+    var field_addresses: usize = 0;
+    for (module.functions) |function| {
+        for (function.insts.items(.tag)) |tag| {
+            if (tag == .field_addr) field_addresses += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), field_addresses);
 }
 
 test "a lambda parameter's tuple pattern is taken apart where the closure begins" {

@@ -1,0 +1,5 @@
+error[T-Reflection]: a static case value requires a payload-free enum; `One` has a payload
+  --> tests/construction_derive/static_sum_value_requires_payloadless.lin:14:9
+   |
+14 | @derive(First)
+   |         ^^^^^ use `reflect.construct(variant, ...)` for payload-bearing cases

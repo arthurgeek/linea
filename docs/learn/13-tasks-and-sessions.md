@@ -1741,7 +1741,7 @@ fn main() -> Result[UInt8, io.IoError] {
 ```
 
 ```
-error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, <closure>, mem.SystemAllocator]` abandons it where the walk ends, and it is linear
+error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, task.StatelessWorker[<closure>], mem.SystemAllocator, ()]` abandons it where the walk ends, and it is linear
  --> abandoned_map.lin:5:20
   |
 5 |     for doubled in task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4)) {
@@ -1756,6 +1756,53 @@ and the source; `defer var` calls it on every path, the `break` above
 included. Results that have no `Release` are taken by their owner instead:
 `stop()` stops pulling, a walk after it yields only what was already started,
 and `finish()` then hands back the source with the items it never pulled.
+
+### Reusing worker resources: `task.lazy_map_with`
+
+Some operations need state that belongs to one worker, such as a connection
+or a scratch buffer. Give `task.lazy_map_with` an operation that takes
+`inout` state and a factory that makes the state. Each worker calls the factory once and
+lends its state to the operation for each item it processes. The state is
+released when the worker ends. In sequential execution or when a worker
+cannot be prepared, one local state serves the caller's items. That state
+occupies one of the same policy slots as the other workers. A factory may
+return a `Result` as its state. A failure belongs to that worker and the
+transform can report it for each item it receives; the scheduler does not
+implicitly retry resource construction.
+
+```linea
+import std.io
+import std.task
+
+fn main() -> Result[UInt8, io.IoError] {
+    defer var visited = task.lazy_map_with(
+        UInt64(1)..=3,
+        |inout count: UInt64, sink item: UInt64| {
+            count += 1
+            (item, count)
+        },
+        worker: || UInt64(0),
+        policy: .Sequential,
+    )
+    for pair in &visited {
+        let (item, count) = pair
+        io.println("{item}: {count}")?
+    }
+    .Ok(0)
+}
+```
+
+```
+1: 1
+2: 2
+3: 3
+```
+
+With several workers, each counter belongs to the worker that created it.
+The scheduler decides which worker handles each item.
+The same `order`, `stop`, `finish` and `release` operations apply. Stopping
+or releasing the iterator stops pulling new items, waits for work already
+started, and settles its results and workers when the current jobs finish.
 
 ### Results as they finish: `order: .Completion`
 

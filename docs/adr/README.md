@@ -73,14 +73,15 @@ true of a different implementation.
 | [0242](0242-a-parameter-may-carry-a-label-and-a-pattern.md) | A parameter may carry a label and a pattern | Accepted; supersedes the declaration-parameter clause of 0201; extends 0177 and 0224 |
 | [0207](0207-linea-converts-nothing-implicitly.md) | Linea converts nothing implicitly | Accepted; extends 0018 and 0061 |
 | [0208](0208-defer-let-binds-and-schedules-its-release.md) | `defer let` binds a value and schedules its release | Accepted; extends 0063 and narrows 0104's no-scheduling sentence to "never without a written `defer`" |
-| [0203](0203-zip-and-skip-require-discardable-items-and-zip-is-left-biased.md) | `zip` and `skip` require the items they dispose of to be Discardable, and `zip` is left-biased | Accepted; extends 0192; extended by 0245 |
-| [0245](0245-iterator-adapters-are-lazy.md) | Iterator adapters are lazy, reversal needs a double-ended source, and only a terminal allocates | Accepted; extends 0192 and 0203 |
+| [0203](0203-zip-and-skip-require-discardable-items-and-zip-is-left-biased.md) | `zip` and `skip` require the items they dispose of to be Discardable, and `zip` is left-biased | Accepted; extends 0192; extended by 0245 and 0418 |
+| [0245](0245-iterator-adapters-are-lazy.md) | Iterator adapters are lazy, reversal needs a double-ended source, and only a terminal allocates | Accepted; extends 0192 and 0203; extended by 0418 |
+| [0418](0418-checked-zip-validates-both-extents-before-drawing.md) | Checked zip validates both extents before drawing | Accepted; extends 0192, 0203 and 0245 |
 | [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 and 0325 |
 | [0018](0018-the-integer-model.md) | Fixed-width integers, literals typed by context, conversions explicit | Accepted; extended by 0092, 0152, 0207 and 0226 |
 | [0019](0019-entry-point-is-main-returning-u8.md) | A program is `fn main() -> u8` | Superseded by 0024 |
-| [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157 and 0311 |
+| [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157, 0311 and 0420 |
 | [0058](0058-a-constant-declaration-is-a-binding-the-definition-covers.md) | A constant declaration is a binding the definition already covers | Superseded by 0059 |
-| [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md) | One table answers both questions about a constant expression | Accepted; supersedes 0058, extends 0020; extended by 0127, 0140 and 0146 |
+| [0059](0059-one-table-answers-both-questions-about-a-constant-expression.md) | One table answers both questions about a constant expression | Accepted; supersedes 0058, extends 0020; extended by 0127, 0140, 0146 and 0420 |
 | [0024](0024-a-program-is-a-list-of-declarations.md) | A program is a list of declarations | Accepted; supersedes 0019, extended by 0071 |
 | [0025](0025-mutation-through-a-parameter-is-marked.md) | Mutation through a parameter is a convention, marked at the call | Accepted; exclusivity clause superseded by 0053; reference and ABI clauses superseded by 0123; extended by 0267 |
 | [0040](0040-conditional-control-flow-has-one-form.md) | Conditional control flow has one form | Accepted |
@@ -113,11 +114,13 @@ true of a different implementation.
 | [0144](0144-context-selects-single-payload-enum-constructor-values.md) | Context selects single-payload enum constructor values | Accepted; extends 0128 and 0132 |
 | [0069](0069-a-view-is-a-value-rooted-at-a-place.md) | A view is a value rooted at a place | Superseded by 0123 |
 | [0070](0070-explicit-failure-is-acknowledged.md) | Explicit failure is acknowledged | Accepted |
-| [0071](0071-a-failure-may-leave-through-the-entry-point.md) | A failure may leave through the entry point | Accepted; extends 0024 |
+| [0071](0071-a-failure-may-leave-through-the-entry-point.md) | A failure may leave through the entry point | Accepted; extends 0024; refined by 0432 |
+| [0432](0432-generated-failure-reporting-settles-owned-errors.md) | Generated failure reporting settles owned errors | Accepted; refines 0071 |
 | [0072](0072-a-declaration-only-generated-code-calls-is-named-by-its-module.md) | A declaration only generated code calls is named by its module | Accepted; refines 0060, refined by 0106 |
 | [0073](0073-a-scope-exit-names-a-stretch-of-the-live-stack.md) | A scope exit names a stretch of the live stack | Accepted; refines 0066 |
 | [0074](0074-a-module-is-emitted-as-several-compilation-units.md) | A module is emitted as several compilation units | Superseded by 0094 |
 | [0075](0075-a-program-root-is-a-directory-holding-a-manifest.md) | A program root is a directory holding a manifest | Accepted; command-line-file clause superseded by 0171; extended by 0227 and 0280 |
+| [0421](0421-cli-completions-reuse-command-parsing.md) | Shell completion reuses command parsing | Accepted; extended by 0428 |
 | [0061](0061-an-array-is-a-value-of-a-fixed-size-type.md) | An array is a value of a fixed-size type | Accepted; extended by 0083, 0137, 0149, 0166, 0172, 0198, 0207, 0307 and 0311 |
 | [0311](0311-numeric-arrays-apply-scalar-arithmetic-elementwise.md) | Numeric arrays apply scalar arithmetic elementwise | Accepted; extends 0020 and 0061 |
 | [0314](0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md) | Fixed matrices have nominal arithmetic and ordered products | Accepted |
@@ -171,6 +174,8 @@ true of a different implementation.
 | [0357](0357-cpu-maximum-selection-keeps-float64-precision.md) | CPU maximum selection keeps Float64 precision | Accepted. Extends 0346 and 0349 |
 | [0358](0358-axis-gather-copies-checked-index-selections.md) | Axis gather copies checked index selections | Accepted. Extended by 0359 |
 | [0359](0359-axis-scatter-adds-updates-in-input-order.md) | Axis scatter adds updates in input order | Accepted. Extends 0358 |
+| [0379](0379-address-constructors-belong-to-address.md) | Address constructors belong to Address | Accepted; extends 0154 |
+| [0380](0380-accept-schedules-own-connection-limits-and-retries.md) | Accept schedules own connection limits and retries | Accepted; supersedes the serving-helper interface of 0299 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
@@ -205,10 +210,10 @@ true of a different implementation.
 | [0109](0109-text-io-and-formatting-have-separate-modules.md) | Text, I/O and formatting have separate modules | Accepted |
 | [0110](0110-a-trait-reference-may-be-qualified.md) | A trait reference may be qualified | Accepted; supersedes ADR 0080's bare trait-slot clause |
 | [0112](0112-comparable-carries-equality-compatible-order.md) | Comparable carries an equality-compatible order | Accepted; extends 0082 |
-| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209 and 0258; partially superseded by 0142 and 0274 |
+| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424; extended by 0437 |
 | [0258](0258-a-template-decides-what-its-descriptors-settle.md) | A template decides what its descriptors settle | Accepted; extends 0113 |
 | [0261](0261-an-owning-task-holds-nothing-that-waits.md) | An owning task holds nothing that waits | Accepted; supersedes the owning-task clause of 0250 §9 and the `Owned` job clause of 0253 §4; extends 0250 §5 |
-| [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303 |
+| [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303; extended by 0437 |
 | [0165](0165-an-attached-derive-requires-each-field-type.md) | An attached derive requires each field type | Accepted; partially supersedes 0142, 0145 and 0148; extended by 0241 and 0303; standalone clause superseded by 0303 |
 | [0303](0303-a-derive-is-requested-only-by-an-attribute-on-its-type.md) | A derive is requested only by an attribute on its type: binders name trait-only parameters, `where` states an environment, `for` one application | Accepted; supersedes the standalone-derive clauses of 0145, 0165 and 0272 and the derive-binder clauses of 0142; extends 0145, 0165 and 0272 |
 | [0122](0122-a-traversal-may-read-its-receiver.md) | A traversal may read its receiver | Accepted; extended by 0135 |
@@ -223,43 +228,54 @@ true of a different implementation.
 | [0282](0282-clean-fiber-continuations-can-change-carriers.md) | Clean fiber continuations can change carriers | Accepted; supersedes the fixed-carrier clause of 0265; implements its migration and Linux completion phases |
 | [0281](0281-the-signal-router-chains-to-a-snapshot-of-the-hosts-action-as-the-system-would-call-it.md) | The signal router chains to a snapshot of the host's action, as the system would call it | Accepted; supersedes the delivery and host-handler clauses of 0265 §4.5 and its sentence on the share a taken or closed registration answers |
 | [0270](0270-a-fallible-map-is-task-map.md) | A fallible map is `task.map` | Accepted; supersedes the `task.map_results` name of 0253 §2 |
-| [0276](0276-independent-jobs-run-through-one-bounded-window.md) | Independent jobs run through one bounded window of workers, and a lazy map yields from it | Accepted; supersedes the chunked and batched scheduling of 0253 §1; extends 0253 §2; extended by 0288 and 0302 |
+| [0276](0276-independent-jobs-run-through-one-bounded-window.md) | Independent jobs run through one bounded window of workers, and a lazy map yields from it | Accepted; supersedes the chunked and batched scheduling of 0253 §1; extends 0253 §2; extended by 0288, 0302 and 0411 |
 | [0288](0288-a-session-send-leaves-its-value-queued-and-returns.md) | A session send leaves its value queued and returns | Accepted; supersedes the rendezvous of 0250 §8, the slot clauses of 0250 §10 and the reason 0265 §4.1 gives for an endpoint's readiness; extends 0250 §9 and 0276 |
 | [0295](0295-a-child-process-is-a-linear-value-reaped-by-its-wait.md) | A child process is a linear value, reaped by its wait | Accepted; extends 0265 §1, §4.5 and §5, 0171 and 0255 |
-| [0302](0302-a-lazy-map-yields-in-input-or-completion-order.md) | A lazy map yields in input order or, when asked, in completion order | Accepted; extends 0276 |
-| [0299](0299-a-deadline-is-an-absolute-moment-passed-explicitly.md) | A deadline is an absolute moment, passed explicitly to every wait | Accepted; supersedes the relative connect and accept bounds of 0265 §10; extended by 0300 and 0301 |
+| [0302](0302-a-lazy-map-yields-in-input-or-completion-order.md) | A lazy map yields in input order or, when asked, in completion order | Accepted; extends 0276; extended by 0411 |
+| [0411](0411-lazy-maps-reuse-worker-local-state.md) | Lazy maps reuse worker-local state | Accepted; extends 0276 and 0302 |
+| [0299](0299-a-deadline-is-an-absolute-moment-passed-explicitly.md) | A deadline is an absolute moment, passed explicitly to every wait | Accepted; supersedes the relative connect and accept bounds of 0265 §10; extended by 0300 and 0301; serving-helper interface superseded by 0380 |
 | [0259](0259-a-handler-factory-may-fail-and-serving-begins-once-every-task-has-one.md) | A handler factory may fail, and serving begins once every task has its handler | Accepted; extends 0253; `Shareable` error clause of §2 superseded by 0284; §4 superseded by 0285 |
 | [0284](0284-serving-moves-a-factory-error-and-keeps-its-listener.md) | Serving moves a factory's error and keeps its listener on the calling task | Accepted; supersedes the `Shareable` error clause of 0259 §2; bound on the factory's error superseded by 0290 |
 | [0290](0290-a-handler-factory-error-holds-no-end-of-a-session.md) | A handler factory's error holds no end of a session | Accepted; supersedes the bound 0284 gives a factory's error |
 | [0285](0285-a-serving-task-announces-the-bound-address.md) | A serving task announces the bound address once every task has its handler | Accepted; supersedes 0259 §4 |
-| [0255](0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md) | An erased value is reached through an address that names its type | Accepted; supersedes the writer containment clause of 0193, the `Shareable` containment clause of 0250, the direct runtime call clause of 0171 and the granted-address, corpus and skip clauses of 0197; extends 0254; extended by 0264 and 0295; dependency-table clause superseded by 0264 |
+| [0255](0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md) | An erased value is reached through an address that names its type | Accepted; supersedes the writer containment clause of 0193, the `Shareable` containment clause of 0250, the direct runtime call clause of 0171 and the granted-address, corpus and skip clauses of 0197; extends 0254; extended by 0264, 0295 and 0447; dependency-table clause superseded by 0264 |
 | [0264](0264-an-address-lives-no-longer-than-what-it-was-made-from.md) | An address lives no longer than what it was made from | Accepted; supersedes the dependency-table clause of 0255 §1; extends 0255 §2 |
 | [0260](0260-a-handle-to-a-c-object-is-not-shareable-unless-its-wrapper-vouches.md) | A handle to a C object is not `Shareable` unless its wrapper vouches | Accepted; extends 0228 and 0250 |
 | [0262](0262-a-hand-written-c-declaration-is-held-to-the-c-compilers-prototype.md) | A hand-written C declaration is held to the C compiler's prototype | Accepted; extends 0228; `ifunc` clause superseded by 0279 |
 | [0279](0279-an-extern-naming-a-c-ifunc-is-held-to-its-declared-type.md) | An `extern` naming a C `ifunc` is held to the type C declares for it | Accepted; supersedes the `ifunc` clause of 0262 |
 | [0126](0126-observations-project-referent-places-transparently.md) | Observations project referent places transparently | Accepted; supersedes projection syntax of 0123; extends 0088 |
-| [0127](0127-constants-retain-distinct-values-and-infer-their-types.md) | Constants infer initializer types and retain distinct integer, boolean and text values | Accepted; extends 0020 and 0059, supersedes the representation decision in 0078; extended by 0140, 0146 and 0157 |
+| [0127](0127-constants-retain-distinct-values-and-infer-their-types.md) | Constants infer initializer types and retain distinct integer, boolean and text values | Accepted; extends 0020 and 0059, supersedes the representation decision in 0078; extended by 0140, 0146, 0157 and 0420 |
+| [0420](0420-floating-literal-constants-retain-checked-bits.md) | Floating literal constants retain checked bits | Accepted; extends 0020, 0059 and 0127 |
 | [0140](0140-aggregate-constants-retain-checked-construction-plans.md) | Aggregate constants retain shared data and checked construction plans | Accepted; extends 0020, 0059 and 0127; extended by 0157, 0183 and 0227; materialization clause superseded by 0178; unit-expression clause superseded by 0188 |
 | [0188](0188-the-unit-value-is-written-as-its-type.md) | The unit value is written as its type is, `()` | Accepted; supersedes the unit-expression clause of 0140 |
 | [0223](0223-a-function-returning-nothing-writes-no-result.md) | A function returning nothing writes no result | Accepted |
 | [0178](0178-a-constant-is-a-static-place.md) | A constant is a static place | Accepted; supersedes the materialization clause of 0140; extends 0123 and 0147; extended by 0227 |
-| [0141](0141-json-documents-own-bounded-trees-and-number-tokens.md) | JSON documents own bounded trees and validated number tokens | Accepted; same-allocator `from_value` sentence superseded by 0286; extended by 0292 |
+| [0141](0141-json-documents-own-bounded-trees-and-number-tokens.md) | JSON documents own bounded trees and validated number tokens | Accepted; same-allocator `from_value` sentence superseded by 0286; extended by 0292 and 0417 |
 | [0286](0286-a-document-decodes-into-any-allocator.md) | A JSON document decodes into an allocator of its own | Accepted; supersedes the same-allocator `from_value` sentence of 0141 |
 | [0292](0292-json-lines-are-read-lazily-one-bounded-line-at-a-time.md) | JSON Lines are read lazily, one bounded line at a time, and a failed line is an item | Accepted; extends 0141 |
-| [0154](0154-sockets-and-http-follow-go.md) | Sockets and HTTP follow Go's shape where ownership allows | Accepted; extended by 0174, 0180, 0185, 0300 and 0301; subtree clause superseded by 0222; arena-memory clause superseded by 0263; test clause superseded by 0297 |
+| [0417](0417-json-records-select-decode-policies.md) | JSON records select decode policies | Accepted; extends 0141 |
+| [0154](0154-sockets-and-http-follow-go.md) | Sockets and HTTP follow Go's shape where ownership allows | Accepted; extended by 0174, 0180, 0185, 0300, 0301 and 0379; subtree clause superseded by 0222; arena-memory clause superseded by 0263; test clause superseded by 0297 |
 | [0174](0174-logging-is-a-leveled-structured-logger-and-http-logs-through-middleware.md) | Logging is a leveled, structured logger, and HTTP logs through middleware | Accepted; extends 0154; extended by 0180; duration display clause superseded by 0321 |
 | [0180](0180-state-is-lent-down-through-every-handler.md) | The application's state is lent down through every handler | Accepted; extends 0154, 0173 and 0174; extended by 0185 and 0214 |
 | [0185](0185-a-handler-reads-its-inputs-through-extractors.md) | A handler reads its inputs through extractors | Accepted; extends 0154 and 0180; refined by 0214; `Message.add_header` sentence superseded by 0297; extended by 0410 |
 | [0222](0222-a-route-pattern-matches-its-own-path.md) | A route pattern matches its own path | Accepted; supersedes the subtree clause of 0154 |
 | [0263](0263-an-arena-grows-in-chunks-up-to-its-size-and-a-rewind-returns-them.md) | An arena grows in chunks up to its size, and a rewind returns them | Accepted; supersedes the arena-memory clause of 0154; disposal clause superseded by 0283 |
 | [0283](0283-an-arena-disposes-without-rechecking-where-a-buffer-lies.md) | An arena disposes of a buffer without rechecking where it lies | Accepted; supersedes the disposal clause of 0263 |
-| [0297](0297-a-handler-test-sends-a-request-built-in-the-arena-serve-would-give-it.md) | A handler test sends a request built in the arena `serve` would give it | Accepted; supersedes the test clause of 0154, the `new_request` example of 0220 and the `Message.add_header` sentence of 0185; extended by 0410 |
-| [0410](0410-http-adapts-body-transformations-into-endpoints.md) | HTTP adapts body transformations into endpoints | Accepted; extends 0185, 0214 and 0297 |
-| [0232](0232-a-cookie-value-is-percent-encoded-text.md) | A cookie value is percent-encoded text: `set_cookie` takes any text and `Request.cookie` decodes it, reading a value that does not decode as absent | Accepted |
-| [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) | An HTTP client settles each response through the client that sent it | Accepted; extends 0154, 0299 and 0300 |
+| [0297](0297-a-handler-test-sends-a-request-built-in-the-arena-serve-would-give-it.md) | A handler test sends a request built in the arena `serve` would give it | Accepted; supersedes the test clause of 0154, the `new_request` example of 0220 and the `Message.add_header` sentence of 0185; extended by 0410; extended by 0442 |
+| [0410](0410-http-adapts-body-transformations-into-endpoints.md) | HTTP adapts body transformations into endpoints | Accepted; extends 0185, 0214 and 0297; extended by 0442 |
+| [0442](0442-fallible-body-adapters-map-domain-errors-and-share-json-decoding.md) | Fallible body adapters map domain errors and share JSON decoding | Accepted; extends 0410 and 0297 |
+| [0232](0232-a-cookie-value-is-percent-encoded-text.md) | A cookie value is percent-encoded text: `set_cookie` takes any text and `Request.cookie` decodes it, reading a value that does not decode as absent | Accepted; extended by 0416 |
+| [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) | An HTTP client settles each response through the client that sent it | Accepted; extends 0154, 0299 and 0300; extended by 0416 |
+| [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232; extended by 0453 |
+| [0453](0453-request-query-appends-retain-canonical-targets.md) | Request query appends retain canonical targets | Accepted; extends 0416 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
-| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303 |
+| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
+| [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
+| [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
+| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422 |
+| [0425](0425-type-only-sum-cases-expand-without-a-subject.md) | Type-only sum cases expand without a subject | Accepted; extends 0142 and 0419; extended by 0428 and 0430 |
+| [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431; extended by 0437; extended by 0443 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
 | [0146](0146-payload-free-variants-are-constant-expressions.md) | Payload-free variants are constant expressions | Accepted; extends 0020, 0059 and 0127; refines 0033 and 0077 |
 | [0157](0157-a-newtype-built-from-a-constant-is-a-constant-expression.md) | A newtype built from a constant is a constant expression | Accepted; extends 0020, 0127 and 0140 |
@@ -313,7 +329,11 @@ ones most likely to be superseded as the compiler grows.
 
 | # | Decision | Status |
 | --- | --- | --- |
-| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted |
+| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted; extended by 0426; refined by 0444 |
+| [0426](0426-typed-sql-rows-preserve-storage-classes.md) | Typed SQL rows preserve their storage classes | Accepted; extends 0412 |
+| [0444](0444-managed-sqlite-transactions-observe-native-rollback-and-poison-failed-recovery.md) | Managed SQLite transactions observe native rollback and poison failed recovery | Accepted; refines 0412 |
+| [0427](0427-local-html-paths-and-line-ending-normalization.md) | Local HTML paths and line ending normalization carry explicit contracts | Accepted |
+| [0429](0429-owned-native-paths-preserve-validated-bytes.md) | Owned native paths preserve validated bytes | Accepted; extends 0414, 0423 and 0428 |
 | [0413](0413-validated-gregorian-dates-own-calendar-arithmetic.md) | Validated Gregorian dates own calendar arithmetic | Accepted |
 | [0002](0002-project-structure.md) | Compiler lives under `src/`, one directory per pass | Accepted |
 | [0004](0004-soa-token-representation.md) | Tokens are stored SoA as `{ tag, span }` | Accepted |
@@ -361,8 +381,9 @@ ones most likely to be superseded as the compiler grows.
 | [0220](0220-a-constructor-or-function-that-allocates-pairs-a-system-form-with-an-in-form.md) | A constructor or function that allocates pairs a system form with an `_in` form | Accepted; supersedes the every-allocating-API clause of 0191; server-parent clause superseded by 0225; `new_request` example superseded by 0297 |
 | [0225](0225-a-library-signature-states-its-allocator.md) | A library's public signature states its allocator | Accepted; extends 0215 and 0219; supersedes the server-parent clause of 0220 |
 | [0206](0206-allocator-spelling-is-shortened-by-alias-never-by-default.md) | Allocator spelling is shortened by an alias, never by a default type argument | Superseded by 0215; extends 0098 and 0194; extended by 0211 |
-| [0209](0209-a-from-derive-converts-the-variant-the-source-names.md) | A `From` derive converts the variant its source type names | Accepted; extends 0113 and 0145; variant selection superseded by 0274 |
-| [0274](0274-a-from-derive-selects-its-variant-by-type-identity.md) | A `From` derive selects its variant by type identity | Accepted; supersedes the variant selection of 0209 and the erasure of `reflect.wrap` before checking in 0113; extends 0093 |
+| [0209](0209-a-from-derive-converts-the-variant-the-source-names.md) | A `From` derive converts the variant its source type names | Accepted; extends 0113 and 0145; variant selection superseded by 0274; extended by 0437 |
+| [0274](0274-a-from-derive-selects-its-variant-by-type-identity.md) | A `From` derive selects its variant by type identity | Accepted; supersedes the variant selection of 0209 and the erasure of `reflect.wrap` before checking in 0113; extends 0093; extended by 0437 |
+| [0437](0437-enum-member-annotations-select-ordinary-display-and-from-derives.md) | Enum member annotations select ordinary Display and From derives | Accepted; extends 0113, 0145, 0209, 0274 and 0430 |
 | [0213](0213-a-trait-may-be-implemented-for-a-callable-type.md) | A trait may be implemented for a callable type, keyed by its shape | Accepted; extends 0081, 0093 and 0148; parameter cap superseded by 0271; Duplicates clause superseded by 0272 |
 | [0271](0271-a-callable-head-of-any-length-has-a-shape.md) | A callable head of any length has a shape | Accepted; supersedes the parameter cap of 0213 |
 | [0214](0214-a-route-takes-a-function-whose-parameters-name-its-inputs.md) | A route is a function whose parameters name its inputs | Accepted; refines 0185; extends 0180; `where carries(request)` clause superseded by 0216; extended by 0410 |
@@ -394,7 +415,8 @@ ones most likely to be superseded as the compiler grows.
 | [0119](0119-zeroed-allocation-facts-survive-opaque-calls.md) | Zeroed allocation facts survive opaque calls | Accepted |
 | [0197](0197-a-checking-runtime-makes-a-use-of-freed-storage-abort.md) | A checking runtime makes a use of freed storage abort | Accepted; granted-address, corpus and skip clauses superseded by 0255 |
 | [0256](0256-run-and-test-compile-unoptimised-build-ships-optimised.md) | `run` and `test` compile unoptimised; `build` ships optimised | Accepted; builds on 0090 and 0091; extended by 0324 |
-| [0121](0121-typed-storage-is-private-and-checked.md) | Typed storage is private and checked | Accepted; extends 0076 and 0088; storage lifetime clauses superseded by 0123 |
+| [0459](0459-ordinary-vector-growth-relocates-typed-live-prefixes.md) | Ordinary vector growth relocates typed live prefixes | Accepted; extends 0121 |
+| [0121](0121-typed-storage-is-private-and-checked.md) | Typed storage is private and checked | Accepted; extends 0076 and 0088; storage lifetime clauses superseded by 0123; extended by 0459 |
 | [0111](0111-import-paths-are-root-relative.md) | Import paths are root-relative | Accepted; supersedes ADR 0032's descending-path clause; reserved-root sentence superseded by 0171; extended by 0229 |
 | [0133](0133-empty-typed-storage-needs-no-allocation.md) | Empty typed storage needs no allocation | Accepted; supersedes mandatory backing-buffer shape in 0123; extends 0098 |
 | [0136](0136-callback-binders-are-local-to-the-implementation.md) | Callback implementations choose local binders while contextual interfaces retain labels | Accepted; supersedes conversion name equality in 0105; refines 0077; extended by 0159; conversion contract equality superseded by 0159; labels in callable identity superseded by 0177 |
@@ -409,10 +431,22 @@ ones most likely to be superseded as the compiler grows.
 | [0198](0198-array-literal-bindings-infer-written-lengths.md) | Array literal bindings infer written lengths | Accepted; extends 0061, 0083 and 0149 |
 | [0166](0166-an-array-compares-through-its-slice-view.md) | An array compares, hashes and prints through its slice view | Accepted; extends 0061 and 0137; view rows superseded by 0307 |
 | [0172](0172-an-array-reports-its-length.md) | An array reports its length | Accepted; extends 0061, 0083 and 0137 |
-| [0192](0192-iterator-operations-belong-to-every-sequence.md) | Iterator operations belong to every sequence, and every iterator is a sequence | Accepted; builds on 0186 and 0187; refines 0148 and 0152; extended by 0203, 0245 and 0306; `_inout` forms superseded by 0267 |
+| [0192](0192-iterator-operations-belong-to-every-sequence.md) | Iterator operations belong to every sequence, and every iterator is a sequence | Accepted; builds on 0186 and 0187; refines 0148 and 0152; extended by 0203, 0245, 0306 and 0418; `_inout` forms superseded by 0267 |
 | [0204](0204-mir-verification-re-derives-storage-safety.md) | MIR verification re-derives the storage safety ownership promised | Accepted; extends 0049 and 0050; extended by 0246 |
 | [0257](0257-the-driver-keeps-the-checked-standard-library-on-disk.md) | The driver keeps the checked standard library on disk | Accepted |
 | [0296](0296-a-command-answers-main-for-a-mistake-and-for-help.md) | A command answers `main` for a mistake and for help | Accepted |
+| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431; extended by 0443, 0455, 0460 and 0461 |
+| [0423](0423-derived-argument-records-share-typed-command-schema.md) | Derived argument records share the typed command schema | Accepted; extends 0414 and 0419; extended by 0428, 0429 and 0431; extended by 0443 |
+| [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
+| [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
+| [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447, 0450, 0455, 0460 and 0461 |
+| [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255; witness representation superseded by 0456 |
+| [0450](0450-reflected-construction-can-prioritize-annotated-fields.md) | Reflected construction can prioritize annotated fields | Accepted; extends 0142 and 0443 |
+| [0455](0455-canonical-text-preserves-typed-value-spellings.md) | Canonical text preserves typed value spellings | Accepted; extends 0414 and 0443 |
+| [0456](0456-type-equality-witnesses-follow-emission-order.md) | Type equality witnesses follow emission order | Accepted; supersedes the witness representation clause of 0447 |
+| [0460](0460-explicit-cli-versions-and-flattened-argument-groups-share-schema.md) | Explicit CLI versions and flattened argument groups share the schema | Accepted; extends 0414 and 0443 |
+| [0461](0461-refinement-expectations-follow-concrete-types.md) | Refinement expectations follow concrete types | Accepted; extends 0414 and 0443 |
 
 ## Open questions
 

@@ -964,6 +964,8 @@ pub const discards_allowed = [_]DiscardAllowed{
     .{ .path = "mir/lower.zig", .function = "layOutOne", .callee = "std.unicode.utf8Encode", .reason = "the fill is a scalar the format specification already decoded, and four bytes hold any scalar" },
     .{ .path = "mir/lower.zig", .function = "inherentHead", .callee = "instantiate_mod.inherentHead", .reason = "the recorded arguments are read through an empty error set" },
     .{ .path = "ownership/check.zig", .function = "everyCutRefusesOrReports", .callee = "else", .reason = "a test helper that counts the refusals it induces and checks each is OutOfMemory" },
+    .{ .path = "sema/cli_annotations.zig", .function = "literalNumber", .callee = "std.fmt.parseInt", .reason = "a literal outside this conservative static range comparison has no comparable value; its ordinary typed check still runs" },
+    .{ .path = "sema/cli_annotations.zig", .function = "literalNumber", .callee = "std.fmt.parseFloat", .reason = "a literal outside the floating grammar has no comparable value; its ordinary typed check still runs" },
     .{ .path = "sema/constants.zig", .function = "display", .callee = "self.writeDisplay", .reason = "the fixed buffer filling is how a long display is cut, and the cut text is what is returned" },
     .{ .path = "sema/constfold.zig", .function = "literalValue", .callee = "std.fmt.parseInt", .reason = "a literal too wide to parse has no value, which is the answer" },
     .{ .path = "sema/constfold.zig", .function = "negated", .callee = "else", .reason = "overflow of the negation leaves the constant without a value, which is the answer" },
@@ -3521,7 +3523,7 @@ fn sortedKeys(gpa: std.mem.Allocator, keys: []const []const u8) []const []const 
     return copy;
 }
 
-/// One file or directory beneath `examples/`, by path relative to it.
+/// One file or directory beneath an example or package directory, by relative path.
 pub const ExampleEntry = struct {
     path: []const u8,
     directory: bool,
@@ -3579,7 +3581,7 @@ pub fn exampleLayout(
 
 const manifest_name = "linea.json";
 
-/// Which paths to hand to `linea test`, relative to `examples/`: each `.lin`
+/// Which paths to hand to `linea test`, relative to its source directory: each `.lin`
 /// file directly in it, each directory directly in it (an example is a root
 /// with or without a manifest), and each deeper directory holding a
 /// `linea.json`, which is a library or application of its own.
@@ -3642,7 +3644,7 @@ pub const Unreached = struct {
     problems: []const []const u8,
 };
 
-/// The directory, relative to `examples/`, whose files `root` reaches: the
+/// The directory, relative to its source directory, whose files `root` reaches: the
 /// root itself, or its manifest's `source` directory. A manifest that cannot
 /// be read, or whose `source` leaves the root, is a problem and has no reach.
 ///
@@ -3675,7 +3677,7 @@ fn reachOf(gpa: std.mem.Allocator, root: []const u8, entries: []const ExampleEnt
     return manifest_source.directory(gpa, root, named) catch @panic("out of memory");
 }
 
-/// The `.lin` files beneath `examples/` that no root reaches, so that no run of
+/// The `.lin` files beneath the source directory that no root reaches, so that no run of
 /// `linea test` would load them, and the manifests whose `source` cannot be
 /// applied. A file belongs to the deepest root enclosing it, and is reached
 /// when it lies inside that root's source directory.

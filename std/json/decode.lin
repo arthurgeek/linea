@@ -15,18 +15,46 @@ pub trait Decode[A: Allocator]: Release {
     fn missing(allocator: A) -> Result[Self, DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator)
 }
 
+// Object decoding is strict unless the target explicitly chooses to ignore
+// additional members. This policy does not change the shape or missing-value
+// rules of any declared field.
+@(copyable, derive(Release, Equatable, Debug))
+pub enum UnknownFields {
+    Reject,
+    Ignore,
+}
+
+pub trait ObjectPolicy {
+    fn unknown_fields() -> UnknownFields
+}
+
+default impl[T] ObjectPolicy for T {
+    fn unknown_fields() -> UnknownFields {
+        .Reject
+    }
+}
+
+// Resolve the object policy for a derived or handwritten record decoder.
+pub fn object_policy[T: ObjectPolicy]() -> UnknownFields {
+    T.unknown_fields()
+}
+
 // Derived decoding reads a struct from an object, each field from the member
-// of the same name, and refuses a member no field names.
+// of the same name, and applies the target's explicit unknown-field policy.
 template impl[A: Allocator] Decode[A] where
     reflect.target: struct,
     reflect.components: Decode[A],
 {
     fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
-        defer var fields = ObjectDecoder.open_in(allocator, value)?
+        defer var fields = ObjectDecoder.open_in(allocator, value, unknown: object_policy[Self]())?
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = ObjectDecoder.field(&fields, value, component.name)?
+                defer let field: component.Type = if component.has_default {
+                    ObjectDecoder.field_or(&fields, value, component.name, component.default)?
+                } else {
+                    ObjectDecoder.field(&fields, value, component.name)?
+                }
                 field
             },
             {
@@ -38,6 +66,103 @@ template impl[A: Allocator] Decode[A] where
 
     fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
         .Err(DecodeError.failure_in(allocator, .MissingField))
+    }
+}
+
+// A nominal or refined scalar uses its underlying codec. Missing members
+// delegate to that codec too, while construction always checks the refinement.
+template impl[A: Allocator] Decode[A] where
+    reflect.target: type,
+    reflect.components: Decode[A],
+{
+    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        let checked: Option[Self] = reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let base: component.Type = Decode.decode(value, allocator)?
+                base
+            },
+            {},
+        )
+        match checked {
+            Some(result) => .Ok(result),
+            None => .Err(DecodeError.failure_in(allocator, .OutOfRange)),
+        }
+    }
+
+    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
+        let checked: Option[Self] = reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let base: component.Type = Decode.missing(allocator)?
+                base
+            },
+            {},
+        )
+        match checked {
+            Some(result) => .Ok(result),
+            None => .Err(DecodeError.failure_in(allocator, .OutOfRange)),
+        }
+    }
+}
+
+// A presence marker reads no payload. An explicit null is still a present
+// JSON member; malformed JSON is refused by the ordinary parser first.
+@(copyable, derive(Release, Equatable, Debug))
+pub enum Presence {
+    Absent,
+    Present,
+}
+
+impl Presence {
+    pub fn is_present(self: Self) -> Bool {
+        self == .Present
+    }
+}
+
+impl[A: Allocator] Decode[A] for Presence {
+    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        let _ = borrow value
+        let _ = borrow allocator
+        .Ok(.Present)
+    }
+
+    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
+        let _ = borrow allocator
+        .Ok(.Absent)
+    }
+}
+
+// A missing member takes T's ordinary Default value. A present member is
+// decoded by T, even when it is null. This wrapper changes only absence.
+@derive(Release)
+pub struct Defaulted[T] {
+    value: T,
+}
+
+impl[T] Defaulted[T] {
+    pub fn into_value(sink self: Self) -> T where carries(self) {
+        let Defaulted { value } = self
+        value
+    }
+}
+
+// A defaulted value encodes exactly like its inner type. Presence markers
+// retain no payload, so a caller chooses how to serialize them explicitly.
+impl[T: Encode] Encode for Defaulted[T] {
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        &encoder.value(&writer, self.value)
+    }
+}
+
+impl[A: Allocator, T: Decode[A] + Default] Decode[A] for Defaulted[T] {
+    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        .Ok(.{ value = T.decode(value, allocator)? })
+    }
+
+    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
+        let _ = borrow allocator
+        .Ok(.{ value = T.default() })
     }
 }
 
@@ -58,6 +183,167 @@ test "derived records own text and apply optional field policy" {
     let present: Result[DecodedProfile[mem.SystemAllocator], DecodeError] = decode(r#"{"name":"tea","enabled":true}"#)
     defer let enabled = present.unwrap()
     testing.assert(match read enabled.enabled { Some(value) => value, None => false }, "present optional field was ignored")?
+}
+
+// Checked scalar domain values can use the ordinary refinement constructor
+// after decoding their numeric representation. Defaulted supplies the
+// domain's declared default without taking a separate decoding path.
+@(copyable, derive(Release, Equatable, Debug, Encode))
+@derive[A: Allocator](Decode[A])
+type RetryLimit = UInt8 where it in 1..=10
+
+impl Default for RetryLimit {
+    fn default() -> Self {
+        RetryLimit(3)
+    }
+}
+
+@derive(Release, Decode[A])
+struct OpenMetadata[A: Allocator] {
+    name: String[A],
+}
+
+impl[A: Allocator] ObjectPolicy for OpenMetadata[A] {
+    fn unknown_fields() -> UnknownFields {
+        .Ignore
+    }
+}
+
+@derive(Release, Decode[A])
+struct OpenRecord[A: Allocator] {
+    metadata: OpenMetadata[A],
+    strict: DecodedProfile[A],
+    retries: Defaulted[RetryLimit],
+    pull_request: Presence,
+}
+
+impl[A: Allocator] ObjectPolicy for OpenRecord[A] {
+    fn unknown_fields() -> UnknownFields {
+        .Ignore
+    }
+}
+
+test "derived JSON record policies distinguish absence null and explicit values" {
+    let inputs = [
+        r#"{"metadata":{"name":"tea","extra":1},"strict":{"name":"leaf"},"extra":true}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"retries":10,"pull_request":null}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"retries":1,"pull_request":{}}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"pull_request":false}"#,
+    ]
+    let counts = [RetryLimit(3), RetryLimit(10), RetryLimit(1), RetryLimit(3)]
+    for index in UInt64(0)..inputs.length() {
+        let input = inputs[index].to_owned().unwrap()
+        let decoded: Result[OpenRecord[mem.SystemAllocator], DecodeError] = decode(input.view())
+        input.release()
+        defer let record = decoded.unwrap()
+        testing.assert_eq(record.metadata.name.view(), "tea", "ignored or lost nested member")?
+        testing.assert_eq(record.strict.name.view(), "leaf", "strict nested record")?
+        testing.assert_eq(record.pull_request.is_present(), index != 0, "presence was decoded as truthiness")?
+        testing.assert_eq(record.retries.value, counts[index], "default replaced an explicit value")?
+    }
+    let direct: Result[Defaulted[Option[UInt8]], DecodeError] = decode("null")
+    testing.assert(direct.unwrap().into_value().is_none(), "a present null must retain the inner type's semantics")?
+    let scalar: Result[Defaulted[UInt8], DecodeError] = decode("7")
+    defer let scalar = scalar.unwrap()
+    defer var output = String.new()
+    encode(&output, scalar).unwrap()
+    testing.assert_eq(output.view(), "7", "defaulted encoding changed the inner representation")?
+}
+
+// A written field default takes precedence over the type's missing value.
+// Required fields without a written default retain their ordinary behavior.
+@derive(Release, Decode[A])
+struct DeclaredDefaults[A: Allocator] {
+    required: String[A],
+    retries: RetryLimit = RetryLimit(4),
+    enabled: Bool = false,
+    optional: Option[UInt8] = .Some(UInt8(7)),
+}
+
+test "derived JSON honors shared declared defaults only for absent fields" {
+    defer let missing: DeclaredDefaults[mem.SystemAllocator] = decode(r#"{"required":"tea"}"#).unwrap()
+    testing.assert_eq(missing.retries, RetryLimit(4), "written default was lost")?
+    testing.assert(!missing.enabled, "written false default was lost")?
+    testing.assert_eq(missing.optional, .Some(UInt8(7)), "optional written default was lost")?
+    defer let present: DeclaredDefaults[mem.SystemAllocator] = decode(r#"{"required":"tea","retries":1,"enabled":true,"optional":null}"#).unwrap()
+    testing.assert_eq(present.retries, RetryLimit(1), "explicit refinement replaced by default")?
+    testing.assert(present.enabled && present.optional.is_none(), "explicit true or null replaced by default")?
+    for input in [r#"{}"#, r#"{"required":"tea","retries":0}"#, r#"{"required":"tea","retries":null}"#, r#"{"required":"tea","extra":1}"#] {
+        defer let refused: Result[DeclaredDefaults[mem.SystemAllocator], DecodeError] = decode(input)
+        testing.assert(refused.is_err(), "invalid present value or required field was hidden by a default")?
+    }
+    .Ok(())
+}
+
+test "derived JSON record policies preserve nested strictness and malformed input errors" {
+    let inputs = [
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf","extra":3}}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"retries":null}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"retries":11}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"retries":1.5}"#,
+        r#"{"metadata":[],"strict":{"name":"leaf"}}"#,
+        r#"{"metadata":{},"strict":{"name":"leaf"}}"#,
+    ]
+    let reasons = [DecodeReason.UnknownField, .WrongKind, .OutOfRange, .NotInteger, .WrongKind, .MissingField]
+    let fields = ["strict", "retries", "retries", "retries", "metadata", "metadata"]
+    for index in UInt64(0)..inputs.length() {
+        let result: Result[OpenRecord[mem.SystemAllocator], DecodeError] = decode(inputs[index])
+        defer let error = match result {
+            Err(error) => error,
+            Ok(record) => {
+                record.release()
+                panic("invalid record was decoded")
+            },
+        }
+        testing.assert(match read error {
+            Value(failure) => failure.reason() == reasons[index] && match read *failure.segment(0).unwrap() { Field(name) => name.view() == fields[index], _ => false },
+            _ => false,
+        }, "invalid member lost its reason or path")?
+    }
+    let malformed = [r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"extra":1,"extra":2}"#, r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf"},"pull_request":[}"#]
+    for input in malformed {
+        let result: Result[OpenRecord[mem.SystemAllocator], DecodeError] = decode(input)
+        defer let error = match result {
+            Err(error) => error,
+            Ok(record) => {
+                record.release()
+                panic("malformed record was decoded")
+            },
+        }
+        testing.assert(match read error { Parse(_) => true, _ => false }, "object policy skipped JSON grammar or duplicate member checks")?
+    }
+}
+
+test "derived JSON record policies settle fields and error paths on allocation refusal" {
+    let inputs = [
+        r#"{"metadata":{"name":"tea","extra":null},"strict":{"name":"leaf"},"pull_request":null}"#,
+        r#"{"metadata":{"name":"tea"},"strict":{"name":"leaf","extra":false},"retries":11}"#,
+    ]
+    for input in inputs {
+        defer let baseline = testing.TestAllocator.open(mem.system()).unwrap()
+        let allocator = baseline.handle()
+        let result: Result[OpenRecord[testing.TestHandle[mem.SystemAllocator]], DecodeError[testing.TestHandle[mem.SystemAllocator]]] = decode_in(allocator, input)
+        result.release()
+        let attempts = baseline.attempts()
+        testing.assert(attempts > 0 && baseline.all_disposed(), "baseline lost owned JSON storage")?
+        for refusal in UInt64(1)..(attempts + 1) {
+            defer let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(refusal)).unwrap()
+            let failing = log.handle()
+            let failed: Result[OpenRecord[testing.TestHandle[mem.SystemAllocator]], DecodeError[testing.TestHandle[mem.SystemAllocator]]] = decode_in(failing, input)
+            let refused = match failed {
+                Ok(record) => {
+                    record.release()
+                    false
+                },
+                Err(error) => {
+                    let allocation = error.ran_out_of_memory()
+                    error.release()
+                    allocation
+                },
+            }
+            testing.assert(refused && log.all_disposed(), "record allocation refusal was hidden or leaked")?
+        }
+    }
 }
 
 // A DecodeKey is a map key decoded from an object's member name.
@@ -408,13 +694,14 @@ test "typed collections keep owned values and nested error paths" {
 struct ObjectDecoder[A: Allocator] {
     allocator: A,
     used: Map[String[A], Bool, A],
+    unknown: UnknownFields,
 }
 
 impl ObjectDecoder[mem.SystemAllocator] {
     // Start decoding the members of `value`, which must be an object,
     // recording the names read in the system allocator.
-    pub fn open[B: Allocator](value: Value[B]) -> Result[Self, DecodeError[mem.SystemAllocator]] where carries() {
-        ObjectDecoder.open_in(mem.system(), value)
+    pub fn open[B: Allocator](value: Value[B], unknown: UnknownFields = .Reject) -> Result[Self, DecodeError[mem.SystemAllocator]] where carries() {
+        ObjectDecoder.open_in(mem.system(), value, unknown: unknown)
     }
 
     test "open reads an object with the system allocator" {
@@ -448,11 +735,11 @@ impl ObjectDecoder[mem.SystemAllocator] {
 impl[A: Allocator] ObjectDecoder[A] {
     // Start decoding the members of `value`, which must be an object,
     // recording the names read in storage from `allocator`.
-    pub fn open_in[B: Allocator](allocator: A, value: Value[B]) -> Result[Self, DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
+    pub fn open_in[B: Allocator](allocator: A, value: Value[B], unknown: UnknownFields = .Reject) -> Result[Self, DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
         if value.kind() != .Object {
             return .Err(DecodeError.failure_in(allocator, .WrongKind))
         }
-        .Ok(.{ allocator = copy(allocator), used = Map.new_in(allocator) })
+        .Ok(.{ allocator = copy(allocator), used = Map.new_in(allocator), unknown })
     }
 
     // Decode the member `name` of `object` when it is present, and record
@@ -461,7 +748,7 @@ impl[A: Allocator] ObjectDecoder[A] {
         let child = object.get(name) else {
             return .Ok(.None)
         }
-        if self.used.get(name).is_none() {
+        if self.unknown == .Reject && self.used.get(name).is_none() {
             let stored = name.to_owned_in(self.allocator)?
             let previous = &self.used.insert(stored, true).settled()?
             previous.release()
@@ -487,6 +774,21 @@ impl[A: Allocator] ObjectDecoder[A] {
         }
     }
 
+    /// Use the supplied owned default only when a member is absent. A present
+    /// member, including null, is always decoded normally. Settle the default
+    /// on both present and refused paths.
+    pub fn field_or[T: Decode[A], B: Allocator](inout self: Self, object: Value[B], name: Str, sink fallback: T) -> Result[T, DecodeError[A]] where carries(.Ok: self, fallback), carries(.Err: self) {
+        defer let absent = fallback
+        let present: Option[T] = &self.present(object, name)?
+        match present {
+            Some(value) => {
+                absent.release()
+                .Ok(value)
+            },
+            None => .Ok(absent),
+        }
+    }
+
     test "field takes the missing value of an absent member" {
         defer let document = parse(r#"{"present":null}"#).unwrap()
         defer var fields = ObjectDecoder.open(document).unwrap()
@@ -500,6 +802,21 @@ impl[A: Allocator] ObjectDecoder[A] {
         present.release()
         testing.assert(absent && null, "Option did not handle null and absence")?
         fields.finish(document).unwrap()
+    }
+
+    test "field_or settles owned defaults on present and refused paths" {
+        defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+        defer let document = parse(r#"{"text":"explicit","invalid":1}"#).unwrap()
+        {
+            defer var fields = ObjectDecoder.open_in(log.handle(), document).unwrap()
+            defer let missing = &fields.field_or(document, "missing", "fallback".to_owned_in(log.handle()).unwrap()).unwrap()
+            testing.assert_eq(missing.view(), "fallback", "absent owner was not returned")?
+            defer let text = &fields.field_or(document, "text", "fallback".to_owned_in(log.handle()).unwrap()).unwrap()
+            testing.assert_eq(text.view(), "explicit", "present member was replaced")?
+            defer let refused = &fields.field_or(document, "invalid", "fallback".to_owned_in(log.handle()).unwrap())
+            testing.assert(refused.is_err(), "malformed explicit member was hidden")?
+        }
+        testing.assert_eq(log.outstanding(), UInt64(0), "fallback or decoded member leaked")
     }
 
     test "object decoder copies queries and decoded results outlive document" {
@@ -574,10 +891,16 @@ impl[A: Allocator] ObjectDecoder[A] {
         fields.finish(document).unwrap()
     }
 
-    // Refuse the first member of `object` no field read, as UnknownField at
-    // that member.
+    // Check an object against its requested members. The default refuses
+    // the first additional member, naming it in an UnknownField error.
     pub fn finish[B: Allocator](self: Self, object: Value[B]) -> Result[(), DecodeError[A]] where carries(.Err: self) {
-        for entry in object.members().unwrap() {
+        let members = object.members() else {
+            return .Err(DecodeError.failure_in(self.allocator, .WrongKind))
+        }
+        if self.unknown == .Ignore {
+            return .Ok(())
+        }
+        for entry in members {
             if self.used.get(entry.key.view()).is_none() {
                 let error = DecodeError.failure_in(self.allocator, .UnknownField)
                 return .Err(DecodeError.at_field_in(error, self.allocator, entry.key.view()))

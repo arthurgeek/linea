@@ -1,0 +1,5 @@
+error[T-Bound]: a program's linear error must implement `Release`
+  --> tests/decl/a_linear_failure_leaving_main_requires_release.lin:11:14
+   |
+11 | fn main() -> Result[UInt8, Unsettled] {
+   |              ^^^^^^ the entry point releases this error after reporting it

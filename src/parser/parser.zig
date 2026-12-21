@@ -291,6 +291,8 @@ pub const Modules = struct {
             .derive_traits = self.builder.derive_traits.items,
             .attribute_items = self.builder.attribute_items.items,
             .attribute_groups = self.builder.attribute_groups.items,
+            .annotations = self.builder.annotations.items,
+            .annotation_arguments = self.builder.annotation_arguments.items,
             .template_requirements = self.builder.template_requirements.items,
             .type_refs = self.builder.type_refs.items,
             .callable_types = self.builder.callable_types.items,
@@ -924,7 +926,7 @@ const Parser = struct {
             else if (self.cursor.at(.keyword_use))
                 try self.parseUse()
             else if (self.cursor.at(.keyword_enum))
-                try self.parseEnum()
+                try self.parseEnum(attributes.derive_traits)
             else if (self.cursor.at(.keyword_struct))
                 try self.parseStruct()
             else if (self.cursor.at(.keyword_let))
@@ -938,6 +940,7 @@ const Parser = struct {
 
             if (declared) |d| {
                 self.builder.markAttributeGroups(d, attributes.groups);
+                self.builder.decls.items(.annotations)[d.index()] = attributes.annotations;
                 const type_target = switch (self.builder.decls.items(.tag)[d.index()]) {
                     .struct_, .enum_, .newtype => true,
                     else => false,
@@ -949,7 +952,7 @@ const Parser = struct {
                     try self.reportAt(.s_entry, attributes.carrier, "a carrier is a struct or an enum", "a newtype names one existing type; mark a struct or an enum instead");
                 }
                 if (type_target and attributes.shareable != .none) try self.checkShareable(attributes, self.builder.decls.items(.tag)[d.index()] == .newtype);
-                if (type_target) self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
+                if (type_target and self.builder.decls.items(.tag)[d.index()] != .enum_) self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
                 if (type_target and attributes.sealed) {
                     if (visibility != .private) {
                         try self.reportAt(.s_entry, attributes.first, "opaque does not combine with another visibility", "remove `pub` or `internal`");
@@ -1050,6 +1053,7 @@ const Parser = struct {
     const ParsedAttributes = struct {
         first: TokenId = .none,
         groups: node.AttributeGroupRange = node.AttributeGroupRange.empty,
+        annotations: node.AnnotationRange = .empty,
         policy: node.OwnershipPolicy = .affine,
         sealed: bool = false,
         derive_traits: node.DeriveTraitRange = node.DeriveTraitRange.empty,
@@ -1078,8 +1082,15 @@ const Parser = struct {
     /// read by this same routine rather than merged field by field.
     fn continueAttributes(self: *Parser, result: *ParsedAttributes) !void {
         const group_start = if (result.first == .none) self.builder.attributeGroupMark() else result.groups.start;
+        const annotation_start: u32 = if (result.annotations.len() == 0) @intCast(self.builder.annotations.items.len) else result.annotations.start;
         const exclusive_reported = result.saw_linear and result.saw_copyable;
         while (self.cursor.at(.at_sign)) {
+            if (self.atSiteAnnotation()) {
+                if (result.first == .none) result.first = self.cursor.current();
+                try self.parseSiteAnnotation();
+                result.recognized = true;
+                continue;
+            }
             const at = self.cursor.advance();
             if (result.first == .none) result.first = at;
             const item_start = self.builder.attributeItemMark();
@@ -1196,6 +1207,57 @@ const Parser = struct {
             try self.reportAt(.s_entry, result.unshareable, "copyable and unshareable are exclusive", "drop `unshareable` and reach the shared state through a borrow of an `@unshareable` owner");
         }
         result.groups = .{ .start = group_start, .end = self.builder.attributeGroupMark() };
+        result.annotations = if (annotation_start == self.builder.annotations.items.len) .empty else .{ .start = annotation_start, .end = @intCast(self.builder.annotations.items.len) };
+    }
+
+    // Site metadata is separate from closed built-in ownership and derive
+    // attributes. Qualified spellings name the namespace and member;
+    // @cli(...) is the compact spelling with named metadata arguments.
+    fn atSiteAnnotation(self: *const Parser) bool {
+        if (!self.cursor.at(.at_sign) or self.cursor.peekAt(1) != .identifier) return false;
+        if (self.cursor.peekAt(2) == .dot) return true;
+        const name = self.cursor.ahead(1) orelse return false;
+        return self.cursor.peekAt(2) == .l_paren and std.mem.eql(u8, self.cursor.textOf(name), "cli");
+    }
+
+    fn parseSiteAnnotation(self: *Parser) std.mem.Allocator.Error!void {
+        const at = self.cursor.advance();
+        const namespace = self.cursor.advance();
+        const name = if (self.cursor.eat(.dot) != null)
+            try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace")
+        else
+            TokenId.none;
+        const first: u32 = @intCast(self.builder.annotation_arguments.items.len);
+        if (self.cursor.eat(.l_paren) != null) {
+            var naming = false;
+            self.lists += 1;
+            defer self.lists -= 1;
+            while (!self.cursor.atEnd() and !self.cursor.at(.r_paren) and !self.atDeclaration()) {
+                const before = self.cursor.current();
+                var key: TokenId = .none;
+                if (self.cursor.at(.identifier) and (self.cursor.peekAt(1) == .colon or self.cursor.peekAt(1) == .equal)) {
+                    key = self.cursor.advance();
+                    _ = self.cursor.advance();
+                    naming = true;
+                } else if (naming) {
+                    try self.reportAt(.s_args, before, "a positional annotation argument follows a named one", "move it before the named arguments");
+                }
+                const value = try self.parseFull();
+                try self.builder.annotation_arguments.append(self.gpa, .{ .name = key, .value = value });
+                if (self.cursor.eat(.comma) == null) break;
+                if (self.cursor.current() == before) _ = self.cursor.advance();
+            }
+            if (self.cursor.eat(.r_paren) == null) {
+                try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "this annotation is never closed");
+            }
+        }
+        const end: u32 = @intCast(self.builder.annotation_arguments.items.len);
+        try self.builder.annotations.append(self.gpa, .{
+            .namespace = namespace,
+            .name = name,
+            .arguments = if (first == end) .empty else .{ .start = first, .end = end },
+            .tokens = self.rangeFrom(at),
+        });
     }
 
     /// `shareable` vouches for the C object a sealed newtype names: a struct
@@ -3147,7 +3209,8 @@ const Parser = struct {
 
     /// `enum Name { A, B }`. Declares a type rather than a value, so it has no
     /// parameters, no return type and no body.
-    fn parseEnum(self: *Parser) !node.DeclId {
+    fn parseEnum(self: *Parser, attached: node.DeriveTraitRange) !node.DeclId {
+        const first_derive = self.builder.deriveTraitMark();
         const start = self.cursor.current();
         _ = self.cursor.advance(); // enum
 
@@ -3169,6 +3232,19 @@ const Parser = struct {
             while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
                 const before = self.cursor.current();
 
+                var display: ExprId = .none;
+                var display_marker: TokenId = .none;
+                while (self.atMemberAnnotation("display")) {
+                    _ = self.cursor.advance();
+                    const marker = self.cursor.advance();
+                    const duplicate = display_marker != .none;
+                    if (duplicate) try self.reportAt(.s_enum, marker, "duplicate display annotation", "a variant has one display format");
+                    const value = try self.parseVariantDisplay();
+                    if (!duplicate) {
+                        display = value;
+                        display_marker = marker;
+                    }
+                }
                 if (try self.stepOverTypeIntruders(.s_enum, "an enum lists its variants, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
@@ -3177,7 +3253,7 @@ const Parser = struct {
                 const vname = try self.expectName(.s_enum, "expected a variant name", "a variant is a name");
                 if (vname != .none) {
                     const fields = try self.parsePayload();
-                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields });
+                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields, .display = display, .display_marker = display_marker });
                 }
 
                 // A trailing comma is allowed: a variant list is edited a line
@@ -3206,7 +3282,32 @@ const Parser = struct {
             .returns = .{ .name = .none },
             .body = .none,
             .variants = .{ .start = first, .end = self.builder.variantMark() },
+            .derive_traits = if (first_derive == self.builder.deriveTraitMark()) attached else .{ .start = if (attached.len() == 0) first_derive else attached.start, .end = self.builder.deriveTraitMark() },
         });
+    }
+
+    fn atMemberAnnotation(self: *const Parser, name: []const u8) bool {
+        if (!self.cursor.at(.at_sign) or self.cursor.peekAt(1) != .identifier) return false;
+        const marker = self.cursor.ahead(1) orelse return false;
+        return std.mem.eql(u8, self.cursor.textOf(marker), name);
+    }
+
+    fn parseVariantDisplay(self: *Parser) std.mem.Allocator.Error!ExprId {
+        if (!self.cursor.at(.l_paren)) {
+            try self.reportAt(.s_enum, self.cursor.current(), "expected `(` after display", "write @display with a quoted format");
+            return .none;
+        }
+        if (self.cursor.peekAt(1) != .string_literal and self.cursor.peekAt(1) != .str_open) {
+            try self.reportAt(.s_enum, self.cursor.current(), "expected a quoted display format", "write a string literal");
+            self.skipBalanced();
+            return .none;
+        }
+        _ = self.cursor.advance();
+        const value = try self.parsePrimary();
+        if (self.cursor.eat(.r_paren) == null) {
+            try self.reportAt(.s_enum, self.cursor.current(), "expected `)`", "the display annotation takes one format");
+        }
+        return value;
     }
 
     /// What a variant carries, as a run of fields.
@@ -3221,6 +3322,11 @@ const Parser = struct {
         while (!self.cursor.atEnd() and !self.cursor.at(.r_paren)) {
             const before = self.cursor.current();
 
+            var from_marker: TokenId = .none;
+            if (self.atMemberAnnotation("from")) {
+                _ = self.cursor.advance();
+                from_marker = self.cursor.advance();
+            }
             const ty = self.cursor.current();
             if (self.startsWrittenType()) {
                 // Positional, so no name -- what a variant carries is reached
@@ -3229,7 +3335,17 @@ const Parser = struct {
                 try self.builder.addField(.{
                     .written = written,
                     .type_end = self.justPassed(),
+                    .from_marker = from_marker,
                 });
+                if (from_marker != .none) {
+                    const arg = self.builder.typeRefMark();
+                    try self.builder.addTypeRef(written);
+                    try self.builder.addDeriveTrait(.{
+                        .ref = .{ .name = from_marker, .args = .{ .start = arg, .end = self.builder.typeRefMark() } },
+                        .tokens = self.rangeFrom(from_marker),
+                        .from_marker = true,
+                    });
+                }
             } else {
                 try self.reportAt(.s_type, ty, "expected a type", "a variant carries values of some type");
             }
@@ -3272,10 +3388,13 @@ const Parser = struct {
             while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
                 const before = self.cursor.current();
 
+                const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+                while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+                const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
                 if (try self.stepOverTypeIntruders(.s_struct, "a struct holds its fields, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
-                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(before).len == 1)
+                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(self.cursor.current()).len == 1)
                     self.cursor.advance()
                 else
                     try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
@@ -3285,12 +3404,16 @@ const Parser = struct {
                     const ty = self.cursor.current();
                     if (self.startsWrittenType()) {
                         const written = try self.parseWrittenType();
+                        const type_end = self.justPassed();
+                        const default_value = if (self.cursor.eat(.equal) != null) try self.parseFull() else ExprId.none;
                         // A keyword taken in the field's name declares no
                         // field, so no literal is asked to give it a value.
                         if (isFieldName(self.cursor.tags[fname.index()])) try self.builder.addField(.{
                             .name = fname,
                             .written = written,
-                            .type_end = self.justPassed(),
+                            .type_end = type_end,
+                            .annotations = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end },
+                            .default_value = default_value,
                         });
                     } else {
                         try self.reportAt(.s_type, ty, "expected a type", "a `:` introduces a type");
@@ -11219,6 +11342,8 @@ fn expectSourcePrefix(expected: *const Ast, actual: *const Ast) !void {
     try testing.expect(expected.bounds.len <= actual.bounds.len);
     try testing.expect(expected.where_predicates.len <= actual.where_predicates.len);
     try testing.expect(expected.derive_traits.len <= actual.derive_traits.len);
+    try testing.expect(expected.annotations.len <= actual.annotations.len);
+    try testing.expect(expected.annotation_arguments.len <= actual.annotation_arguments.len);
     try testing.expect(expected.template_requirements.len <= actual.template_requirements.len);
     try testing.expect(expected.type_refs.len <= actual.type_refs.len);
     try testing.expect(expected.callable_types.len <= actual.callable_types.len);
@@ -11269,6 +11394,8 @@ fn expectSourcePrefix(expected: *const Ast, actual: *const Ast) !void {
     try testing.expectEqualDeep(expected.bounds, actual.bounds[0..expected.bounds.len]);
     try testing.expectEqualDeep(expected.where_predicates, actual.where_predicates[0..expected.where_predicates.len]);
     try testing.expectEqualDeep(expected.derive_traits, actual.derive_traits[0..expected.derive_traits.len]);
+    try testing.expectEqualDeep(expected.annotations, actual.annotations[0..expected.annotations.len]);
+    try testing.expectEqualDeep(expected.annotation_arguments, actual.annotation_arguments[0..expected.annotation_arguments.len]);
     try testing.expectEqualDeep(expected.template_requirements, actual.template_requirements[0..expected.template_requirements.len]);
     try testing.expectEqualDeep(expected.type_refs, actual.type_refs[0..expected.type_refs.len]);
     try testing.expectEqualDeep(expected.callable_types, actual.callable_types[0..expected.callable_types.len]);
@@ -13152,4 +13279,89 @@ test "requires stays on declarations rather than lambda and callable type header
         "fn main() { let callback = |active: Bool| -> Bool where requires(active) { active }; let _answer = callback(true) }",
     };
     for (refused) |source| try testing.expect((try parseProgramText(gpa, source)).errors != 0);
+}
+
+test "enum member annotations retain display formats and explicit conversion arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@derive(Display)
+        \\enum Failure {
+        \\    Allocation(@from mem.Oom),
+        \\    @display("Invalid input {0}")
+        \\    Invalid(UInt64),
+        \\}
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(usize, 0), sink.items().len);
+    const d = for (0..ast.declCount()) |i| {
+        const id = node.DeclId.at(@intCast(i));
+        if (ast.declTag(id) == .enum_) break id;
+    } else return error.TestUnexpectedResult;
+    const variants = ast.declVariants(d);
+    try testing.expectEqual(@as(usize, 2), variants.len);
+    const field = ast.variantFields(variants[0])[0];
+    try testing.expectEqualStrings("from", ast.tokenText(field.from_marker));
+    try testing.expect(variants[1].display != .none);
+    try testing.expectEqualStrings("display", ast.tokenText(variants[1].display_marker));
+    const traits = ast.attachedDeriveTraits(d);
+    try testing.expectEqual(@as(usize, 2), traits.len);
+    try testing.expect(!traits[0].from_marker);
+    try testing.expect(traits[1].from_marker);
+    try testing.expectEqualDeep(field.written, ast.typeArgs(traits[1].ref.args)[0]);
+}
+
+test "site annotations retain typed field defaults and named or positional metadata" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "t.lin", .text =
+        \\@derive(cli.Arguments)
+        \\@cli.about("Train XOR")
+        \\struct Options {
+        \\    @cli.option("--steps", short: "-n", min: 1)
+        \\    steps: UInt64 = 150,
+        \\    @cli(option = "--device", aliases = [("--cpu", .Cpu), ("--gpu", .Gpu)])
+        \\    device: Device = .Cpu,
+        \\    @cli.positional
+        \\    inputs: Option[(Bit, Bit)],
+        \\}
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(usize, 0), sink.items().len);
+    const d = for (0..ast.declCount()) |i| {
+        const id = node.DeclId.at(@intCast(i));
+        if (ast.declTag(id) == .struct_) break id;
+    } else return error.TestUnexpectedResult;
+    const attributes = ast.siteAnnotations(ast.declAnnotationRange(d));
+    try testing.expectEqual(@as(usize, 1), attributes.len);
+    try testing.expectEqualStrings("cli", ast.tokenText(attributes[0].namespace));
+    try testing.expectEqualStrings("about", ast.tokenText(attributes[0].name));
+    const fields = ast.declFields(d);
+    try testing.expectEqual(@as(usize, 3), fields.len);
+    const option = ast.siteAnnotations(fields[0].annotations)[0];
+    try testing.expectEqualStrings("option", ast.tokenText(option.name));
+    const args = ast.annotationArguments(option);
+    try testing.expectEqual(@as(usize, 3), args.len);
+    try testing.expectEqual(TokenId.none, args[0].name);
+    try testing.expectEqualStrings("short", ast.tokenText(args[1].name));
+    try testing.expectEqualStrings("min", ast.tokenText(args[2].name));
+    try testing.expectEqual(node.Expr.Tag.int_literal, ast.exprTag(fields[0].default_value));
+    const compact = ast.siteAnnotations(fields[1].annotations)[0];
+    try testing.expectEqual(TokenId.none, compact.name);
+    try testing.expectEqualStrings("aliases", ast.tokenText(ast.annotationArguments(compact)[1].name));
+    try testing.expectEqualStrings("positional", ast.tokenText(ast.siteAnnotations(fields[2].annotations)[0].name));
+    try testing.expectEqual(ExprId.none, fields[2].default_value);
+
+    var prefix = try Modules.initPrefix(gpa, &sink, &interner, &ast);
+    defer prefix.deinit();
+    const cloned = prefix.view();
+    try expectSourcePrefix(&ast, &cloned);
 }

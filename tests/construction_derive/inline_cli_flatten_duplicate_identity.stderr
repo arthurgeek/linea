@@ -1,0 +1,7 @@
+error[T-Derive]: flattened CLI field identity 'count' is already declared
+  --> tests/construction_derive/inline_cli_flatten_duplicate_identity.lin:12:5
+   |
+6  |     count: UInt64 = 0,
+   |     ----- the enclosing schema already declares this argument here
+12 |     count: UInt64 = 0,
+   |     ^^^^^ this flattened schema conflicts with the earlier declaration

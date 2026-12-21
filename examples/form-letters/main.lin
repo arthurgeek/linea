@@ -49,16 +49,16 @@ test "an order with a count in words is refused" {
 // error in a `LetterError` through the derived `From` implementations: a decode
 // error in `Orders`, a refused allocation in `Allocation`, and a failed print in
 // `Output`.
-@derive(Release, From[json.DecodeError[mem.SystemAllocator]], From[mem.Oom], From[io.IoError])
+@derive(Release)
 enum LetterError {
     // `Orders` holds why the order list did not decode, such as
     // `wrong kind of value at $[1]["count"]`.
-    Orders(json.DecodeError),
+    Orders(@from json.DecodeError[mem.SystemAllocator]),
     Unclosed,
     // `Missing(field)` reports a placeholder that names no field of an order.
     Missing(Str),
-    Allocation(mem.Oom),
-    Output(io.IoError),
+    Allocation(@from mem.Oom),
+    Output(@from io.IoError),
 }
 
 // Display writes the error as a sentence, which is how `main` reports it. A

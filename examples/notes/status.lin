@@ -1,27 +1,17 @@
+import std.text
 import std.fmt
 import std.io
 import std.json
 import std.testing
 
 // The lifecycle status of a note.
-@(copyable, derive(Debug, Equatable, Release))
+@(copyable, derive(Debug, Equatable, Release, text.Parse))
 pub enum Status {
     Open,
     Done,
 }
 
 impl Status {
-    // Parse status from string: "open" or "done" (case-insensitive).
-    pub fn parse(text: Str) -> Option[Status] {
-        if text.equals_ascii_folded("open") {
-            .Some(.Open)
-        } else if text.equals_ascii_folded("done") {
-            .Some(.Done)
-        } else {
-            .None
-        }
-    }
-
     // Return the canonical lowercase representation.
     pub fn as_str(self: Self) -> Str {
         match read self {
@@ -31,11 +21,11 @@ impl Status {
     }
 
     test "status parses case insensitively and serializes" {
-        testing.assert_eq(Status.parse("open"), Option.Some(Status.Open), "open was not parsed")?
-        testing.assert_eq(Status.parse("OPEN"), Option.Some(Status.Open), "uppercase OPEN was not parsed")?
-        testing.assert_eq(Status.parse("done"), Option.Some(Status.Done), "done was not parsed")?
-        testing.assert_eq(Status.parse("Done"), Option.Some(Status.Done), "capitalized Done was not parsed")?
-        testing.assert(Status.parse("unknown").is_none(), "invalid status was accepted")?
+        testing.assert_eq("open".parse[Status]().unwrap(), Status.Open, "open was not parsed")?
+        testing.assert_eq("OPEN".parse[Status]().unwrap(), Status.Open, "uppercase OPEN was not parsed")?
+        testing.assert_eq("done".parse[Status]().unwrap(), Status.Done, "done was not parsed")?
+        testing.assert_eq("Done".parse[Status]().unwrap(), Status.Done, "capitalized Done was not parsed")?
+        testing.assert("unknown".parse[Status]().is_err(), "invalid status was accepted")?
 
         testing.assert_eq(Status.Open.as_str(), "open", "open serialized incorrectly")?
         testing.assert_eq(Status.Done.as_str(), "done", "done serialized incorrectly")?
@@ -60,9 +50,9 @@ impl[A: Allocator] json.Decode[A] for Status {
         let text = value.as_str() else {
             return .Err(json.DecodeError.failure_in(allocator, .WrongKind))
         }
-        match Status.parse(text) {
-            Some(status) => .Ok(status),
-            None => .Err(json.DecodeError.failure_in(allocator, .OutOfRange)),
+        match text.parse[Status]() {
+            Ok(status) => .Ok(status),
+            Err(_) => .Err(json.DecodeError.failure_in(allocator, .OutOfRange)),
         }
     }
 

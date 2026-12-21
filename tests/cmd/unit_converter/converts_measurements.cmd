@@ -32,6 +32,11 @@ exits with 0.
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
 
 A value the parse refuses is reported with the help of its command, and the
 program exits with 64.
@@ -41,12 +46,22 @@ program exits with 64.
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units length 5 km
   error: missing required argument 'to'
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
 
 A value the parse accepts but the conversion cannot use is reported the same
@@ -58,22 +73,84 @@ conversion; after `--` every word is a value, so `--` changes nothing here.
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units temperature -300 C K
   error: no temperature is below absolute zero
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units temperature -- -300 C K
   error: no temperature is below absolute zero
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units weight 3 kg ft
   error: weight units are g, kg, oz and lb
   usage: unit_converter weight <value> <from> <to>
   
   convert g, kg, oz or lb
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
+
+The opt-in adapters share the command schema and partial parser. An explicit
+executable name lets a completion script register the name this test built.
+
+  $ ./units --generate-completions fish units > units.fish
+  $ tail -n 1 units.fish
+  complete -c 'units' -f -a '(__linea_756e697473_complete)'
+  $ ./units --generate-completions bash units > units.bash
+  $ tail -n 1 units.bash
+  complete -o filenames -F _linea_756e697473_complete -- 'units'
+  $ ./units --generate-completions zsh units > units.zsh
+  $ tail -n 1 units.zsh
+  compdef _linea_756e697473_complete 'units'
+  $ ./units --complete le | tr '\000' '\n'
+  none
+  length
+  $ ./units --complete '' length | tr '\000' '\n'
+  files
+  --help
+  -h
+  $ ./units --complete '--' length -- | tr '\000' '\n'
+  files
+  $ ./units --complete '' length 5 km mi | tr '\000' '\n'
+  none
+  --help
+  -h
+  $ ./units --generate-completions unknown
+  error: expected fish, bash or zsh
+  [64]
+  $ ./units --generate-completions fish ''
+  error: completion requires a nonempty executable name
+  [64]
+  $ ./units --generate-completions fish "$(printf '\377')"
+  error: argument 3 is not valid UTF-8
+  [64]
+  $ ./units --complete '' "$(printf '\377')"
+  [64]
+  $ ./units --hlep 2> typo.err
+  [64]
+  $ head -n 2 typo.err
+  error: unrecognized option '--hlep'
+  Did you mean '--help'?

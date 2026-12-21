@@ -1,0 +1,11 @@
+import std.cli
+
+fn main() -> UInt8 {
+    defer var command = cli.Command.new("tool")
+    let repeated = &command.typed_repeated_option[UInt64]("item", "--item").unwrap()
+    let input = ["--item", "1", "--item", "2"]
+    var cursor = cli.ArgCursor.from_slice(input.as_slice())
+    defer let matches = command.parse(&cursor).unwrap()
+    let _ = matches.value(repeated)
+    0
+}

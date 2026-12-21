@@ -595,6 +595,7 @@ pub const DeriveTrait = struct {
     tokens: TokenRange,
     /// What the item writes after its traits, shared by every trait it names.
     clause: DeriveClause = .{},
+    from_marker: bool = false,
 };
 
 /// The clause a `derive(...)` item writes after its traits, which decides the
@@ -960,8 +961,46 @@ pub const TypeRef = struct {
     };
 };
 
+/// Metadata attached to a declaration or member. The schema's namespace and
+/// member name are written tokens; its argument values remain ordinary source
+/// expressions for the consuming derive to validate and resolve.
+pub const Annotation = struct {
+    namespace: TokenId,
+    name: TokenId = .none,
+    arguments: AnnotationArgumentRange = .empty,
+    tokens: TokenRange,
+};
+
+pub const AnnotationArgument = struct {
+    name: TokenId = .none,
+    value: ExprId,
+};
+
+pub const AnnotationRange = struct {
+    start: u32,
+    end: u32,
+
+    pub const empty: AnnotationRange = .{ .start = 0, .end = 0 };
+    pub fn len(self: AnnotationRange) u32 {
+        return self.end - self.start;
+    }
+};
+
+pub const AnnotationArgumentRange = struct {
+    start: u32,
+    end: u32,
+
+    pub const empty: AnnotationArgumentRange = .{ .start = 0, .end = 0 };
+    pub fn len(self: AnnotationArgumentRange) u32 {
+        return self.end - self.start;
+    }
+};
+
 pub const Field = struct {
     name: TokenId = .none,
+    from_marker: TokenId = .none,
+    annotations: AnnotationRange = .empty,
+    default_value: ExprId = .none,
     /// Which type the name names is a question about names, so the parser
     /// records what was written and the checker answers it -- the same division
     /// a parameter's annotation already makes.
@@ -984,6 +1023,8 @@ pub const Field = struct {
 /// One alternative of an enum.
 pub const Variant = struct {
     name: TokenId,
+    display: ExprId = .none,
+    display_marker: TokenId = .none,
     /// What it carries. Empty where it carries nothing.
     fields: FieldRange = .{ .start = 0, .end = 0 },
 };
@@ -1027,6 +1068,7 @@ pub const Origin = enum { written, external, provided };
 /// statements and blocks, because a declaration is not an expression: it
 /// introduces a name and has no value.
 pub const Decl = struct {
+    annotations: AnnotationRange = .empty,
     tag: Tag,
     /// The `fn` keyword.
     main_token: TokenId,

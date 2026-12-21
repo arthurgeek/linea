@@ -1,0 +1,1936 @@
+// A reusable SQLite wrapper. The library is the only code a dependent
+// application needs to trust with C: every `extern` declaration is private
+// to this file, and the rest of the program works with the linear types
+// `Database` and `Statement` and the value error `Error`.
+//
+// What this library does not do:
+// - no named parameters, and no column names;
+// - no `reset`, so a compiled statement is run once and finished;
+// - no busy handler beyond `wait_when_busy`;
+// - no backup, user functions or extensions.
+//
+// A connection may be used by one thread at a time, and a program that reads
+// and writes from several threads opens one connection for each. `open`
+// refuses with `SingleThreaded` when the linked SQLite was compiled with
+// `SQLITE_THREADSAFE=0`, which is unsafe to call from more than one thread
+// even with a connection per thread. The builds macOS and the common Linux
+// distributions ship are compiled with 1 or 2, and both are safe for that.
+import std.ffi
+import std.fmt
+import std.fs
+import std.mem
+import std.testing
+import std.time
+
+use mem.Lender
+
+// A `sqlite3 *` connection pointer C allocated. `@opaque` keeps the address
+// inside this module, and `@linear` makes every connection reach
+// `sqlite3_close_v2`. A handle is not `Shareable`, and this one is not marked
+// `@shareable`: SQLite rewrites a connection's error message on every call,
+// so two threads reading one connection would race on it. A program keeps its
+// `Database` in one task, or in an owning task its other tasks call.
+@(opaque, linear)
+type DatabaseHandle = UInt64
+
+// A `sqlite3_stmt *` statement pointer C allocated. Every prepared statement
+// must reach `sqlite3_finalize`.
+@(opaque, linear)
+type StatementHandle = UInt64
+
+// Native managed-transaction observation state. Its storage belongs to the
+// exclusive Database loan; the authorizer does not retain its address.
+@(opaque, linear)
+type GuardHandle = UInt64
+
+// `sqlite3_open_v2` writes the new `sqlite3 *` into `database` even when
+// opening fails, so the address arrives as a `UInt64` and is wrapped in
+// `DatabaseHandle` once checked against zero.
+extern fn sqlite3_open_v2(filename: ffi.CText, inout database: UInt64, flags: Int32, vfs: UInt64) -> Int32
+
+// `sink` hands the connection handle to C for good. `sqlite3_close_v2` closes
+// the connection, or marks it to close as soon as its last statement finishes.
+extern fn sqlite3_close_v2(sink database: DatabaseHandle) -> Int32
+
+// `read` promises C only reads the connection, and `where borrows(database)`
+// ties the returned `CText` to the connection's lifetime. SQLite rewrites the
+// sentence on the next call on the connection, so `message` copies it at once.
+extern fn sqlite3_errmsg(read database: DatabaseHandle) -> ffi.CText where borrows(database)
+
+// `sqlite3_errcode` returns the result code of the most recent call on
+// `database`, which is `SQLITE_NOMEM` after a column read ran out of memory.
+extern fn sqlite3_errcode(read database: DatabaseHandle) -> Int32
+
+// `sqlite3_threadsafe` returns the `SQLITE_THREADSAFE` the library was
+// compiled with: 0 when it takes no locks of its own, 1 or 2 when separate
+// connections may be used from separate threads at once.
+extern fn sqlite3_threadsafe() -> Int32
+
+// The SQLite this library links is the one every test runs against, so
+// this checks that a connection per thread is safe there.
+test "the linked sqlite allows a connection per thread" {
+    testing.assert(sqlite3_threadsafe() != 0, "the linked SQLite was compiled with SQLITE_THREADSAFE=0")?
+    .Ok(())
+}
+
+// Taken without `read`, a handle parameter lends the object to C as `inout`
+// does: the connection must sit in a place that may change, and any `CText`
+// borrowed from it earlier ends before the call.
+extern fn sqlite3_busy_timeout(database: DatabaseHandle, milliseconds: Int32) -> Int32
+
+extern fn sqlite3_get_autocommit(read database: DatabaseHandle) -> Int32
+
+extern fn sqlite_shim_guard_start(database: DatabaseHandle, inout guard: UInt64) -> Int32
+
+extern fn sqlite_shim_guard_end(database: DatabaseHandle) -> Int32
+
+extern fn sqlite_shim_guard_release(sink guard: GuardHandle)
+
+extern fn sqlite_shim_guard_failure_code(read guard: GuardHandle) -> Int32
+
+extern fn sqlite_shim_guard_failure_message(read guard: GuardHandle) -> ffi.CText where borrows(guard)
+
+extern fn sqlite_shim_guard_exec(database: DatabaseHandle, read guard: GuardHandle, sql: ffi.CText) -> Int32
+
+extern fn sqlite_shim_guard_prepare(read database: DatabaseHandle, read guard: GuardHandle, sql: ffi.Bytes, length: Int32, inout statement: UInt64, inout unused: Int32) -> Int32
+
+extern fn sqlite_shim_guard_step(statement: StatementHandle, read guard: GuardHandle) -> Int32
+
+extern fn sqlite_shim_guard_finalize(sink statement: StatementHandle, read guard: GuardHandle) -> Int32
+
+// The shim uses a negative code outside SQLite's result-code domain when a
+// previous implicit rollback prevents any further statement execution.
+let managed_rollback: Int32 = -100
+
+extern fn sqlite3_exec(database: DatabaseHandle, sql: ffi.CText, callback: UInt64, context: UInt64, message: UInt64) -> Int32
+
+extern fn sqlite3_changes64(read database: DatabaseHandle) -> Int64
+
+// Preparing a statement changes nothing on the connection but its last error
+// sentence, which `message` copies as soon as it is set. Taking the connection
+// as `read` lets a `Statement` observe its `Database` while others are prepared
+// on it.
+extern fn sqlite_shim_prepare(read database: DatabaseHandle, sql: ffi.Bytes, length: Int32, inout statement: UInt64, inout unused: Int32) -> Int32
+
+extern fn sqlite_shim_bind_text(statement: StatementHandle, index: Int32, text: ffi.Bytes, length: Int32) -> Int32
+
+extern fn sqlite_shim_bind_blob(statement: StatementHandle, index: Int32, bytes: ffi.Bytes, length: Int32) -> Int32
+
+extern fn sqlite3_bind_null(statement: StatementHandle, index: Int32) -> Int32
+
+extern fn sqlite3_bind_double(statement: StatementHandle, index: Int32, value: Float64) -> Int32
+
+extern fn sqlite3_bind_parameter_count(read statement: StatementHandle) -> Int32
+
+extern fn sqlite3_bind_int64(statement: StatementHandle, index: Int32, value: Int64) -> Int32
+
+extern fn sqlite3_step(statement: StatementHandle) -> Int32
+
+extern fn sqlite3_column_type(read statement: StatementHandle, column: Int32) -> Int32
+
+// The bytes `sqlite3_column_text` points at live inside the statement until
+// the next `step` or `finish`, which `where borrows(statement)` states.
+extern fn sqlite3_column_text(read statement: StatementHandle, column: Int32) -> ffi.CText where borrows(statement)
+
+extern fn sqlite3_column_bytes(read statement: StatementHandle, column: Int32) -> Int32
+
+extern fn sqlite3_column_count(read statement: StatementHandle) -> Int32
+
+// `sqlite3_data_count` answers how many columns the current row holds, and 0
+// when no row is current: before the first `step`, and once `step` has
+// answered `false` or failed. SQLite defines a column read only while a row is
+// current, so every column read checks this first.
+extern fn sqlite3_data_count(read statement: StatementHandle) -> Int32
+
+extern fn sqlite3_column_int64(read statement: StatementHandle, column: Int32) -> Int64
+
+extern fn sqlite3_column_double(read statement: StatementHandle, column: Int32) -> Float64
+
+extern fn sqlite_shim_column_blob(read statement: StatementHandle, column: Int32) -> ffi.CText where borrows(statement)
+
+extern fn sqlite3_finalize(sink statement: StatementHandle) -> Int32
+
+let ok: Int32 = 0
+
+let row: Int32 = 100
+
+let done: Int32 = 101
+
+// `SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE`.
+let read_write_create: Int32 = 6
+
+// `SQLITE_OPEN_URI`, which reads the filename as a `file:` URI.
+let uri_filename: Int32 = 64
+
+// `SQLITE_NOMEM`.
+let out_of_memory: Int32 = 7
+
+// `SQLITE_NULL`.
+let null_type: Int32 = 5
+
+@(copyable, derive(Equatable, Debug, Display, Release))
+pub enum ColumnKind {
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Null,
+}
+
+// SQLite takes byte lengths and parameter or column indices as signed 32-bit
+// integers.
+let max_int32_length: UInt64 = 2147483647
+
+let max_int32_index: UInt32 = 2147483647
+
+// Why SQLite, or this wrapper, refused an operation. `Refused` carries a
+// `String` copied from `sqlite3_errmsg` when the failure happened, so the
+// sentence outlives the connection or statement that produced it.
+@derive(Debug, Release)
+pub enum Error {
+    Refused(Int32, String[mem.SystemAllocator]),
+    NullColumn(UInt32),
+    ColumnType(UInt32, ColumnKind, ColumnKind),
+    ColumnCount(UInt64, UInt64),
+    UnknownColumnType(Int32),
+    NaNParameter(UInt32),
+    NotUtf8(UInt32),
+    InteriorNul(UInt64),
+    TooLong,
+    InvalidParameter(UInt32),
+    ParameterCount(UInt64, UInt64),
+    InvalidColumn(UInt32),
+    NoRow,
+    OutOfMemory,
+    TrailingSql,
+    EmptySql,
+    SingleThreaded,
+    InvalidName,
+    TransactionRolledBack,
+    RecoveryRequired,
+}
+
+impl Display for Error {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        match read self {
+            Refused(code, message) => {
+                if message.length() == 0 {
+                    "(SQLite code {code})".fmt(&w)
+                } else {
+                    "{message.view()} (SQLite code {code})".fmt(&w)
+                }
+            },
+            NullColumn(column) => "column {column} is NULL".fmt(&w),
+            ColumnType(column, expected, actual) => "column {column} expects {expected}, got {actual}".fmt(&w),
+            ColumnCount(expected, actual) => "record expects {expected} columns, got {actual}".fmt(&w),
+            UnknownColumnType(code) => "unknown SQLite column type {code}".fmt(&w),
+            NaNParameter(parameter) => "parameter {parameter} is NaN, which SQLite would convert to NULL".fmt(&w),
+            NotUtf8(column) => "column {column} is not UTF-8 text".fmt(&w),
+            InteriorNul(offset) => "the text holds a NUL byte at {offset}".fmt(&w),
+            TooLong => "the text exceeds SQLite's 32-bit limit".fmt(&w),
+            InvalidParameter(parameter) => "parameter {parameter} is out of bounds (parameter index must be in 1..2147483647)".fmt(&w),
+            ParameterCount(expected, supplied) => "statement expects {expected} parameters, got {supplied}".fmt(&w),
+            InvalidColumn(column) => "column {column} is out of bounds".fmt(&w),
+            NoRow => "no row is current: read a column after `step` answers `true`".fmt(&w),
+            OutOfMemory => "out of memory".fmt(&w),
+            TrailingSql => "prepare takes one statement, and text follows it".fmt(&w),
+            EmptySql => "the SQL string contains no statement".fmt(&w),
+            SingleThreaded => "the linked SQLite was compiled with SQLITE_THREADSAFE=0".fmt(&w),
+            InvalidName => "an in-memory database name holds only ASCII letters, digits, `-` and `_`".fmt(&w),
+            TransactionRolledBack => "SQLite already rolled back the managed transaction".fmt(&w),
+            RecoveryRequired => "connection recovery failed; close the database before continuing".fmt(&w),
+        }
+    }
+}
+
+fn said(text: ffi.CText) -> String[mem.SystemAllocator] {
+    match text.to_owned() {
+        Ok(owned) => owned,
+        Err(failure) => {
+            failure.release()
+            String.new()
+        },
+    }
+}
+
+impl From[mem.Oom] for Error {
+    fn from(sink source: mem.Oom) -> Error {
+        let _ = source
+        .OutOfMemory
+    }
+}
+
+impl From[Error] for Error {
+    fn from(sink source: Error) -> Error {
+        source
+    }
+}
+
+// Values bound separately from SQL text. SQLite copies text and blob bytes.
+@copyable
+pub enum Parameter {
+    Text(Str),
+    Integer(Int64),
+    Real(Float64),
+    Blob(mem.Slice[UInt8]),
+    Null,
+}
+
+// The operation and cleanup results are retained independently.
+@derive(Release, Debug)
+pub enum TransactionError[E: Release] {
+    Begin(Error),
+    GuardStart(Error, Option[Error]),
+    GuardStartAndRestore(Error, Error, Option[Error]),
+    Body(E, Option[Error]),
+    BodyAndGuardEnd(E, Error, Option[Error]),
+    GuardEnd(Error, Option[Error]),
+    Commit(Error, Option[Error]),
+    Aborted(Error, Option[E], Option[Error]),
+}
+
+// A connection to a SQLite database file, or to one in memory. It must be
+// closed.
+@(opaque, linear)
+struct Database {
+    handle: DatabaseHandle,
+    guard: Option[GuardHandle],
+    recovery_required: Bool,
+}
+
+// The callback receives a private, scoped capability rather than the
+// replaceable connection owner. The scope observation makes Transaction
+// non-Owned; no caller can construct, close, or release one.
+@(opaque, linear)
+struct Transaction {
+    database: Database,
+    scope: borrow UInt64,
+}
+
+impl Release for GuardHandle {
+    fn release(sink self: Self) {
+        sqlite_shim_guard_release(self)
+    }
+}
+
+// One compiled SQL statement, stepped a row at a time. It must be finished.
+// `database` observes the connection the statement was prepared on, so while
+// the statement is open the connection cannot be closed or released, or passed
+// to `execute` or `wait_when_busy`.
+@(opaque, linear)
+struct Statement {
+    handle: StatementHandle,
+    database: borrow Database,
+}
+
+impl Database {
+    // Open `filename_text` with the `sqlite3_open_v2` flags `flags`.
+    fn open_flagged(filename_text: Str, flags: Int32) -> Result[Database, Error] {
+        if sqlite3_threadsafe() == 0 {
+            return .Err(.SingleThreaded)
+        }
+        let filename = ffi.CString.open(filename_text) else |failure| {
+            return .Err(match failure {
+                InteriorNul(offset) => .InteriorNul(offset),
+                Allocation(_) => .OutOfMemory,
+            })
+        }
+        var address: UInt64 = 0
+        let code = sqlite3_open_v2(filename.text(), &address, flags, 0)
+        filename.release()
+        if address == 0 {
+            return .Err(.OutOfMemory)
+        }
+        let database = Database { handle = DatabaseHandle(address), guard = .None, recovery_required = false }
+        if code != ok {
+            let message = database.message()
+            database.release()
+            return .Err(.Refused(code, message))
+        }
+        .Ok(database)
+    }
+
+    // Open the database file at `path` for reading and writing, creating it
+    // if it does not exist.
+    pub fn open(path: Str) -> Result[Database, Error] {
+        Database.open_flagged(path, read_write_create)
+    }
+
+    test "open creates a file database and waits when busy" {
+        let stamp = time.now().nanoseconds()
+        defer let path_text = fmt.render_owned("/tmp/linea-sqlite-{stamp}.db").unwrap()
+        let path = fs.Path.from_str(path_text.view()).unwrap()
+        var database = Database.open(path_text.view()).unwrap()
+        &database.wait_when_busy(2000).unwrap()
+        &database.execute("CREATE TABLE items (name TEXT NOT NULL); INSERT INTO items VALUES ('notebook');").unwrap()
+        database.close()
+        match fs.remove_file(path) { _ => () }
+        .Ok(())
+    }
+
+    // Open the in-memory database `name`. Every connection this process
+    // opens with the same name reaches the same database, which the first
+    // creates and which is gone once the last is closed. The connections
+    // share one cache, so a connection reading a table makes another writing
+    // it fail with `SQLITE_LOCKED` at once rather than wait. `name` is
+    // written into a `file:` URI, so it holds only ASCII letters, digits,
+    // `-` and `_`.
+    pub fn open_in_memory(name: Str) -> Result[Database, Error] {
+        if name.length() == 0 {
+            return .Err(.InvalidName)
+        }
+        for at in 0..name.length() {
+            let byte = name.byte(at).unwrap()
+            let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+            let digit = byte >= 48 && byte <= 57
+            if !(letter || digit || byte == 45 || byte == 95) {
+                return .Err(.InvalidName)
+            }
+        }
+        defer let uri = fmt.render_owned("file:{name}?mode=memory&cache=shared") else |_| {
+            return .Err(.OutOfMemory)
+        }
+        Database.open_flagged(uri.view(), read_write_create + uri_filename)
+    }
+
+    test "open_in_memory starts an empty database" {
+        defer var database = Database.open_in_memory("starts-empty").unwrap()
+        testing.assert_eq(database.changes(), Int64(0), "a fresh database reported changes")?
+        .Ok(())
+    }
+
+    test "connections opened with one name share the database" {
+        defer var writer = Database.open_in_memory("shared_by_name").unwrap()
+        &writer.execute("CREATE TABLE items (name TEXT NOT NULL); INSERT INTO items VALUES ('notebook');").unwrap()
+        defer var reader = Database.open_in_memory("shared_by_name").unwrap()
+        defer var count = reader.prepare("SELECT COUNT(*) FROM items").unwrap()
+        testing.assert(&count.step().unwrap(), "COUNT answered no row")?
+        testing.assert_eq(count.integer(0).unwrap(), Int64(1), "the second connection did not see the first one's row")?
+        .Ok(())
+    }
+
+    test "a name outside letters digits dashes and underscores is refused" {
+        for read name in ["", "a?b", "a/b", "a b", "a%20b"] {
+            let refused = match Database.open_in_memory(name) {
+                Ok(database) => {
+                    database.close()
+                    false
+                },
+                Err(error) => {
+                    let invalid = match read error {
+                        InvalidName => true,
+                        _ => false,
+                    }
+                    error.release()
+                    invalid
+                },
+            }
+            testing.assert(refused, "an in-memory database name that is not a plain word was accepted")?
+        }
+        .Ok(())
+    }
+
+    fn message(self: Self) -> String[mem.SystemAllocator] {
+        said(sqlite3_errmsg(self.handle))
+    }
+
+    fn refused(self: Self, code: Int32) -> Error {
+        if code == managed_rollback {
+            return .TransactionRolledBack
+        }
+        match read self.guard {
+            Some(guard) => {
+                // A finalize can change SQLite's last error. The guard copied
+                // the first implicit rollback's cause before that happened.
+                if sqlite_shim_guard_failure_code(guard) == code {
+                    return .Refused(code, said(sqlite_shim_guard_failure_message(guard)))
+                }
+            },
+            None => (),
+        }
+        .Refused(code, self.message())
+    }
+
+    fn ensure_usable(self: Self) -> Result[(), Error] {
+        if self.recovery_required {
+            return .Err(.RecoveryRequired)
+        }
+        match read self.guard {
+            Some(guard) => {
+                if sqlite_shim_guard_failure_code(guard) != ok {
+                    return .Err(.TransactionRolledBack)
+                }
+            },
+            None => (),
+        }
+        .Ok(())
+    }
+
+    // These read-only observations remain available even on a poisoned
+    // connection. All SQL execution and preparation require a usable one.
+    pub fn is_autocommit(self: Self) -> Bool {
+        sqlite3_get_autocommit(self.handle) != 0
+    }
+
+    pub fn requires_recovery(self: Self) -> Bool {
+        self.recovery_required
+    }
+
+    // Wait up to `milliseconds` when another connection, in this process or
+    // another, holds the lock on the database a write needs, instead of
+    // failing at once with `SQLITE_BUSY`.
+    pub fn wait_when_busy(inout self: Self, milliseconds: Int32) -> Result[(), Error] {
+        self.ensure_usable()?
+        let code = sqlite3_busy_timeout(self.handle, milliseconds)
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
+    test "wait_when_busy sets the timeout" {
+        defer var database = Database.open_in_memory("wait_when_busy_sets_the_timeout").unwrap()
+        &database.wait_when_busy(1000).unwrap()
+        .Ok(())
+    }
+
+    // Run every semicolon-separated SQL statement in `sql`. Parameters are not
+    // bound and any result rows are ignored.
+    pub fn execute(inout self: Self, sql: Str) -> Result[(), Error] {
+        self.ensure_usable()?
+        &self.execute_sql(sql, guarded: true)
+    }
+
+    // Recovery executes ROLLBACK even if a failed guard restoration poisoned
+    // the connection. The public execution path never bypasses admission.
+    fn execute_sql(inout self: Self, sql: Str, guarded: Bool) -> Result[(), Error] {
+        if sql.length() > max_int32_length {
+            return .Err(.TooLong)
+        }
+        let script = ffi.CString.open(sql) else |failure| {
+            return .Err(match failure {
+                InteriorNul(offset) => .InteriorNul(offset),
+                Allocation(_) => .OutOfMemory,
+            })
+        }
+        let code = if guarded {
+            match read self.guard {
+                Some(guard) => sqlite_shim_guard_exec(self.handle, guard, script.text()),
+                None => sqlite3_exec(self.handle, script.text(), 0, 0, 0),
+            }
+        } else {
+            sqlite3_exec(self.handle, script.text(), 0, 0, 0)
+        }
+        script.release()
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
+    test "execute runs a script of several statements" {
+        defer var database = Database.open_in_memory("execute_runs_a_script_of_several_statements").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (10); INSERT INTO t VALUES (20);").unwrap()
+        defer var count = database.prepare("SELECT SUM(n) FROM t").unwrap()
+        testing.assert(&count.step().unwrap(), "SUM answered no row")?
+        testing.assert_eq(count.integer(0).unwrap(), Int64(30), "script statements did not all run")?
+        .Ok(())
+    }
+
+    // Compile one SQL statement. If `sql` holds a second statement after the
+    // first, the compiled statement is finished and `TrailingSql` is returned.
+    // The statement borrows the database until it is finished; several
+    // statements may be open on one database at once.
+    pub fn prepare(self: Self, sql: Str) -> Result[Statement, Error] where borrows(.Ok: self) {
+        self.ensure_usable()?
+        if sql.length() > max_int32_length {
+            return .Err(.TooLong)
+        }
+        var address: UInt64 = 0
+        var unused: Int32 = 0
+        let code = match read self.guard {
+            Some(guard) => sqlite_shim_guard_prepare(self.handle, guard, ffi.bytes(sql), Int32(sql.length()), &address, &unused),
+            None => sqlite_shim_prepare(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, &unused),
+        }
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        if address == 0 {
+            return .Err(.EmptySql)
+        }
+        let statement = Statement { handle = StatementHandle(address), database = borrow self }
+        if unused < 0 || UInt64(unused) > sql.length() {
+            statement.finish()
+            return .Err(.TrailingSql)
+        }
+        let rest = sql.slice(sql.length() - UInt64(unused), sql.length()).unwrap()
+        if rest.trim_ascii().length() != 0 {
+            statement.finish()
+            return .Err(.TrailingSql)
+        }
+        .Ok(statement)
+    }
+
+    // This owns one transaction over the exclusive connection loan. The
+    // authorizer denies explicit transaction control and guarded operations
+    // stop after SQLite implicitly rolls back. Cleanup failure poisons the
+    // connection until its owner closes it.
+    pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout connection: Transaction) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
+        let _ = &self.execute("BEGIN") else |error| {
+            return .Err(.Begin(error))
+        }
+        let _ = &self.start_guard() else |error| {
+            let restored = &self.end_guard()
+            let rollback = &self.rollback_failure()
+            return match restored {
+                Ok(_) => .Err(.GuardStart(error, rollback)),
+                Err(restoration) => .Err(.GuardStartAndRestore(error, restoration, rollback)),
+            }
+        }
+        // The body may refuse, but both paths return normally to this
+        // scope. No fallible operation separates moving the owner out and
+        // restoring it; only this module can take the capability apart.
+        let scope = UInt64(0)
+        var connection = Transaction { database = self, scope = borrow scope }
+        let outcome = &body(&connection)
+        let Transaction { database, scope: _ } = connection
+        self = database
+        let aborted = self.first_rollback()
+        let restored = &self.end_guard()
+        match aborted {
+            Some(first) => {
+                let body_error: Option[E] = match outcome {
+                    Ok(value) => {
+                        value.release()
+                        .None
+                    },
+                    Err(error) => .Some(error),
+                }
+                let recovery: Option[Error] = match restored {
+                    Ok(_) => .None,
+                    Err(error) => .Some(error),
+                }
+                // The guard prevented every subsequent statement after the
+                // implicit rollback, so no new transaction could have begun.
+                return .Err(.Aborted(first, body_error, recovery))
+            },
+            None => (),
+        }
+        let _ = restored else |error| {
+            let rollback = &self.rollback_failure()
+            return match outcome {
+                Ok(value) => {
+                    value.release()
+                    .Err(.GuardEnd(error, rollback))
+                },
+                Err(body_error) => .Err(.BodyAndGuardEnd(body_error, error, rollback)),
+            }
+        }
+        let value = outcome else |error| {
+            let rollback = &self.rollback_failure()
+            return .Err(.Body(error, rollback))
+        }
+        let _ = &self.execute("COMMIT") else |error| {
+            value.release()
+            let rollback = &self.rollback_failure()
+            return .Err(.Commit(error, rollback))
+        }
+        if !self.is_autocommit() {
+            self.recovery_required = true
+            value.release()
+            let rollback = &self.rollback_failure()
+            return .Err(.Commit(.RecoveryRequired, rollback))
+        }
+        .Ok(value)
+    }
+
+    fn start_guard(inout self: Self) -> Result[(), Error] {
+        var address: UInt64 = 0
+        let code = sqlite_shim_guard_start(self.handle, &address)
+        if address == 0 {
+            return .Err(.OutOfMemory)
+        }
+        let previous = mem.replace(&self.guard, Option.Some(GuardHandle(address)))
+        previous.release()
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
+    fn first_rollback(self: Self) -> Option[Error] {
+        match read self.guard {
+            Some(guard) => {
+                let code = sqlite_shim_guard_failure_code(guard)
+                if code != ok {
+                    return .Some(.Refused(code, said(sqlite_shim_guard_failure_message(guard))))
+                }
+                if self.is_autocommit() {
+                    return .Some(.TransactionRolledBack)
+                }
+                .None
+            },
+            None => .None,
+        }
+    }
+
+    // The guard's observation storage is independent of the authorizer
+    // context, so it can be released even if restoration is refused.
+    // The private fault switch exercises the ambiguous recovery branch.
+    fn end_guard(inout self: Self, refuse: Bool = false) -> Result[(), Error] {
+        let code = if refuse {
+            Int32(23)
+        } else {
+            sqlite_shim_guard_end(self.handle)
+        }
+        let empty: Option[GuardHandle] = .None
+        let previous = mem.replace(&self.guard, empty)
+        previous.release()
+        if code != ok {
+            self.recovery_required = true
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
+    fn rollback_failure(inout self: Self) -> Option[Error] {
+        // An implicit rollback has already settled the native transaction.
+        if self.is_autocommit() {
+            return .None
+        }
+        match &self.execute_sql("ROLLBACK", guarded: false) {
+            Ok(_) => {
+                if !self.is_autocommit() {
+                    self.recovery_required = true
+                    return .Some(.RecoveryRequired)
+                }
+                .None
+            },
+            Err(error) => {
+                self.recovery_required = true
+                .Some(error)
+            },
+        }
+    }
+
+    test "transaction commits successful work and rolls back a refused operation" {
+        defer var database = Database.open_in_memory("transaction_settlement").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER UNIQUE)").unwrap()
+        var success = |inout connection: Transaction| -> Result[UInt64, Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (1)")?
+            .Ok(1)
+        }
+        testing.assert_eq(&database.transaction(&success).unwrap(), UInt64(1), "successful result")?
+        var failure = |inout connection: Transaction| -> Result[UInt64, Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (2)")?
+            &connection.execute("INSERT INTO t VALUES (1)")?
+            .Ok(2)
+        }
+        let failed = &database.transaction(&failure)
+        let rolled_back = match failed {
+            Err(Body(error, rollback)) => {
+                error.release()
+                let clean = rollback.is_none()
+                rollback.release()
+                clean
+            },
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(_) => false,
+        }
+        testing.assert(rolled_back, "transaction did not report body failure and successful rollback")?
+        defer var count = database.prepare("SELECT COUNT(*) FROM t").unwrap()
+        testing.assert(&count.step().unwrap(), "missing count")?
+        testing.assert_eq(count.integer(0).unwrap(), Int64(1), "failed transaction published a row")
+    }
+
+    test "transaction prevents callback settlement and restores manual transactions" {
+        defer var database = Database.open_in_memory("transaction_guard").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER)").unwrap()
+        for command in ["COMMIT", "ROLLBACK", "SAVEPOINT early"] {
+            var attempt = [command] |inout connection: Transaction| -> Result[(), Error] where carries() {
+                &connection.execute("INSERT INTO t VALUES (4)")?
+                &connection.execute(command)
+            }
+            let refused = &database.transaction(&attempt)
+            let settled = match refused {
+                Err(Body(error, rollback)) => {
+                    let denied = match read error { Refused(code, _) => code == 23, _ => false }
+                    error.release()
+                    let clean = rollback.is_none()
+                    rollback.release()
+                    denied && clean
+                },
+                Err(error) => {
+                    error.release()
+                    false
+                },
+                Ok(_) => false,
+            }
+            testing.assert(settled, "callback transaction control was not denied and rolled back")?
+        }
+        // The guard is removed before both successful commit and rollback.
+        var success = |inout connection: Transaction| -> Result[(), Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (1)")
+        }
+        &database.transaction(&success).unwrap()
+        &database.execute("BEGIN; INSERT INTO t VALUES (2); COMMIT; SAVEPOINT manual; INSERT INTO t VALUES (3); RELEASE manual").unwrap()
+        defer var count = database.prepare("SELECT COUNT(*), SUM(n) FROM t").unwrap()
+        testing.assert(&count.step().unwrap(), "missing result row")?
+        testing.assert_eq(count.get[Int64](0).unwrap(), Int64(3), "a refused callback published a row")?
+        testing.assert_eq(count.get[Int64](1).unwrap(), Int64(6), "guard did not restore manual transactions")?
+    }
+
+    /// Prepare and execute exactly one statement with every parameter bound.
+    pub fn execute_bound[let count: UInt64](inout self: Self, sql: Str, parameters: [Parameter; count]) -> Result[(), Error] {
+        defer var statement = self.prepare(sql)?
+        &statement.bind(parameters)?
+        &statement.run()
+    }
+
+    /// Prepare, bind and decode each row into an owned value. A decoder can
+    /// retain application-specific validation errors through From[Error].
+    pub fn query[T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, mem.SystemAllocator], E] where carries() {
+        self.query_in(mem.system(), sql, parameters, decode)
+    }
+
+    /// Collect rows in the supplied allocator; the decoder owns each row's
+    /// fields independently of the vector.
+    pub fn query_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
+        self.query_with_width_in(allocator, sql, parameters, .None, decode)
+    }
+
+    // The projected width is available before a first row or any execution.
+    // Handwritten query callbacks may deliberately leave it dynamic.
+    fn query_with_width_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], width: Option[UInt64], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
+        defer var statement = self.prepare(sql)?
+        &statement.bind(parameters)?
+        match read width {
+            Some(expected) => {
+                let actual = UInt64(statement.column_count())
+                if actual != expected {
+                    return .Err(E.from(Error.ColumnCount(expected, actual)))
+                }
+            },
+            None => (),
+        }
+        defer var rows: Vec[T, A] = Vec.new_in(allocator)
+        while &statement.step()? {
+            let row = decode(statement)?
+            &rows.push(row).settled()?
+        }
+        .Ok(rows)
+    }
+
+    /// Decode each result row into a record in field declaration order.
+    pub fn query_rows[T: Owned + DecodeRow, let count: UInt64](self: Self, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, mem.SystemAllocator], Error] where carries() {
+        self.query_rows_in(mem.system(), sql, parameters)
+    }
+
+    pub fn query_rows_in[A: Allocator, T: Owned + DecodeRow, let count: UInt64](self: Self, allocator: A, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, A], Error] where carries(.Ok: allocator) {
+        self.query_with_width_in(
+            allocator,
+            sql,
+            parameters,
+            T.expected_columns(),
+            |row| -> Result[T, Error] where carries() {
+                T.decode_row(row)
+            },
+        )
+    }
+
+    test "bound execution checks arity before running and binds mixed values" {
+        defer var database = Database.open_in_memory("bound_execution_checks_arity").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT, n INTEGER)").unwrap()
+        let refused = &database.execute_bound("INSERT INTO t VALUES (?1, ?2)", [Parameter.Text("Ada")])
+        let arity = match refused {
+            Err(ParameterCount(expected, supplied)) => expected == 2 && supplied == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(_) => false,
+        }
+        testing.assert(arity, "wrong parameter count was accepted")?
+        &database.execute_bound("INSERT INTO t VALUES (?1, ?2)", [Parameter.Text("Ada"), .Integer(-42)]).unwrap()
+        defer var select = database.prepare("SELECT name, n FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no inserted row")?
+        defer let name = select.text(0).unwrap()
+        testing.assert_eq(name.view(), "Ada", "text changed")?
+        testing.assert_eq(select.integer(1).unwrap(), Int64(-42), "integer changed")?
+        testing.assert(!&select.step().unwrap(), "refused insert wrote a row")
+    }
+
+    test "prepare refuses a misspelt statement and trailing sql" {
+        defer var database = Database.open_in_memory("prepare_refuses_a_misspelt_statement_and_trailing_sql").unwrap()
+        defer let misspelt = match database.prepare("SELEC 1") {
+            Ok(statement) => {
+                statement.finish()
+                return testing.assert(false, "misspelt SQL was accepted")
+            },
+            Err(error) => {
+                let shown = fmt.render_owned(error).unwrap()
+                error.release()
+                shown
+            },
+        }
+        testing.assert_eq(misspelt.view(), "near \"SELEC\": syntax error (SQLite code 1)", "SQLite's syntax error changed")?
+
+        let trailing = match database.prepare("SELECT 1; DROP TABLE t") {
+            Ok(statement) => {
+                statement.finish()
+                false
+            },
+            Err(error) => {
+                let is_trailing = match read error {
+                    TrailingSql => true,
+                    _ => false,
+                }
+                error.release()
+                is_trailing
+            },
+        }
+        testing.assert(trailing, "trailing SQL was accepted")?
+        .Ok(())
+    }
+
+    test "prepare refuses empty sql and comments" {
+        defer var database = Database.open_in_memory("prepare_refuses_empty_sql_and_comments").unwrap()
+        let empty = match database.prepare("") {
+            Ok(statement) => {
+                statement.finish()
+                false
+            },
+            Err(error) => {
+                let is_empty = match read error {
+                    EmptySql => true,
+                    _ => false,
+                }
+                error.release()
+                is_empty
+            },
+        }
+        testing.assert(empty, "empty SQL was accepted")?
+
+        let comment_only = match database.prepare("   -- just a comment\n   /* block */   ") {
+            Ok(statement) => {
+                statement.finish()
+                false
+            },
+            Err(error) => {
+                let is_empty = match read error {
+                    EmptySql => true,
+                    _ => false,
+                }
+                error.release()
+                is_empty
+            },
+        }
+        testing.assert(comment_only, "comment-only SQL was accepted")?
+        .Ok(())
+    }
+
+    // How many rows the most recent `INSERT`, `UPDATE` or `DELETE` on this
+    // connection changed.
+    pub fn changes(self: Self) -> Int64 {
+        sqlite3_changes64(self.handle)
+    }
+
+    test "changes counts the rows an insert added" {
+        defer var database = Database.open_in_memory("changes_counts_the_rows_an_insert_added").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT); INSERT INTO t VALUES ('a'), ('b');").unwrap()
+        testing.assert_eq(database.changes(), Int64(2), "changes did not count the two inserted rows")?
+        .Ok(())
+    }
+
+    // Close the connection. Every `Statement` borrows the `Database` it was
+    // prepared on, so the compiler refuses `close` while one is still open,
+    // and with none open `sqlite3_close_v2` closes the connection at once.
+    pub fn close(sink self: Self) {
+        let Database { handle, guard, recovery_required: _ } = self
+        let _ = sqlite3_close_v2(handle)
+        guard.release()
+    }
+
+    test "close consumes the connection once its statements finish" {
+        let database = Database.open_in_memory("close_consumes_the_connection_once_its_statements_finish").unwrap()
+        let statement = database.prepare("SELECT 1").unwrap()
+        statement.finish()
+        database.close()
+        .Ok(())
+    }
+}
+
+impl Transaction {
+    pub fn execute(inout self: Self, sql: Str) -> Result[(), Error] {
+        &self.database.execute(sql)
+    }
+
+    pub fn execute_bound[let count: UInt64](inout self: Self, sql: Str, parameters: [Parameter; count]) -> Result[(), Error] {
+        &self.database.execute_bound(sql, parameters)
+    }
+
+    pub fn prepare(self: Self, sql: Str) -> Result[Statement, Error] where borrows(.Ok: self) {
+        self.database.prepare(sql)
+    }
+
+    pub fn query[T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, mem.SystemAllocator], E] where carries() {
+        self.database.query(sql, parameters, decode)
+    }
+
+    pub fn query_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
+        self.database.query_in(allocator, sql, parameters, decode)
+    }
+
+    pub fn query_rows[T: Owned + DecodeRow, let count: UInt64](self: Self, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, mem.SystemAllocator], Error] where carries() {
+        self.database.query_rows(sql, parameters)
+    }
+
+    pub fn query_rows_in[A: Allocator, T: Owned + DecodeRow, let count: UInt64](self: Self, allocator: A, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, A], Error] where carries(.Ok: allocator) {
+        self.database.query_rows_in(allocator, sql, parameters)
+    }
+
+    pub fn wait_when_busy(inout self: Self, milliseconds: Int32) -> Result[(), Error] {
+        &self.database.wait_when_busy(milliseconds)
+    }
+
+    pub fn changes(self: Self) -> Int64 {
+        self.database.changes()
+    }
+
+    pub fn is_autocommit(self: Self) -> Bool {
+        self.database.is_autocommit()
+    }
+
+    pub fn requires_recovery(self: Self) -> Bool {
+        self.database.requires_recovery()
+    }
+}
+
+// `Release` closes the connection, so `defer var database` and server failure
+// paths never leak the native handle.
+impl Release for Database {
+    fn release(sink self: Self) {
+        self.close()
+    }
+}
+
+impl Statement {
+    fn refused(self: Self, code: Int32) -> Error {
+        self.database.refused(code)
+    }
+
+    fn parameter_index(parameter: UInt32) -> Result[Int32, Error] {
+        if parameter == 0 || parameter > max_int32_index {
+            return .Err(.InvalidParameter(parameter))
+        }
+        .Ok(Int32(parameter))
+    }
+
+    fn binding_result(self: Self, code: Int32) -> Result[(), Error] {
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
+    /// Bind exactly the statement's parameter count in positional order.
+    pub fn bind[let count: UInt64](inout self: Self, parameters: [Parameter; count]) -> Result[(), Error] {
+        let expected = UInt64(sqlite3_bind_parameter_count(self.handle))
+        if expected != count {
+            return .Err(.ParameterCount(expected, count))
+        }
+        for index in UInt64(0)..count {
+            match read parameters[index] {
+                Text(text) => &self.bind_text(UInt32(index + 1), text)?,
+                Integer(value) => &self.bind_integer(UInt32(index + 1), value)?,
+                Real(value) => &self.bind_real(UInt32(index + 1), value)?,
+                Blob(bytes) => &self.bind_blob(UInt32(index + 1), bytes)?,
+                Null => &self.bind_null(UInt32(index + 1))?,
+            }
+        }
+        .Ok(())
+    }
+
+    // Bind `text` to the 1-based `?` or `?N` parameter at `parameter`. SQLite
+    // copies the bytes before returning, including any NUL byte inside `text`.
+    pub fn bind_text(inout self: Self, parameter: UInt32, text: Str) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        if text.length() > max_int32_length {
+            return .Err(.TooLong)
+        }
+        let code = sqlite_shim_bind_text(self.handle, index, ffi.bytes(text), Int32(text.length()))
+        self.binding_result(code)
+    }
+
+    test "bind_text preserves a nul byte inside the string" {
+        defer var database = Database.open_in_memory("bind_text_preserves_a_nul_byte_inside_the_string").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT);").unwrap()
+        defer var insert = database.prepare("INSERT INTO t VALUES (?1)").unwrap()
+        &insert.bind_text(1, "a\u{0}b").unwrap()
+        &insert.run().unwrap()
+        defer var select = database.prepare("SELECT name FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        defer let name = select.text(0).unwrap()
+        testing.assert_eq(name.length(), UInt64(3), "the NUL byte truncated the text")?
+        testing.assert_eq(name.view(), "a\u{0}b", "the bytes around the NUL changed")?
+        .Ok(())
+    }
+
+    // Bind `value` to the 1-based parameter at `parameter`.
+    pub fn bind_integer(inout self: Self, parameter: UInt32, value: Int64) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        let code = sqlite3_bind_int64(self.handle, index, value)
+        self.binding_result(code)
+    }
+
+    /// Bind SQL NULL explicitly.
+    pub fn bind_null(inout self: Self, parameter: UInt32) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        let code = sqlite3_bind_null(self.handle, index)
+        self.binding_result(code)
+    }
+
+    /// Bind a real without silently converting NaN to SQL NULL.
+    pub fn bind_real(inout self: Self, parameter: UInt32, value: Float64) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        if value.is_nan() {
+            return .Err(.NaNParameter(parameter))
+        }
+        let code = sqlite3_bind_double(self.handle, index, value)
+        self.binding_result(code)
+    }
+
+    /// Bind binary data by length, including empty and embedded-NUL blobs.
+    pub fn bind_blob(inout self: Self, parameter: UInt32, bytes: mem.Slice[UInt8]) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        if bytes.length() > max_int32_length {
+            return .Err(.TooLong)
+        }
+        let code = sqlite_shim_bind_blob(self.handle, index, ffi.bytes_of(bytes), Int32(bytes.length()))
+        self.binding_result(code)
+    }
+
+    test "binding parameter zero is refused" {
+        defer var database = Database.open_in_memory("binding_parameter_zero_is_refused").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER, s TEXT);").unwrap()
+        defer var insert = database.prepare("INSERT INTO t VALUES (?1, ?2)").unwrap()
+        let text_is_refused = match &insert.bind_text(0, "val") {
+            Ok(_) => false,
+            Err(error) => {
+                let is_param = match read error {
+                    InvalidParameter(param) => param == 0,
+                    _ => false,
+                }
+                error.release()
+                is_param
+            },
+        }
+        let int_is_refused = match &insert.bind_integer(0, 42) {
+            Ok(_) => false,
+            Err(error) => {
+                let is_param = match read error {
+                    InvalidParameter(param) => param == 0,
+                    _ => false,
+                }
+                error.release()
+                is_param
+            },
+        }
+        testing.assert(text_is_refused, "bind_text accepted parameter 0")?
+        testing.assert(int_is_refused, "bind_integer accepted parameter 0")?
+        .Ok(())
+    }
+
+    test "bind_integer binds a 64 bit value" {
+        defer var database = Database.open_in_memory("bind_integer_binds_a_64_bit_value").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER);").unwrap()
+        defer var insert = database.prepare("INSERT INTO t VALUES (?1)").unwrap()
+        &insert.bind_integer(1, 9000000000).unwrap()
+        &insert.run().unwrap()
+        defer var select = database.prepare("SELECT n FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(9000000000), "the 64-bit integer changed")?
+        .Ok(())
+    }
+
+    // Advance the statement. Answers `true` when a row is ready to read, and
+    // `false` when the statement has finished.
+    pub fn step(inout self: Self) -> Result[Bool, Error] {
+        self.database.ensure_usable()?
+        let code = match read self.database.guard {
+            Some(guard) => sqlite_shim_guard_step(self.handle, guard),
+            None => sqlite3_step(self.handle),
+        }
+        if code == row {
+            return .Ok(true)
+        }
+        if code == done {
+            return .Ok(false)
+        }
+        .Err(self.refused(code))
+    }
+
+    test "step walks each row and then answers false" {
+        defer var database = Database.open_in_memory("step_walks_each_row_and_then_answers_false").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2);").unwrap()
+        defer var select = database.prepare("SELECT n FROM t ORDER BY n").unwrap()
+        testing.assert(&select.step().unwrap(), "first row missing")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(1), "first row")?
+        testing.assert(&select.step().unwrap(), "second row missing")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(2), "second row")?
+        testing.assert(!&select.step().unwrap(), "step did not end after the second row")?
+        .Ok(())
+    }
+
+    // Step the statement until it finishes, ignoring any rows.
+    pub fn run(inout self: Self) -> Result[(), Error] {
+        while &self.step()? {}
+        .Ok(())
+    }
+
+    test "run reports a constraint with sqlite's sentence" {
+        defer var database = Database.open_in_memory("run_reports_a_constraint_with_sqlite_s_sentence").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT NOT NULL);").unwrap()
+        defer var insert = database.prepare("INSERT INTO t VALUES (NULL)").unwrap()
+        defer let refused = match &insert.run() {
+            Ok(_) => return testing.assert(false, "NULL was accepted into a NOT NULL column"),
+            Err(error) => {
+                let shown = fmt.render_owned(error).unwrap()
+                error.release()
+                shown
+            },
+        }
+        testing.assert_eq(refused.view(), "NOT NULL constraint failed: t.name (SQLite code 19)", "constraint sentence changed")?
+        .Ok(())
+    }
+
+    // The number of columns in the current result set.
+    pub fn column_count(self: Self) -> UInt32 {
+        let count = sqlite3_column_count(self.handle)
+        if count <= 0 {
+            0
+        } else {
+            UInt32(count)
+        }
+    }
+
+    test "column_count reports number of columns" {
+        defer var database = Database.open_in_memory("column_count_reports_number_of_columns").unwrap()
+        &database.execute("CREATE TABLE t (a INTEGER, b TEXT, c INTEGER);").unwrap()
+        defer var select = database.prepare("SELECT a, b, c FROM t").unwrap()
+        testing.assert_eq(select.column_count(), UInt32(3), "column count changed")?
+        .Ok(())
+    }
+
+    // `current_column` checks that a row is current and holds 0-based
+    // `column`, and answers its index as SQLite takes it.
+    fn current_column(self: Self, column: UInt32) -> Result[Int32, Error] {
+        let count = sqlite3_data_count(self.handle)
+        if count <= 0 {
+            return .Err(.NoRow)
+        }
+        if column >= UInt32(count) {
+            return .Err(.InvalidColumn(column))
+        }
+        .Ok(Int32(column))
+    }
+
+    /// The stored type of a current column, before any coercive read.
+    pub fn column_kind(self: Self, column: UInt32) -> Result[ColumnKind, Error] {
+        let index = self.current_column(column)?
+        let kind = sqlite3_column_type(self.handle, index)
+        match kind {
+            1 => .Ok(.Integer),
+            2 => .Ok(.Real),
+            3 => .Ok(.Text),
+            4 => .Ok(.Blob),
+            5 => .Ok(.Null),
+            _ => .Err(.UnknownColumnType(kind)),
+        }
+    }
+
+    fn require_kind(self: Self, column: UInt32, expected: ColumnKind) -> Result[(), Error] {
+        let actual = self.column_kind(column)?
+        if actual == .Null {
+            return .Err(.NullColumn(column))
+        }
+        if actual != expected {
+            return .Err(.ColumnType(column, expected, actual))
+        }
+        .Ok(())
+    }
+
+    /// Refuse a row whose width does not match the record's declared fields.
+    pub fn require_column_count(self: Self, expected: UInt64) -> Result[(), Error] {
+        let current = sqlite3_data_count(self.handle)
+        if current <= 0 {
+            return .Err(.NoRow)
+        }
+        let actual = UInt64(current)
+        if actual != expected {
+            return .Err(.ColumnCount(expected, actual))
+        }
+        .Ok(())
+    }
+
+    /// Decode a column through its exact storage class, without SQLite casts.
+    pub fn get[T: DecodeColumn](self: Self, column: UInt32) -> Result[T, Error] where carries() {
+        T.decode_column(self, column)
+    }
+
+    /// Copy a binary column into the caller's allocator.
+    pub fn blob_in[A: Allocator](self: Self, allocator: A, column: UInt32) -> Result[Vec[UInt8, A], Error] where carries(.Ok: allocator) {
+        self.require_kind(column, .Blob)?
+        let index = self.current_column(column)?
+        let start = sqlite_shim_column_blob(self.handle, index)
+        let length = UInt64(sqlite3_column_bytes(self.handle, index))
+        if start.is_null() && sqlite3_errcode(self.database.handle) == out_of_memory {
+            return .Err(.OutOfMemory)
+        }
+        match start.copy_bytes_in(allocator, length: length) {
+            Ok(bytes) => .Ok(bytes),
+            Err(error) => {
+                error.release()
+                .Err(.OutOfMemory)
+            },
+        }
+    }
+
+    /// Read a real column without coercing another storage class.
+    pub fn real(self: Self, column: UInt32) -> Result[Float64, Error] {
+        self.require_kind(column, .Real)?
+        let index = self.current_column(column)?
+        .Ok(sqlite3_column_double(self.handle, index))
+    }
+
+    // Copy the text at 0-based `column` of the current row into `allocator`,
+    // checking that it is UTF-8. Answers `NoRow` unless `step` last answered
+    // `true`, `InvalidColumn` if `column` is out of bounds, or `NullColumn`
+    // when the column is NULL.
+    pub fn text_in[A: Allocator](self: Self, allocator: A, column: UInt32) -> Result[String[A], Error] where carries(.Ok: allocator) {
+        if column > max_int32_index {
+            return .Err(.TooLong)
+        }
+        let index = self.current_column(column)?
+        if sqlite3_column_type(self.handle, index) == null_type {
+            return .Err(.NullColumn(column))
+        }
+        let start = sqlite3_column_text(self.handle, index)
+        if start.is_null() {
+            // `sqlite3_column_text` also answers NULL for a zero-length value
+            // that is not text, such as the blob `x''`.
+            if sqlite3_errcode(self.database.handle) == out_of_memory {
+                return .Err(.OutOfMemory)
+            }
+            return .Ok(String.new_in(allocator))
+        }
+        let length = UInt64(sqlite3_column_bytes(self.handle, index))
+        let bytes = match start.copy_bytes_in(allocator, length: length) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                failure.release()
+                return .Err(.OutOfMemory)
+            },
+        }
+        match String.from_bytes(bytes) {
+            Ok(text) => .Ok(text),
+            Err(failure) => {
+                failure.release()
+                .Err(.NotUtf8(column))
+            },
+        }
+    }
+
+    test "text_in copies into an arena and refuses null" {
+        defer let arena = mem.Arena.open(mem.system(), size: 4096)
+        defer var database = Database.open_in_memory("text_in_copies_into_an_arena_and_refuses_null").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT); INSERT INTO t VALUES ('Ada'), (NULL);").unwrap()
+        defer var select = database.prepare("SELECT name FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "first row")?
+        let first = select.text_in(arena.handle(), 0).unwrap()
+        testing.assert_eq(first.view(), "Ada", "arena text")?
+        testing.assert(&select.step().unwrap(), "second row")?
+        let null_refused = match select.text_in(arena.handle(), 0) {
+            Ok(_) => false,
+            Err(error) => {
+                let is_null = match read error {
+                    NullColumn(col) => col == 0,
+                    _ => false,
+                }
+                error.release()
+                is_null
+            },
+        }
+        testing.assert(null_refused, "a NULL text column was not refused with NullColumn")?
+        .Ok(())
+    }
+
+    test "text_in reads an empty value as empty text" {
+        defer var database = Database.open_in_memory("text_in_reads_an_empty_value_as_empty_text").unwrap()
+        defer var select = database.prepare("SELECT '', x''").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        defer let empty_text = select.text(0).unwrap()
+        defer let empty_blob = select.text(1).unwrap()
+        testing.assert_eq(empty_text.view(), "", "an empty text column was not empty")?
+        testing.assert_eq(empty_blob.view(), "", "a zero-length blob was not read as empty text")?
+        .Ok(())
+    }
+
+    // Copy the text at 0-based `column` of the current row into the system
+    // allocator.
+    pub fn text(self: Self, column: UInt32) -> Result[String[mem.SystemAllocator], Error] {
+        self.text_in(mem.system(), column)
+    }
+
+    test "text reads a column into a system string" {
+        defer var database = Database.open_in_memory("text_reads_a_column_into_a_system_string").unwrap()
+        &database.execute("CREATE TABLE t (name TEXT NOT NULL); INSERT INTO t VALUES ('Grace');").unwrap()
+        defer var select = database.prepare("SELECT name FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        defer let name = select.text(0).unwrap()
+        testing.assert_eq(name.view(), "Grace", "system string")?
+        .Ok(())
+    }
+
+    // Read the 64-bit integer at 0-based `column` of the current row, converting
+    // text or floating-point values according to SQLite's casting rules.
+    // Answers `NoRow` unless `step` last answered `true`, `InvalidColumn` if
+    // `column` is out of bounds, or `NullColumn` when the column is NULL.
+    pub fn integer(self: Self, column: UInt32) -> Result[Int64, Error] {
+        if column > max_int32_index {
+            return .Err(.TooLong)
+        }
+        let index = self.current_column(column)?
+        if sqlite3_column_type(self.handle, index) == null_type {
+            return .Err(.NullColumn(column))
+        }
+        .Ok(sqlite3_column_int64(self.handle, index))
+    }
+
+    test "integer reads a value and refuses null" {
+        defer var database = Database.open_in_memory("integer_reads_a_value_and_refuses_null").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (42), (NULL);").unwrap()
+        defer var select = database.prepare("SELECT n FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "first row")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(42), "integer column")?
+        testing.assert(&select.step().unwrap(), "second row")?
+        let null_refused = match select.integer(0) {
+            Ok(_) => false,
+            Err(error) => {
+                let is_null = match read error {
+                    NullColumn(col) => col == 0,
+                    _ => false,
+                }
+                error.release()
+                is_null
+            },
+        }
+        testing.assert(null_refused, "a NULL integer column was not refused with NullColumn")?
+        .Ok(())
+    }
+
+    test "column out of bounds is refused" {
+        defer var database = Database.open_in_memory("column_out_of_bounds_is_refused").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1);").unwrap()
+        defer var select = database.prepare("SELECT n FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        let text_invalid = match select.text(1) {
+            Ok(text) => {
+                text.release()
+                false
+            },
+            Err(error) => {
+                let is_invalid = match read error {
+                    InvalidColumn(col) => col == 1,
+                    _ => false,
+                }
+                error.release()
+                is_invalid
+            },
+        }
+        let int_invalid = match select.integer(1) {
+            Ok(_) => false,
+            Err(error) => {
+                let is_invalid = match read error {
+                    InvalidColumn(col) => col == 1,
+                    _ => false,
+                }
+                error.release()
+                is_invalid
+            },
+        }
+        testing.assert(text_invalid, "select.text(1) accepted out-of-bounds column")?
+        testing.assert(int_invalid, "select.integer(1) accepted out-of-bounds column")?
+        .Ok(())
+    }
+
+    test "a column is read only while a row is current" {
+        defer var database = Database.open_in_memory("a_column_is_read_only_while_a_row_is_current").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER, s TEXT); INSERT INTO t VALUES (1, 'one');").unwrap()
+        defer var select = database.prepare("SELECT n, s FROM t").unwrap()
+        testing.assert(no_row(select.integer(0)), "an integer was read before the first step")?
+        testing.assert(no_row_text(select.text(1)), "text was read before the first step")?
+        testing.assert(&select.step().unwrap(), "no row")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(1), "the current row's integer changed")?
+        testing.assert(!&select.step().unwrap(), "step did not end after the only row")?
+        testing.assert(no_row(select.integer(0)), "an integer was read after the last step")?
+        testing.assert(no_row_text(select.text(1)), "text was read after the last step")?
+        .Ok(())
+    }
+
+    test "integer converts numeric text according to sqlite rules" {
+        defer var database = Database.open_in_memory("integer_converts_numeric_text_according_to_sqlite_rules").unwrap()
+        &database.execute("CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('42');").unwrap()
+        defer var select = database.prepare("SELECT s FROM t").unwrap()
+        testing.assert(&select.step().unwrap(), "no row")?
+        testing.assert_eq(select.integer(0).unwrap(), Int64(42), "sqlite casting did not convert text to integer")?
+        .Ok(())
+    }
+
+    // Finalize the compiled statement and free its resources in SQLite.
+    // `sqlite3_finalize` unconditionally destroys the native `sqlite3_stmt *`
+    // and repeats the result code of the most recent `step`, which `step` and
+    // `run` have already reported as `Error`.
+    pub fn finish(sink self: Self) {
+        let Statement { handle, database } = self
+        match read database.guard {
+            Some(guard) => {
+                let _ = sqlite_shim_guard_finalize(handle, guard)
+            },
+            None => {
+                let _ = sqlite3_finalize(handle)
+            },
+        }
+    }
+
+    test "finish consumes the statement" {
+        defer var database = Database.open_in_memory("finish_consumes_the_statement").unwrap()
+        let statement = database.prepare("SELECT 1").unwrap()
+        statement.finish()
+        .Ok(())
+    }
+}
+
+impl Release for Statement {
+    fn release(sink self: Self) {
+        self.finish()
+    }
+}
+
+// `no_row` says whether `answer` was refused with `NoRow`.
+fn no_row(sink answer: Result[Int64, Error]) -> Bool {
+    match answer {
+        Ok(_) => false,
+        Err(error) => {
+            let refused = match read error {
+                NoRow => true,
+                _ => false,
+            }
+            error.release()
+            refused
+        },
+    }
+}
+
+// `no_row_text` says whether `answer` was refused with `NoRow`.
+fn no_row_text(sink answer: Result[String[mem.SystemAllocator], Error]) -> Bool {
+    match answer {
+        Ok(text) => {
+            text.release()
+            false
+        },
+        Err(error) => {
+            let refused = match read error {
+                NoRow => true,
+                _ => false,
+            }
+            error.release()
+            refused
+        },
+    }
+}
+
+// Decode an exact storage class into an owned value. Option preserves SQL NULL.
+pub trait DecodeColumn: Release {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries()
+}
+
+impl DecodeColumn for Int64 {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.require_kind(column, .Integer)?
+        row.integer(column)
+    }
+}
+
+impl DecodeColumn for Float64 {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.real(column)
+    }
+}
+
+impl DecodeColumn for String[mem.SystemAllocator] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.require_kind(column, .Text)?
+        row.text(column)
+    }
+}
+
+impl DecodeColumn for Vec[UInt8, mem.SystemAllocator] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.blob_in(mem.system(), column)
+    }
+}
+
+impl[T: DecodeColumn] DecodeColumn for Option[T] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        if row.column_kind(column)? == .Null {
+            return .Ok(.None)
+        }
+        .Ok(.Some(T.decode_column(row, column)?))
+    }
+}
+
+pub trait DecodeRow: Release {
+    // Select a fixed projection width or explicitly leave it dynamic for a
+    // handwritten decoder. Derived records always declare their exact width.
+    fn expected_columns() -> Option[UInt64] where carries()
+
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries()
+}
+
+pub fn validate_projection[T: DecodeRow](row: Statement) -> Result[(), Error] {
+    let columns = T.expected_columns() else {
+        return .Ok(())
+    }
+    row.require_column_count(columns)
+}
+
+// Derived records validate both the prepared projection and the current row
+// (SQLite may reprepare a statement). Construction settles already decoded
+// owners if any subsequent field fails.
+template impl DecodeRow where reflect.target: struct, reflect.components: DecodeColumn {
+    fn expected_columns() -> Option[UInt64] where carries() {
+        var columns = UInt64(0)
+        for _component in reflect.product.components {
+            columns += 1
+        }
+        .Some(columns)
+    }
+
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries() {
+        let decoded: Self = reflect.construct(
+            reflect.product,
+            |component| {
+                defer let field: component.Type = DecodeColumn.decode_column(row, UInt32(component.ordinal))?
+                field
+            },
+            {
+                validate_projection[Self](row)?
+            },
+        )
+        .Ok(decoded)
+    }
+}
+
+@derive(Release, DecodeRow)
+struct TypedRow {
+    name: String,
+    number: Int64,
+    real: Option[Float64],
+    bytes: Vec[UInt8],
+}
+
+test "typed bound rows preserve every SQLite storage class and reject coercion" {
+    defer var database = Database.open_in_memory("typed_bound_rows").unwrap()
+    &database.execute("CREATE TABLE t (name, number, real, bytes)").unwrap()
+    let bytes: [UInt8; 3] = [0, 255, 0]
+    let empty: [UInt8; 0] = []
+    defer let nan = &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Bad"), .Integer(0), .Real(Float64(0.0) / 0.0), .Blob(empty.as_slice())])
+    testing.assert(match read nan { Err(NaNParameter(index)) => index == 3, _ => false }, "NaN silently became NULL")?
+    &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Ada"), .Integer(-7), .Real(0.5), .Blob(bytes.as_slice())]).unwrap()
+    &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Grace"), .Integer(8), .Null, .Blob(empty.as_slice())]).unwrap()
+    defer let rows: Vec[TypedRow] = database.query_rows("SELECT name, number, real, bytes FROM t ORDER BY number", []).unwrap()
+    testing.assert_eq(rows.length(), UInt64(2), "row count")?
+    testing.assert_eq(rows[0].name.view(), "Ada", "text was changed")?
+    testing.assert_eq(rows[0].number, Int64(-7), "integer was changed")?
+    testing.assert_eq(rows[0].real, Option.Some(Float64(0.5)), "real was changed")?
+    testing.assert_eq(rows[0].bytes.as_slice(), bytes.as_slice(), "blob bytes were changed")?
+    testing.assert(rows[1].real.is_none(), "NULL did not remain absent")?
+    testing.assert_eq(rows[1].bytes.length(), UInt64(0), "empty blob was converted to NULL")?
+    defer let wrong: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, 'bad', real, bytes FROM t", [])
+    testing.assert(match read wrong { Err(ColumnType(column, expected, actual)) => column == 1 && expected == .Integer && actual == .Text, _ => false }, "typed reader silently cast text to integer")?
+    defer let wide: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real, bytes, 0 FROM t", [])
+    testing.assert(match read wide { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "extra column was ignored")?
+}
+
+@derive(Release)
+struct OpenProjection {
+    number: Int64,
+}
+
+impl DecodeRow for OpenProjection {
+    fn expected_columns() -> Option[UInt64] where carries() {
+        .None
+    }
+
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries() {
+        .Ok(.{ number = row.get[Int64](0)? })
+    }
+}
+
+test "derived row projections validate prepared width even when no rows are returned" {
+    defer var database = Database.open_in_memory("empty_typed_projection").unwrap()
+    &database.execute("CREATE TABLE t (name, number, real, bytes)").unwrap()
+    defer let correct: Vec[TypedRow] = database.query_rows("SELECT name, number, real, bytes FROM t", []).unwrap()
+    testing.assert_eq(correct.length(), UInt64(0), "empty valid projection")?
+    defer let missing: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real FROM t", [])
+    testing.assert(match read missing { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 3, _ => false }, "empty short projection accepted")?
+    defer let extra: Result[Vec[TypedRow], Error] = database.query_rows_in(mem.system(), "SELECT name, number, real, bytes, 0 FROM t", [])
+    testing.assert(match read extra { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "empty wide projection accepted")?
+    defer let dynamic: Vec[OpenProjection] = database.query_rows("SELECT number, name FROM t", []).unwrap()
+    testing.assert_eq(dynamic.length(), UInt64(0), "handwritten projection should remain dynamic")?
+    &database.execute("INSERT INTO t VALUES('Ada', 7, NULL, X'')").unwrap()
+    defer let rows: Vec[OpenProjection] = database.query_rows("SELECT number, name FROM t", []).unwrap()
+    testing.assert_eq(rows[0].number, Int64(7), "handwritten projection retained its decoder")
+}
+
+// Check every retained row, including its order and the absence of trailing
+// rows. A count alone would miss a compensating unwanted autocommit write.
+fn expect_managed_rows[let n: UInt64](database: Database, expected: [Int64; n]) -> Result[(), testing.Failure] where carries() {
+    defer var rows = database.prepare("SELECT n FROM t ORDER BY n").unwrap()
+    for read number in expected {
+        testing.assert(&rows.step().unwrap(), "expected a retained row")?
+        testing.assert_eq(rows.integer(0).unwrap(), number, "transaction published an unexpected row")?
+    }
+    testing.assert(!&rows.step().unwrap(), "transaction published an extra row")
+}
+
+fn is_rollback_refusal[T: Release](sink result: Result[T, Error]) -> Bool {
+    match result {
+        Err(TransactionRolledBack) => true,
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn is_recovery_refusal[T: Release](sink result: Result[T, Error]) -> Bool {
+    match result {
+        Err(RecoveryRequired) => true,
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn is_constraint[T: Release](sink result: Result[T, Error], expected: Str) -> Bool {
+    match result {
+        Err(Refused(code, message)) => {
+            let matched = code == 19 && message.view() == expected
+            message.release()
+            matched
+        },
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn expect_implicit_rollback(sink outcome: Result[(), TransactionError[Error]], message: Str, callback_refused: Bool) -> Result[(), testing.Failure] where carries() {
+    let matched = match outcome {
+        Err(Aborted(first, body, restoration)) => {
+            let failure: Result[(), Error] = .Err(first)
+            let cause = is_constraint(failure, message)
+            let body_matched = if callback_refused {
+                match read body { Some(InvalidName) => true, _ => false }
+            } else {
+                body.is_none()
+            }
+            let restored = restoration.is_none()
+            body.release()
+            restoration.release()
+            cause && body_matched && restored
+        },
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(_) => false,
+    }
+    testing.assert(matched, "implicit rollback lost its first cause or callback outcome")
+}
+
+test "managed transaction refuses subsequent writes after caught OR ROLLBACK and remains reusable" {
+    defer var database = Database.open_in_memory("managed_constraint_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        if !is_constraint(&connection.execute("INSERT OR ROLLBACK INTO t VALUES(1); INSERT INTO t VALUES(9)"), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&connection.execute("INSERT INTO t VALUES(4)")) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    testing.assert(database.is_autocommit() && !database.requires_recovery(), "clean implicit rollback poisoned the connection")?
+    expect_managed_rows(database, [Int64(1)])?
+    var reuse = |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(5)")
+    }
+    &database.transaction(&reuse).unwrap()
+    &database.execute("SAVEPOINT manual; INSERT INTO t VALUES(6); RELEASE manual").unwrap()
+    expect_managed_rows(database, [Int64(1), 5, 6])
+}
+
+test "managed transaction preserves trigger rollback and independent callback error" {
+    defer var database = Database.open_in_memory("managed_trigger_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1); CREATE TRIGGER refuse BEFORE INSERT ON t WHEN new.n=3 BEGIN SELECT RAISE(ROLLBACK, 'trigger rollback'); END").unwrap()
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        if !is_constraint(&connection.execute("INSERT INTO t VALUES(3)"), "trigger rollback") {
+            return .Err(.RecoveryRequired)
+        }
+        if !is_rollback_refusal(connection.prepare("INSERT INTO t VALUES(4)")) {
+            return .Err(.RecoveryRequired)
+        }
+        .Err(.InvalidName)
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "trigger rollback", callback_refused: true)?
+    expect_managed_rows(database, [Int64(1)])?
+    &database.execute("INSERT INTO t VALUES(5)").unwrap()
+    expect_managed_rows(database, [Int64(1), 5])
+}
+
+test "prepared statements cannot step after another statement implicitly rolls back" {
+    defer var database = Database.open_in_memory("managed_prepared_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        defer var bad = connection.prepare("INSERT OR ROLLBACK INTO t VALUES(1)")?
+        defer var later = connection.prepare("INSERT INTO t VALUES(4)")?
+        if !is_constraint(&bad.step(), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&later.step()) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    expect_managed_rows(database, [Int64(1)])
+}
+
+test "bound execution cannot publish writes after implicit rollback" {
+    defer var database = Database.open_in_memory("managed_bound_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(2)])?
+        if !is_constraint(&connection.execute_bound("INSERT OR ROLLBACK INTO t VALUES(?1)", [Parameter.Integer(1)]), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(4)])) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    expect_managed_rows(database, [Int64(1)])
+}
+
+test "caught ABORT and FAIL constraints preserve an active managed transaction" {
+    for command in ["INSERT OR ABORT INTO t VALUES(1)", "INSERT OR FAIL INTO t VALUES(1)"] {
+        defer var database = Database.open_in_memory("managed_non_rollback").unwrap()
+        &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+        var callback = [command] |inout connection: Transaction| -> Result[(), Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES(2)")?
+            if !is_constraint(&connection.execute(command), "UNIQUE constraint failed: t.n") || connection.is_autocommit() {
+                return .Err(.InvalidName)
+            }
+            &connection.execute("INSERT INTO t VALUES(4)")
+        }
+        &database.transaction(&callback).unwrap()
+        expect_managed_rows(database, [Int64(1), 2, 4])?
+    }
+    .Ok(())
+}
+
+test "independent nested transaction capabilities settle their own connection" {
+    defer var outer = Database.open_in_memory("managed_outer_scope").unwrap()
+    defer var inner = Database.open_in_memory("managed_inner_scope").unwrap()
+    &outer.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    &inner.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(10)").unwrap()
+    var callback = inout [inout inner] |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        var nested = |inout other: Transaction| -> Result[(), Error] where carries() {
+            &other.execute("INSERT INTO t VALUES(20)")?
+            .Err(.InvalidName)
+        }
+        defer let refused = &inner.transaction(&nested)
+        if !refused.is_err() || !inner.is_autocommit() || connection.is_autocommit() {
+            return .Err(.RecoveryRequired)
+        }
+        &connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(3)])
+    }
+    &outer.transaction(&callback).unwrap()
+    testing.assert(outer.is_autocommit() && inner.is_autocommit(), "nested scopes did not settle")?
+    expect_managed_rows(outer, [Int64(1), 2, 3])?
+    expect_managed_rows(inner, [Int64(10)])
+}
+
+test "failed guard restoration and rollback poison connection until close" {
+    defer var witness = Database.open_in_memory("managed_failed_recovery").unwrap()
+    &witness.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    defer var database = Database.open_in_memory("managed_failed_recovery").unwrap()
+    &database.execute("BEGIN").unwrap()
+    &database.start_guard().unwrap()
+    &database.execute("INSERT INTO t VALUES(2)").unwrap()
+    let restoration = &database.end_guard(refuse: true)
+    let failed_restore = restoration.is_err()
+    restoration.release()
+    let rollback = &database.rollback_failure()
+    let failed_rollback = rollback.is_some()
+    rollback.release()
+    testing.assert(failed_restore && failed_rollback && database.requires_recovery(), "failed cleanup did not poison the connection")?
+    testing.assert(is_recovery_refusal(&database.execute("INSERT INTO t VALUES(4)")), "poisoned connection accepted SQL")?
+    testing.assert(is_recovery_refusal(database.prepare("SELECT n FROM t")), "poisoned connection accepted preparation")?
+    testing.assert(is_recovery_refusal(&database.wait_when_busy(1)), "poisoned connection accepted configuration")?
+    database.close()
+    expect_managed_rows(witness, [Int64(1)])
+}
+
+test "failed rollback alone poisons connection and close settles its native transaction" {
+    defer var witness = Database.open_in_memory("managed_failed_rollback").unwrap()
+    &witness.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    defer var database = Database.open_in_memory("managed_failed_rollback").unwrap()
+    &database.execute("BEGIN").unwrap()
+    &database.start_guard().unwrap()
+    &database.execute("INSERT INTO t VALUES(2)").unwrap()
+    // The authorizer remains installed and refuses the real ROLLBACK.
+    let rollback = &database.rollback_failure()
+    let failed = rollback.is_some()
+    rollback.release()
+    testing.assert(failed && database.requires_recovery(), "failed rollback did not poison the connection")?
+    testing.assert(is_recovery_refusal(&database.execute("INSERT INTO t VALUES(4)")), "poisoned connection accepted a second write")?
+    database.close()
+    expect_managed_rows(witness, [Int64(1)])
+}

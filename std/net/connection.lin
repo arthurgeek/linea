@@ -50,7 +50,7 @@ pub fn connect(address: Address, deadline: time.Deadline = time.never) -> Result
 }
 
 test "a connection to a closed port is refused" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let listener_closed = listener.close().is_ok()
     let refused = match connect(bound) {
@@ -73,8 +73,8 @@ test "a connect whose handshake ends at its deadline connects" {
     var sim = io.Simulation.open(seed: 1, network: network).unwrap()
     let (early, on_time) = &sim.run(
         |inout _| {
-            let listener = listen(loopback(80)).unwrap()
-            let early = match connect(loopback(80), deadline: time.Deadline.after(time.Duration.from_milliseconds(29))) {
+            let listener = listen(Address.loopback(80)).unwrap()
+            let early = match connect(Address.loopback(80), deadline: time.Deadline.after(time.Duration.from_milliseconds(29))) {
                 Ok(connection) => {
                     connection.close().unwrap()
                     false
@@ -82,7 +82,7 @@ test "a connect whose handshake ends at its deadline connects" {
                 Err(Io(reason)) => match read reason.category { TimedOut => true, _ => false },
                 Err(_) => false,
             }
-            let on_time = match connect(loopback(80), deadline: time.Deadline.after(time.Duration.from_milliseconds(30))) {
+            let on_time = match connect(Address.loopback(80), deadline: time.Deadline.after(time.Duration.from_milliseconds(30))) {
                 Ok(connection) => {
                     connection.close().unwrap()
                     true
@@ -99,7 +99,7 @@ test "a connect whose handshake ends at its deadline connects" {
 }
 
 test "a connect whose deadline is never waits for the handshake" {
-    let listener = listen(loopback(0)).unwrap()
+    let listener = listen(Address.loopback(0)).unwrap()
     let connected = match connect(listener.local_address().unwrap(), deadline: time.never) {
         Ok(connection) => connection.close().is_ok(),
         Err(_) => false,
@@ -112,10 +112,10 @@ test "a connect whose deadline has passed times out" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let expired = &sim.run(
         |inout world| {
-            let listener = listen(loopback(80)).unwrap()
+            let listener = listen(Address.loopback(80)).unwrap()
             let deadline = time.Deadline.after(time.Duration.from_milliseconds(10))
             &world.advance(time.Duration.from_milliseconds(10))
-            let expired = match connect(loopback(80), deadline: deadline) {
+            let expired = match connect(Address.loopback(80), deadline: deadline) {
                 Ok(connection) => {
                     connection.close().unwrap()
                     false
@@ -135,8 +135,8 @@ test "a simulated connection kept past its simulation closes" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let made = &sim.run(
         |inout _| {
-            let listener = listen(loopback(80)).unwrap()
-            let client = connect(loopback(80)).unwrap()
+            let listener = listen(Address.loopback(80)).unwrap()
+            let client = connect(Address.loopback(80)).unwrap()
             listener.close().unwrap()
             client
         },
@@ -150,10 +150,13 @@ test "a simulated connection kept past its simulation closes" {
 // and a bound too long for a duration to hold, about 584 years, is
 // `time.never`.
 internal fn bound_after(ms: UInt64) -> time.Deadline {
-    if ms == 0 || ms > UInt64.max / 1000000 {
+    if ms == 0 {
         return time.never
     }
-    time.Deadline.after(time.Duration.from_milliseconds(ms))
+    let duration = time.Duration.checked_from_milliseconds(ms) else {
+        return time.never
+    }
+    time.Deadline.after(duration)
 }
 
 test "an operation bound of zero or too far ahead is never" {
@@ -175,8 +178,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let (expired, waited) = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
-                let client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                let client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 &server.set_timeouts(read_ms: 50, write_ms: 50)
@@ -206,8 +209,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (early, received) = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 let _ = io.write_all(&client, "x".as_bytes()).unwrap()
@@ -250,8 +253,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let (expired, arrived) = &sim.run(
             |inout world| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 // A byte is sent every 80 ms and arrives 1 ms later, inside the
@@ -287,8 +290,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let received = &sim.run(
             |inout world| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 &server.set_deadline(time.never)
@@ -316,8 +319,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (expired, waited) = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 let started = time.Instant.now()
@@ -347,8 +350,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let expired = &sim.run(
             |inout world| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 &server.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(10)))
@@ -381,8 +384,8 @@ impl Connection {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let (read_expired, wrote) = &sim.run(
             |inout _| {
-                var listener = listen(loopback(80)).unwrap()
-                var client = connect(loopback(80)).unwrap()
+                var listener = listen(Address.loopback(80)).unwrap()
+                var client = connect(Address.loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
                 &server.set_read_deadline(time.Deadline.after(time.Duration.from_nanoseconds(0)))
@@ -410,7 +413,7 @@ impl Connection {
     }
 
     test "a connection reports its read deadline" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         var client = connect(listener.local_address().unwrap()).unwrap()
         let unset = client.read_deadline()
         let deadline = time.Deadline.after(time.Duration.from_seconds(5))
@@ -432,7 +435,7 @@ impl Connection {
     }
 
     test "a client reports the listener as its peer" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         let bound = listener.local_address().unwrap()
         let client = connect(bound).unwrap()
         let peer = client.peer_address()
@@ -455,7 +458,7 @@ impl Connection {
     }
 
     test "a shut down writer ends the peer input" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         var client = connect(listener.local_address().unwrap()).unwrap()
         let shut = &client.shutdown_write().is_ok()
         let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -481,7 +484,7 @@ impl Connection {
     }
 
     test "a connection close reports success" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         let client = connect(listener.local_address().unwrap()).unwrap()
         let Accepted { connection: server, address: _ } = &listener.accept().unwrap()
         let client_closed = client.close()
@@ -505,7 +508,7 @@ impl Connection {
     }
 
     test "a reset connection is reset at its peer" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         var client = connect(listener.local_address().unwrap()).unwrap()
         let _ = io.write_all(&client, "GET".as_bytes()).unwrap()
         let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -537,7 +540,7 @@ impl Connection {
     }
 
     test "a read_by is the nearest of the read bound, the deadline and the caller's" {
-        var listener = listen(loopback(0)).unwrap()
+        var listener = listen(Address.loopback(0)).unwrap()
         var server_side = connect(listener.local_address().unwrap()).unwrap()
         let Accepted { connection: peer, address: _ } = &listener.accept().unwrap()
         var client = peer
@@ -590,8 +593,8 @@ impl Connection {
             var sim = io.Simulation.open(seed: 1, network: network).unwrap()
             let (first, expired, waited) = &sim.run(
                 [borrowed] |inout _| {
-                    var listener = listen(loopback(80)).unwrap()
-                    var client = connect(loopback(80)).unwrap()
+                    var listener = listen(Address.loopback(80)).unwrap()
+                    var client = connect(Address.loopback(80)).unwrap()
                     let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                     var server = accepted
                     &server.set_timeouts(read_ms: 0, write_ms: 50)
@@ -744,7 +747,7 @@ impl io.ByteWriter for ConnectionWriter {
 }
 
 test "a borrowed connection writer keeps the connection open" {
-    defer var listener = listen(loopback(0)).unwrap()
+    defer var listener = listen(Address.loopback(0)).unwrap()
     defer var client = connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection: server, address: _ } = &listener.accept().unwrap()
     var writer = server.writer()

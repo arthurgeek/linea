@@ -1,0 +1,20 @@
+import std.http
+import std.json
+import std.mem
+import std.text
+
+@derive(json.Decode[mem.Handle], Release)
+struct Input { text: text.String[mem.Handle] }
+
+@derive(json.Encode, Release)
+struct Reply { text: Str }
+
+fn wrong(input: Input) -> Reply where carries() {
+    .{ text = input.text.view() }
+}
+
+fn main() -> UInt8 {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /", http.json_to_json(wrong)).unwrap()
+    0
+}

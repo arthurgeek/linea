@@ -178,3 +178,8 @@ test "a name is respelled in the case its kind requires" {
         try testing.expectEqualStrings(c.expected, got);
     }
 }
+
+/// An ASCII field-name byte in a conventional hyphenated option spelling.
+pub fn kebabByte(byte: u8) u8 {
+    return if (byte == '_') '-' else std.ascii.toLower(byte);
+}

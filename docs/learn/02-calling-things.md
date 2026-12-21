@@ -1093,6 +1093,98 @@ Comparing two boards compares their `cells` arrays element by element,
 equal boards land on one key. `net.Address` derives its equality this way from
 its four address bytes.
 
+### Describing a record before its values exist
+
+A library can supply its own structural template. A trait can have one unrestricted
+recipe or separate recipes explicitly selecting struct, enum or newtype targets.
+A type-only component loop
+can read a struct's field names, ordinals and types before a value of that
+struct has been constructed. In this example, each field type contributes
+a code to the record's schema.
+
+```linea
+import std.io
+
+trait FieldKind {
+    fn code() -> UInt64
+}
+
+impl FieldKind for UInt8 {
+    fn code() -> UInt64 {
+        1
+    }
+}
+
+impl FieldKind for UInt64 {
+    fn code() -> UInt64 {
+        2
+    }
+}
+
+fn field_code[T: FieldKind]() -> UInt64 {
+    T.code()
+}
+
+trait Schema {
+    fn schema() -> UInt64
+}
+
+template impl Schema where reflect.target: struct, reflect.components: FieldKind {
+    fn schema() -> UInt64 {
+        var code = UInt64(0)
+        for component in reflect.product.components {
+            code = code * 10 + field_code[component.Type]()
+        }
+        code
+    }
+}
+
+@derive(Schema)
+struct Options {
+    level: UInt8,
+    steps: UInt64,
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println("Schema: {Options.schema()}")?
+    .Ok(0)
+}
+```
+
+```
+Schema: 12
+```
+
+The template's `reflect.target: struct` admits structs, and
+`reflect.components: FieldKind` requires each field type to implement
+`FieldKind`. The loop expands one ordinary block per field, so
+`component.Type` denotes `UInt8` in the first block and `UInt64` in the
+second. The descriptor also provides `component.name` and
+`component.ordinal`. The spelling `reflect.product.components.reversed`
+walks the same fields in reverse order. There is no field value to borrow or
+move in this form.
+
+A type-only enum loop can likewise describe each declared case. For a
+payload-free enum, the template may construct the case using its descriptor.
+
+<!-- guide: excerpt tests/construction_derive/static_sum_value.lin -->
+```linea
+template impl Lookup where reflect.target: enum {
+    fn from_name(name: Str) -> Option[Self] {
+        for variant in reflect.sum.cases {
+            if name == variant.lower_name {
+                return .Some(variant.value)
+            }
+        }
+        .None
+    }
+```
+
+The declared name, its ASCII lowercase form and ordinal remain metadata
+through expansion. For cases with components, another type-only loop over
+`reflect.components` within the case describes their written types, and
+`reflect.construct(variant, recipe, finalization)` constructs that variant.
+
 ### When to write it by hand
 
 Write the implementation yourself when the field-by-field answer is wrong for

@@ -5,7 +5,6 @@
 // issued by `test_ca.pem`, a root no system trusts, so a client is told to
 // trust it: `curl --cacert test_ca.pem https://localhost:PORT/hello/ada`.
 import std.cli
-import std.env
 import std.fs
 import std.http
 import std.io
@@ -59,7 +58,7 @@ fn fetch(address: net.Address, request: Str) -> String {
 // it. `tls: .Some(borrow config)` lends the configuration to serving, which
 // wraps every connection it accepts in a TLS stream.
 test "a greeting is served over TLS" {
-    let listener = net.listen(net.loopback(0)).unwrap()
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let config = tls.ServerConfig.open(embed("localhost.pem"), embed("localhost_key.pem")).unwrap()
     let client = task.start(
@@ -77,70 +76,47 @@ test "a greeting is served over TLS" {
     testing.assert(answer.view().ends_with("\r\n\r\nHello, ada.\n"), "the greeting did not arrive over TLS")?
 }
 
-fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
-        return status
-    }
+fn main() -> Result[UInt8, Never] {
+    cli.run[Options, Never](run)
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     let logger = log.to_stderr(minimum: .Info)
     // `open_files` reads the PEM certificate chain and private key. A file
     // that cannot be read, or PEM text that is not a certificate and its
     // key, is reported here, before anything listens.
-    let config = tls.ServerConfig.open_files(fs.Path.from_str(options.certificate.view()).unwrap(), fs.Path.from_str(options.key.view()).unwrap()) else |error| {
+    let config = tls.ServerConfig.open_files(options.certificate.view(), options.key.view()) else |error| {
         io.eprintln("https-greeting: the certificate cannot be used: {error}")
-        options.release()
-        return 1
+        return .Ok(1)
     }
     let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
     let serving = [sink logger = copy(logger)] || {
         routed().map([sink logger = copy(logger)] |sink router: http.Router[()]| http.logged(copy(logger), router))
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
     config.close()
-    options.release()
     let _ = served else |error| {
         logger.error("serving stopped", log.field("error", error))
-        return 1
+        return .Ok(1)
     }
-    0
+    .Ok(0)
 }
 
-// The port, how many requests to serve before stopping, and the paths of
-// the PEM certificate chain and its private key.
-@derive(Release)
+// The port, how many requests to serve before stopping, and native paths.
+@derive(Release, cli.Arguments)
+@cli(name: "https-greeting", about: "Greetings over HTTPS")
 struct Options {
+    /// port to listen on
+    @cli(option: "--port")
     port: UInt16,
+    /// number of requests to serve
     requests: Option[UInt64],
-    certificate: String,
-    key: String,
-}
-
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("https-greeting", "Greetings over HTTPS")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
-    &cmd.option("certificate", "--certificate", "PEM certificate chain", required: true)
-    &cmd.option("key", "--key", "PEM private key", required: true)
-    var cursor = cli.ArgCursor.new(args)
-    defer let matches = cmd.parse(&cursor) else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let port: UInt16 = matches.get("port") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let certificate = matches.required_option("certificate") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let key = matches.required_option("key") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    .Ok(.{ port, requests, certificate = certificate.to_owned().unwrap(), key = key.to_owned().unwrap() })
+    /// PEM certificate chain
+    @cli(option: "--certificate")
+    certificate: fs.OwnedPath,
+    /// PEM private key
+    @cli(option: "--key")
+    key: fs.OwnedPath,
 }

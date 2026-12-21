@@ -16,7 +16,7 @@ use session.Send
 alias Reading = io.BufferedReader[net.Connection, mem.SystemAllocator]
 
 fn main() -> UInt8 {
-    defer var listener = net.listen(net.loopback(0)).unwrap()
+    defer var listener = net.listen(net.Address.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     let _ = io.write_all(&client, "head\ntail\n".as_bytes()).unwrap()

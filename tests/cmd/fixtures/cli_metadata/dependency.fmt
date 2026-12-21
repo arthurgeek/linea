@@ -1,0 +1,21 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--resume", conflicts: initial)
+    resume: Option[UInt64],
+    @cli(option: "--init")
+    initial: Option[UInt64],
+    @cli(option: "--export", requires: initial)
+    export_path: Bool = false,
+}
+
+fn main() -> UInt8 {
+    match cli.parse[Options]() {
+        Run(options) => {
+            options.release()
+            0
+        },
+        Exit(status) => status,
+    }
+}

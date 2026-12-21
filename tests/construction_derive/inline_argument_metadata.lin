@@ -1,0 +1,97 @@
+import std.cli
+import std.testing
+import std.text
+
+@(copyable, derive(Release, text.Parse))
+type Bit = UInt8 where it in 0..=1
+
+@(copyable, derive(Release, Equatable, Display, text.Parse, text.Choice))
+enum Device {
+    Cpu,
+    Gpu,
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "inline", about: "Check typed argument metadata.")
+struct Options {
+    /// execution device
+    @cli(option: "--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    device: Device = .Cpu,
+    /// update count
+    @cli(short: "-n", long: "--steps", min: 1)
+    steps: UInt64 = 150,
+    @cli(option: "--memo")
+    memo: Option[String] = .None,
+    @cli(option: "--api")
+    api: String = "https://example.test",
+    @cli(option: "--rate", min: 0.25, max: 0.75)
+    rate: Float32 = 0.5,
+    @cli(option = "--verbose")
+    verbose: Bool = false,
+    @cli.positional(["A", "B"])
+    inputs: Option[(Bit, Bit)],
+}
+
+fn check_defaults_and_supply() -> Result[(), testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("inline").unwrap()
+    let omitted: [Str; 0] = []
+    var cursor = cli.ArgCursor.from_slice(omitted.as_slice())
+    defer let defaults = match schema.parse(&cursor).unwrap() {
+        Parsed(options) => options,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
+        Help(help) => {
+            help.release()
+            panic("help was not requested")
+        },
+    }
+    testing.assert(defaults.device == .Cpu && defaults.steps == 150 && defaults.rate.to_bits() == 1056964608 && defaults.api.view() == "https://example.test" && defaults.memo.is_none() && defaults.inputs.is_none() && !defaults.verbose, "inline typed defaults changed")?
+    let text = "retained text".to_owned().unwrap()
+    let supplied = ["--gpu", "-n12", "--memo", text.view(), "--api", "http://example.test", "--rate", "0.75", "--verbose", "1", "0"]
+    var provided = cli.ArgCursor.from_slice(supplied.as_slice())
+    defer let options = match schema.parse(&provided).unwrap() {
+        Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
+        Help(help) => {
+            help.release()
+            panic("help was not requested")
+        },
+    }
+    text.release()
+    testing.assert(options.device == .Gpu && options.steps == 12 && options.rate.to_bits() == 1061158912 && options.api.view() == "http://example.test" && options.verbose, "inline supplied values changed")?
+    testing.assert(match read options.memo { Some(value) => value.view() == "retained text", None => false }, "optional owned text was lost")?
+    testing.assert(match read options.inputs {
+        Some((Bit(a), Bit(b))) => a == 1 && b == 0,
+        None => false,
+    }, "paired refined values were lost")
+}
+
+fn rejected[let n: UInt64](schema: cli.ArgumentSchema[Options], values: [Str; n]) -> Bool {
+    var cursor = cli.ArgCursor.from_slice(values.as_slice())
+    defer let refusal = schema.parse(&cursor)
+    refusal.is_err()
+}
+
+fn check_rejections_and_help() -> Result[(), testing.Failure] {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("inline").unwrap()
+    testing.assert(rejected(schema, ["--gpu", "--cpu"]), "alias and canonical field were supplied twice")?
+    testing.assert(rejected(schema, ["--steps=0"]), "numeric range was ignored")?
+    testing.assert(rejected(schema, ["--rate=0.1"]), "floating bound was ignored")?
+    testing.assert(rejected(schema, ["1"]), "incomplete pair was accepted")?
+    testing.assert(rejected(schema, ["2", "0"]), "refined bit was ignored")?
+    let help_args = ["--help"]
+    var cursor = cli.ArgCursor.from_slice(help_args.as_slice())
+    defer let help = schema.parse(&cursor).unwrap()
+    testing.assert(match read help { Help(text) => text.view().find("Equivalent to --device Gpu").is_some() && text.view().find("range: >= 1").is_some() && text.view().find("Check typed argument metadata.").is_some(), _ => false }, "inline metadata absent from help")
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    check_defaults_and_supply()?
+    check_rejections_and_help()?
+    .Ok(0)
+}

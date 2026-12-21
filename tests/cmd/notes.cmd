@@ -3,6 +3,16 @@ status, and structured output formatting.
 
   $ linea build "$LINEA_ROOT"/examples/notes -o notes
 
+Flattened global output options are available for completion at the root
+and after selecting a child command.
+
+  $ ./notes --complete '--for' | tr '\000' '\n'
+  none
+  --format
+  $ ./notes --complete '--for' list | tr '\000' '\n'
+  none
+  --format
+
 With no arguments, the tool displays its usage.
 
   $ ./notes
@@ -19,10 +29,15 @@ With no arguments, the tool displays its usage.
     help           display this help message
   
   options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
-    --format <value>    output format: table or json
-    --config <value>    path to configuration file (default: notes.cfg)
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
+    --format <value>                  output format: table or json
+    --config <value>                  path to configuration file (default: notes.cfg)
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+  
+  choices:
+    --format: table, json
 
 
 Adding notes records titles, priorities, and tags.
@@ -103,10 +118,15 @@ An unknown command reports a usage error.
     help           display this help message
   
   options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
-    --format <value>    output format: table or json
-    --config <value>    path to configuration file (default: notes.cfg)
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
+    --format <value>                  output format: table or json
+    --config <value>                  path to configuration file (default: notes.cfg)
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+  
+  choices:
+    --format: table, json
   [64]
 
 A subcommand displays its own usage and options when requested.
@@ -116,15 +136,23 @@ A subcommand displays its own usage and options when requested.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
 
 The help command followed by a subcommand also displays that subcommand's usage.
 
@@ -133,15 +161,23 @@ The help command followed by a subcommand also displays that subcommand's usage.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
 
 Omitting a required positional argument reports an error.
 
@@ -151,15 +187,23 @@ Omitting a required positional argument reports an error.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
   [64]
 
 Providing an invalid value for an option reports an error.
@@ -170,15 +214,23 @@ Providing an invalid value for an option reports an error.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
   [64]
 
 Passing duplicate options across root and subcommand is rejected.
@@ -192,12 +244,17 @@ Passing duplicate options across root and subcommand is rejected.
   options:
     --status <value>    filter by status (open, done, all)
     --tag <value>       filter by tag
+    -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --status: all, open, done
+    --format: table, json
   [64]
 
 An explicit configuration file that does not exist is rejected.
@@ -217,12 +274,17 @@ Conflicting format options are rejected.
   options:
     --status <value>    filter by status (open, done, all)
     --tag <value>       filter by tag
+    -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --status: all, open, done
+    --format: table, json
   [64]
 
 Providing an invalid note ID reports an error.
@@ -233,11 +295,23 @@ Providing an invalid note ID reports an error.
   
   mark a note as completed
   
+  arguments:
+    <id>               note id
+  
+  options:
+    -h, --help          show help
+  
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --format: table, json
+  
+  expected values:
+    id: value in 1..=18446744073709551615
   [64]
 
 Adding a note with an empty title is rejected.
@@ -248,15 +322,23 @@ Adding a note with an empty title is rejected.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
   [64]
 
 Extra unexpected positional arguments are rejected.
@@ -267,15 +349,23 @@ Extra unexpected positional arguments are rejected.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
   [64]
 
 Providing an invalid status filter reports an error.
@@ -289,12 +379,17 @@ Providing an invalid status filter reports an error.
   options:
     --status <value>    filter by status (open, done, all)
     --tag <value>       filter by tag
+    -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --status: all, open, done
+    --format: table, json
   [64]
 
 
@@ -306,15 +401,23 @@ An argument that is not UTF-8 is reported by its position.
   
   add a new note
   
+  arguments:
+    <title>            note title
+  
   options:
     --tags <value>        comma-separated list of tags
     --priority <value>    note priority (low, normal, high)
+    -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
+  
+  choices:
+    --priority: low, normal, high
+    --format: table, json
   [64]
 
 A value can be attached to its option with `=`.
@@ -333,12 +436,17 @@ An option followed by a declared flag has no value.
   options:
     --status <value>    filter by status (open, done, all)
     --tag <value>       filter by tag
+    -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --status: all, open, done
+    --format: table, json
   [64]
 
 Help for a command that does not exist is an error.
@@ -358,10 +466,15 @@ Help for a command that does not exist is an error.
     help           display this help message
   
   options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
-    --format <value>    output format: table or json
-    --config <value>    path to configuration file (default: notes.cfg)
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
+    --format <value>                  output format: table or json
+    --config <value>                  path to configuration file (default: notes.cfg)
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+  
+  choices:
+    --format: table, json
   [64]
 
 After `--`, a word is an argument and never a command.
@@ -381,10 +494,15 @@ After `--`, a word is an argument and never a command.
     help           display this help message
   
   options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
-    --format <value>    output format: table or json
-    --config <value>    path to configuration file (default: notes.cfg)
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
+    --format <value>                  output format: table or json
+    --config <value>                  path to configuration file (default: notes.cfg)
+    -h, --help                        show help
+    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+  
+  choices:
+    --format: table, json
   [64]
 
 The help of a subcommand lists the global options too.
@@ -397,9 +515,53 @@ The help of a subcommand lists the global options too.
   options:
     --status <value>    filter by status (open, done, all)
     --tag <value>       filter by tag
+    -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
+  
+  choices:
+    --status: all, open, done
+    --format: table, json
+
+A closed output stream after persistence reports confirmation failure without
+panicking. Each mutation still takes effect.
+
+  $ ./notes add "Saved without confirmation" >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ grep -q '"id":4,"title":"Saved without confirmation","status":"open"' state
+  $ ./notes done 4 >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ grep -q '"id":4,"title":"Saved without confirmation","status":"done"' state
+  $ ./notes remove 4 >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ ! grep -q '"id":4' state
+
+Zero is outside the note ID domain. Refusing the command leaves the existing
+archive byte-for-byte unchanged.
+
+  $ cp notes.json notes-before.json
+  $ ./notes done 0 > zero-error 2>&1
+  [64]
+  $ grep -q '^error: invalid note ID, expected a positive number$' zero-error
+  $ cmp -s notes.json notes-before.json
+
+A manually authored zero-ID archive is invalid. Opening it for a mutation
+fails before saving anything, so the original bytes remain available.
+
+  $ printf '%s\n' '[{"id":0,"title":"legacy zero","status":"open","priority":"normal","tags":[]}]' > notes.json
+  $ cp notes.json notes-zero.json
+  $ ./notes add "Must not rewrite" > zero-store-error 2>&1
+  [1]
+  $ grep -q '^error: failed to open notes store: failed to parse notes JSON data$' zero-store-error
+  $ cmp -s notes.json notes-zero.json
+  $ mv notes-before.json notes.json

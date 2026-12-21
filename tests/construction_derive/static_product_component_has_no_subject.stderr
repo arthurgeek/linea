@@ -1,0 +1,5 @@
+error[T-Reflection]: use product metadata `name`, `ordinal` or written `Type`
+ --> tests/construction_derive/static_product_component_has_no_subject.lin:9:21
+  |
+9 |             let _ = component.of(self)
+  |                     ^^^^^^^^^^^^^^^^^^ a product descriptor has no observed subject

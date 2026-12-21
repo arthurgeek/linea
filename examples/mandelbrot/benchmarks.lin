@@ -8,13 +8,13 @@ import std.mem
 
 let benchmark_size = Dimensions { width = 640, height = 360 }
 
-@derive(Display, Release, From[DemoError], From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[bench.SampleError[DemoError]])
+@derive(Display, Release)
 enum FrameBenchmarkError {
-    Frame(DemoError),
-    Allocation(mem.Oom),
-    Device(gpu.GpuError),
-    Execution(io.IoError),
-    Sampling(bench.SampleError[DemoError]),
+    Frame(@from DemoError),
+    Allocation(@from mem.Oom),
+    Device(@from gpu.GpuError),
+    Execution(@from io.IoError),
+    Sampling(@from bench.SampleError[DemoError]),
 }
 
 fn measure_cpu(axes: FrameAxes, sequential: Bool) -> Result[bench.Measurement, FrameBenchmarkError] {
@@ -31,7 +31,7 @@ fn measure_cpu(axes: FrameAxes, sequential: Bool) -> Result[bench.Measurement, F
     } else {
         workers * batches_per_worker
     }
-    let kernel = frame_kernel(view, size, false)
+    let kernel = frame_kernel(view, size)
     defer var output: mem.Vec[UInt32] = mem.Vec.new()
     resize_view_pixels(&output, size.width * size.height)?
     .Ok(
@@ -45,31 +45,31 @@ fn measure_cpu(axes: FrameAxes, sequential: Bool) -> Result[bench.Measurement, F
 }
 
 fn initial_axes() -> Result[FrameAxes, mem.Oom] {
-    frame_coordinates(fractal.Viewport.initial(), benchmark_size.width, benchmark_size.height)
+    frame_coordinates(fractal.Viewport.initial(), width: benchmark_size.width, height: benchmark_size.height)
 }
 
 bench "Mandelbrot sequential CPU" -> Result[bench.Measurement, FrameBenchmarkError] {
     defer let axes = initial_axes()?
-    measure_cpu(axes, true)
+    measure_cpu(axes, sequential: true)
 }
 
 bench "Mandelbrot parallel CPU" -> Result[bench.Measurement, FrameBenchmarkError] {
     defer let axes = initial_axes()?
-    measure_cpu(axes, false)
+    measure_cpu(axes, sequential: false)
 }
 
 bench "Mandelbrot SIMD" -> Result[bench.Measurement, FrameBenchmarkError] {
     defer let axes = initial_axes()?
     let requested: borrow Coordinates[CoordinateTile[@simd [Float32; tile_width]]] = borrow axes
-    measure_cpu(*requested, false)
+    measure_cpu(*requested, sequential: false)
 }
 
 bench "Mandelbrot GPU" -> Result[bench.Measurement, FrameBenchmarkError] {
     let size = benchmark_size
     defer let device = gpu.Device.open()?
-    defer let axes = frame_coordinates(fractal.Viewport.initial(), size.width, size.height)?
+    defer let axes = frame_coordinates(fractal.Viewport.initial(), width: size.width, height: size.height)?
     defer let coordinates = upload_coordinates(device, axes, size)?
-    let kernel = frame_kernel(fractal.Viewport.initial(), size, false)
+    let kernel = frame_kernel(fractal.Viewport.initial(), size)
     defer var output: mem.Vec[UInt32] = mem.Vec.new()
     .Ok(
         bench.try_iter(

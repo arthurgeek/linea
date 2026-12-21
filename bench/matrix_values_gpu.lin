@@ -1,6 +1,7 @@
 // Compare small fixed numerical values inside ordinary GPU map functions.
 // Wall times include output allocation, pipeline creation, waiting and release.
 import std.bench
+import std.cli
 import std.env
 import std.gpu
 import std.io
@@ -34,11 +35,11 @@ test "matrix reference retains independent contraction and cancellation known an
     testing.assert_eq(reference(2, 0, Float32.from_bits(3238107546)).to_bits(), UInt32(3258470892), "cancellation order changed")?
 }
 
-@derive(Display, Release, From[gpu.GpuError], From[io.IoError], From[mem.Oom])
+@derive(Display, Release)
 enum BenchError {
-    Gpu(gpu.GpuError),
-    Output(io.IoError),
-    Allocation(mem.Oom),
+    Gpu(@from gpu.GpuError),
+    Output(@from io.IoError),
+    Allocation(@from mem.Oom),
     Mismatch,
 }
 
@@ -542,26 +543,56 @@ fn compare(name: Str, input: tensor.Vector[Float32, gpu.Storage], values: mem.Ve
     .Ok(())
 }
 
+struct SeedName {}
+
+impl cli.ArgumentInfo for SeedName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("SEED"))
+    }
+}
+
+struct VerifyOnlyFlag {}
+
+impl cli.ArgumentInfo for VerifyOnlyFlag {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(long: .Some("--verify-only"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Unsigned seed shared by the compared implementations.
+    seed: cli.RequiredPositional[UInt64, SeedName],
+    /// Run exact-component checks and exit before timing.
+    verify_only: cli.Switch[VerifyOnlyFlag],
+}
+
 fn usage() -> UInt8 {
     io.eprintln("usage: matrix_values_gpu SEED [--verify-only]")
-    64
+    cli.usage_status
+}
+
+fn argument_error(phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
+    if phase == .Schema || match read error { Allocation(_) => true, _ => false } {
+        io.eprintln("error: {error}")
+        return 1
+    }
+    usage()
 }
 
 fn main() -> Result[UInt8, BenchError] {
+    defer let options = cli.read_arguments[Options]("matrix_values_gpu", "Compare fixed numerical values inside GPU map functions.", report_error: .Some(argument_error)) else |status| {
+        return .Ok(status)
+    }
+    let seed = options.seed.value
+    let verify_only = options.verify_only.value
+    // The benchmark protocol fixes the flag after its seed and allows it once.
     let arguments = env.args()
-    let spelling = arguments.at(1) else {
-        return .Ok(usage())
-    }
-    let seed = match spelling.parse[UInt64]() {
-        Ok(value) => value,
-        Err(_) => return .Ok(usage()),
-    }
-    let verify_only = arguments.at(2).unwrap_or("") == "--verify-only"
     if arguments.count() != (if verify_only {
         UInt64(3)
     } else {
         UInt64(2)
-    }) {
+    }) || (verify_only && arguments.at(2) != .Some("--verify-only")) {
         return .Ok(usage())
     }
     io.println("schema,matrix_values_gpu,2")?
@@ -572,23 +603,23 @@ fn main() -> Result[UInt8, BenchError] {
         &values.push(Float32((index + seed % 23) % 23) / 16.0).settled()?
     }
     defer let device = gpu.Device.open()?
-    check_components(device, 0, matvec_row_component, matvec_column_component, matvec_operator_component)?
-    check_components(device, 1, vecmat_row_component, vecmat_column_component, vecmat_operator_component)?
-    check_components(device, 2, matmul_row_component, matmul_column_component, matmul_operator_component)?
-    check_components(device, 3, elementwise_row_component, elementwise_column_component, elementwise_operator_component)?
-    check_diverse_components(device, 0, matvec_row_diverse_component, matvec_column_diverse_component, matvec_operator_diverse_component)?
-    check_diverse_components(device, 1, vecmat_row_diverse_component, vecmat_column_diverse_component, vecmat_operator_diverse_component)?
-    check_diverse_components(device, 2, matmul_row_diverse_component, matmul_column_diverse_component, matmul_operator_diverse_component)?
-    check_diverse_components(device, 3, elementwise_row_diverse_component, elementwise_column_diverse_component, elementwise_operator_diverse_component)?
+    check_components(device, operation: 0, row: matvec_row_component, column: matvec_column_component, actual: matvec_operator_component)?
+    check_components(device, operation: 1, row: vecmat_row_component, column: vecmat_column_component, actual: vecmat_operator_component)?
+    check_components(device, operation: 2, row: matmul_row_component, column: matmul_column_component, actual: matmul_operator_component)?
+    check_components(device, operation: 3, row: elementwise_row_component, column: elementwise_column_component, actual: elementwise_operator_component)?
+    check_diverse_components(device, operation: 0, row: matvec_row_diverse_component, column: matvec_column_diverse_component, actual: matvec_operator_diverse_component)?
+    check_diverse_components(device, operation: 1, row: vecmat_row_diverse_component, column: vecmat_column_diverse_component, actual: vecmat_operator_diverse_component)?
+    check_diverse_components(device, operation: 2, row: matmul_row_diverse_component, column: matmul_column_diverse_component, actual: matmul_operator_diverse_component)?
+    check_diverse_components(device, operation: 3, row: elementwise_row_diverse_component, column: elementwise_column_diverse_component, actual: elementwise_operator_diverse_component)?
     io.println("validation,component_raw_bits_v2,pass")?
     if verify_only {
         return .Ok(0)
     }
     defer let input = device.upload(values.as_slice(), [values.length()])?
     io.println("workload,round,repetitions,row_map_ns,column_map_ns,operator_map_ns")?
-    compare("matvec4", input, values, matvec_row, matvec_column, matvec_operator)?
-    compare("vecmat4", input, values, vecmat_row, vecmat_column, vecmat_operator)?
-    compare("matmul4", input, values, matmul_row, matmul_column, matmul_operator)?
-    compare("elementwise4", input, values, elementwise_row, elementwise_column, elementwise_operator)?
+    compare("matvec4", input, values, row: matvec_row, column: matvec_column, actual: matvec_operator)?
+    compare("vecmat4", input, values, row: vecmat_row, column: vecmat_column, actual: vecmat_operator)?
+    compare("matmul4", input, values, row: matmul_row, column: matmul_column, actual: matmul_operator)?
+    compare("elementwise4", input, values, row: elementwise_row, column: elementwise_column, actual: elementwise_operator)?
     .Ok(0)
 }

@@ -224,17 +224,17 @@ jobs:
       # runs one of these as a case and compares its transcript, so a run that
       # stopped passing can be accepted into the golden.
       #
-      # Every root beneath examples/, rather than a list of them, because a list
+      # Every root beneath examples/ and packages/, rather than a list of them, because a list
       # is a second place to remember: an example gaining a test and not gaining
       # a line here is one nothing runs, and nothing would say so. A root is each
-      # examples/*.lin, each examples/*/ and each deeper directory holding a
+      # top-level source file or directory and each deeper directory holding a
       # linea.json, since `linea test` on an application runs the application's
       # tests alone and a library nested under it needs a run of its own.
       #
       # `zig build example-tests` runs `linea test` on each root and counts the
       # tests the runs report. It fails when any root fails, when a run ends
       # without a count, when the runs report no test at all, when a `.lin` file
-      # lies outside every root's reach, and when examples/ holds a symlink.
+      # lies outside every root's reach, and when either directory holds a symlink.
       # Run the whole example walk here on every event. On PR #219 the
       # optimised unit lane reached this walk with only six minutes left.
       - name: The examples' own tests pass

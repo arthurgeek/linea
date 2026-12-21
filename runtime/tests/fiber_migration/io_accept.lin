@@ -12,7 +12,7 @@ use session.Chan
 use session.End
 
 fn main() -> UInt8 {
-    let listening = net.listen(net.loopback(0)).unwrap()
+    let listening = net.listen(net.Address.loopback(0)).unwrap()
     let address = listening.local_address().unwrap()
     let execution = io.Loop.open(carriers: 2).unwrap()
     var passed = false

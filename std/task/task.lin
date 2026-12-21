@@ -792,6 +792,46 @@ struct Busy[I: Iterator, R, A: Allocator] {
     chunk: UInt64,
 }
 
+// A factory is copied to a worker before it starts. Its local state is
+// constructed and settled there, and never sent through the worker session.
+trait WorkerFactory[T, R, W] {
+    fn make(self: Self) -> W where carries()
+
+    fn apply(self: Self, inout worker: W, sink item: T) -> R where carries()
+}
+
+@copyable
+struct StatelessWorker[F: Copyable] {
+    transform: F,
+}
+
+impl[T: Owned, R: Owned, F: Copyable + fn(sink item: T) -> R] WorkerFactory[T, R, ()] for StatelessWorker[F] {
+    fn make(self: Self) where carries() {
+        let _ = borrow self
+    }
+
+    fn apply(self: Self, inout worker: (), sink item: T) -> R where carries() {
+        let _ = borrow worker
+        (self.transform)(item)
+    }
+}
+
+@copyable
+struct StatefulWorker[F: Copyable, M: Copyable, phantom W] {
+    make_worker: F,
+    transform: M,
+}
+
+impl[T: Owned, R: Owned, F: Copyable + fn() -> W, M: Copyable + fn(inout worker: W, sink item: T) -> R, W: Owned + Release] WorkerFactory[T, R, W] for StatefulWorker[F, M, W] {
+    fn make(self: Self) -> W where carries() {
+        (self.make_worker)()
+    }
+
+    fn apply(self: Self, inout worker: W, sink item: T) -> R where carries() {
+        (self.transform)(&worker, item)
+    }
+}
+
 // A LazyMap applies `transform` to the items of `source` on at most
 // `running_at_most` worker tasks and yields the results in the items' order,
 // or, when `order` is `.Completion`, in the order their chunks finish.
@@ -833,9 +873,10 @@ struct Busy[I: Iterator, R, A: Allocator] {
 // they answered, and `stop()` and `finish()` hand results that have no
 // `Release` to their owner.
 @(opaque, linear)
-struct LazyMap[I: Iterator, R, F, A: Allocator = mem.SystemAllocator] {
+struct LazyMap[I: Iterator, R, F, A: Allocator = mem.SystemAllocator, W = ()] {
     source: I,
     transform: F,
+    local: Option[W],
     allocator: A,
     running_at_most: UInt64,
     ahead_at_most: UInt64,
@@ -876,10 +917,7 @@ struct Handout[T, F] {
 // outside a loop cannot be moved inside it.
 fn taken_out[T](inout holder: Option[T]) -> T where carries(holder) {
     let empty: Option[T] = .None
-    match mem.exchange(&holder, empty) {
-        Some(value) => value,
-        None => panic("a holder was emptied twice"),
-    }
+    mem.exchange(&holder, empty).expect("a holder was emptied twice")
 }
 
 // Put `value` into the empty `holder`.
@@ -903,12 +941,12 @@ fn put_place[R, A: Allocator](inout places: mem.Vec[Option[Ahead[R]], A], place:
 
 // Map every item of `chunk` through `transform`, in order, into a vector
 // from the system allocator.
-fn mapped_chunk[T, R, F: fn(sink item: T) -> R](sink chunk: mem.Vec[T, mem.SystemAllocator], transform: F) -> mem.Vec[R, mem.SystemAllocator] where carries(chunk, transform) {
+fn mapped_chunk[T, R, W, F: WorkerFactory[T, R, W]](sink chunk: mem.Vec[T, mem.SystemAllocator], transform: F, inout worker: W) -> mem.Vec[R, mem.SystemAllocator] where carries() {
     var results: mem.Vec[R, mem.SystemAllocator] = mem.Vec.new()
     &results.reserve(chunk.length()).unwrap()
     var items = chunk.drain()
     for item in &items {
-        &results.push(transform(item)).unwrap()
+        &results.push(transform.apply(&worker, item)).unwrap()
     }
     items.finish().unwrap()
     results
@@ -917,14 +955,14 @@ fn mapped_chunk[T, R, F: fn(sink item: T) -> R](sink chunk: mem.Vec[T, mem.Syste
 // What a worker task runs: map each chunk it is handed through `transform`
 // and answer the results, until it is told to stop. A payload is `Owned`,
 // so the chunks and results move in vectors from the system allocator.
-fn work[I: Iterator, R: Owned, F: fn(sink item: I.Item) -> R](sink session: Chan[Assigned[I, R]], transform: F) where I.Item: Owned {
+fn work[I: Iterator, R: Owned, W, F: WorkerFactory[I.Item, R, W]](sink session: Chan[Assigned[I, R]], transform: F, inout worker: W) where I.Item: Owned {
     var next: Option[Chan[Assigned[I, R]]] = .Some(session)
     loop {
         let current = taken_out(&next)
         match current.enter().offer() {
             Left(handed) => {
                 let (chunk, answering) = handed.recv()
-                put_back(&next, answering.send(mapped_chunk(chunk, transform)))
+                put_back(&next, answering.send(mapped_chunk[I.Item, R, W, F](chunk, transform, &worker)))
             },
             Right(done) => {
                 done.close()
@@ -943,7 +981,7 @@ fn work[I: Iterator, R: Owned, F: fn(sink item: I.Item) -> R](sink session: Chan
 // items the source holds, or 0 when that is unknown, and `order` when each
 // result is yielded. A bound below 2 maps every item on the caller, as
 // `.Threads(1)` does everywhere.
-fn lazy_window[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: I.Item) -> R, A: Allocator](allocator: A, sink source: I, sink transform: F, running_at_most: UInt64, ahead_at_most: UInt64, left: UInt64, order: Order) -> LazyMap[I, R, F, A] where
+fn lazy_window[I: Iterator, R: Owned, W: Owned + Release, F: Owned + Copyable + Shareable + WorkerFactory[I.Item, R, W], A: Allocator](allocator: A, sink source: I, sink transform: F, running_at_most: UInt64, ahead_at_most: UInt64, left: UInt64, order: Order) -> LazyMap[I, R, F, A, W] where
     carries(allocator, source, transform),
     I.Item: Owned
 {
@@ -983,6 +1021,7 @@ fn lazy_window[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + fn(sink 
     .{
         source,
         transform,
+        local = .None,
         allocator = copy(allocator),
         running_at_most = running,
         ahead_at_most,
@@ -1015,8 +1054,38 @@ fn lazy_window[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + fn(sink 
     }
 }
 
-impl[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: I.Item) -> R, A: Allocator] LazyMap[I, R, F, A]
+impl[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + WorkerFactory[I.Item, R, W], A: Allocator, W: Owned + Release] LazyMap[I, R, F, A, W]
 where I.Item: Owned {
+    // Reuse a caller-local worker across allocation-refused jobs and
+    // sequential iteration. No factory is invoked before the first item.
+    fn take_local(inout self: Self) -> W where carries() {
+        match mem.exchange(&self.local, .None) {
+            Some(worker) => worker,
+            None => self.transform.make(),
+        }
+    }
+
+    fn map_here(inout self: Self, sink item: I.Item) -> R where carries() {
+        var worker = &self.take_local()
+        let result = self.transform.apply(&worker, item)
+        put_back(&self.local, worker)
+        result
+    }
+
+    fn map_chunk_here(inout self: Self, sink chunk: mem.Vec[I.Item, mem.SystemAllocator]) -> mem.Vec[R, mem.SystemAllocator] where carries() {
+        var worker = &self.take_local()
+        let results = mapped_chunk[I.Item, R, W, F](chunk, self.transform, &worker)
+        put_back(&self.local, worker)
+        results
+    }
+
+    fn completed_here(inout self: Self, number: UInt64, sink chunk: mem.Vec[I.Item, mem.SystemAllocator]) {
+        let results = &self.map_chunk_here(chunk)
+        let at = self.finished_place(number)
+        self.finished += 1
+        put_place(&self.places, at, .Done(results))
+    }
+
     // Reserve the places, the room for the workers and the names of the
     // wait set's slots, and open the wait set, before the first worker
     // starts. Where they cannot be had, every item is mapped on the caller
@@ -1142,12 +1211,18 @@ where I.Item: Owned {
                 Some(worker) => .Some(worker.enter().choose_left().send(chunk)),
                 None => panic("a lazy map lost a free worker"),
             }
+        } else if me.local.is_some() && me.workers + 1 >= me.running_at_most {
+            // A caller-local worker retained after a refusal occupies one
+            // of the same policy slots as every remote worker.
+            &me.completed_here(number, chunk)
+            .None
         } else {
             let handout: Handout[I.Item, F] = .{ chunk, transform = copy(me.transform) }
             let body = sink [sink handout] |sink end: Chan[Send[mem.Vec[R, mem.SystemAllocator], Assigned[I, R]]]| {
                 let Handout { chunk: first, transform } = handout
-                let answered = end.send(mapped_chunk(first, transform))
-                work(answered, transform)
+                defer var worker = transform.make()
+                let answered = end.send(mapped_chunk[I.Item, R, W, F](first, transform, &worker))
+                work(answered, transform, &worker)
             }
             match prepare_in(me.allocator, body, default_stack_bytes) {
                 Ok(slot) => {
@@ -1158,20 +1233,14 @@ where I.Item: Owned {
                     let Unstarted { body, reason: _ } = failure
                     let { handout } = body.into_captures()
                     let Handout { chunk: first, transform: _ } = handout
-                    let results = mapped_chunk(first, me.transform)
-                    let at = me.finished_place(number)
-                    me.finished += 1
-                    put_place(&me.places, at, .Done(results))
+                    &me.completed_here(number, first)
                     .None
                 },
             }
         }
         match busy {
             Some(waiting) => {
-                let spot = match &me.free.pop() {
-                    Some(spot) => spot,
-                    None => panic("a lazy map started more workers than it has room for"),
-                }
+                let spot = (&me.free.pop()).expect("a lazy map started more workers than it has room for")
                 me.visits += 1
                 if me.set != 0 {
                     linea_waitset_rehome(me.set)
@@ -1292,7 +1361,7 @@ where I.Item: Owned {
                 return (.None, me)
             }
             let result: Option[R] = match &me.source.next() {
-                Some(item) => .Some((me.transform)(item)),
+                Some(item) => .Some(&me.map_here(item)),
                 None => {
                     me.pulling = false
                     .None
@@ -1378,7 +1447,7 @@ where I.Item: Owned {
         if me.running_at_most == 0 {
             loop {
                 match &me.source.next() {
-                    Some(item) => &out.push((me.transform)(item)).unwrap(),
+                    Some(item) => &out.push(&me.map_here(item)).unwrap(),
                     None => break,
                 }
             }
@@ -1481,7 +1550,8 @@ where I.Item: Owned {
         if self.pulled != self.yielded {
             return .Err(self)
         }
-        let LazyMap { source, transform: _, allocator: _, running_at_most: _, ahead_at_most: _, first_chunk: _, chunk: _, chunks_at_most: _, order: _, places, head, busy, idle, stopping, free: free_spots, set, waiting, visits: _, opened: _, workers: _, running: _, handed_out: _, taken: _, finished: _, pulled: _, yielded: _, pulling: _ } = self
+        let LazyMap { source, transform: _, local, allocator: _, running_at_most: _, ahead_at_most: _, first_chunk: _, chunk: _, chunks_at_most: _, order: _, places, head, busy, idle, stopping, free: free_spots, set, waiting, visits: _, opened: _, workers: _, running: _, handed_out: _, taken: _, finished: _, pulled: _, yielded: _, pulling: _ } = self
+        local.release()
         match head {
             None => {},
             Some(results) => match results.finish() {
@@ -1576,7 +1646,7 @@ where I.Item: Owned {
     }
 }
 
-impl[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: I.Item) -> R, A: Allocator] Iterator for LazyMap[I, R, F, A]
+impl[I: Iterator, R: Owned, F: Owned + Copyable + Shareable + WorkerFactory[I.Item, R, W], A: Allocator, W: Owned + Release] Iterator for LazyMap[I, R, F, A, W]
 where I.Item: Owned {
     type Item = R
 
@@ -1590,7 +1660,7 @@ where I.Item: Owned {
     }
 }
 
-impl[I: Iterator + Release, R: Owned + Release, F: Owned + Copyable + Shareable + fn(sink item: I.Item) -> R, A: Allocator] Release for LazyMap[I, R, F, A]
+impl[I: Iterator + Release, R: Owned + Release, F: Owned + Copyable + Shareable + WorkerFactory[I.Item, R, W], A: Allocator, W: Owned + Release] Release for LazyMap[I, R, F, A, W]
 where I.Item: Owned {
     // Pull no more items, wait for every chunk already handed out and
     // release what it answered, release the results still waiting to be
@@ -1673,7 +1743,7 @@ fn ahead_of(max: UInt64) -> UInt64 {
 // each `next`, and start no task, so both orders are the items' order there.
 // A `max` of 0 stops the program. The workers' bytes come from the system
 // allocator; `lazy_map_in` says what a refused allocation does.
-pub fn lazy_map[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R](sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, F, mem.SystemAllocator] where
+pub fn lazy_map[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R](sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, StatelessWorker[F], mem.SystemAllocator] where
     carries(items, f),
     S.Iter.Item: Owned
 {
@@ -1883,7 +1953,8 @@ fn map_test_visits(count: UInt64, max: UInt64) -> (UInt64, UInt64) {
     } else {
         max
     }
-    let window = lazy_window(mem.system(), items.drain(), |sink n: UInt64| n, running, count, count, Order.Input)
+    let factory: StatelessWorker[fn(sink n: UInt64) -> UInt64] = .{ transform = |sink n: UInt64| n }
+    let window = lazy_window[mem.Drain[UInt64, mem.SystemAllocator], UInt64, (), StatelessWorker[fn(sink n: UInt64) -> UInt64], mem.SystemAllocator](mem.system(), items.drain(), factory, running, count, count, Order.Input)
     var results: mem.Vec[UInt64, mem.SystemAllocator] = mem.Vec.new()
     let walked = window.drained_into(&results)
     let counted = (walked.visits, walked.handed_out)
@@ -1907,7 +1978,7 @@ fn map_test_visits(count: UInt64, max: UInt64) -> (UInt64, UInt64) {
 // refusal changes where the work runs and never which results are yielded.
 // The items handed to a worker and the results it answers move between
 // tasks in vectors from the system allocator.
-pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R, A: Allocator](allocator: A, sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, F, A] where
+pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R, A: Allocator](allocator: A, sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, StatelessWorker[F], A] where
     carries(allocator, items, f),
     S.Iter.Item: Owned
 {
@@ -1915,7 +1986,164 @@ pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(s
     if running_at_most == 0 {
         panic("task.lazy_map: policy task limit cannot be 0")
     }
-    lazy_window(allocator, items.iterate(), f, running_at_most, ahead_of(running_at_most), 0, order)
+    lazy_window[S.Iter, R, (), StatelessWorker[F], A](allocator, items.iterate(), .{ transform = f }, running_at_most, ahead_of(running_at_most), 0, order)
+}
+
+// Each worker calls `worker` once, then retains its own mutable state
+// across items. The state may own resources and is released on the worker.
+// Each result is owned (including Result for a fallible operation).
+// Sequential execution and allocation refusal use one caller-local state.
+// Once created, that state occupies one of the policy's worker slots for
+// the rest of the map; the policy bounds both remote and local resources.
+pub fn lazy_map_with[S: Sequence, R: Owned, W: Owned + Release, M: Owned + Copyable + Shareable + fn(inout state: W, sink item: S.Iter.Item) -> R, F: Owned + Copyable + Shareable + fn() -> W](sink items: S, sink transform: M, sink worker: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, StatefulWorker[F, M, W], mem.SystemAllocator, W] where
+    carries(items, transform, worker),
+    S.Iter.Item: Owned
+{
+    lazy_map_with_in(mem.system(), items, transform, worker: worker, order: order, policy: policy)
+}
+
+pub fn lazy_map_with_in[S: Sequence, R: Owned, W: Owned + Release, M: Owned + Copyable + Shareable + fn(inout state: W, sink item: S.Iter.Item) -> R, F: Owned + Copyable + Shareable + fn() -> W, A: Allocator](allocator: A, sink items: S, sink transform: M, sink worker: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, StatefulWorker[F, M, W], A, W] where
+    carries(allocator, items, transform, worker),
+    S.Iter.Item: Owned
+{
+    let running_at_most = policy.worker_limit()
+    if running_at_most == 0 {
+        panic("task.lazy_map_with: policy task limit cannot be 0")
+    }
+    lazy_window[S.Iter, R, W, StatefulWorker[F, M, W], A](allocator, items.iterate(), .{ make_worker = worker, transform }, running_at_most, ahead_of(running_at_most), 0, order)
+}
+
+test "a worker-local map reuses state in sequential and bounded parallel work" {
+    for policy in [Policy.Sequential, .Threads(2)] {
+        for order in [Order.Input, .Completion] {
+            defer var mapped = lazy_map_with(
+                UInt64(1)..=20,
+                |inout seen: UInt64, sink item: UInt64| {
+                    seen += 1
+                    (item, seen)
+                },
+                worker: || UInt64(0),
+                order: order,
+                policy: copy(policy),
+            )
+            var starts = UInt64(0)
+            var sum = UInt64(0)
+            var expected = UInt64(1)
+            for result in &mapped {
+                let (item, seen) = result
+                if seen == 1 {
+                    starts += 1
+                }
+                sum += item
+                if order == .Input {
+                    testing.assert_eq(item, expected, "worker-local input order")?
+                }
+                if policy.worker_limit() == 1 {
+                    testing.assert_eq(seen, expected, "caller must reuse its worker")?
+                }
+                expected += 1
+            }
+            testing.assert_eq(sum, UInt64(210), "worker-local map lost items")?
+            testing.assert(starts > 0 && starts <= policy.worker_limit(), "worker-local state was recreated")?
+        }
+    }
+}
+
+test "allocation refusal keeps caller-local state within the worker limit" {
+    for refused in UInt64(1)..=16 {
+        let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(refused)).unwrap()
+        var mapped = lazy_map_with_in(
+            log.handle(),
+            UInt64(1)..=20,
+            |inout held: mem.Vec[UInt64], sink item: UInt64| {
+                &held.push(item).unwrap()
+                (item, held.length())
+            },
+            worker: || -> mem.Vec[UInt64] {
+                mem.Vec.new()
+            },
+            policy: .Threads(2),
+        )
+        var starts = UInt64(0)
+        var peak = UInt64(0)
+        var sum = UInt64(0)
+        loop {
+            let result = &mapped.next() else {
+                break
+            }
+            let (item, seen) = result
+            sum += item
+            if seen == 1 {
+                starts += 1
+            }
+            let occupied = mapped.workers + if mapped.local.is_some() {
+                UInt64(1)
+            } else {
+                UInt64(0)
+            }
+            if occupied > peak {
+                peak = occupied
+            }
+        }
+        mapped.release()
+        let settled = log.all_disposed()
+        log.release()
+        testing.assert_eq(sum, UInt64(210), "refusal lost worker-local items")?
+        testing.assert(starts > 0 && starts <= 2, "refusal created too many distinct resource-owning workers")?
+        testing.assert(peak <= 2, "caller and remote workers exceeded the same policy limit")?
+        testing.assert(settled, "refusal left map allocations alive")?
+    }
+}
+
+// A Result can itself be the worker-local state. The failure is constructed
+// once, kept on that worker, and reported for every item assigned to it;
+// no retry or new worker resource is implied by an error value.
+test "a fallible worker factory retains its failure across assigned items" {
+    for policy in [Policy.Sequential, .Threads(2)] {
+        defer var mapped = lazy_map_with(
+            UInt64(1)..=20,
+            |inout state: Result[mem.Vec[UInt64], UInt64], sink item: UInt64| -> Result[UInt64, UInt64] {
+                let _ = item
+                match read state {
+                    Ok(_) => panic("a refused worker must not apply its transform"),
+                    Err(reason) => .Err(reason),
+                }
+            },
+            worker: || -> Result[mem.Vec[UInt64], UInt64] {
+                .Err(17)
+            },
+            policy: policy,
+        )
+        var count = UInt64(0)
+        let expected: Result[UInt64, UInt64] = .Err(17)
+        for result in &mapped {
+            testing.assert_eq(result, expected, "factory refusal was lost or retried")?
+            count += 1
+        }
+        testing.assert_eq(count, UInt64(20), "a failed factory lost an assigned item")?
+    }
+}
+
+test "a worker-local map settles resources on early release" {
+    let log = testing.TestAllocator.open(mem.system()).unwrap()
+    var mapped = lazy_map_with_in(
+        log.handle(),
+        UInt64(1)..=1000,
+        |inout held: mem.Vec[UInt64], sink item: UInt64| {
+            &held.push(item).unwrap()
+            held.length()
+        },
+        worker: || -> mem.Vec[UInt64] {
+            mem.Vec.new()
+        },
+        policy: .Threads(2),
+    )
+    let first = &mapped.next()
+    mapped.release()
+    let settled = log.all_disposed()
+    log.release()
+    testing.assert_eq(first, Option.Some(UInt64(1)), "worker-local first item")?
+    testing.assert(settled, "worker-local map retained a worker after early release")?
 }
 
 test "a map visits each worker entry a fixed number of times per chunk" {
@@ -2258,7 +2486,7 @@ fn collected[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item:
     } else {
         running_at_most
     }
-    let mapped = lazy_window(allocator, items.drain(), f, running, ahead, total, Order.Input)
+    let mapped = lazy_window[mem.Drain[T, B], R, (), StatelessWorker[F], A](allocator, items.drain(), .{ transform = f }, running, ahead, total, Order.Input)
     let walked = mapped.drained_into(&results)
     match walked.finish() {
         Ok(drained) => drained.finish().unwrap(),

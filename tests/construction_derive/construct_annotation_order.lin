@@ -1,0 +1,77 @@
+import std.io
+
+trait Build: Release {
+    fn build(id: UInt64, fail: UInt64, inout trace: UInt64) -> Result[Self, UInt64]
+}
+
+@linear
+struct Token {
+    id: UInt64,
+}
+
+impl Release for Token {
+    fn release(sink self: Self) {
+        let Token { id } = self
+        io.println("release {id}").unwrap()
+    }
+}
+
+impl Build for Token {
+    fn build(id: UInt64, fail: UInt64, inout trace: UInt64) -> Result[Self, UInt64] {
+        trace = trace * 10 + id
+        if id == fail {
+            return .Err(id)
+        }
+        .Ok(.{ id })
+    }
+}
+
+template impl Build where reflect.target: struct, reflect.components: Build {
+    fn build(_id: UInt64, fail: UInt64, inout trace: UInt64) -> Result[Self, UInt64] {
+        let value: Self = reflect.construct(
+            reflect.product,
+            |component| {
+                defer let field: component.Type = Build.build(component.ordinal + 1, fail, &trace)?
+                field
+            },
+            {
+                trace = trace * 10 + 9
+                if fail == 9 {
+                    return .Err(fail)
+                }
+            },
+            first_annotation: ("order", "first"),
+        )
+        .Ok(value)
+    }
+}
+
+@derive(Release, Build)
+struct Four {
+    a: Token,
+    @order.first
+    b: Token,
+    c: Token,
+    @order.first
+    d: Token,
+}
+
+fn main() -> UInt8 {
+    var trace = UInt64(0)
+    defer let value: Four = Build.build(0, 0, &trace).unwrap()
+    if trace != 24139 || value.a.id != 1 || value.b.id != 2 || value.c.id != 3 || value.d.id != 4 {
+        return 1
+    }
+    var failed_trace = UInt64(0)
+    let failed: Result[Four, UInt64] = Build.build(0, 3, &failed_trace)
+    defer failed.release()
+    if failed.is_ok() || failed_trace != 2413 {
+        return 2
+    }
+    var final_trace = UInt64(0)
+    defer let final_failed: Result[Four, UInt64] = Build.build(0, 9, &final_trace)
+    if final_failed.is_ok() || final_trace != 24139 {
+        return 3
+    }
+    0
+}

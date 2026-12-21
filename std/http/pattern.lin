@@ -7,11 +7,11 @@ import std.testing
 // pattern that is not `[METHOD ]PATH` as a router reads it; `Duplicate` repeats
 // the method and shape of a registered pattern, whatever its names. `?` turns a
 // refused allocation into `RouteError.Allocation`.
-@(copyable, derive(Equatable, Debug, Release, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug, Release))
 pub enum RouteError {
     InvalidPattern,
     Duplicate,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl RouteError {

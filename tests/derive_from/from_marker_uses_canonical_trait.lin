@@ -1,0 +1,36 @@
+// A local trait named From does not change the marker's conversion trait.
+trait From[T] {
+    fn from(sink source: T) -> Self
+}
+
+struct Local {
+    code: UInt8,
+}
+
+impl From[UInt8] for Local {
+    fn from(sink source: UInt8) -> Local {
+        Local { code = source }
+    }
+}
+
+struct Source {}
+
+enum Failure {
+    Report(@from Source),
+}
+
+fn failed() -> Result[UInt8, Source] {
+    .Err(Source {})
+}
+
+fn run() -> Result[UInt8, Failure] {
+    .Ok(failed()?)
+}
+
+fn main() -> UInt8 {
+    let local = Local.from(0)
+    match run() {
+        Err(Report(_)) => local.code,
+        Ok(_) => 1,
+    }
+}

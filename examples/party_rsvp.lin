@@ -9,6 +9,7 @@
 // paths 405, and any other path 404. Every request is logged to standard error, which the web server keeps in its
 // error log.
 import std.env
+import std.html
 import std.http
 import std.io
 import std.json
@@ -41,8 +42,20 @@ let page_end: Str =
 // the form posts to `/reply`.
 fn invitation(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
     let _ = borrow incoming
-    let script = env.variable("SCRIPT_NAME").unwrap_or("")
-    http.html(request, "{page_start}{script}/reply{page_end}")
+    invitation_for(request, env.variable("SCRIPT_NAME").unwrap_or(""))
+}
+
+fn invitation_for(request: http.Request, script: Str) -> Result[http.Response, http.Error] where carries(request) {
+    let prefix = if script == "/" {
+        ""
+    } else {
+        copy(script)
+    }
+    defer let action = String.from_parts_in(request.allocator(), [prefix, "/reply"].as_slice())?
+    let path = html.LocalPath.parse(action.view()) else {
+        return .Err(http.error(request, .InternalServerError, "SCRIPT_NAME does not identify a local path"))
+    }
+    http.html(request, "{page_start}{path}{page_end}")
 }
 
 // `Reply` is the form POST /reply expects, such as `name=Ada&guests=2`.
@@ -105,6 +118,16 @@ test "the invitation is an html form" {
     testing.assert(page.text().unwrap().find(r#"action="/reply""#).is_some(), "the form posts elsewhere")?
 }
 
+test "the invitation action validates the script path and escapes its attribute" {
+    defer let exchange = http.TestExchange.open()
+    defer let sent = exchange.request("GET", "/").unwrap()
+    let page = invitation_for(sent.request(), "/cgi-bin/party\"&").unwrap()
+    testing.assert(page.text().unwrap().find(r#"action="/cgi-bin/party&quot;&amp;/reply""#).is_some(), "the script path was not escaped")?
+    let root = invitation_for(sent.request(), "/").unwrap()
+    testing.assert(root.text().unwrap().find(r#"action="/reply""#).is_some(), "the root script produced a network-relative path")?
+    http.expect_handler_error(invitation_for(sent.request(), "//example.test"), .InternalServerError)?
+}
+
 test "a reply is confirmed as json" {
     defer var router: http.Router[()] = http.Router.new()
     routes(&router).unwrap()
@@ -121,11 +144,7 @@ test "a reply without a name or with too many guests is refused" {
     defer let exchange = http.TestExchange.open()
     for form in ["name=&guests=1", "name=Ada&guests=9"] {
         defer var sent = exchange.request("POST", "/reply", body: form, content_type: "application/x-www-form-urlencoded").unwrap()
-        let refused = match &sent.send(&router) {
-            Ok(_) => return testing.assert(false, "a reply that breaks a rule was confirmed"),
-            Err(error) => error,
-        }
-        testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
+        http.expect_handler_error(&sent.send(&router), .UnprocessableContent)?
     }
 }
 

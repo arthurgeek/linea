@@ -1,0 +1,5 @@
+error[T-Derive]: CLI default is outside its minimum
+ --> tests/construction_derive/inline_cli_default_outside_range.lin:6:21
+  |
+6 |     steps: UInt64 = 0,
+  |                     ^ choose a default in the declared range

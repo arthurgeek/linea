@@ -7,10 +7,10 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum MatrixError {
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
 fn half(value: Float32) -> Float32 {

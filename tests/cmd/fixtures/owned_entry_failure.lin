@@ -1,0 +1,44 @@
+import std.env
+import std.io
+
+@linear
+struct OwnedFailure {
+    message: String,
+}
+
+impl Display for OwnedFailure {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        self.message.view().fmt(&w)
+    }
+}
+
+impl Release for OwnedFailure {
+    fn release(sink self: Self) {
+        let OwnedFailure { message } = self
+        io.eprintln("released: {message.view()}")
+        message.release()
+    }
+}
+
+fn fail() -> Result[UInt8, OwnedFailure] {
+    .Err(.{ message = "owned failure".to_owned().unwrap() })
+}
+
+fn main() -> Result[UInt8, OwnedFailure] {
+    defer {
+        io.eprintln("deferred")
+    }
+    let args = env.args()
+    if args.at(1) == .Some("try") {
+        let status = fail()?
+        return .Ok(status)
+    }
+    if args.at(1) == .Some("return") {
+        return fail()
+    }
+    fail()
+}
+
+test "returns an owned failure" -> Result[(), OwnedFailure] {
+    .Err(.{ message = "test failure".to_owned().unwrap() })
+}

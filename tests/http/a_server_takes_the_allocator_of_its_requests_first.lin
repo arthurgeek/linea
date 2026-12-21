@@ -12,7 +12,7 @@ fn routes() -> http.Router[()] {
 // soon as it is listening.
 fn main() -> UInt8 {
     let limits = http.Limits { connections = .Some(0), ..http.Limits.default() }
-    match http.listen_and_serve_in(mem.system(), net.loopback(0), routes, limits: limits) {
+    match http.listen_and_serve_in(mem.system(), net.Address.loopback(0), routes, limits: limits) {
         Ok(_) => 0,
         Err(_) => 1,
     }

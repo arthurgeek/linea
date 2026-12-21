@@ -1,0 +1,16 @@
+import std.io
+
+struct Hidden {
+    value: UInt8,
+}
+
+@derive(Display)
+enum Failure {
+    @display("hidden {0}")
+    Value(Hidden),
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(Failure.Value(Hidden { value = 3 }))?
+    .Ok(0)
+}

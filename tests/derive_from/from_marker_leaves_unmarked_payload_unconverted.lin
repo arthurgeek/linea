@@ -1,0 +1,23 @@
+struct Missing {}
+
+struct Other {}
+
+enum Failure {
+    Known(@from Missing),
+    Unknown(Other),
+}
+
+fn other() -> Result[UInt8, Other] {
+    .Err(Other {})
+}
+
+fn run() -> Result[UInt8, Failure] {
+    .Ok(other()?)
+}
+
+fn main() -> UInt8 {
+    match run() {
+        Ok(value) => value,
+        Err(_) => 1,
+    }
+}

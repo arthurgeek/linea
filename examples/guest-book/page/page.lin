@@ -18,6 +18,7 @@ let entry_template = embed("../templates/entry.html")
 // What replaces a `{{field}}` placeholder in a template:
 // - `Text` is text a visitor wrote, a cookie, or a SQLite column; `fill` writes
 //   it through `html.escape`, so `<`, `>`, `&`, `"` and `'` become entities.
+// - `Path` is a checked local URL written safely into a quoted attribute.
 // - `Timestamp` is a UTC timestamp, formatted directly as RFC 3339.
 // - `Entries` is the slice of guest-book signatures; `fill` expands each row
 //   through `entry_template` directly into the writer, with every column
@@ -25,6 +26,7 @@ let entry_template = embed("../templates/entry.html")
 @(copyable, derive(Debug))
 enum Value {
     Text(Str),
+    Path(html.LocalPath),
     Timestamp(time.Timestamp),
     Entries(Slice[Entry]),
 }
@@ -57,6 +59,7 @@ fn fill[W: Writer](inout w: W, template: Str, fields: [Field; 3]) -> Result[(), 
                 found = true
                 match read field.value {
                     Text(text) => html.escape(&w, text)?,
+                    Path(path) => path.fmt(&w)?,
                     Timestamp(stamp) => stamp.fmt(&w)?,
                     Entries(entries) => for read entry in entries {
                         fill(
@@ -99,7 +102,7 @@ test "fill escapes text and streams entries without unreplaced placeholders" {
 
     defer var entries: Vec[Entry] = Vec.new()
     &entries.push(Entry { name = "<b>Eve</b>".to_owned().unwrap(), message = "a & b".to_owned().unwrap(), signed = stamp }).settled().unwrap()
-    defer let rendered = fmt.render_owned(Page { action = "/sign", name = "Ada\"<", entries = entries.as_slice() }).unwrap()
+    defer let rendered = fmt.render_owned(Page { action = html.LocalPath.parse("/sign").unwrap(), name = "Ada\"<", entries = entries.as_slice() }).unwrap()
     testing.assert(rendered.view().find("value=\"Ada&quot;&lt;\"").is_some(), "the name attribute was not escaped")?
     testing.assert(rendered.view().find("<li><b>&lt;b&gt;Eve&lt;/b&gt;</b>").is_some(), "the entry was not streamed")?
     testing.assert(rendered.view().find("<time>2026-10-20T12:00:00Z</time>").is_some(), "the timestamp was not rendered")?
@@ -113,7 +116,7 @@ test "fill escapes text and streams entries without unreplaced placeholders" {
 // `Display` without building an intermediate `entries` string.
 @(copyable, derive(Debug))
 pub struct Page {
-    action: Str,
+    action: html.LocalPath,
     name: Str,
     entries: Slice[Entry],
 }
@@ -124,7 +127,7 @@ impl Display for Page {
             &w,
             page_template,
             [
-                Field { name = "action", value = .Text(copy(self.action)) },
+                Field { name = "action", value = .Path(copy(self.action)) },
                 Field { name = "name", value = .Text(copy(self.name)) },
                 Field { name = "entries", value = .Entries(copy(self.entries)) },
             ],

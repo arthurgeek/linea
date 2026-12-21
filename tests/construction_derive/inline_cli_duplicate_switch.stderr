@@ -1,0 +1,5 @@
+error[T-Derive]: switch '--same' is already declared
+ --> tests/construction_derive/inline_cli_duplicate_switch.lin:7:18
+  |
+7 |     @cli(option: "--same")
+  |                  ^^^^^^^^ choose a unique CLI switch spelling

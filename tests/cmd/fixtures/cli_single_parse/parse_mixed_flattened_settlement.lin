@@ -1,0 +1,135 @@
+import std.cli
+import std.env
+import std.io
+import std.text
+
+@linear
+struct Held {
+    text: String,
+}
+
+impl text.Parse for Held {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        io.println("parse {text}").unwrap()
+        if text.starts_with("!") {
+            return .Err(.Syntax(0))
+        }
+        .Ok(.{ text = text.to_owned().unwrap() })
+    }
+}
+
+impl Release for Held {
+    fn release(sink self: Self) {
+        let Held { text } = self
+        defer let storage = text
+        io.println("release {storage.view()}").unwrap()
+    }
+}
+
+@derive(Release)
+struct Manual {
+    value: Held,
+}
+
+impl cli.ArgumentField for Manual {
+    fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
+        let _ = &command.typed_option[Held](copy(name), copy(long), required: true, global: true)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        defer let value = matches.get[Held](name)?
+        if value.text.view() == "refuse" {
+            return .Err(.InvalidValue("manual refusal"))
+        }
+        .Ok(.{ value })
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Leaf {
+    @cli.option
+    leaf: Held,
+}
+
+@derive(Release, cli.Commands)
+enum Action {
+    Finish(Leaf),
+}
+
+@derive(Release, cli.Arguments)
+struct Inner {
+    @cli(option: "--inner", global: true)
+    inner: Held,
+    @cli.subcommand
+    action: Action,
+}
+
+@derive(Release, cli.Arguments)
+struct Outer {
+    @cli(option: "--prefix", global: true)
+    prefix: Held,
+    @cli.flatten
+    inner: Inner,
+    @cli(option: "--suffix", global: true)
+    suffix: Held,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--root", global: true)
+    root: Held,
+    manual: Manual,
+    @cli.flatten
+    outer: Outer,
+    @cli(option: "--tail", global: true)
+    tail: Held,
+}
+
+@derive(Release, cli.Arguments)
+struct OnlyCommand {
+    @cli.subcommand
+    action: Action,
+}
+
+@derive(Release, cli.Arguments)
+struct BareOptions {
+    manual: Manual,
+    @cli.flatten
+    group: OnlyCommand,
+}
+
+fn bare() -> UInt8 {
+    defer let options = cli.read_arguments[BareOptions]("bare") else |status| {
+        return status
+    }
+    io.println("run bare {options.manual.value.text.view()}").unwrap()
+    0
+}
+
+fn main() -> UInt8 {
+    if env.variable("LINEA_TEST_BARE").is_some() {
+        return bare()
+    }
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("flat").unwrap()
+    let args = env.args()
+    let result = schema.parse_args_detailed(args) else |refusal| {
+        io.println("reason {refusal.error()}").unwrap()
+        return schema.report_detailed(args, refusal)
+    }
+    defer let options = match result {
+        Parsed(options) => options,
+        Help(text) => {
+            defer text.release()
+            io.print(text.view()).unwrap()
+            return 0
+        },
+        Version(text) => {
+            defer text.release()
+            io.print(text.view()).unwrap()
+            return 0
+        },
+    }
+    io.println("run {options.root.text.view()} {options.manual.value.text.view()} {options.tail.text.view()}").unwrap()
+    0
+}

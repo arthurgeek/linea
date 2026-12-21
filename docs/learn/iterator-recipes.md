@@ -59,11 +59,11 @@ let highest = readings.as_slice().copied().max().unwrap()
 
 When the walk may be empty, `unwrap_or` names the answer for that case. The
 grocery receipt measures its widest name this way, so a receipt with no
-purchases has a name column zero characters wide:
+purchases has a name column zero Unicode scalars wide:
 
 <!-- guide: excerpt examples/grocery_receipt.lin -->
 ```linea
-let widest = copy(purchases).map(|sink purchase| purchase.name.length()).max().unwrap_or(0)
+let widest = copy(purchases).map(|sink purchase| purchase.name.scalars().count()).max().unwrap_or(0)
 ```
 
 From [`temperature_extremes.lin`](../../examples/temperature_extremes.lin) and
@@ -158,21 +158,20 @@ explains `enumerate`.
 
 ## Walk two sequences together
 
-`zip` pairs the first item of one sequence with the first of the other, then
-the second with the second, and stops when either runs out. The greenhouse
-report pairs each day's name with that day's reading:
+`zip_arrays` pairs two fixed arrays with equal lengths proven by the compiler.
+The greenhouse report pairs each day's name with that day's reading:
 
 <!-- guide: excerpt examples/temperature_readings.lin -->
 ```linea
 let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-for (day, reading) in days.as_slice().zip(week.readings.as_slice()) {
+for (day, reading) in iter.zip_arrays(days, week.readings) {
     println("{day}: {reading} degrees")?
 }
 ```
 
 From [`temperature_readings.lin`](../../examples/temperature_readings.lin).
 [Pairs from `enumerate` and `zip`](05-iterating.md#pairs-from-enumerate-and-zip)
-explains `zip`, and [`zip` draws from its first sequence
+explains the truncating `zip`, and [`zip` draws from its first sequence
 first](05-iterating.md#zip-draws-from-its-first-sequence-first) says what
 happens to the longer one.
 
@@ -393,34 +392,51 @@ introduces it.
 
 ## Group by key, in the order keys first appear
 
-A map does not remember which key came first. When the report must list
-groups in the order they first appear, keep the groups in a `Vec` and look for
-the item's group with `for inout`, which lends each group to the loop so it
-can be changed. A key not found starts a new group at the end:
+A map does not remember which key came first. When there may be many
+services, the first insertion records the number of keys seen so far as its
+ordinal. Subsequent checks update the value and retain that ordinal. The
+input decoder already owns the service name, so a new tally transfers it to
+the map and an existing tally releases the incoming name.
 
 <!-- guide: excerpt examples/uptime_report.lin -->
 ```linea
-fn record(inout tallies: Vec[Tally], check: Check) -> Result[(), mem.Oom] {
-    for inout tally in tallies {
-        if tally.service.view() == check.service.view() {
-            count(&tally, check)
-            return .Ok(())
-        }
+fn record[A: Allocator, K: Allocator](inout tallies: collections.Map[String[K], Tally, A], sink check: Check[K]) -> Result[(), mem.Oom] where retains(tallies: check) {
+    let Check { service, ok, ms } = check
+    defer service.release()
+    let failed = if ok {
+        UInt64(0)
+    } else {
+        UInt64(1)
     }
-    var tally = Tally { service = check.service.view().to_owned()?, checks = 0, failed = 0, slowest_ms = 0 }
-    count(&tally, check)
-    // `settled()` releases a tally the vector had no room for and keeps the
-    // reason.
-    &tallies.push(tally).settled()?
+    if &tallies.update(
+        service.view(),
+        [sink failed, sink ms] |sink current| {
+            Tally {
+                first_seen = current.first_seen,
+                checks = current.checks + 1,
+                failed = current.failed + failed,
+                slowest_ms = if current.slowest_ms > ms {
+                    current.slowest_ms
+                } else {
+                    ms
+                },
+            }
+        },
+    ) {
+        return .Ok(())
+    }
+    let incoming = Tally { first_seen = tallies.length(), checks = 1, failed, slowest_ms = ms }
+    &tallies.insert(service, incoming).settled()?.release()
     .Ok(())
 }
 ```
 
-From [`uptime_report.lin`](../../examples/uptime_report.lin). Each lookup
-walks the groups seen so far, which suits a handful of groups; for many, count
-in a map and sort its entries afterwards, as
-[`frequency_report.lin`](../../examples/frequency_report.lin) does. [Four ways
-to walk](05-iterating.md#four-ways-to-walk) explains `for inout`.
+The [uptime report](../../examples/uptime_report.lin) collects borrowed map
+entries into a vector and sorts by `first_seen` before writing them. A small,
+fixed number of groups can also be kept in a vector with `for inout`; for
+arbitrary streamed logs, the map avoids walking all prior groups on each
+check. [Four ways to walk](05-iterating.md#four-ways-to-walk) explains
+`for inout`.
 
 ## Pick fields out of lines of text
 

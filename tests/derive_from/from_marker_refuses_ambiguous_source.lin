@@ -1,0 +1,13 @@
+struct Missing {
+    key: UInt8,
+}
+
+enum Failure {
+    Absent(@from Missing),
+    Lost(Missing),
+}
+
+fn main() -> UInt8 {
+    let _ = Failure.Absent(Missing { key = 1 })
+    0
+}

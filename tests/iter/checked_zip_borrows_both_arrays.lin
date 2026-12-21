@@ -1,0 +1,11 @@
+import std.iter
+
+fn main() -> UInt8 {
+    var left = [UInt8(1), 2]
+    var right = [UInt8(3), 4]
+    var pairs = iter.zip_arrays(left, right)
+    let (a, b) = &pairs.next().unwrap()
+    left[0] = 8
+    right[0] = 9
+    *a + *b
+}

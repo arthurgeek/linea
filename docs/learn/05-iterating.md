@@ -603,6 +603,44 @@ jam costs 40 cents
 view of a `Str` in the array, and `*item` reads the text it points at, just as
 `*cents` read a number in the chains above.
 
+If every item must have a partner, a checked zip can enforce equal lengths.
+`iter.zip_arrays` checks the common compile-time length of two fixed arrays.
+For a dynamic slice, `zip_exact` checks the remaining lengths before taking an
+item from either source and returns a mismatch with both iterators and counts.
+
+```linea
+import std.io
+import std.iter
+
+fn main() -> Result[UInt8, io.IoError] {
+    let letters = ["a", "b"]
+    let scores = [UInt64(2), 4]
+    for (letter, score) in iter.zip_arrays(letters, scores) {
+        io.println("{*letter}: {*score}")?
+    }
+    match letters.as_slice().zip_exact(scores.as_slice().subspan(start: 0, count: 1).unwrap()) {
+        Ok(pairs) => pairs.release(),
+        Err(mismatch) => {
+            defer let error = mismatch
+            io.println("Lengths differ: {error.left_length} and {error.right_length}")?
+        },
+    }
+    .Ok(0)
+}
+```
+
+```
+a: 2
+b: 4
+Lengths differ: 2 and 1
+```
+
+A successful checked zip does not request an unmatched item, so both item
+types may be linear. `ExactSize` is the iterator capability behind the check.
+Slice iterators and length-preserving adapters report `remaining()` without
+walking their sources. A filtering iterator has no exact remaining length
+until it evaluates its predicate, and uses the ordinary truncating `zip`.
+
 A component of the pattern can be a pattern of its own. Here each item is a
 pair whose first part is itself a pair, and one pattern names all three:
 
@@ -724,7 +762,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Discardable`, and `Payment` does not 
 22  |     for (payment, till) in payments.zip(tills.as_slice()) {
     |                                     ^^^ `zip` may dispose of a `Payment`, so it requires the type to be Discardable; give the value to an operation that keeps it, or settle it before. `zip` draws an item from the first sequence before asking the second, and if the second sequence ends first it disposes of that first item, so the first sequence's items must be Discardable; zip in the other order, with the sequence whose items are Discardable first, or walk both sequences by hand
    ::: std/iter/iter.lin
-414 |         Self.Iter.Item: Discardable
+420 |         Self.Iter.Item: Discardable
     |         -------------- required by this `where` clause
 ```
 
@@ -892,7 +930,7 @@ error[T-Equal]: `S.Iter.Item` must be the same type as `Self.Iter.Item`, and her
 8   |     for count in morning.as_slice().chain(evening.as_slice()) {
     |                                     ^^^^^ `chain` hands out the second sequence's items as the first's, so both must yield one type; `map` one of them to the other's item first
    ::: std/iter/iter.lin
-448 |         S.Iter.Item == Self.Iter.Item
+473 |         S.Iter.Item == Self.Iter.Item
     |         ----------------------------- required by this `where` clause
 ```
 
@@ -1218,7 +1256,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Additive`, and `borrow UInt64` does n
 5   |     let total = prices.as_slice().sum()
     |                                   ^^^ only the library, which declares `Additive`, may implement it for `borrow UInt64`; pass a value whose type implements it
    ::: std/iter/iter.lin
-652 |         Self.Iter.Item: num.Additive
+677 |         Self.Iter.Item: num.Additive
     |         -------------- required by this `where` clause
 ```
 
@@ -1347,7 +1385,7 @@ error[T-Bound]: `Self.Iter` requires `DoubleEnded`, and `Countdown` does not imp
 18  |     for n in (Countdown { left = 3 }).rev() {
     |                                       ^^^ implement it for that type
    ::: std/iter/iter.lin
-564 |         Self.Iter: DoubleEnded
+589 |         Self.Iter: DoubleEnded
     |         --------- required by this `where` clause
 ```
 
@@ -1600,7 +1638,7 @@ error[T-Bound]: `Self.Iter.Item` requires `Discardable`, and `Payment` does not 
 24  |         .filter([limit] |payment| payment.cents <= limit)
     |          ^^^^^^ `filter` may dispose of a `Payment`, so it requires the type to be Discardable; give the value to an operation that keeps it, or settle it before
    ::: std/iter/iter.lin
-353 |         Self.Iter.Item: Discardable
+359 |         Self.Iter.Item: Discardable
     |         -------------- required by this `where` clause
 ```
 
@@ -1979,7 +2017,7 @@ error[S-Mutation]: this argument is mutated, so it is marked `&`
 31  |     let total = order.as_slice().map(|sink line| line.cents * line.quantity).fold(0, adding)
     |                                                                                      ^^^^^^ expected `&` here
    ::: std/iter/iter.lin
-882 |     ](sink self: Self, sink initial: A, inout combine: F) -> A where
+907 |     ](sink self: Self, sink initial: A, inout combine: F) -> A where
     |                                               ------- declared `inout`
 ```
 
@@ -2840,6 +2878,7 @@ holds and lists its largest files.
 | a chain across several lines | one step per line, each opening with `.` |
 | each item with its position | `for (i, x) in xs.enumerate()` |
 | the items of two sequences, paired | `for (a, b) in xs.zip(ys)`, with Discardable items in `xs` |
+| exactly paired items | `iter.zip_arrays(xs, ys)` for fixed arrays, or `xs.zip_exact(ys)` for exact-size iterators |
 | the first few items, or all but the first few | `xs.take(n)`, `xs.skip(n)` |
 | one sequence, then another of the same item type | `for x in xs.chain(ys)` |
 | to say two types a function reads are one | `where B.Item == A.Item` |
@@ -2860,7 +2899,7 @@ queue of payments with a lent walk, the [savings
 planner](../../examples/savings_planner.lin) sums a range, the [parcel
 manifest](../../examples/parcel_manifest.lin) filters and collects a shipment,
 the [upcoming leap years](../../examples/upcoming_leap_years.lin) are taken
-from a walk of years that never ends, the [trail
+from a lazy walk of representable years, the [trail
 profile](../../examples/trail_profile.lin) reports a hike with `windows`,
 `scan`, `peekable` and `rev`. The [uptime report](../../examples/uptime_report.lin)
 reads a log of health checks as JSON Lines and writes a summary for each
