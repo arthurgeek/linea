@@ -36,7 +36,10 @@ settlement discipline as other linear values. All return paths, including
 tail expressions, explicit returns and propagation through `?`, use the
 shared reporting edge. The type checker diagnoses a missing Release
 implementation and invalid uses of the adapted entry before lowering.
-The library continues to define rendering and the process status.
+The library continues to define rendering and the process status. An entry
+answering `Result[UInt8, Never]` has no inhabitable failure payload. Discovery
+and lowering therefore omit its failure reporter, and its success carries the
+process status as usual.
 
 ## Alternatives considered
 
