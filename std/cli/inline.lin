@@ -271,7 +271,7 @@ impl[T] ArgumentMatches[T] {
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred[F.Value](name, kind, policy: V.kind())?
+        let pending = self.pending_deferred(name, kind, mem.type_identity[F.Value](), policy: V.kind())?
         defer let parsed = if positional {
             (*self.matches).get_optional_positional[F.Value](name)?
         } else {
@@ -294,7 +294,7 @@ impl[T] ArgumentMatches[T] {
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred[F](name, kind, policy: V.kind())?
+        let pending = self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind())?
         defer let value = if positional {
             (*self.matches).get_positional[F](name)?
         } else {
@@ -324,7 +324,7 @@ impl[T] ArgumentMatches[T] {
 
     fn inline_checked_default[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
         self.admit_inline()?
-        let pending = self.pending_deferred[F](name, .Option, policy: V.kind())?
+        let pending = self.pending_deferred(name, .Option, mem.type_identity[F](), policy: V.kind())?
         defer let value = self.matches.typed_option_value[F](name)? else {
             return .Err(.InvalidValue("defaulted option has no stored value"))
         }
@@ -352,8 +352,8 @@ impl[T] ArgumentMatches[T] {
 
     pub fn inline_pair[F: InlinePositionalPair](inout self: Self, names: [Str; 2]) -> Result[F, CliError] where carries(.Err: self, names) {
         self.admit_inline()?
-        let first_pending = self.pending_deferred[F.First](names[0], .Positional)?
-        let second_pending = self.pending_deferred[F.Second](names[1], .Positional, previous: first_pending)?
+        let first_pending = self.pending_deferred(names[0], .Positional, mem.type_identity[F.First]())?
+        let second_pending = self.pending_deferred(names[1], .Positional, mem.type_identity[F.Second](), previous: first_pending)?
         defer let first = self.matches.get_optional_positional[F.First](names[0])?
         let second = self.matches.get_optional_positional[F.Second](names[1])?
         let value = F.from_pair(first, second)?
@@ -365,7 +365,7 @@ impl[T] ArgumentMatches[T] {
 
     fn inline_repeated[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, kind: FieldKind) -> Result[Vec[F], CliError] where carries(.Err: self, name) {
         self.admit_inline()?
-        let pending = self.pending_deferred[F](name, kind, policy: V.kind(), repeated: true)?
+        let pending = self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind(), repeated: true)?
         let command = copy(self.command)
         let values: Vec[F] = self.matches.repeated_values_checked_in(
             name,

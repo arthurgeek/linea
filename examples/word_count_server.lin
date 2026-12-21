@@ -50,9 +50,7 @@ test "a posted text is counted" {
     defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open(limits: service_limits())
     defer var sent = exchange.request("POST", "/count", body: "one two\nthree\n", content_type: "text/plain").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the counts were not JSON")?
-    testing.assert_ok_eq(response.text(), r#"{"lines":2,"words":3,"bytes":14}"#, "the counts changed")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some(r#"{"lines":2,"words":3,"bytes":14}"#), content_type: .Some("application/json"))?
 }
 
 // A body one byte past `max_body_bytes` is refused with 413 before any
@@ -65,14 +63,7 @@ test "a text past the body limit is refused" {
     }
     &long.append("b").unwrap()
     defer let exchange = http.TestExchange.open(limits: limits)
-    let refused = match exchange.request("POST", "/count", body: long.view()) {
-        Ok(sent) => {
-            sent.release()
-            return testing.assert(false, "a text past the limit was sent")
-        },
-        Err(error) => error,
-    }
-    testing.assert_eq(refused, http.RequestError.Status(.ContentTooLarge), "the refusal changed")?
+    http.expect_request_error(exchange.request("POST", "/count", body: long.view()), .ContentTooLarge)?
 }
 
 // The router answers a path registered under another method with 405 and an

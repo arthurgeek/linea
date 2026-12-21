@@ -228,9 +228,7 @@ test "echo answers the caller with their text" {
     defer var sent = sent_by(exchange, "Bearer ada", r#"{"text":"hello"}"#)
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the content type changed")?
-    testing.assert_ok_eq(response.text(), r#"{"to":"ada","echo":"hello"}"#, "the echo changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"to":"ada","echo":"hello"}"#), content_type: .Some("application/json"))?
     testing.assert_eq(ctx.app.call(|inout app: App| app.echoed), 1, "the echo was not counted")?
 }
 
@@ -243,8 +241,7 @@ test "echo reads the caller from a bearer header" {
     defer var folded = sent_by(exchange, "bearer  alan ", r#"{"text":"hi"}"#)
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let answered = &folded.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(answered.text(), r#"{"to":"alan","echo":"hi"}"#, "a folded scheme was not read")?
+    http.expect_response(&folded.send_to(&router, &ctx), .Ok, body: .Some(r#"{"to":"alan","echo":"hi"}"#))?
     for authorization in ["Basic YWRhOg==", "Bearer "] {
         defer var sent = sent_by(exchange, authorization, r#"{"text":"hi"}"#)
         let refused = match &sent.send_to(&router, &ctx) {
@@ -263,12 +260,7 @@ test "echo refuses a body that is not json" {
     defer var sent = sent_by(exchange, "Bearer ada", "hello")
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let refused = match &sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a body that is not JSON was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.BadRequest, "the status changed")?
-    testing.assert_eq(refused.message(), Option.Some("invalid syntax at byte 0"), "the message changed")?
+    http.expect_handler_error(&sent.send_to(&router, &ctx), .BadRequest, message: .Some("invalid syntax at byte 0"))?
     testing.assert_eq(ctx.app.call(|inout app: App| app.echoed), 0, "a refused message was counted")?
 }
 
@@ -281,19 +273,9 @@ test "echo names the field a message gets wrong" {
     defer var untold = sent_by(exchange, "Bearer ada", r"{}")
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let missing = match &untold.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a message without text was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(missing.status(), http.Status.UnprocessableContent, "the status changed")?
-    testing.assert_eq(missing.message(), Option.Some(r#"missing field at $["text"]"#), "the missing field changed")?
+    http.expect_handler_error(&untold.send_to(&router, &ctx), .UnprocessableContent, message: .Some(r#"missing field at $["text"]"#))?
     defer var counted = sent_by(exchange, "Bearer ada", r#"{"text":3}"#)
-    let wrong = match &counted.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a number was accepted as text"),
-        Err(error) => error,
-    }
-    testing.assert_eq(wrong.status(), http.Status.UnprocessableContent, "the status changed")?
-    testing.assert_eq(wrong.message(), Option.Some(r#"wrong kind of value at $["text"]"#), "the wrong field changed")?
+    http.expect_handler_error(&counted.send_to(&router, &ctx), .UnprocessableContent, message: .Some(r#"wrong kind of value at $["text"]"#))?
 }
 
 // An arena that holds the request but not the message decoded from it is the
@@ -310,11 +292,7 @@ test "echo answers 500 when the arena cannot hold the message" {
     defer var sent = sent_by(exchange, "Bearer ada", body.view())
     defer let shared = task.own(App { echoed = 0 }).unwrap()
     var ctx = quiet(shared.client())
-    let refused = match &sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a message the arena could not hold was answered"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.InternalServerError, "the status changed")?
+    http.expect_handler_error(&sent.send_to(&router, &ctx), .InternalServerError)?
 }
 
 // A message as long as the default body limit allows is echoed, and so is a
@@ -351,11 +329,7 @@ test "echo answers the largest messages the default limits allow" {
     // Each request is served from an arena of its own.
     defer let second = http.TestExchange.open()
     defer var padded = sent_by(second, "Bearer ada", values.view())
-    let refused = match &padded.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a document with an unknown field was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
+    http.expect_handler_error(&padded.send_to(&router, &ctx), .UnprocessableContent)?
 }
 
 // `http.with_request_ids` wraps the whole router, so every response carries
@@ -387,8 +361,7 @@ test "greet escapes the name as a json string" {
     var ctx = quiet(shared.client())
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/greet/say%22hi%22").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"hello":"say\"hi\""}"#, "the greeting changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"hello":"say\"hi\""}"#))?
 }
 
 // POST /signup reads a form's fields by name, exactly as a browser sends
@@ -400,14 +373,9 @@ test "signup reads a form by field name" {
     var ctx = quiet(shared.client())
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/signup", body: "name=Ada+L%C3%B3pez&age=30", content_type: "application/x-www-form-urlencoded").unwrap()
-    let response = &sent.send_to(&router, &ctx).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"signed_up":"Ada López","age":30}"#, "the signup changed")?
+    http.expect_response(&sent.send_to(&router, &ctx), .Ok, body: .Some(r#"{"signed_up":"Ada López","age":30}"#))?
     defer var json_sent = exchange.request("POST", "/signup", body: r#"{"name":"Ada"}"#, content_type: "application/json").unwrap()
-    let refused = match &json_sent.send_to(&router, &ctx) {
-        Ok(_) => return testing.assert(false, "a JSON body was read as a form"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.UnsupportedMediaType, "the status changed")?
+    http.expect_handler_error(&json_sent.send_to(&router, &ctx), .UnsupportedMediaType)?
 }
 
 // GET /stats answers with the count `echo` keeps in the state, which
@@ -419,11 +387,9 @@ test "stats counts the messages echoed" {
     defer var server = http.with_state(quiet(shared.client()), http.with_request_ids(router))
     defer let exchange = http.TestExchange.open()
     defer var message = sent_by(exchange, "Bearer ada", r#"{"text":"hello"}"#)
-    let echoed = &message.send(&server).unwrap()
-    testing.assert_ok_eq(echoed.text(), r#"{"to":"ada","echo":"hello"}"#, "the echo changed")?
+    http.expect_response(&message.send(&server), .Ok, body: .Some(r#"{"to":"ada","echo":"hello"}"#))?
     defer var asked = exchange.request("GET", "/stats").unwrap()
-    let stats = &asked.send(&server).unwrap()
-    testing.assert_ok_eq(stats.text(), r#"{"echoed":1}"#, "the stats changed")?
+    http.expect_response(&asked.send(&server), .Ok, body: .Some(r#"{"echoed":1}"#))?
     testing.assert_eq(server.state().app.call(|inout app: App| app.echoed), 1, "the state did not keep the count")?
 }
 

@@ -820,11 +820,7 @@ test "the library extractors and a type that reads itself are arguments" {
     defer var sent = exchange.request("POST", "/orders/7?page=2", body: r#"{"quantity":3}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
 
-    let described = match &sent.send(&router) {
-        Ok(response) => response.text().unwrap() == "order 7 page 2 of 3",
-        Err(_) => false,
-    }
-    testing.assert(described, "a path, a query and a body were not read into the arguments")?
+    expect_response(&sent.send(&router), .Ok, body: .Some("order 7 page 2 of 3"))?
     .Ok(())
 }
 
@@ -840,8 +836,7 @@ test "an endpoint receives the same body through a stated router" {
     defer let exchange = TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", body: "streamed").unwrap()
     var state = ()
-    let response = &sent.send_to(&handler, &state).unwrap()
-    testing.assert_ok_eq(response.text(), "streamed", "the endpoint did not receive the body")?
+    expect_response(&sent.send_to(&handler, &state), .Ok, body: .Some("streamed"))?
     testing.assert_eq(sent.body.remaining_bytes(), UInt64(0), "the endpoint read a separate body")?
     .Ok(())
 }
@@ -871,12 +866,9 @@ test "body adapters serialize independent typed results" {
     &router.route("POST /json", json_to_json(json_adapter)).unwrap()
     defer let exchange = TestExchange.open()
     defer var request = exchange.request("POST", "/text", body: "hello").unwrap()
-    let response = &request.send(&router).unwrap()
-    testing.assert_eq(response.status(), Status.Ok, "status")?
-    testing.assert_ok_eq(response.text(), r#"{"amount":5}"#, "text transform changed")?
+    expect_response(&request.send(&router), .Ok, body: .Some(r#"{"amount":5}"#))?
     defer var json_request = exchange.request("POST", "/json", body: r#"{"amount":9}"#, content_type: "application/json").unwrap()
-    let json_response = &json_request.send(&router).unwrap()
-    testing.assert_ok_eq(json_response.text(), r#"{"amount":10}"#, "JSON transform changed")?
+    expect_response(&json_request.send(&router), .Ok, body: .Some(r#"{"amount":10}"#))?
     testing.assert_eq(json_adapter(AdapterValue { amount = UInt64.max }).amount, UInt64.max, "test transform must be total")
 }
 
@@ -899,8 +891,7 @@ test "a JSON endpoint serializes a borrowed reply while its input lives" {
     &router.route("POST /echo", json_to_json(adapter_borrowed_reply)).unwrap()
     defer let exchange = TestExchange.open()
     defer var request = exchange.request("POST", "/echo", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
-    let response = &request.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), r#"{"echo":"hello"}"#, "borrowed reply changed")
+    expect_response(&request.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#))
 }
 
 test "JSON body adapters reject wrong media before form parsing or materialization" {
@@ -909,18 +900,10 @@ test "JSON body adapters reject wrong media before form parsing or materializati
     let limits = Limits { max_form_pairs = 1, max_body_bytes = 1024, ..Limits.default() }
     defer let exchange = TestExchange.open(limits: limits)
     defer var sent = exchange.request("POST", "/echo", body: "a=1&b=2", content_type: "application/x-www-form-urlencoded").unwrap()
-    let refused = match &sent.send(&router) {
-        Ok(_) => return testing.assert(false, "a form was accepted as JSON"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), Status.UnsupportedMediaType, "form preparation changed JSON refusal")?
+    expect_handler_error(&sent.send(&router), .UnsupportedMediaType)?
     testing.assert_eq(sent.body.remaining_bytes(), UInt64(7), "wrong media allocated or read its body")?
     defer var malformed = exchange.request("POST", "/echo", body: "%Z", content_type: "application/x-www-form-urlencoded").unwrap()
-    let broken = match &malformed.send(&router) {
-        Ok(_) => return testing.assert(false, "malformed form accepted as JSON"),
-        Err(error) => error,
-    }
-    testing.assert_eq(broken.status(), Status.UnsupportedMediaType, "wrong media parsed malformed form")
+    expect_handler_error(&malformed.send(&router), .UnsupportedMediaType)
 }
 
 fn text_borrowed_reply(input: Str) -> AdapterReply where carries(input) {

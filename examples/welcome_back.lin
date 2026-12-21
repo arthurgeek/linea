@@ -76,8 +76,7 @@ test "a cookie that is not a count starts over" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=lots").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1.</p>", "a bad cookie was counted")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, ada!</h1><p>Visit 1.</p>"))?
 }
 
 test "the count stops at its limit" {
@@ -86,8 +85,7 @@ test "the count stops at its limit" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=4294967295").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1000.</p>", "the count passed its limit")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, ada!</h1><p>Visit 1000.</p>"))?
 }
 
 test "a name with markup is shown as text" {
@@ -95,8 +93,7 @@ test "a name with markup is shown as text" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>", "the name was not escaped")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>"))?
 }
 
 @derive(Release, cli.Arguments)

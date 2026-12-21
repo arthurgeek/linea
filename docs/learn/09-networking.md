@@ -1818,8 +1818,20 @@ a generic read callable with safely retained captures. Use an exhaustive
 match in the mapper to select the status for each domain error. Transport and
 decoding failures take their existing statuses before the transform runs.
 
-See [Word Count Server](../../examples/word_count_server.lin) and
-[Hello HTTP](../../examples/hello_http.lin). In tests, `&sent.send(&router)`
+The [Word Count Server](../../examples/word_count_server.lin) registers its
+ordinary counting function directly through the adapter:
+
+<!-- guide: excerpt examples/word_count_server.lin -->
+```linea
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /count", http.text_to_json(counted))?
+    .Ok(router)
+}
+```
+
+[Hello HTTP](../../examples/hello_http.lin) uses `json_to_json` for a reply
+that borrows the decoded input. In tests, `&sent.send(&router)`
 sends to a stateless router; use `send_to` when the test lends application state.
 `http.expect_response` checks the returned response's status and can check
 its text body and content type. `http.expect_handler_error` checks a handler's
@@ -3418,7 +3430,9 @@ Handlers are ordinary functions, so they are tested by calling them:
 [Testing](10-testing.md#testing-a-server) shows how. The [JSON echo
 server](../../examples/http-json-echo/main.lin) puts everything here together,
 and the [calendar export](../../examples/calendar-export/main.lin) streams a
-year of dates as CSV.
+year of dates as CSV. Its checked `time.dates_in_year(year)` iterator visits
+each Gregorian date in order, including leap days, without allocating a
+collection of dates.
 
 Next: [Testing](10-testing.md) — tests, helpers, allocation failures and
 servers.

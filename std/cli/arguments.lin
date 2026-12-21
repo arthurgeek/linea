@@ -134,12 +134,12 @@ default impl[F: ArgumentField] ArgumentDecode for F {
     }
 }
 
-fn mark_one_registered[T](inout command: ArgumentCommand, first: UInt64, repeated: Bool = false) -> Result[(), CliError] where carries() {
+fn mark_one_registered(inout command: ArgumentCommand, first: UInt64, witness: mem.TypeIdentity, repeated: Bool = false) -> Result[(), CliError] where carries() {
     if first > command.typed.length() || command.typed.length() - first != 1 {
         return .Err(.InvalidValue("typed descriptor registration did not declare its expected fields"))
     }
     let key = copy(command.typed[first].key)
-    &command.defer_field_key[T](key, repeated: repeated)
+    &command.defer_field_key(key, witness, repeated: repeated)
 }
 
 internal fn mark_native_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
@@ -147,7 +147,7 @@ internal fn mark_native_registered(inout command: ArgumentCommand, first: UInt64
         return .Err(.InvalidValue("native descriptor registration did not declare its expected field"))
     }
     let key = copy(command.typed[first].key)
-    &command.defer_field_key[mem.Slice[UInt8]](key, repeated: false, native: true)
+    &command.defer_field_key(key, mem.type_identity[mem.Slice[UInt8]](), repeated: false, native: true)
 }
 
 @derive(Release)
@@ -172,7 +172,7 @@ impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField f
 
 impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for RequiredOption[T, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -203,7 +203,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliase
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for RequiredChoiceOption[T, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -233,7 +233,7 @@ impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField f
 
 impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for OptionalOption[T, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -264,7 +264,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliase
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for OptionalChoiceOption[T, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -301,7 +301,7 @@ impl[T: Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], 
 
 impl[T: Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultOption[T, D, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -340,7 +340,7 @@ impl[T: Choice + Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDef
 
 impl[T: Choice + Parse + fmt.CanonicalText + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultChoiceOption[T, D, I, A] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -390,7 +390,7 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for RequiredPositional[T
 
 impl[T: Parse + Release, I: ArgumentInfo] ArgumentDecode for RequiredPositional[T, I] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -421,7 +421,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentDecode for RequiredChoicePositional[T, I] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -451,7 +451,7 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for OptionalPositional[T
 
 impl[T: Parse + Release, I: ArgumentInfo] ArgumentDecode for OptionalPositional[T, I] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -482,7 +482,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentDecode for OptionalChoicePositional[T, I] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first)
+        mark_one_registered(&command, first, mem.type_identity[T]())
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -531,7 +531,7 @@ impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentField 
 
 impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for RepeatedOption[T, I, C] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first, repeated: true)
+        mark_one_registered(&command, first, mem.type_identity[T](), repeated: true)
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -560,7 +560,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardin
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for RepeatedChoiceOption[T, I, C] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first, repeated: true)
+        mark_one_registered(&command, first, mem.type_identity[T](), repeated: true)
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -590,7 +590,7 @@ impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentField 
 
 impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for VariadicPositional[T, I, C] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first, repeated: true)
+        mark_one_registered(&command, first, mem.type_identity[T](), repeated: true)
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -620,7 +620,7 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardin
 
 impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for VariadicChoicePositional[T, I, C] {
     fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
-        mark_one_registered[T](&command, first, repeated: true)
+        mark_one_registered(&command, first, mem.type_identity[T](), repeated: true)
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
@@ -679,9 +679,9 @@ impl[T: Parse + Release, U: Parse + Release, I: PairInfo] ArgumentDecode for Opt
             return .Err(.InvalidValue("typed descriptor registration did not declare its expected fields"))
         }
         let key = copy(command.typed[first].key)
-        &command.defer_field_key[T](key, repeated: false)?
+        &command.defer_field_key(key, mem.type_identity[T](), repeated: false)?
         let key2 = copy(command.typed[first + 1].key)
-        &command.defer_field_key[U](key2, repeated: false)
+        &command.defer_field_key(key2, mem.type_identity[U](), repeated: false)
     }
 
     fn decode_in[R](inout matches: ArgumentMatches[R], _name: Str) -> Result[Self, CliError] where carries(.Err: matches, _name) {
@@ -888,7 +888,7 @@ impl[T] ArgumentMatches[T] {
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred[mem.Slice[UInt8]](registered, kind, native: true)?
+        let pending = self.pending_deferred(registered, kind, mem.type_identity[mem.Slice[UInt8]](), native: true)?
         match read pending {
             Some(index) => {
                 let command = copy(self.command).unwrap()
@@ -908,7 +908,7 @@ impl[T] ArgumentMatches[T] {
     // The field registration and typed decode must name the same exact
     // type. The monotonically advanced index rejects duplicate, reordered
     // or missing deferred fields without additional allocations.
-    fn pending_deferred[F](self: Self, name: Str, kind: FieldKind, policy: InlineConstraintKind = .Plain, previous: Option[UInt64] = .None, repeated: Bool = false, native: Bool = false) -> Result[Option[UInt64], CliError] where carries() {
+    fn pending_deferred(self: Self, name: Str, kind: FieldKind, witness: mem.TypeIdentity, policy: InlineConstraintKind = .Plain, previous: Option[UInt64] = .None, repeated: Bool = false, native: Bool = false) -> Result[Option[UInt64], CliError] where carries() {
         if !self.matches.deferred_values {
             return .Ok(.None)
         }
@@ -922,7 +922,8 @@ impl[T] ArgumentMatches[T] {
         let index = command.typed_index(key) else {
             return .Ok(.None)
         }
-        if !command.typed[index].inline_deferred {
+        let definition = command.typed.as_slice().get(index).unwrap()
+        if !definition.inline_deferred {
             return .Ok(.None)
         }
         var expected = match read previous {
@@ -940,7 +941,7 @@ impl[T] ArgumentMatches[T] {
             Positional => command.positionals[slot.index].variadic,
             Flag => false,
         }
-        if varied != repeated || command.typed[index].native_bytes != native || expected != index || command.typed[index].type_witness != mem.type_identity[F]() || command.typed[index].inline_constraint_kind() != policy {
+        if varied != repeated || definition.native_bytes != native || expected != index || definition.type_witness != witness || definition.inline_constraint_kind() != policy {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type, constraints or order"))
         }
         .Ok(.Some(expected))
@@ -2022,23 +2023,55 @@ default impl[T: Arguments] ArgumentMetadata for T {
     }
 }
 
-fn invoked_command_name() -> Str {
-    let raw = env.args().at(0).unwrap_or("command")
-    var segments = raw.split("/").unwrap()
-    var name: Str = "command"
-    for part in &segments {
-        if part.length() > 0 {
-            name = part
-        }
+fn command_basename(raw: Str) -> Str where carries(raw) {
+    // Ignore trailing separators, then locate the preceding separator.
+    // Slash is ASCII, so both offsets are UTF-8 character boundaries.
+    var end = raw.length()
+    while end > 0 && raw.byte(end - 1) == .Some(UInt8(47)) {
+        end -= 1
     }
-    name
+    if end == 0 {
+        return "command"
+    }
+    var start = end
+    while start > 0 && raw.byte(start - 1) != .Some(UInt8(47)) {
+        start -= 1
+    }
+    raw.slice(start, end).unwrap()
+}
+
+fn invoked_command_name() -> Str {
+    command_basename(env.args().at(0).unwrap_or("command"))
+}
+
+fn resolved_command_name(sink name: Option[Str]) -> Str where carries(name) {
+    match name {
+        Some(explicit) => explicit,
+        None => invoked_command_name(),
+    }
+}
+
+test "inferred command name keeps the last nonempty path segment" {
+    testing.assert_eq(command_basename(""), "command", "empty invocation name")?
+    testing.assert_eq(command_basename("///"), "command", "only separators")?
+    testing.assert_eq(command_basename("demo"), "demo", "invocation without a separator")?
+    testing.assert_eq(command_basename("/usr//bin/demo///"), "demo", "repeated and trailing separators")?
+    testing.assert_eq(command_basename("名字/应用///"), "应用", "Unicode path segment")?
+    testing.assert_eq(command_basename("应用"), "应用", "Unicode invocation without a separator")?
+    testing.assert_eq(command_basename("folder\\demo"), "folder\\demo", "backslash remains part of the name")
+}
+
+test "explicit argument metadata name takes precedence over invocation name" {
+    testing.assert_eq(resolved_command_name(.Some("custom/name")), "custom/name", "explicit metadata is used verbatim")?
+    testing.assert_eq(resolved_command_name(.Some("")), "", "explicit empty name is preserved")?
+    testing.assert_eq(resolved_command_name(.None), invoked_command_name(), "absent name uses the process invocation")
 }
 
 /// Construct a reusable parser. Parsing its supplied cursor is
 /// non-terminating and produces either an owned record or help text.
 pub fn argument_schema[T: Arguments + ArgumentMetadata + Release]() -> Result[ArgumentSchema[T], CliError] where carries() {
     let metadata = T.command_metadata()
-    ArgumentSchema.new(copy(metadata.name).unwrap_or(invoked_command_name()), metadata.about)
+    ArgumentSchema.new(resolved_command_name(copy(metadata.name)), metadata.about)
 }
 
 /// Process invocation distinguishes a completed CLI action from an
@@ -2052,7 +2085,7 @@ pub enum Invocation[T] {
 
 pub fn parse[T: Arguments + ArgumentMetadata + Release]() -> Invocation[T] where carries() {
     let metadata = T.command_metadata()
-    match read_arguments[T](copy(metadata.name).unwrap_or(invoked_command_name()), metadata.about) {
+    match read_arguments[T](resolved_command_name(copy(metadata.name)), metadata.about) {
         Ok(arguments) => .Run(arguments),
         Err(status) => .Exit(status),
     }

@@ -86,8 +86,7 @@ test "the longest non ascii signature fits the body limit" {
     testing.assert_eq(body.length(), limits().max_body_bytes, "the longest signature does not fill the body limit")?
     defer var longest = exchange.request("POST", "/sign", body: body.view(), content_type: "application/x-www-form-urlencoded").unwrap()
     &longest.add_header("Host", "example.test").unwrap()
-    let accepted = &longest.send_to(&router, &app).unwrap()
-    testing.assert_eq(accepted.status(), http.Status.SeeOther, "the longest non-ASCII signature was refused")?
+    http.expect_response(&longest.send_to(&router, &app), .SeeOther)?
     .Ok(())
 }
 
@@ -297,8 +296,7 @@ test "exact length boundaries are accepted and one scalar past is refused" {
     defer var at_limit = exchange.request("POST", "/sign", body: ok_body.view(), content_type: "application/x-www-form-urlencoded").unwrap()
     &at_limit.add_header("Host", "example.test").unwrap()
     &at_limit.add_header("Origin", "http://example.test").unwrap()
-    let accepted = &at_limit.send_to(&router, &app).unwrap()
-    testing.assert_eq(accepted.status(), http.Status.SeeOther, "exact scalar limits were refused")?
+    http.expect_response(&at_limit.send_to(&router, &app), .SeeOther)?
 
     // 61 scalars for name and 501 for message: refused with 422.
     defer var over_name = String.new()
@@ -308,11 +306,7 @@ test "exact length boundaries are accepted and one scalar past is refused" {
     for body in ["name=+++&message=hi", "name=Ada&message=+++", over_name.view(), over_msg.view()] {
         defer var sent = exchange.request("POST", "/sign", body, content_type: "application/x-www-form-urlencoded").unwrap()
         &sent.add_header("Host", "example.test").unwrap()
-        let refused = match &sent.send_to(&router, &app) {
-            Ok(_) => return testing.assert(false, "an invalid signature was accepted"),
-            Err(error) => error,
-        }
-        testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status was not 422")?
+        http.expect_handler_error(&sent.send_to(&router, &app), .UnprocessableContent)?
     }
     .Ok(())
 }
@@ -347,19 +341,14 @@ test "control and format characters are refused and line breaks in a message are
     for read body in refused_bodies {
         defer var sent = exchange.request("POST", "/sign", body: body, content_type: "application/x-www-form-urlencoded").unwrap()
         &sent.add_header("Host", "example.test").unwrap()
-        let refused = match &sent.send_to(&router, &app) {
-            Ok(_) => return testing.assert(false, "a control character was accepted"),
-            Err(error) => error,
-        }
-        testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status was not 422")?
+        http.expect_handler_error(&sent.send_to(&router, &app), .UnprocessableContent)?
     }
 
     // A browser sends a line break as CRLF; the message stores it as LF, as
     // it stores a lone CR.
     defer var lines = exchange.request("POST", "/sign", body: "name=Ada&message=one%0D%0Atwo%09three%0Dfour", content_type: "application/x-www-form-urlencoded").unwrap()
     &lines.add_header("Host", "example.test").unwrap()
-    let accepted = &lines.send_to(&router, &app).unwrap()
-    testing.assert_eq(accepted.status(), http.Status.SeeOther, "a message with line breaks and a tab was refused")?
+    http.expect_response(&lines.send_to(&router, &app), .SeeOther)?
     defer var get = exchange.request("GET", "/").unwrap()
     let home_page = &get.send_to(&router, &app).unwrap()
     let html_body = home_page.text().unwrap()
@@ -383,8 +372,7 @@ test "a line break counts once towards the message limit" {
     }
     defer var lines = exchange.request("POST", "/sign", body: body.view(), content_type: "application/x-www-form-urlencoded").unwrap()
     &lines.add_header("Host", "example.test").unwrap()
-    let accepted = &lines.send_to(&router, &app).unwrap()
-    testing.assert_eq(accepted.status(), http.Status.SeeOther, "a message of 500 characters with CRLF line breaks was refused")?
+    http.expect_response(&lines.send_to(&router, &app), .SeeOther)?
     .Ok(())
 }
 
@@ -420,19 +408,14 @@ test "origin and fetch site spoofing attempts answer 403" {
         if fetch_site.length() > 0 {
             &sent.add_header("Sec-Fetch-Site", fetch_site).unwrap()
         }
-        let refused = match &sent.send_to(&router, &app) {
-            Ok(_) => return testing.assert(false, "a forged origin was accepted"),
-            Err(error) => error,
-        }
-        testing.assert_eq(refused.status(), http.Status.Forbidden, "the status was not 403")?
+        http.expect_handler_error(&sent.send_to(&router, &app), .Forbidden)?
     }
 
     // Matching origin with default port `:80` and uppercase host is accepted.
     defer var matching_origin = exchange.request("POST", "/sign", body: "name=Ada&message=hi", content_type: "application/x-www-form-urlencoded").unwrap()
     &matching_origin.add_header("Host", "example.test").unwrap()
     &matching_origin.add_header("Origin", "HTTP://EXAMPLE.TEST:80").unwrap()
-    let allowed = &matching_origin.send_to(&router, &app).unwrap()
-    testing.assert_eq(allowed.status(), http.Status.SeeOther, "a matching origin with default port was refused")?
+    http.expect_response(&matching_origin.send_to(&router, &app), .SeeOther)?
     .Ok(())
 }
 
@@ -444,9 +427,7 @@ test "favicon answers 204 no content" {
     defer let exchange = http.TestExchange.open(limits: limits())
     defer var req = exchange.request("GET", "/favicon.ico").unwrap()
     &req.add_header("Host", "example.test").unwrap()
-    let response = &req.send_to(&router, &app).unwrap()
-    testing.assert_eq(response.status(), http.Status.NoContent, "favicon status was not 204")?
-    testing.assert_ok_eq(response.text(), "", "favicon had a body")?
+    http.expect_response(&req.send_to(&router, &app), .NoContent, body: .Some(""))?
     .Ok(())
 }
 
@@ -465,15 +446,10 @@ test "forwarded proto https is recognised for same origin" {
     defer var trusted = forwarded_post(exchange)
 
     // Without proxy trust, client-supplied proxy headers are not trusted and 403 is answered.
-    let refused = match &untrusted.send_to(&router, &app_untrusted) {
-        Ok(_) => return testing.assert(false, "untrusted forwarded proto was accepted"),
-        Err(err) => err,
-    }
-    testing.assert_eq(refused.status(), http.Status.Forbidden, "untrusted forwarded proto was not refused 403")?
+    http.expect_handler_error(&untrusted.send_to(&router, &app_untrusted), .Forbidden)?
 
     // With explicit proxy trust configured, forwarded https is recognized and 303 is answered.
-    let response = &trusted.send_to(&router, &app_trusted).unwrap()
-    testing.assert_eq(response.status(), http.Status.SeeOther, "forwarded https was refused when trusted")?
+    http.expect_response(&trusted.send_to(&router, &app_trusted), .SeeOther)?
     .Ok(())
 }
 

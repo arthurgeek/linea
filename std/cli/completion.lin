@@ -736,8 +736,8 @@ let zsh_completion = [
     r#"compdef _linea_complete "#,
 ]
 
-fn append_script[A: Allocator, let n: UInt64](inout out: String[A], lines: [Str; n], namespace: Str) -> Result[(), mem.Oom] {
-    for index in 0..n {
+fn append_script[A: Allocator](inout out: String[A], lines: mem.Slice[Str], namespace: Str) -> Result[(), mem.Oom] {
+    for index in 0..lines.length() {
         if index != 0 {
             &out.append("\n")?
         }
@@ -804,9 +804,9 @@ impl[A: Allocator] Command[A] {
         defer let namespace = fmt.render_owned_in(self.allocator, text.hex_encoded(executable.as_bytes()))?
         defer var script = String.new_in(self.allocator)
         match read shell {
-            Fish => append_script(&script, fish_completion, namespace.view())?,
-            Bash => append_script(&script, bash_completion, namespace.view())?,
-            Zsh => append_script(&script, zsh_completion, namespace.view())?,
+            Fish => append_script(&script, fish_completion.as_slice(), namespace.view())?,
+            Bash => append_script(&script, bash_completion.as_slice(), namespace.view())?,
+            Zsh => append_script(&script, zsh_completion.as_slice(), namespace.view())?,
         }
         if shell == .Fish {
             &script.append(

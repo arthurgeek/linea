@@ -2490,7 +2490,7 @@ impl[A: Allocator] Command[A] {
         }
     }
 
-    fn defer_field_key[T](inout self: Self, key: FieldKey, repeated: Bool, native: Bool = false) -> Result[(), CliError] where carries() {
+    fn defer_field_key(inout self: Self, key: FieldKey, witness: mem.TypeIdentity, repeated: Bool, native: Bool = false) -> Result[(), CliError] where carries() {
         let slot = self.field_slot(key) else {
             return .Err(.InvalidValue("inline decoder field belongs to another command"))
         }
@@ -2502,7 +2502,7 @@ impl[A: Allocator] Command[A] {
             Positional => self.positionals[slot.index].variadic,
             Flag => return .Err(.InvalidValue("inline decoder requires a parsed field")),
         }
-        if self.typed[definition].type_witness != mem.type_identity[T]() || self.typed[definition].native_bytes != native || varied != repeated {
+        if self.typed[definition].type_witness != witness || self.typed[definition].native_bytes != native || varied != repeated {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type or cardinality"))
         }
         self.typed[definition].inline_deferred = true
@@ -2510,7 +2510,7 @@ impl[A: Allocator] Command[A] {
     }
 
     fn defer_inline_field[T](inout self: Self, sink field: Field[T]) -> Result[Field[T], CliError] where carries(.Ok: field) {
-        &self.defer_field_key[T](field.key(), repeated: false)?
+        &self.defer_field_key(field.key(), mem.type_identity[T](), repeated: false)?
         .Ok(field)
     }
 
@@ -2535,6 +2535,11 @@ impl[A: Allocator] Command[A] {
     }
 
     fn register_typed_option[T](inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
+        let key = &self.register_option_key(name, long, about: about, short: short, required: required, global: global, witness: mem.type_identity[T](), rendered: rendered, validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, repeatable: repeatable)?
+        .Ok(Field[T] { key })
+    }
+
+    fn register_option_key(inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink witness: mem.TypeIdentity, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
         defer let initial = rendered
         self.check_new_field(name, .Some(copy(long)), short)?
         &self.options.reserve(1)?
@@ -2542,8 +2547,8 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Option }
         &self.options.push(.{ name, long, short, about, default = .None, required, repeatable, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[T](), inline_deferred = false, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
-        .Ok(Field[T] { key })
+        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
+        .Ok(key)
     }
 
     /// Declare an option whose value is an uninterpreted native byte slice.
@@ -2567,6 +2572,11 @@ impl[A: Allocator] Command[A] {
     }
 
     fn register_typed_positional[T](inout self: Self, sink name: Str, sink about: Str, required: Bool, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[Field[T], CliError] where retains(self: name, about), carries(.Ok: name) {
+        let key = &self.register_positional_key(name, about: about, required: required, witness: mem.type_identity[T](), validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, variadic: variadic)?
+        .Ok(Field[T] { key })
+    }
+
+    fn register_positional_key(inout self: Self, sink name: Str, sink about: Str, required: Bool, sink witness: mem.TypeIdentity, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, about), carries(.Ok: name) {
         self.check_new_field(name, .None, .None)?
         for read previous in self.positionals {
             if previous.variadic || (required && !previous.required) {
@@ -2578,8 +2588,8 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Positional }
         &self.positionals.push(.{ name, about, required, variadic }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[T](), inline_deferred = false, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
-        .Ok(Field[T] { key })
+        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
+        .Ok(key)
     }
 
     /// Declare a typed boolean switch.

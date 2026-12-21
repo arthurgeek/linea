@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2256 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2260 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -36,6 +36,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.custom_usage overrides usage output
   ok    cli.deferred inline decoding proves exact type and cannot commit a parse refusal
   ok    cli.expect_end verifies all tokens consumed
+  ok    cli.explicit argument metadata name takes precedence over invocation name
   ok    cli.find_flag searches hierarchically
   ok    cli.find_option searches hierarchically
   ok    cli.fixed alias matches own their checked values independently of the schema
@@ -58,6 +59,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.help_for_arguments shows the command that declares a refused value
   ok    cli.help_for_arguments shows the command whose argument was refused
   ok    cli.help_for_arguments shows the command whose value was refused when names repeat
+  ok    cli.inferred command name keeps the last nonempty path segment
   ok    cli.is_help reports help request
   ok    cli.is_supplied distinguishes user options from defaults
   ok    cli.native byte completion accepts an undecodable prefix only in native fields
@@ -2177,6 +2179,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    time.the monotonic clock never moves back
   ok    time.the runtime is given never as no deadline
   ok    time.unix_seconds counts from the epoch
+  ok    time.year dates refuse unsupported years before traversal
+  ok    time.year dates visit every Gregorian day and stop at the year boundary
   ok    tls.a TLS error becomes an I/O error by category
   ok    tls.a TLS error displays what failed
   ok    tls.a client accepting any certificate connects to an unknown server
@@ -2261,4 +2265,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2222 passed, 0 failed
+  non-GPU: 2226 passed, 0 failed

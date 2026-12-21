@@ -233,6 +233,66 @@ impl Date {
     }
 }
 
+// Dates in one checked Gregorian year, from January 1 to December 31.
+// The cursor retains the current month's length rather than revalidating
+// the date or recalculating the month length for every item.
+@opaque
+struct YearDates {
+    year: UInt64,
+    month: UInt64,
+    day: UInt64,
+    last_day: UInt64,
+}
+
+/// Visit every date in a supported Gregorian year in calendar order. None
+/// means the year is outside 0000 through 9999. The cursor allocates nothing.
+pub fn dates_in_year(year: UInt64) -> Option[YearDates] {
+    let last_day = days_in_month(year, 1)?
+    .Some(.{ year, month = 1, day = 1, last_day })
+}
+
+impl Iterator for YearDates {
+    type Item = Date
+
+    fn next(inout self: Self) -> Option[Date] where carries() {
+        if self.month > 12 {
+            return .None
+        }
+        let current: Date = .{ year = self.year, month = self.month, day = self.day }
+        if self.day < self.last_day {
+            self.day += 1
+        } else {
+            self.month += 1
+            self.day = 1
+            if self.month <= 12 {
+                self.last_day = days_in_month(self.year, self.month).unwrap()
+            }
+        }
+        .Some(current)
+    }
+}
+
+test "year dates visit every Gregorian day and stop at the year boundary" {
+    for (year, expected) in [(UInt64(0), UInt64(366)), (1, 365), (1900, 365), (2000, 366), (2024, 366), (9999, 365)] {
+        var dates = dates_in_year(year).unwrap()
+        var count = UInt64(0)
+        for date in &dates {
+            count += 1
+            testing.assert_eq(date.year(), year, "cursor crossed the year boundary")?
+            testing.assert_eq(date.day_of_year(), count, "cursor skipped or repeated a date")?
+            testing.assert_eq(date, Date.new(year, date.month(), date.day()).unwrap(), "cursor produced an invalid date")?
+        }
+        testing.assert_eq(count, expected, "calendar length changed")?
+        testing.assert(&dates.next().is_none(), "an exhausted year cursor yielded another date")?
+    }
+    .Ok(())
+}
+
+test "year dates refuse unsupported years before traversal" {
+    testing.assert(dates_in_year(10000).is_none(), "year past 9999 was accepted")?
+    testing.assert(dates_in_year(UInt64.max).is_none(), "maximal unsigned year was accepted")
+}
+
 impl Display for Date {
     fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         "{self.year:04}-{self.month:02}-{self.day:02}".fmt(&w)

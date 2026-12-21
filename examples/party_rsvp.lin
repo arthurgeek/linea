@@ -125,11 +125,7 @@ test "the invitation action validates the script path and escapes its attribute"
     testing.assert(page.text().unwrap().find(r#"action="/cgi-bin/party&quot;&amp;/reply""#).is_some(), "the script path was not escaped")?
     let root = invitation_for(sent.request(), "/").unwrap()
     testing.assert(root.text().unwrap().find(r#"action="/reply""#).is_some(), "the root script produced a network-relative path")?
-    let refused = match invitation_for(sent.request(), "//example.test") {
-        Ok(_) => false,
-        Err(error) => error.status() == .InternalServerError,
-    }
-    testing.assert(refused, "a network-relative script path was accepted")?
+    http.expect_handler_error(invitation_for(sent.request(), "//example.test"), .InternalServerError)?
 }
 
 test "a reply is confirmed as json" {
@@ -148,11 +144,7 @@ test "a reply without a name or with too many guests is refused" {
     defer let exchange = http.TestExchange.open()
     for form in ["name=&guests=1", "name=Ada&guests=9"] {
         defer var sent = exchange.request("POST", "/reply", body: form, content_type: "application/x-www-form-urlencoded").unwrap()
-        let refused = match &sent.send(&router) {
-            Ok(_) => return testing.assert(false, "a reply that breaks a rule was confirmed"),
-            Err(error) => error,
-        }
-        testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
+        http.expect_handler_error(&sent.send(&router), .UnprocessableContent)?
     }
 }
 

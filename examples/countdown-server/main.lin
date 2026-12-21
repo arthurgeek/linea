@@ -62,22 +62,11 @@ test "a count out of range is refused before streaming" {
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var long = exchange.request("GET", "/countdown/11").unwrap()
-    let refused = match &long.send_to(&router, &app) {
-        Ok(_) => return testing.assert(false, "a count past 10 was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.BadRequest, "the status changed")?
-    testing.assert_eq(refused.message(), Option.Some("11 is not a count from 1 to 10"), "the message changed")?
+    http.expect_handler_error(&long.send_to(&router, &app), .BadRequest, message: .Some("11 is not a count from 1 to 10"))?
     defer var zero = exchange.request("GET", "/countdown/0").unwrap()
-    let empty = match &zero.send_to(&router, &app) {
-        Ok(_) => return testing.assert(false, "a zero count was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(empty.status(), http.Status.BadRequest, "zero count status")?
-    testing.assert_eq(empty.message(), Option.Some("0 is not a count from 1 to 10"), "zero count message")?
+    http.expect_handler_error(&zero.send_to(&router, &app), .BadRequest, message: .Some("0 is not a count from 1 to 10"))?
     defer var maximum = exchange.request("GET", "/countdown/10").unwrap()
-    let accepted = &maximum.send_to(&router, &app).unwrap()
-    testing.assert_eq(accepted.status(), http.Status.Ok, "maximum count was refused")?
+    http.expect_response(&maximum.send_to(&router, &app), .Ok)?
 }
 
 // `recorded_body` runs the streamed body into the request's arena, so a test

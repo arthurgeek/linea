@@ -9,7 +9,6 @@ import std.io
 import std.json
 import std.mem
 import std.net
-import std.testing
 
 // `Message` is the JSON object POST /echo expects. `json.Decode[A]` builds one
 // from a document and refuses an object that lacks `text`, gives it the wrong
@@ -48,8 +47,7 @@ test "health answers ok" {
     defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/health").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_ok_eq(response.text(), "ok", "the health answer changed")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some("ok"))?
 }
 
 test "echo answers the text it was sent" {
@@ -57,9 +55,7 @@ test "echo answers the text it was sent" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r#"{"text":"hello"}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
-    let response = &sent.send(&router).unwrap()
-    testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the content type changed")?
-    testing.assert_ok_eq(response.text(), r#"{"echo":"hello"}"#, "the echo changed")?
+    http.expect_response(&sent.send(&router), .Ok, body: .Some(r#"{"echo":"hello"}"#), content_type: .Some("application/json"))?
 }
 
 test "echo refuses a body without text" {
@@ -67,11 +63,7 @@ test "echo refuses a body without text" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r"{}").unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
-    let refused = match &sent.send(&router) {
-        Ok(_) => return testing.assert(false, "a message without text was answered"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused.status(), http.Status.UnprocessableContent, "the status changed")?
+    http.expect_handler_error(&sent.send(&router), .UnprocessableContent)?
 }
 
 // An adapter refuses malformed inputs using the same extractor errors as a
@@ -80,17 +72,9 @@ test "json endpoint preserves content type and syntax refusals" {
     defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var missing_type = exchange.request("POST", "/echo", body: r#"{"text":"hello"}"#).unwrap()
-    let refused_type = match &missing_type.send(&router) {
-        Ok(_) => return testing.assert(false, "a body without JSON content type was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused_type.status(), http.Status.UnsupportedMediaType, "the media type refusal changed")?
+    http.expect_handler_error(&missing_type.send(&router), .UnsupportedMediaType)?
     defer var broken = exchange.request("POST", "/echo", body: r"{", content_type: "application/json").unwrap()
-    let refused_syntax = match &broken.send(&router) {
-        Ok(_) => return testing.assert(false, "malformed JSON was accepted"),
-        Err(error) => error,
-    }
-    testing.assert_eq(refused_syntax.status(), http.Status.BadRequest, "the syntax refusal changed")
+    http.expect_handler_error(&broken.send(&router), .BadRequest)
 }
 
 @derive(Release, cli.Arguments)
