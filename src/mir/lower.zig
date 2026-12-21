@@ -473,6 +473,7 @@ pub fn lower(
     pool.raw_accesses.columnar_allocation = typing.raw_accesses.columnar_allocation;
     pool.raw_accesses.vec_reserve = typing.raw_accesses.vec_reserve;
     pool.raw_accesses.vec_reserve_growing = typing.raw_accesses.vec_reserve_growing;
+    pool.raw_accesses.vec_reserve_empty = typing.raw_accesses.vec_reserve_empty;
     pool.raw_accesses.row_relocate_runtime = typing.raw_accesses.row_relocate_runtime;
     pool.raw_accesses.storage_from_buffer = typing.raw_accesses.storage_from_buffer;
     pool.raw_accesses.vec_reserve_columnar = typing.raw_accesses.vec_reserve_columnar;
@@ -4483,6 +4484,8 @@ const Lowerer = struct {
         // message would be a second place that decides what a program says.
         self.block = arms.leaves;
         const held = self.types().variantFieldType(carrier, bad, 0);
+        // An infallible Result carries no failure value and needs no reporter.
+        if (held == .never) return self.finishNever(span);
         const carried = try self.carriedAt(carrier, value, bad, 0, held, span);
         const reporter = self.library.entry_reporters.select(view.capabilityOf(held));
         const answered = try self.callLibrary(reporter, &.{held}, &.{carried}, .u8, span);
@@ -7013,6 +7016,30 @@ const Lowerer = struct {
         if (d == self.library.raw.type_identity) {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
             return self.emit(.constant, .u64, span, .{ .constant = try self.mono.typeWitness(settled[0]) });
+        }
+        if (d == self.library.raw.refinement_text) {
+            std.debug.assert(settled.len == 1 and settled[0] != .poison);
+            // Use the same folded inclusive intervals as checked construction.
+            // An ordinary nominal wrapper inherits its base's restriction.
+            var nominal = settled[0];
+            var bounds: ?types_mod.Refinement = null;
+            const typing = self.types();
+            while (typing.get(nominal) == .newtype) {
+                if (typing.isRefined(nominal)) {
+                    const interval = typing.refinementOf(nominal);
+                    bounds = if (bounds) |earlier| .{
+                        .lo = @max(earlier.lo, interval.lo),
+                        .hi = @min(earlier.hi, interval.hi),
+                    } else interval;
+                }
+                nominal = typing.get(nominal).newtype.base;
+            }
+            const blob = if (bounds) |interval| resolved: {
+                const message = try std.fmt.allocPrint(self.gpa, "value in {d}..={d}", .{ interval.lo, interval.hi });
+                defer self.gpa.free(message);
+                break :resolved try self.mono.internBytes(message);
+            } else try self.mono.internBytes("");
+            return self.strValue(blob, ty, span, null);
         }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);

@@ -1950,8 +1950,10 @@ fn instantiateWithReceipts(
             if (view.failureVariantOf(answer)) |bad| {
                 if (view.variantFieldCount(answer, bad) > 0) {
                     const held = view.variantFieldType(answer, bad, 0);
-                    const report = EntryReporters.init(program).select(try out.pool.capabilityOf(held));
-                    if (report != DeclId.none) _ = try internRoot(&out, program, report, &.{held});
+                    if (held != .never) {
+                        const report = EntryReporters.init(program).select(try out.pool.capabilityOf(held));
+                        if (report != DeclId.none) _ = try internRoot(&out, program, report, &.{held});
+                    }
                 }
             }
         }
@@ -4429,6 +4431,7 @@ const Discovery = struct {
         const bad = view.failureVariantOf(answer) orelse return;
         if (view.variantFieldCount(answer, bad) == 0) return;
         const held = view.variantFieldType(answer, bad, 0);
+        if (held == .never) return;
         const report = EntryReporters.init(self.program).select(try self.pool.capabilityOf(held));
         if (report == DeclId.none) return;
         _ = try self.reference(.{ .body = .{ .declaration = report }, .args = &.{held}, .self_ty = .poison });

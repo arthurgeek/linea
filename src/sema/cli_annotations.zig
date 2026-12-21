@@ -6,7 +6,9 @@ const ast_mod = @import("../syntax/ast.zig");
 const node = @import("../syntax/node.zig");
 const token = @import("../lexer/token.zig");
 const Sink = @import("../diagnostics/sink.zig").Sink;
+const Label = @import("../diagnostics/diagnostic.zig").Label;
 const FieldShape = @import("reflection.zig").FieldShape;
+const name_case = @import("../support/name_case.zig");
 const Ast = ast_mod.Ast;
 const ExprId = node.ExprId;
 const DeclId = node.DeclId;
@@ -21,6 +23,7 @@ const FieldOptions = struct {
     long: ExprId = .none,
     short: ExprId = .none,
     aliases: ExprId = .none,
+    consistent_aliases: ExprId = .none,
     global: ExprId = .none,
     choice: bool = false,
     position: ExprId = .none,
@@ -33,22 +36,40 @@ const FieldOptions = struct {
     max_inclusive: bool = true,
 };
 
+const Origin = struct {
+    token: TokenId,
+    group: TokenId,
+    flattened: bool,
+
+    fn crosses(self: Origin, other: Origin) bool {
+        return self.group != other.group and (self.flattened or other.flattened);
+    }
+};
+
 const Validator = struct {
     ast: *const Ast,
     sink: *Sink,
     scratch: std.mem.Allocator,
-    switches: std.StringHashMapUnmanaged(TokenId) = .empty,
-    positionals: std.StringHashMapUnmanaged(TokenId) = .empty,
+    switches: std.StringHashMapUnmanaged(Origin) = .empty,
+    positionals: std.StringHashMapUnmanaged(Origin) = .empty,
+    identities: std.StringHashMapUnmanaged(Origin) = .empty,
+    aggregate: bool = false,
+    group: TokenId = .none,
+    flattened: bool = false,
+    optional_origin: ?Origin = null,
+    subcommand_origin: ?Origin = null,
     valid: bool = true,
     optional_positionals: bool = false,
     fields: std.StringHashMapUnmanaged(void) = .empty,
 
     fn at(self: *Validator, where: TokenId, message: []const u8, label: []const u8) !void {
+        if (self.aggregate) return;
         self.valid = false;
         try self.sink.addError(.t_derive, self.ast.fileOf(where), self.ast.tokenSpan(where), message, label);
     }
 
     fn atValue(self: *Validator, value: ExprId, message: []const u8, label: []const u8) !void {
+        if (self.aggregate) return;
         self.valid = false;
         try self.sink.addError(.t_derive, self.ast.fileOfExpr(value), self.ast.exprSpan(value), message, label);
     }
@@ -60,7 +81,7 @@ const Validator = struct {
         }
         var decoded: std.ArrayList(u8) = .empty;
         if (!try self.ast.literalText(self.scratch, &decoded, value)) {
-            self.valid = false;
+            if (!self.aggregate) self.valid = false;
             return null;
         }
         return decoded.items;
@@ -119,7 +140,7 @@ const Validator = struct {
         } else slot.* = argument.value;
     }
 
-    fn readField(self: *Validator, field: node.Field) !?FieldOptions {
+    fn readField(self: *Validator, field: node.Field, shape: FieldShape) !?FieldOptions {
         var options: FieldOptions = .{};
         var seen = false;
         for (self.ast.annotations[field.annotations.start..field.annotations.end]) |annotation| {
@@ -143,7 +164,7 @@ const Validator = struct {
                 try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, flatten, about or choice");
             for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
                 if (argument.value == .none) {
-                    self.valid = false;
+                    if (!self.aggregate) self.valid = false;
                     continue;
                 }
                 const key = if (argument.name != .none) self.ast.tokenText(argument.name) else member;
@@ -156,6 +177,11 @@ const Validator = struct {
                 } else if (std.mem.eql(u8, key, "aliases")) {
                     try self.selectKind(&options, .option, annotation.namespace);
                     try self.setValue(&options.aliases, argument);
+                } else if (std.mem.eql(u8, key, "consistent_aliases")) {
+                    try self.selectKind(&options, .option, annotation.namespace);
+                    try self.setValue(&options.consistent_aliases, argument);
+                    if (self.ast.exprTag(argument.value) != .bool_literal or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(argument.value)), "true"))
+                        try self.atValue(argument.value, "CLI consistent aliases require true", "write true or omit this annotation");
                 } else if (std.mem.eql(u8, key, "positional")) {
                     try self.selectKind(&options, .positional, annotation.namespace);
                     try self.setValue(&options.position, argument);
@@ -186,7 +212,7 @@ const Validator = struct {
                 }
             }
         }
-        return if (seen or field.default_value != .none) options else null;
+        return if (seen or field.default_value != .none or optionalShape(shape)) options else null;
     }
 
     // Only compare literals whose ordering agrees at both supported float
@@ -253,16 +279,26 @@ const Validator = struct {
     }
 
     fn validateRelationships(self: *Validator, field: node.Field, options: FieldOptions) !void {
-        for ([_]ExprId{ options.conflicts, options.requires, options.together }) |value| {
+        var targets: [3]?[]const u8 = @splat(null);
+        for ([_]ExprId{ options.conflicts, options.requires, options.together }, 0..) |value, index| {
             if (value == .none) continue;
             const member = if (self.ast.exprTag(value) == .name_ref)
                 self.ast.tokenText(self.ast.exprMain(value))
             else
                 (try self.text(value)) orelse continue;
-            if (!self.fields.contains(member) or std.mem.eql(u8, member, self.ast.tokenText(field.name)))
+            if (!self.fields.contains(member) or std.mem.eql(u8, member, self.ast.tokenText(field.name))) {
                 try self.atValue(value, "CLI relationship must name a different declared field", "unknown or self-dependent argument");
+            } else targets[index] = member;
             if (options.position != .none and self.ast.exprTag(options.position) == .array_literal)
                 try self.atValue(value, "a grouped positional cannot declare another relationship", "the two fields already form one all-or-nothing group");
+        }
+        if (targets[0]) |conflict| {
+            for ([_]ExprId{ options.requires, options.together }, targets[1..]) |value, target| {
+                if (target) |member| {
+                    if (std.mem.eql(u8, conflict, member))
+                        try self.atValue(value, "contradictory CLI field relationships", "a conflicting argument cannot also be required by this field");
+                }
+            }
         }
     }
 
@@ -272,6 +308,82 @@ const Validator = struct {
         // how many bytes the first scalar occupies.
         const width: usize = if (bytes[0] < 0x80) 1 else if (bytes[0] < 0xe0) 2 else if (bytes[0] < 0xf0) 3 else 4;
         return bytes.len == width;
+    }
+
+    fn origin(self: *const Validator, at_token: TokenId) Origin {
+        return .{ .token = at_token, .group = if (self.aggregate) self.group else at_token, .flattened = self.flattened };
+    }
+
+    // A reused declaration may supply the very same leaf token twice.
+    // In that case the enclosing flatten field sites distinguish its uses.
+    fn collision(self: *Validator, previous: Origin, current: Origin, message: []const u8) !void {
+        if (!previous.crosses(current)) return;
+        const same_leaf = previous.token == current.token;
+        const first = if (same_leaf) previous.group else previous.token;
+        const second = if (same_leaf) current.group else current.token;
+        const labels = try self.sink.arena.alloc(Label, 2);
+        labels[0] = .{
+            .file = self.ast.fileOf(first),
+            .span = self.ast.tokenSpan(first),
+            .message = "the enclosing schema already declares this argument here",
+            .style = .secondary,
+        };
+        labels[1] = .{
+            .file = self.ast.fileOf(second),
+            .span = self.ast.tokenSpan(second),
+            .message = "this flattened schema conflicts with the earlier declaration",
+            .style = .primary,
+        };
+        try self.sink.add(.{ .severity = .err, .code = .t_derive, .message = message, .labels = labels });
+        self.valid = false;
+    }
+
+    fn namedCollision(self: *Validator, previous: Origin, current: Origin, kind: []const u8, spelling: []const u8) !void {
+        if (!previous.crosses(current)) return;
+        const message = try std.fmt.allocPrint(self.sink.arena, "flattened CLI {s} '{s}' is already declared", .{ kind, spelling });
+        try self.collision(previous, current, message);
+    }
+
+    fn leafIdentity(self: *Validator, spelling: []const u8, at_token: TokenId) !void {
+        const current = self.origin(at_token);
+        const entry = try self.identities.getOrPut(self.scratch, spelling);
+        if (entry.found_existing)
+            try self.namedCollision(entry.value_ptr.*, current, "field identity", spelling)
+        else
+            entry.value_ptr.* = current;
+    }
+
+    fn collectLeaf(self: *Validator, field: node.Field, options: FieldOptions, shape: FieldShape) !void {
+        if (options.subcommand) {
+            const current = self.origin(field.name);
+            if (self.subcommand_origin) |previous| {
+                try self.collision(previous, current, "flattened CLI schema declares more than one subcommand group");
+            } else self.subcommand_origin = current;
+            return;
+        }
+        switch (options.kind orelse .option) {
+            .option => {
+                try self.leafIdentity(self.ast.tokenText(field.name), field.name);
+                try self.option(field, options);
+            },
+            .positional => {
+                // Named positionals additionally retain their structural
+                // identity for relationships. Pair leaves instead use their
+                // two declared positional names, never the wrapper field.
+                if (options.position != .none and self.ast.exprTag(options.position) != .array_literal) {
+                    if (try self.text(options.position)) |name| {
+                        const identity = self.ast.tokenText(field.name);
+                        if (!std.mem.eql(u8, identity, name)) try self.leafIdentity(identity, field.name);
+                    }
+                }
+                try self.positional(field, options, shape);
+            },
+        }
+    }
+
+    fn noteOptional(self: *Validator, at_token: TokenId) void {
+        self.optional_positionals = true;
+        if (self.optional_origin == null) self.optional_origin = self.origin(at_token);
     }
 
     fn switchSpelling(self: *Validator, spelling: []const u8, at_token: TokenId, short: bool) !void {
@@ -291,10 +403,15 @@ const Validator = struct {
             return;
         }
         const entry = try self.switches.getOrPut(self.scratch, spelling);
+        const current = self.origin(at_token);
         if (entry.found_existing) {
-            try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI switch spelling", "switch '{s}' is already declared", .{spelling});
-            self.valid = false;
-        } else entry.value_ptr.* = at_token;
+            if (self.aggregate) {
+                try self.namedCollision(entry.value_ptr.*, current, "switch", spelling);
+            } else {
+                try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI switch spelling", "switch '{s}' is already declared", .{spelling});
+                self.valid = false;
+            }
+        } else entry.value_ptr.* = current;
     }
 
     fn option(self: *Validator, field: node.Field, options: FieldOptions) !void {
@@ -303,12 +420,15 @@ const Validator = struct {
                 try self.switchSpelling(name, self.ast.exprMain(options.long), false);
         } else {
             const name = try std.fmt.allocPrint(self.scratch, "--{s}", .{self.ast.tokenText(field.name)});
+            for (name[2..]) |*byte| byte.* = name_case.kebabByte(byte.*);
             try self.switchSpelling(name, field.name, false);
         }
         if (options.short != .none) {
             if (try self.text(options.short)) |name|
                 try self.switchSpelling(name, self.ast.exprMain(options.short), true);
         }
+        if (options.consistent_aliases != .none and options.aliases == .none)
+            try self.atValue(options.consistent_aliases, "CLI consistent aliases require fixed value aliases", "declare aliases for this choice option");
         if (options.aliases == .none) return;
         if (self.ast.exprTag(options.aliases) != .array_literal) {
             try self.atValue(options.aliases, "write fixed aliases as a list of pairs", "each alias supplies its spelling and typed value");
@@ -331,14 +451,22 @@ const Validator = struct {
             return;
         }
         const entry = try self.positionals.getOrPut(self.scratch, spelling);
+        const current = self.origin(at_token);
         if (entry.found_existing) {
-            try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI positional name", "positional '{s}' is already declared", .{spelling});
-            self.valid = false;
-        } else entry.value_ptr.* = at_token;
+            if (self.aggregate) {
+                try self.namedCollision(entry.value_ptr.*, current, "positional", spelling);
+            } else {
+                try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI positional name", "positional '{s}' is already declared", .{spelling});
+                self.valid = false;
+            }
+        } else {
+            entry.value_ptr.* = current;
+            if (self.aggregate) try self.leafIdentity(spelling, at_token);
+        }
     }
 
     fn optionalShape(shape: FieldShape) bool {
-        return shape == .optional or shape == .optional_text or shape == .optional_choice;
+        return shape == .optional or shape == .optional_text or shape == .optional_choice or shape == .optional_native_path;
     }
 
     fn noneDefault(self: *Validator, value: ExprId) bool {
@@ -346,9 +474,14 @@ const Validator = struct {
     }
 
     fn positional(self: *Validator, field: node.Field, options: FieldOptions, shape: FieldShape) !void {
-        if (self.optional_positionals and !optionalShape(shape) and shape != .unknown)
-            try self.at(field.name, "required CLI positional follows an optional positional", "put required arguments before optional arguments");
-        if (optionalShape(shape)) self.optional_positionals = true;
+        if (self.optional_positionals and !optionalShape(shape) and shape != .unknown) {
+            if (self.aggregate) {
+                try self.collision(self.optional_origin.?, self.origin(field.name), "required CLI positional follows an optional positional in a flattened schema");
+            } else {
+                try self.at(field.name, "required CLI positional follows an optional positional", "put required arguments before optional arguments");
+            }
+        }
+        if (optionalShape(shape)) self.noteOptional(field.name);
         if (options.aliases != .none or options.long != .none or options.short != .none or options.global != .none) {
             try self.at(field.name, "a positional cannot have switch spellings", "remove the option metadata");
         }
@@ -380,7 +513,7 @@ const Validator = struct {
                 try self.atValue(options.position, "paired positional metadata cannot constrain one component", "put value constraints in the two component types");
             if (!optionalShape(shape) and shape != .unknown)
                 try self.at(field.name, "a two-name positional group requires Option[(T, U)]", "the pair must be supplied together or omitted");
-            self.optional_positionals = true;
+            self.noteOptional(field.name);
         }
     }
 };
@@ -399,7 +532,7 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
     }
     var subcommand_seen = false;
     for (ast.declFields(target), shapes) |field, shape| {
-        const options = try validator.readField(field) orelse continue;
+        const options = try validator.readField(field, shape) orelse continue;
         if (field.name == .none) continue;
         if (options.flatten) {
             if (options.subcommand or options.other_metadata)
@@ -418,10 +551,18 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
                 try validator.atValue(field.default_value, "a subcommand field has no typed default", "use Option to allow omission");
             continue;
         }
+        if (options.consistent_aliases != .none and (options.minimum != .none or options.maximum != .none))
+            try validator.atValue(options.consistent_aliases, "consistent choice aliases cannot combine a numerical range", "use fixed aliases or remove the range");
         try validator.validateRange(field, options);
         try validator.validateRelationships(field, options);
         if (Validator.optionalShape(shape) and field.default_value != .none and !validator.noneDefault(field.default_value))
             try validator.atValue(field.default_value, "an optional CLI field defaults to None", "use a required field with a typed default for another value");
+        if (shape == .native_path or shape == .optional_native_path) {
+            if (options.aliases != .none or options.minimum != .none or options.maximum != .none or options.choice)
+                try validator.at(field.name, "native path arguments cannot have numeric bounds, fixed aliases or choices", "use a parsed value type for typed constraints");
+            if (shape == .native_path and field.default_value != .none)
+                try validator.atValue(field.default_value, "native path arguments have no owned default", "use an optional path and choose a default at the application boundary");
+        }
         if (shape == .owned_text or shape == .optional_text) {
             if (options.aliases != .none or options.minimum != .none or options.maximum != .none or options.choice)
                 try validator.at(field.name, "owned text arguments cannot have numeric bounds, fixed aliases or choices", "use a parsed value type for typed constraints");
@@ -437,6 +578,67 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
         switch (options.kind orelse .option) {
             .option => try validator.option(field, options),
             .positional => try validator.positional(field, options, shape),
+        }
+    }
+    return validator.valid;
+}
+
+// Check only cross-origin collisions contributed by proven flattened
+// products. Each direct group traverses each reachable declaration once;
+// local collisions inside that group are checked at its own derive.
+pub fn validateFlattened(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, resolver: anytype, target: DeclId, trait: DeclId) std.mem.Allocator.Error!bool {
+    const has_flatten = found: {
+        for (ast.declFields(target)) |field| {
+            for (ast.siteAnnotations(field.annotations)) |annotation| {
+                if (annotation.namespace != .none and annotation.name != .none and
+                    std.mem.eql(u8, ast.tokenText(annotation.namespace), "cli") and
+                    std.mem.eql(u8, ast.tokenText(annotation.name), "flatten")) break :found true;
+            }
+        }
+        break :found false;
+    };
+    if (!has_flatten) return true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var validator: Validator = .{ .ast = ast, .sink = sink, .scratch = arena.allocator(), .aggregate = true };
+    const Cursor = struct { target: DeclId, next: usize = 0 };
+    var pending: std.ArrayList(Cursor) = .empty;
+    var visited: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
+    for (ast.declFields(target)) |field| {
+        if (field.name == .none) continue;
+        const shape = resolver.reflectedFieldShape(field);
+        const options = try validator.readField(field, shape) orelse continue;
+        validator.group = field.name;
+        validator.flattened = options.flatten;
+        if (!options.flatten) {
+            try validator.collectLeaf(field, options, shape);
+            continue;
+        }
+        const nested = resolver.cliFlattenTarget(field, trait) orelse continue;
+        pending.clearRetainingCapacity();
+        visited.clearRetainingCapacity();
+        try visited.put(validator.scratch, nested, {});
+        try pending.append(validator.scratch, .{ .target = nested });
+        while (pending.items.len != 0) {
+            const cursor = &pending.items[pending.items.len - 1];
+            const fields = ast.declFields(cursor.target);
+            if (cursor.next == fields.len) {
+                _ = pending.pop();
+                continue;
+            }
+            const child = fields[cursor.next];
+            cursor.next += 1;
+            if (child.name == .none) continue;
+            const child_shape = resolver.reflectedFieldShape(child);
+            const child_options = try validator.readField(child, child_shape) orelse continue;
+            if (child_options.flatten) {
+                const child_target = resolver.cliFlattenTarget(child, trait) orelse continue;
+                const entry = try visited.getOrPut(validator.scratch, child_target);
+                if (entry.found_existing) continue;
+                try pending.append(validator.scratch, .{ .target = child_target });
+            } else {
+                try validator.collectLeaf(child, child_options, child_shape);
+            }
         }
     }
     return validator.valid;

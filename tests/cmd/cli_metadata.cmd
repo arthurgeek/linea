@@ -30,6 +30,10 @@ are decoded through the normal record lifecycle.
   choices:
     --device: cpu, gpu
   
+  expected values:
+    A: value in 0..=1
+    B: value in 0..=1
+  
   constraints:
     A and B must be supplied together
   $ ./interactive --steps 0 > rejected.txt 2>&1

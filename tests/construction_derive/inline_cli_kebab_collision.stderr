@@ -1,0 +1,5 @@
+error[T-Derive]: switch '--max-count' is already declared
+ --> tests/construction_derive/inline_cli_kebab_collision.lin:6:18
+  |
+6 |     @cli(option: "--max-count")
+  |                  ^^^^^^^^^^^^^ choose a unique CLI switch spelling

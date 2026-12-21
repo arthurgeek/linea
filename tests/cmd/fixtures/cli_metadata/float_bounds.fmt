@@ -1,0 +1,22 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--rate", min: 0.25, max: 0.75)
+    rate: Float32 = 0.5,
+}
+
+fn main() -> UInt8 {
+    match cli.parse[Options]() {
+        Run(options) => {
+            let correct = options.rate.to_bits() == 1056964608
+            options.release()
+            if correct {
+                0
+            } else {
+                1
+            }
+        },
+        Exit(status) => status,
+    }
+}

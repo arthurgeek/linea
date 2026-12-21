@@ -1,0 +1,7 @@
+error[T-Derive]: flattened CLI positional 'ITEM' is already declared
+  --> tests/construction_derive/inline_cli_flatten_duplicate_positional.lin:11:22
+   |
+5  |     @cli(positional: "ITEM")
+   |                      ------ the enclosing schema already declares this argument here
+11 |     @cli(positional: "ITEM")
+   |                      ^^^^^^ this flattened schema conflicts with the earlier declaration

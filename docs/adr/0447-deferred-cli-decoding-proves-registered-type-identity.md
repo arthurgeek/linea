@@ -39,9 +39,17 @@ cannot substitute for this proof.
 Generated registration of standard descriptors marks the registered slots.
 Generated decoding specializes the existing field descriptor interface. Public
 handwritten generic registration and decoding keep their original contract.
-The public dynamic Command parser remains eager, including completion and
-schemas with unmarked typed fields. A declared native descriptor can defer
-its registered byte validator through the same type and cardinality proof.
+The public dynamic Command parser and completion remain eager. Generated
+leaf records and flattened command groups may contain both proven slots and
+unmarked fields. Their parser defers only proven slots, validating arbitrary
+typed fields eagerly as before. If an eager field refuses, the preceding
+deferred validators are checked once in registration order before reporting
+that refusal, preserving the earlier typed diagnostic's precedence. A refused
+relationship still validates all typed slots eagerly. An arbitrary descriptor
+may invoke its own parser during decoding, so its invocation count is outside
+the typed receipt guarantee and its decoder refusal retains the historical
+reporting contract. A declared native descriptor can defer its registered byte
+validator through the same type and cardinality proof.
 Its owned decoding then preserves the filesystem path construction contract.
 
 A selected generated subcommand carries its registered record type identity
@@ -61,10 +69,12 @@ scope retires. Non-terminating parsing rebinds the refused text to an equal
 borrowed UTF-8 slice of the original consumed argument source and the exact
 label to its declaring schema. This preserves the original error lifetime and
 does not invoke Parse or allocate diagnostic message storage. Arbitrary eager
-handwritten decoder errors retain their existing fallback.
+handwritten decoder errors retain their existing contextual fallback. When the
+raw parse succeeded, locating that context repeats only structural argument
+matching: it never invokes typed validators or decodes another field.
 
 The detailed `ArgumentRefusal` API carries the typed reason and explicit
-reporting scope (exact depth, deepest reached, or historical replay),
+reporting scope (exact depth, deepest reached, or contextual replay),
 allowing applications to map the reason without losing contextual help.
 A diagnostic reconstructs structural matches without rerunning custom typed
 validation, selects help from the receipt and retains the existing suggestion

@@ -38,8 +38,19 @@ contract as DefaultTextOption. Option expresses optionality, and a two-name posi
 group requires Option of a two-component tuple. Bool options are switches
 with a false default. Payload-free enum and optional enum values can derive Choice. A named
 default is typed, and fixed aliases retain its canonical field identity
-and typed value. The same schema supplies decoding, help, error statuses
-and completion.
+and typed value. An inferred option spelling uses the field name in
+lowercase with underscores replaced by hyphens. Ordinary optional fields
+and fields with a declared default infer option syntax when no positional
+or subcommand annotation is present. Explicit long names remain
+available. An annotated native `fs.OwnedPath` field, including its optional
+form, decodes the original argument bytes using the same deferred native
+path validation as the advanced descriptors. A native path has no owning
+schema default; an optional field may choose a default after parsing.
+
+An enum choice may opt into `consistent_aliases: true`. Different declared
+spellings may select the same value; repeated use of a single spelling and
+conflicting values are refused. The typed explicit value is checked once.
+The same schema supplies decoding, help, error statuses and completion.
 
 The compiler checks literal spelling uniqueness, reserved names, annotation
 shape and statically decidable range and default contradictions. Generated

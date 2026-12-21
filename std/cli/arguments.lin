@@ -860,6 +860,8 @@ struct ArgumentMatches[phantom T] {
     validated_until: UInt64,
     depth: UInt64,
     failure_depth: Option[UInt64],
+    mixed_scope: Bool,
+    custom_failure: Bool,
     child_checked: Bool,
     ancestor_checked: Bool,
     identity: UInt64,
@@ -872,23 +874,38 @@ impl[T] ArgumentMatches[T] {
     // schema parser only returns the completed record.
     pub fn decode_field[F: ArgumentField](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
         self.admit_inline()?
+        self.custom_failure = self.mixed_scope
         let value = F.decode(*self.matches, name)?
+        self.custom_failure = false
         self.decoded += 1
         .Ok(value)
     }
 
     pub fn decode_derived_field[F: ArgumentDecode](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        F.decode_in[T](&self, name)
+        // The arbitrary descriptor path retains its original error contract
+        // unless a private typed decoder admits a proven field or child.
+        self.custom_failure = self.mixed_scope
+        let value = F.decode_in[T](&self, name)?
+        self.custom_failure = false
+        .Ok(value)
     }
 
     internal fn decode_native_field[F: ArgumentField](inout self: Self, name: Str, registered: Str, positional: Bool) -> Result[F, CliError] where carries(.Err: self, name, registered) {
+        let pending = &self.prepare_native_decode(registered, positional)?
+        let result = F.decode(*self.matches, name)?
+        &self.commit_deferred(pending)
+        self.decoded += 1
+        .Ok(result)
+    }
+
+    fn prepare_native_decode(inout self: Self, registered: Str, positional: Bool) -> Result[Option[UInt64], CliError] where carries(.Err: self, registered) {
         self.admit_inline()?
         let kind = if positional {
             FieldKind.Positional
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred(registered, kind, mem.type_identity[mem.Slice[UInt8]](), native: true)?
+        let pending = &self.pending_deferred(registered, kind, mem.type_identity[mem.Slice[UInt8]](), native: true)?
         match read pending {
             Some(index) => {
                 let command = copy(self.command).unwrap()
@@ -899,16 +916,13 @@ impl[T] ArgumentMatches[T] {
             },
             None => (),
         }
-        let result = F.decode(*self.matches, name)?
-        &self.commit_deferred(pending)
-        self.decoded += 1
-        .Ok(result)
+        .Ok(pending)
     }
 
     // The field registration and typed decode must name the same exact
     // type. The monotonically advanced index rejects duplicate, reordered
     // or missing deferred fields without additional allocations.
-    fn pending_deferred(self: Self, name: Str, kind: FieldKind, witness: mem.TypeIdentity, policy: InlineConstraintKind = .Plain, previous: Option[UInt64] = .None, repeated: Bool = false, native: Bool = false) -> Result[Option[UInt64], CliError] where carries() {
+    fn pending_deferred(inout self: Self, name: Str, kind: FieldKind, witness: mem.TypeIdentity, policy: InlineConstraintKind = .Plain, previous: Option[UInt64] = .None, repeated: Bool = false, native: Bool = false) -> Result[Option[UInt64], CliError] where carries() {
         if !self.matches.deferred_values {
             return .Ok(.None)
         }
@@ -944,6 +958,7 @@ impl[T] ArgumentMatches[T] {
         if varied != repeated || definition.native_bytes != native || expected != index || definition.type_witness != witness || definition.inline_constraint_kind() != policy {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type, constraints or order"))
         }
+        self.custom_failure = false
         .Ok(.Some(expected))
     }
 
@@ -1084,7 +1099,7 @@ template impl Arguments where reflect.target: struct {
                 count += fields
             } else if component.has_annotation("cli", "subcommand") {
                 register_inline_command[component.Type](&command)?
-            } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+            } else if component.has_default || component.optional || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
                 let about: Str = if component.has_annotation("cli", "", "about") {
                     component.annotation("cli", "", "about")
                 } else if component.has_annotation("cli", "option", "about") {
@@ -1110,7 +1125,9 @@ template impl Arguments where reflect.target: struct {
                         } else {
                             component.name
                         }
-                        if component.owned_text {
+                        if component.native_path {
+                            inline_native_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
+                        } else if component.owned_text {
                             inline_text_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
                         } else {
                             let _field = inline_positional[component.Type](&command, name, about: about, identity: component.name)?
@@ -1157,7 +1174,7 @@ template impl Arguments where reflect.target: struct {
                     } else if component.annotation_count("cli", "option") == 1 {
                         component.annotation("cli", "option")
                     } else {
-                        "--{component.name}"
+                        "--{component.kebab_name}"
                     }
                     let short: Option[Str] = if component.has_annotation("cli", "", "short") {
                         .Some(component.annotation("cli", "", "short"))
@@ -1175,6 +1192,8 @@ template impl Arguments where reflect.target: struct {
                     }
                     if component.boolean {
                         let _ = &command.typed_flag(component.name, long, about: about, short: short, global: global)?
+                    } else if component.native_path {
+                        inline_native_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional)?
                     } else if component.owned_text {
                         let default: Option[Str] = if component.has_default && !component.optional {
                             .Some(component.default)
@@ -1220,9 +1239,17 @@ template impl Arguments where reflect.target: struct {
                             )?
                         }
                         if component.has_annotation("cli", "", "aliases") {
-                            inline_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
+                            if component.has_annotation("cli", "", "consistent_aliases") {
+                                inline_consistent_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
+                            } else {
+                                inline_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
+                            }
                         } else if component.has_annotation("cli", "option", "aliases") {
-                            inline_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                            if component.has_annotation("cli", "option", "consistent_aliases") {
+                                inline_consistent_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                            } else {
+                                inline_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                            }
                         }
                     }
                 }
@@ -1258,7 +1285,7 @@ template impl Arguments where reflect.target: struct {
                     },
                 )?
             } else {
-                register_derived_argument[component.Type](&command, component.name, "--{component.name}", ordinal: count, documentation: component.documentation)?
+                register_derived_argument[component.Type](&command, component.name, "--{component.kebab_name}", ordinal: count, documentation: component.documentation)?
             }
             if !component.has_annotation("cli", "flatten") {
                 count += 1
@@ -1282,7 +1309,7 @@ template impl Arguments where reflect.target: struct {
                     &matches.inline_flattened()?
                 } else if component.has_annotation("cli", "subcommand") {
                     &matches.inline_command()?
-                } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                } else if component.has_default || component.optional || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
                     if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
                         if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "positional") == 2 {
                             let names: [Str; 2] = if component.has_annotation("cli", "", "positional") {
@@ -1299,7 +1326,13 @@ template impl Arguments where reflect.target: struct {
                             } else {
                                 component.name
                             }
-                            if component.owned_text {
+                            if component.native_path {
+                                if component.optional {
+                                    &matches.inline_optional_native(name, positional: true)?
+                                } else {
+                                    &matches.inline_native(name, positional: true)?
+                                }
+                            } else if component.owned_text {
                                 if component.optional {
                                     &matches.inline_optional_text(name, positional: true)?
                                 } else {
@@ -1321,6 +1354,12 @@ template impl Arguments where reflect.target: struct {
                         }
                     } else if component.boolean {
                         &matches.inline_flag(component.name)?
+                    } else if component.native_path {
+                        if component.optional {
+                            &matches.inline_optional_native(component.name)?
+                        } else {
+                            &matches.inline_native(component.name)?
+                        }
                     } else if component.owned_text {
                         if component.optional {
                             &matches.inline_optional_text(component.name)?
@@ -1449,7 +1488,7 @@ fn check_command_match(matches: ArgumentRawMatches) -> Result[UInt64, CliError] 
 
 pub fn decode_command_case[T: Arguments + Release](matches: ArgumentRawMatches) -> Result[T, CliError] where carries(.Err: matches) {
     let expected = check_command_match(matches)?
-    var child = ArgumentMatches[T] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = matches.identity, expected, decoded = 0 }
+    var child = ArgumentMatches[T] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = matches.identity, expected, decoded = 0 }
     let decoded = decode_arguments(&child) else |error| {
         return match read error {
             Allocation(reason) => .Err(.Allocation(reason)),
@@ -1608,6 +1647,11 @@ impl[R] ArgumentMatches[R] {
             validated_until = 0,
             depth = self.depth + 1,
             failure_depth = .None,
+            mixed_scope = match read schema {
+                Some(command) => !command.can_defer_values(),
+                None => false,
+            },
+            custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
             identity = sub.matches.identity,
@@ -1616,7 +1660,7 @@ impl[R] ArgumentMatches[R] {
         }
         let decoded = decode_arguments(&child) else |error| {
             let failed_at = copy(child.failure_depth).unwrap_or(child.depth)
-            let rebound = if schema.is_some() {
+            let rebound = if schema.is_some() && !child.custom_failure {
                 rebind_command_error(sub.matches, error, failed_at - child.depth, schema: schema)
             } else {
                 match read error {
@@ -1625,6 +1669,7 @@ impl[R] ArgumentMatches[R] {
                 }
             }
             self.failure_depth = .Some(failed_at)
+            self.custom_failure = child.custom_failure
             return .Err(rebound)
         }
         self.child_checked = true
@@ -1657,6 +1702,7 @@ impl[R] ArgumentMatches[R] {
 
 fn decode_scoped_command[E: Commands + Release, R](inout matches: ArgumentMatches[R]) -> Result[E, CliError] where carries(.Err: matches) {
     matches.admit_command()?
+    matches.custom_failure = false
     defer let result = E.decode_command[R](&matches)?
     matches.finish_selected_command()?
     if matches.matches.deferred_ancestor {
@@ -1687,7 +1733,7 @@ fn decode_optional_scoped_command[E: Commands + Release, R](inout matches: Argum
 }
 
 fn decode_raw_command[E: Commands + Release](matches: ArgumentRawMatches) -> Result[E, CliError] where carries(.Err: matches) {
-    var scope = ArgumentMatches[()] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = matches.identity, expected = 1, decoded = 0 }
+    var scope = ArgumentMatches[()] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = matches.identity, expected = 1, decoded = 0 }
     let decoded = decode_scoped_command[E, ()](&scope) else |error| {
         return .Err(rebind_command_error(matches, error, 0))
     }
@@ -1871,6 +1917,23 @@ pub enum ArgumentResult[T] {
     Version(String[mem.SystemAllocator]),
 }
 
+// An invocation's supplied option identities are valid only during the
+// projection callback. The returned domain value cannot borrow this view.
+@opaque
+struct ArgumentPresence {
+    matches: borrow ArgumentRawMatches,
+}
+
+impl ArgumentPresence {
+    pub fn supplied(self: Self, name: Str) -> Bool {
+        self.matches.is_supplied(name) || self.matches.flag(name)
+    }
+}
+
+fn keep_argument_record[T](sink options: T, _presence: ArgumentPresence) -> T where carries(options) {
+    options
+}
+
 // A non-terminating decode refusal retains the exact structural scope at
 // which parsing or generated decoding refused. Its reason borrows only the
 // original schema and argument source, not the temporary raw matches.
@@ -1952,6 +2015,10 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
     }
 
     pub fn parse_detailed(self: Self, inout cursor: ArgCursor) -> Result[ArgumentResult[T], ArgumentRefusal] where carries(.Err: self, cursor) {
+        self.parse_projected[T](&cursor, keep_argument_record[T])
+    }
+
+    pub fn parse_projected[U: Release](self: Self, inout cursor: ArgCursor, project: fn(sink options: T, presence: ArgumentPresence) -> U where carries(options)) -> Result[ArgumentResult[U], ArgumentRefusal] where carries(.Err: self, cursor) {
         var receipt: Option[UInt64] = .None
         defer let parsed = self.command.parse_inline_with_receipt(&cursor, &receipt) else |error| {
             return .Err(.{ reason = error, scope = reporting_scope(receipt) })
@@ -1981,6 +2048,8 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             validated_until = 0,
             depth = 0,
             failure_depth = .None,
+            mixed_scope = !self.command.can_defer_values(),
+            custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
             identity = self.command.identity,
@@ -1988,7 +2057,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             decoded = 0,
         }
         let decoded = decode_arguments(&matches) else |error| {
-            if matches.command.is_some() {
+            if matches.command.is_some() && !matches.custom_failure {
                 let depth = copy(matches.failure_depth).unwrap_or(UInt64(0))
                 return .Err(.{ reason = self.command.rebind_decoded_error(parsed, cursor, error, depth), scope = .Exact(depth) })
             }
@@ -1998,9 +2067,11 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
                 Allocation(reason) => .Allocation(reason),
                 _ => .InvalidValue("argument decoder refused a checked schema"),
             }
-            return .Err(.{ reason, scope = .Replay })
+            // The structural parse already succeeded. Locate the same
+            // contextual help without invoking typed validators again.
+            return .Err(.{ reason, scope = .StructuralReplay })
         }
-        .Ok(.Parsed(decoded))
+        .Ok(.Parsed(project(decoded, ArgumentPresence { matches = borrow parsed })))
     }
 
     fn process_error(self: Self, args: env.Args, error: CliError, report_error: Option[fn(phase: ArgumentFailurePhase, error: CliError) -> UInt8 where carries()], scope: ReportingScope = .Replay) -> UInt8 {
@@ -2013,6 +2084,10 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
     // Invoking a program is separate from parsing: help and usage errors
     // are statuses here, and the caller receives an owned argument record.
     pub fn parse_process(self: Self, args: env.Args, report_error: Option[fn(phase: ArgumentFailurePhase, error: CliError) -> UInt8 where carries()] = .None) -> Result[T, UInt8] where carries() {
+        self.parse_process_projected[T](args, keep_argument_record[T], report_error: report_error)
+    }
+
+    pub fn parse_process_projected[U: Release](self: Self, args: env.Args, project: fn(sink options: T, presence: ArgumentPresence) -> U where carries(options), report_error: Option[fn(phase: ArgumentFailurePhase, error: CliError) -> UInt8 where carries()] = .None) -> Result[U, UInt8] where carries() {
         match self.command.completion_action(args) {
             Some(status) => return .Err(status),
             None => {},
@@ -2037,6 +2112,8 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             validated_until = 0,
             depth = 0,
             failure_depth = .None,
+            mixed_scope = !self.command.can_defer_values(),
+            custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
             identity = self.command.identity,
@@ -2044,12 +2121,12 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             decoded = 0,
         }
         match decode_arguments(&matches) {
-            Ok(options) => .Ok(options),
+            Ok(options) => .Ok(project(options, ArgumentPresence { matches = borrow parsed })),
             Err(error) => {
-                let scope: ReportingScope = if matches.command.is_some() {
+                let scope: ReportingScope = if matches.command.is_some() && !matches.custom_failure {
                     .Exact(copy(matches.failure_depth).unwrap_or(UInt64(0)))
                 } else {
-                    .Replay
+                    .StructuralReplay
                 }
                 .Err(self.process_error(args, error, report_error, scope: scope))
             },
@@ -2159,6 +2236,20 @@ pub fn parse[T: Arguments + ArgumentMetadata + Release]() -> Invocation[T] where
     let metadata = T.command_metadata()
     match read_arguments[T](resolved_command_name(copy(metadata.name)), metadata.about) {
         Ok(arguments) => .Run(arguments),
+        Err(status) => .Exit(status),
+    }
+}
+
+/// Project a decoded argument record with access to the supplied-option
+/// identities before releasing the raw matches. This supports configuration
+/// precedence without validating or parsing the arguments a second time.
+pub fn parse_with[T: Arguments + ArgumentMetadata + Release, U: Release](project: fn(sink options: T, presence: ArgumentPresence) -> U where carries(options)) -> Invocation[U] where carries() {
+    defer let schema: ArgumentSchema[T] = argument_schema[T]() else |error| {
+        io.eprintln("error: {error}")
+        return .Exit(1)
+    }
+    match schema.parse_process_projected[U](env.args(), project) {
+        Ok(value) => .Run(value),
         Err(status) => .Exit(status),
     }
 }
@@ -2296,7 +2387,7 @@ test "deferred inline decoding proves exact type and cannot commit a parse refus
 
     var cursor = ArgCursor.from_slice(invalid.as_slice())
     defer let parsed = command.parse_inline(&cursor).unwrap()
-    var decoder = ArgumentMatches[()] { matches = borrow parsed, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var decoder = ArgumentMatches[()] { matches = borrow parsed, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
     let wrong = &decoder.inline_value[Float64]("count")
     testing.assert(match read wrong { Err(InvalidValue(_)) => true, _ => false }, "deferred decoder accepted an unrelated field type")?
     let invalid_value = &decoder.inline_value[UInt64]("count")
@@ -2309,18 +2400,18 @@ test "deferred inline decoding proves exact type and cannot commit a parse refus
     let valid = ["--count", "42"]
     var good = ArgCursor.from_slice(valid.as_slice())
     defer let accepted = command.parse_inline(&good).unwrap()
-    var completed = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var completed = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
     testing.assert_eq((&completed.inline_value[UInt64]("count")).unwrap(), UInt64(42), "typed inline value changed")?
     testing.assert(completed.finish().is_ok(), "validated inline record was not published")?
 
-    var detached = ArgumentMatches[()] { matches = borrow accepted, command = .None, validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var detached = ArgumentMatches[()] { matches = borrow accepted, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
     testing.assert((&detached.inline_value[UInt64]("count")).is_err(), "deferred decode accepted a missing schema")?
     detached.decoded = 1
     testing.assert(detached.finish().is_err(), "a deferred record with no schema was published")?
 
     defer var foreign = Command.new("foreign")
     let _ = inline_option[UInt64](&foreign, "count", "--count", about: "", short: .None, global: false).unwrap()
-    var mismatched = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow foreign), validated_until = 0, depth = 0, failure_depth = .None, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var mismatched = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow foreign), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
     testing.assert((&mismatched.inline_value[UInt64]("count")).is_err(), "deferred decode accepted a foreign schema")?
     mismatched.decoded = 1
     testing.assert(mismatched.finish().is_err(), "a deferred record with a foreign schema was published")

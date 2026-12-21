@@ -185,6 +185,11 @@ impl[A: Allocator] Command[A] {
         if self.typed[definition].range.is_some() {
             return .Err(.InvalidValue("typed field already has a range"))
         }
+        for read alias in self.aliases {
+            if alias.target == key && alias.choice_ordinal.is_some() {
+                return .Err(.InvalidValue("consistent aliases require an option without a numerical range"))
+            }
+        }
         match read lower {
             Some(low) => match read upper {
                 Some(high) => if !(low.value < high.value || (low.value == high.value && low.inclusive && high.inclusive)) {

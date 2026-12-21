@@ -3,27 +3,6 @@ import std.fs
 import std.mem
 import std.testing
 
-fn invalid_path_byte(bytes: mem.Slice[UInt8]) -> Option[UInt64] where carries() {
-    match fs.Path.from_bytes(bytes) {
-        Err(Nul(offset)) => .Some(offset),
-        _ => .None,
-    }
-}
-
-fn owned_path_in[A: Allocator](allocator: A, bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[A], cli.CliError] where carries(.Ok: allocator), carries(.Err: name) {
-    let path = fs.Path.from_bytes(bytes) else |error| {
-        return match error {
-            Nul(offset) => .Err(.InvalidNativeValue(copy(name), offset)),
-            InvalidFinalComponent => .Err(.InvalidValue("invalid final path component")),
-        }
-    }
-    .Ok(path.to_owned_in(allocator)?)
-}
-
-fn owned_path(bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[mem.SystemAllocator], cli.CliError] where carries(.Err: name) {
-    owned_path_in(mem.system(), bytes, name)
-}
-
 @derive(Release)
 pub struct RequiredPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
     value: fs.OwnedPath[mem.SystemAllocator],
@@ -34,14 +13,14 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredPositional[I] {
         let info = I.details()
         info.positional()?
         let spelling = info.positional_spelling(name)
-        let _ = &command.bytes_positional(spelling, about: copy(info.about), invalid_byte: .Some(invalid_path_byte))?
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), invalid_byte: .Some(cli.invalid_path_byte))?
         info.positional_relationships(&command, name)?
         .Ok(())
     }
 
     fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
         let spelling = I.details().positional_spelling(name)
-        .Ok(.{ value = owned_path(matches.required_byte_positional(spelling)?, spelling)? })
+        .Ok(.{ value = cli.owned_path(matches.required_byte_positional(spelling)?, spelling)? })
     }
 }
 
@@ -65,7 +44,7 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalPositional[I] {
         let info = I.details()
         info.positional()?
         let spelling = info.positional_spelling(name)
-        let _ = &command.bytes_positional(spelling, about: copy(info.about), required: false, invalid_byte: .Some(invalid_path_byte))?
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), required: false, invalid_byte: .Some(cli.invalid_path_byte))?
         info.positional_relationships(&command, name)?
         .Ok(())
     }
@@ -73,7 +52,7 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalPositional[I] {
     fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
         let spelling = I.details().positional_spelling(name)
         match matches.byte_positional(spelling) {
-            Some(bytes) => .Ok(.{ value = .Some(owned_path(bytes, spelling)?) }),
+            Some(bytes) => .Ok(.{ value = .Some(cli.owned_path(bytes, spelling)?) }),
             None => .Ok(.{ value = .None }),
         }
     }
@@ -98,13 +77,13 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredOption[I] {
     fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
-        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global, invalid_byte: .Some(invalid_path_byte))?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global, invalid_byte: .Some(cli.invalid_path_byte))?
         info.relationships(&command, name)?
         .Ok(())
     }
 
     fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
-        .Ok(.{ value = owned_path(matches.required_byte_option(name)?, name)? })
+        .Ok(.{ value = cli.owned_path(matches.required_byte_option(name)?, name)? })
     }
 }
 
@@ -127,14 +106,14 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalOption[I] {
     fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
-        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global, invalid_byte: .Some(invalid_path_byte))?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global, invalid_byte: .Some(cli.invalid_path_byte))?
         info.relationships(&command, name)?
         .Ok(())
     }
 
     fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
         match matches.byte_option(name) {
-            Some(bytes) => .Ok(.{ value = .Some(owned_path(bytes, name)?) }),
+            Some(bytes) => .Ok(.{ value = .Some(cli.owned_path(bytes, name)?) }),
             None => .Ok(.{ value = .None }),
         }
     }
@@ -236,11 +215,40 @@ test "native path copies settle every allocation for certificate and key" {
     let checked = testing.each_allocation_failure(
         mem.system(),
         |allocator| -> Result[(), cli.CliError] {
-            defer let _certificate = owned_path_in(allocator, "cert.pem".as_bytes(), "certificate")?
-            defer let _key = owned_path_in(allocator, "key.pem".as_bytes(), "key")?
+            defer let _certificate = cli.owned_path_in(allocator, "cert.pem".as_bytes(), "certificate")?
+            defer let _key = cli.owned_path_in(allocator, "key.pem".as_bytes(), "key")?
             .Ok(())
         },
         |error| match read error { Allocation(_) => true, _ => false },
     )
     testing.assert_eq(checked.unwrap_or(0), UInt64(2), "a native path allocation refusal escaped")
+}
+
+@derive(Release, cli.Arguments)
+struct DirectNativeOptions {
+    config_file: Option[fs.OwnedPath[mem.SystemAllocator]],
+    @cli.positional
+    input_file: fs.OwnedPath[mem.SystemAllocator],
+    max_count: UInt64 = 4,
+}
+
+test "direct native paths and conventional option names retain exact argument bytes" {
+    defer let schema: cli.ArgumentSchema[DirectNativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    let config = [UInt8(255), 97]
+    let input = [UInt8(10), 128]
+    let args = ["--config-file".as_bytes(), config.as_slice(), "--max-count".as_bytes(), "8".as_bytes(), input.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(args.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    match read parsed {
+        Parsed(options) => {
+            match read options.config_file {
+                Some(path) => testing.assert_eq(path.view().as_bytes(), config.as_slice(), "option bytes changed")?,
+                None => return testing.assert(false, "native path was omitted"),
+            }
+            testing.assert_eq(options.input_file.view().as_bytes(), input.as_slice(), "positional bytes changed")?
+            testing.assert_eq(options.max_count, UInt64(8), "inferred option spelling changed")?
+        },
+        _ => return testing.assert(false, "native arguments became an informational request"),
+    }
+    .Ok(())
 }

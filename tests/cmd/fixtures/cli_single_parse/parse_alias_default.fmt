@@ -1,0 +1,40 @@
+import std.cli
+import std.env
+import std.io
+import std.text
+
+@(copyable, derive(Release, Equatable))
+struct Counted {
+    value: UInt64,
+}
+
+impl text.Parse for Counted {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        io.println("parse {text}").unwrap()
+        .Ok(.{ value = text.parse[UInt64]()? })
+    }
+}
+
+impl Display for Counted {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        Display.fmt(self.value, &w)
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--value", aliases: [("--two", Counted { value = 2 })])
+    value: Counted = Counted { value = 1 },
+}
+
+fn main() -> UInt8 {
+    io.println("schema begin").unwrap()
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("counted").unwrap()
+    io.println("arguments begin").unwrap()
+    defer let options = schema.parse_process(env.args()) else |status| {
+        io.println("exit {status}").unwrap()
+        return status
+    }
+    io.println("run {options.value.value}").unwrap()
+    0
+}

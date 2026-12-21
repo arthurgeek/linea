@@ -1,0 +1,71 @@
+import std.fs
+import std.mem
+
+internal fn invalid_path_byte(bytes: mem.Slice[UInt8]) -> Option[UInt64] where carries() {
+    match fs.Path.from_bytes(bytes) {
+        Err(Nul(offset)) => .Some(offset),
+        _ => .None,
+    }
+}
+
+internal fn owned_path_in[A: Allocator](allocator: A, bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[A], CliError] where carries(.Ok: allocator), carries(.Err: name) {
+    let path = fs.Path.from_bytes(bytes) else |error| {
+        return match error {
+            Nul(offset) => .Err(.InvalidNativeValue(copy(name), offset)),
+            InvalidFinalComponent => .Err(.InvalidValue("invalid final path component")),
+        }
+    }
+    .Ok(path.to_owned_in(allocator)?)
+}
+
+internal fn owned_path(bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[mem.SystemAllocator], CliError] where carries(.Err: name) {
+    owned_path_in(mem.system(), bytes, name)
+}
+
+// Register native paths with the same deferred byte-field validation used
+// by the advanced std.cli.path descriptors.
+pub fn inline_native_option(inout command: ArgumentCommand, name: Str, long: Str, about: Str, short: Option[Str], global: Bool, required: Bool) -> Result[(), CliError] where retains(command: name, long, about, short), carries() {
+    let first = command.typed.length()
+    let _ = &command.bytes_option(copy(name), copy(long), about: copy(about), short: copy(short), global: global, required: required, invalid_byte: .Some(invalid_path_byte))?
+    mark_native_registered(&command, first)
+}
+
+pub fn inline_native_positional(inout command: ArgumentCommand, name: Str, about: Str, identity: Str, required: Bool) -> Result[(), CliError] where retains(command: name, about, identity), carries() {
+    let first = command.typed.length()
+    let _ = &command.bytes_positional(copy(name), about: copy(about), required: required, invalid_byte: .Some(invalid_path_byte))?
+    if identity != name {
+        &command.positional_identities.push(.{ field = copy(identity), spelling = copy(name) }).settled()?
+    }
+    mark_native_registered(&command, first)
+}
+
+impl[T] ArgumentMatches[T] {
+    pub fn inline_native(inout self: Self, name: Str, positional: Bool = false) -> Result[fs.OwnedPath[mem.SystemAllocator], CliError] where carries(.Err: self, name) {
+        let pending = &self.prepare_native_decode(name, positional)?
+        let bytes = if positional {
+            (*self.matches).required_byte_positional(name)?
+        } else {
+            (*self.matches).required_byte_option(name)?
+        }
+        let path = owned_path(bytes, name)?
+        &self.commit_deferred(pending)
+        self.decoded += 1
+        .Ok(path)
+    }
+
+    pub fn inline_optional_native(inout self: Self, name: Str, positional: Bool = false) -> Result[Option[fs.OwnedPath[mem.SystemAllocator]], CliError] where carries(.Err: self, name) {
+        let pending = &self.prepare_native_decode(name, positional)?
+        let bytes = if positional {
+            (*self.matches).byte_positional(name)
+        } else {
+            (*self.matches).byte_option(name)
+        }
+        let path: Option[fs.OwnedPath[mem.SystemAllocator]] = match bytes {
+            Some(value) => .Some(owned_path(value, name)?),
+            None => .None,
+        }
+        &self.commit_deferred(pending)
+        self.decoded += 1
+        .Ok(path)
+    }
+}

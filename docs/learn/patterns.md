@@ -541,9 +541,15 @@ also support a `CommandInfo` metadata type for custom command descriptions.
 whose root is itself a command enum. Automatic help, validation and completion
 use the same parser at every depth.
 
+The generated help lists integer refinement ranges for typed fields.
+Contextual argument errors include those same ranges in the command help.
+For example, a refined `Bit` in an optional positional pair describes each
+component's admissible values independently. The ranges come from the
+concrete type, including refinements inherited through nominal wrappers.
+
 Use `@cli.flatten` on a nested argument record to reuse its fields in the
 same command. Its option and positional spellings, defaults and relationships
-apply in the enclosing command's scope. Parsing constructs the nested record
+apply in the enclosing command's scope. Duplicate literal spellings, field identities, incompatible positional ordering and multiple subcommand groups are rejected across known derived groups. The command schema also checks dynamically registered arguments. Parsing constructs the nested record
 in the application value. The group field is required, with optionality and
 defaults expressed on its own leaf fields. The enclosing record supplies the
 command name, description and version. A command nested inside a flattened

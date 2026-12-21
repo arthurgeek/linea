@@ -130,6 +130,13 @@ pub fn inline_aliases[T: Parse + fmt.CanonicalText + Equatable + Copyable + Rele
     .Ok(())
 }
 
+pub fn inline_consistent_aliases[T: Choice + Parse + fmt.CanonicalText + Equatable + Copyable + Release, let n: UInt64](inout command: ArgumentCommand, field: Field[T], aliases: [(Str, T); n]) -> Result[(), CliError] where retains(command: field, aliases), carries() {
+    for read (spelling, value) in aliases {
+        &command.consistent_choice_alias(field, copy(spelling), copy(value))?
+    }
+    .Ok(())
+}
+
 // Only private policies can authorize deferred validation. The public
 // typed decoder entry points select them under their own checked bounds.
 @(copyable, derive(Release, Equatable))
@@ -160,6 +167,8 @@ trait InlineCheck[T: ArgumentValue] {
     fn kind() -> InlineConstraintKind where carries()
 
     fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries()
+
+    fn agrees(value: T, definition: TypedDef[mem.SystemAllocator], ordinal: UInt64) -> Bool where carries()
 }
 
 struct PlainCheck {}
@@ -178,6 +187,10 @@ impl[T: ArgumentValue] InlineCheck[T] for PlainCheck {
     fn accepts(_value: T, _definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
         true
     }
+
+    fn agrees(_value: T, _definition: TypedDef[mem.SystemAllocator], _ordinal: UInt64) -> Bool where carries() {
+        false
+    }
 }
 
 impl[T: ArgumentValue + Choice + Equatable] InlineCheck[T] for ChoiceCheck {
@@ -187,6 +200,10 @@ impl[T: ArgumentValue + Choice + Equatable] InlineCheck[T] for ChoiceCheck {
 
     fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
         registered_choice_value(value, definition.choices.as_slice())
+    }
+
+    fn agrees(value: T, definition: TypedDef[mem.SystemAllocator], ordinal: UInt64) -> Bool where carries() {
+        choice_agrees(value, definition.choices.as_slice(), ordinal)
     }
 }
 
@@ -201,6 +218,10 @@ impl[T: ArgumentValue + RangeValue] InlineCheck[T] for RangeCheck {
             None => false,
         }
     }
+
+    fn agrees(_value: T, _definition: TypedDef[mem.SystemAllocator], _ordinal: UInt64) -> Bool where carries() {
+        false
+    }
 }
 
 impl[T: ArgumentValue + RangeValue + Choice] InlineCheck[T] for RangeChoiceCheck {
@@ -213,6 +234,10 @@ impl[T: ArgumentValue + RangeValue + Choice] InlineCheck[T] for RangeChoiceCheck
             Some(range) => range.accepts_parsed(value) && registered_choice_value(value, definition.choices.as_slice()),
             None => false,
         }
+    }
+
+    fn agrees(_value: T, _definition: TypedDef[mem.SystemAllocator], _ordinal: UInt64) -> Bool where carries() {
+        false
     }
 }
 
@@ -261,6 +286,14 @@ impl[T] ArgumentMatches[T] {
         if !V.accepts(value, command.typed[index]) {
             return .Err(self.reject_inline(name, kind))
         }
+        if kind == .Option {
+            match self.matches.choice_alias(name) {
+                Some(receipt) => if !V.agrees(value, command.typed[index], receipt.ordinal) {
+                    return .Err(.ConflictingFields(copy(receipt.spelling), copy(receipt.canonical)))
+                },
+                None => (),
+            }
+        }
         .Ok(())
     }
 
@@ -271,7 +304,7 @@ impl[T] ArgumentMatches[T] {
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred(name, kind, mem.type_identity[F.Value](), policy: V.kind())?
+        let pending = &self.pending_deferred(name, kind, mem.type_identity[F.Value](), policy: V.kind())?
         defer let parsed = if positional {
             (*self.matches).get_optional_positional[F.Value](name)?
         } else {
@@ -294,7 +327,7 @@ impl[T] ArgumentMatches[T] {
         } else {
             FieldKind.Option
         }
-        let pending = self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind())?
+        let pending = &self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind())?
         defer let value = if positional {
             (*self.matches).get_positional[F](name)?
         } else {
@@ -324,7 +357,7 @@ impl[T] ArgumentMatches[T] {
 
     fn inline_checked_default[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
         self.admit_inline()?
-        let pending = self.pending_deferred(name, .Option, mem.type_identity[F](), policy: V.kind())?
+        let pending = &self.pending_deferred(name, .Option, mem.type_identity[F](), policy: V.kind())?
         defer let value = self.matches.typed_option_value[F](name)? else {
             return .Err(.InvalidValue("defaulted option has no stored value"))
         }
@@ -352,8 +385,8 @@ impl[T] ArgumentMatches[T] {
 
     pub fn inline_pair[F: InlinePositionalPair](inout self: Self, names: [Str; 2]) -> Result[F, CliError] where carries(.Err: self, names) {
         self.admit_inline()?
-        let first_pending = self.pending_deferred(names[0], .Positional, mem.type_identity[F.First]())?
-        let second_pending = self.pending_deferred(names[1], .Positional, mem.type_identity[F.Second](), previous: first_pending)?
+        let first_pending = &self.pending_deferred(names[0], .Positional, mem.type_identity[F.First]())?
+        let second_pending = &self.pending_deferred(names[1], .Positional, mem.type_identity[F.Second](), previous: first_pending)?
         defer let first = self.matches.get_optional_positional[F.First](names[0])?
         let second = self.matches.get_optional_positional[F.Second](names[1])?
         let value = F.from_pair(first, second)?
@@ -365,7 +398,7 @@ impl[T] ArgumentMatches[T] {
 
     fn inline_repeated[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, kind: FieldKind) -> Result[Vec[F], CliError] where carries(.Err: self, name) {
         self.admit_inline()?
-        let pending = self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind(), repeated: true)?
+        let pending = &self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind(), repeated: true)?
         let command = copy(self.command)
         let values: Vec[F] = self.matches.repeated_values_checked_in(
             name,

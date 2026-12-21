@@ -144,9 +144,18 @@ struct TypeIdentity {
 
 extern fn slot_type_identity[T](shape: SlotType[T]) -> UInt64
 
+extern fn slot_refinement_text[T](shape: SlotType[T]) -> Str where carries()
+
 internal fn type_identity[T]() -> TypeIdentity where carries() {
     let shape: SlotType[T] = .Type
     .{ identity = slot_type_identity(shape) }
+}
+
+// A constant description of the concrete nominal refinements, or empty text
+// for a type without a range restriction. No value is constructed.
+internal fn type_refinement_text[T]() -> Str where carries() {
+    let shape: SlotType[T] = .Type
+    slot_refinement_text(shape)
 }
 
 // The bytes a columnar record buffer needs for this capacity. The result

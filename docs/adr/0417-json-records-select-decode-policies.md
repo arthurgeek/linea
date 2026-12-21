@@ -36,6 +36,15 @@ It is encoded in the inner type's representation when `T` implements
 contract and typed decoder retain their existing allocation and error
 semantics. The wrapper does not swallow invalid values or allocation refusal.
 
+A derived record also recognizes a field's declared default expression. The
+same metadata can be consumed by CLI argument derivation. An absent JSON
+member selects the checked field default; a present member, including null,
+is decoded normally and the unused owned default is settled. `ObjectDecoder.field_or`
+provides this policy for handwritten decoders. Required fields without a
+written default retain the type's missing-value policy. Explicit source
+precedence belongs to the application, with CLI supply information available
+before the raw matches are released.
+
 The library continues to derive field names from their declarations.
 Aliases and richer schemas can be expressed with ordinary `ObjectDecoder`
 calls; a checked nominal type decodes its base and uses its ordinary fallible

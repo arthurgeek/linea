@@ -60,22 +60,27 @@ struct NestedRoot {
 struct DuplicateName {
     @cli.flatten
     first: Common,
-    @cli(option: "--another")
-    timeout: UInt64 = 10,
+    timeout: cli.Switch[cli.NoArgumentInfo],
+}
+
+struct QuickInfo {}
+
+impl cli.ArgumentInfo for QuickInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(long: .Some("--quick"))
+    }
 }
 
 @derive(Release, cli.Arguments)
 struct DuplicateAlias {
     @cli.flatten
     first: Common,
-    @cli(option: "--quick")
-    different: Bool = false,
+    different: cli.Switch[QuickInfo],
 }
 
 @derive(Release, cli.Arguments)
 struct OptionalPosition {
-    @cli.positional
-    maybe: Option[UInt64],
+    maybe: cli.OptionalPositional[UInt64],
 }
 
 @derive(Release, cli.Arguments)

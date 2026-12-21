@@ -4010,7 +4010,9 @@ metadata are substituted before the ordinary generated call is checked.
 Inside an active case, `reflect.case.name`, `reflect.case.ordinal`,
 `reflect.case.components_named` and `reflect.case.component_count` are
 respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
-`component.name` and `component.ordinal` are a `Str` and `UInt64`. Inside an
+`component.name` and `component.ordinal` are a `Str` and `UInt64`. The
+`component.kebab_name` descriptor is its name with ASCII letters lowercased
+and underscores replaced by hyphens. Inside an
 active case, `reflect.case.has_display` is a `Bool` descriptor that says
 whether the selected enum variant carries a display annotation.
 `reflect.case.display(subject)` expands to the annotation's literal or
@@ -4032,9 +4034,10 @@ yields the empty string.
 Type-only product components and product construction recipes expose
 `component.has_default` as a Bool and `component.default` as the field's
 written expression. The latter requires a declared default. They expose
-`component.optional`, `component.boolean`, `component.owned_text` and
+`component.optional`, `component.boolean`, `component.owned_text`,
+`component.native_path` and
 `component.payloadless_enum` for the corresponding resolved structural
-shapes, including canonical String and an Option of String or a
+shapes, including canonical String, OwnedPath and an Option of either or a
 payload-free enum where appropriate. A product exposes
 `reflect.product.documentation` as its declaration's documentation.
 

@@ -1,0 +1,57 @@
+import std.cli
+import std.env
+import std.io
+import std.text
+
+@(copyable, derive(Release, Equatable, Display))
+enum Mode { First, Second }
+
+impl text.Parse for Mode {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        io.println("parse {text}").unwrap()
+        if text.equals_ascii_folded("first") {
+            return .Ok(.First)
+        }
+        if text.equals_ascii_folded("second") {
+            return .Ok(.Second)
+        }
+        .Err(.Syntax(0))
+    }
+}
+
+impl text.Choice for Mode {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries() {
+        match index {
+            0 => .Some(("first", .First)),
+            1 => .Some(("second", .Second)),
+            _ => .None,
+        }
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Run {}
+
+@derive(Release, cli.Commands)
+enum Action {
+    Run(Run),
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--mode", choice: true, global: true, aliases: [("--first", Mode.First), ("--second", Mode.Second)], consistent_aliases: true)
+    mode: Option[Mode],
+    @cli.subcommand
+    action: Action,
+}
+
+fn main() -> UInt8 {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("consistent").unwrap()
+    io.println("arguments begin").unwrap()
+    defer let options = schema.parse_process(env.args()) else |status| {
+        io.println("exit {status}").unwrap()
+        return status
+    }
+    io.println("run {copy(options.mode).unwrap()}").unwrap()
+    0
+}

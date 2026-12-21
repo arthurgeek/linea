@@ -1,0 +1,7 @@
+error[T-Derive]: flattened CLI schema declares more than one subcommand group
+  --> tests/construction_derive/inline_cli_flatten_duplicate_subcommand.lin:19:5
+   |
+17 |     first: Common,
+   |     ----- the enclosing schema already declares this argument here
+19 |     second: Common,
+   |     ^^^^^^ this flattened schema conflicts with the earlier declaration

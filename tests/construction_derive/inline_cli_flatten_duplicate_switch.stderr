@@ -1,0 +1,21 @@
+error[T-Derive]: flattened CLI switch '--same' is already declared
+  --> tests/construction_derive/inline_cli_flatten_duplicate_switch.lin:11:18
+   |
+5  |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(1))])
+   |                  -------- the enclosing schema already declares this argument here
+11 |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(2))])
+   |                  ^^^^^^^^ this flattened schema conflicts with the earlier declaration
+error[T-Derive]: flattened CLI switch '-s' is already declared
+  --> tests/construction_derive/inline_cli_flatten_duplicate_switch.lin:11:35
+   |
+5  |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(1))])
+   |                                   ---- the enclosing schema already declares this argument here
+11 |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(2))])
+   |                                   ^^^^ this flattened schema conflicts with the earlier declaration
+error[T-Derive]: flattened CLI switch '--alias' is already declared
+  --> tests/construction_derive/inline_cli_flatten_duplicate_switch.lin:11:52
+   |
+5  |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(1))])
+   |                                                    --------- the enclosing schema already declares this argument here
+11 |     @cli(option: "--same", short: "-s", aliases: [("--alias", UInt64(2))])
+   |                                                    ^^^^^^^^^ this flattened schema conflicts with the earlier declaration

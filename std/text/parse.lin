@@ -1,4 +1,5 @@
 import std.testing
+import std.mem
 
 // A ParseError says why text is not a value. Offsets count bytes, and a
 // missing digit is reported at the end of the input. Overflow reports a
@@ -26,6 +27,16 @@ test "parse errors can be released explicitly" {
 // as `Point` below does.
 pub trait Parse {
     fn parse(text: Str) -> Result[Self, ParseError] where carries()
+}
+
+/// The static integer refinement of a concrete type, if declared.
+pub fn refinement_expectation[T]() -> Option[Str] where carries() {
+    let expected = mem.type_refinement_text[T]()
+    if expected.length() == 0 {
+        .None
+    } else {
+        .Some(expected)
+    }
 }
 
 // A nominal type uses its base's exact text grammar and then the ordinary
@@ -448,5 +459,22 @@ test "derived nominal parsing preserves the base value and generic identity" {
     let ParsedBrand(number) = "18446744073709551615".parse[ParsedBrand[ParseBrandMarker]]().unwrap()
     testing.assert_eq(number, UInt64.max, "nominal integer value changed")?
     testing.assert(match "NaN".parse[ParsedFactor]() { Err(_) => true, Ok(_) => false }, "base float grammar changed")?
+    .Ok(())
+}
+
+@copyable
+type ExpectedSigned = Int64 where it in -4..8
+
+@copyable
+type ExpectedWrapped = ExpectedSigned
+
+@copyable
+type ExpectedWide = UInt64 where it in 1..=18446744073709551615
+
+test "refinement expectations reflect exact inclusive bounds through nominal wrappers" {
+    testing.assert_eq(refinement_expectation[ExpectedSigned](), .Some("value in -4..=7"), "exclusive upper bound changed")?
+    testing.assert_eq(refinement_expectation[ExpectedWrapped](), .Some("value in -4..=7"), "nominal wrapper lost its refinement")?
+    testing.assert_eq(refinement_expectation[ExpectedWide](), .Some("value in 1..=18446744073709551615"), "wide bound was rounded")?
+    testing.assert(refinement_expectation[UInt64]().is_none(), "primitive acquired an invented refinement")?
     .Ok(())
 }

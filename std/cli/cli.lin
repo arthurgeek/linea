@@ -328,6 +328,7 @@ struct TypedDef[A: Allocator] {
     validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(),
     choices: Vec[Str, A],
     range: Option[TypedRange[A]],
+    expectation: Option[Str],
 }
 
 fn native_failure[A: Allocator](definition: TypedDef[A], matches: Matches[A]) -> Option[CliError] where carries(.Some: definition) {
@@ -384,6 +385,7 @@ struct Constraint {
 struct ChoiceHelp {
     label: Str,
     values: mem.Slice[Str],
+    expectation: Option[Str],
 }
 
 fn append_choices[A: Allocator](inout out: String[A], help: ChoiceHelp) -> Result[(), mem.Oom] {
@@ -396,6 +398,19 @@ fn append_choices[A: Allocator](inout out: String[A], help: ChoiceHelp) -> Resul
             &out.append(", ")?
         }
         &out.append(*value)?
+    }
+    .Ok(())
+}
+
+fn append_expectation[A: Allocator](inout out: String[A], help: ChoiceHelp) -> Result[(), mem.Oom] {
+    match read help.expectation {
+        Some(expected) => {
+            &out.append("\n  ")?
+            &out.append(help.label)?
+            &out.append(": ")?
+            &out.append(expected)?
+        },
+        None => {},
     }
     .Ok(())
 }
@@ -470,6 +485,38 @@ fn registered_choice_value[T: Choice + Equatable + Release](value: T, choices: m
     false
 }
 
+@(copyable, derive(Release, Equatable))
+enum ChoiceAgreement {
+    Invalid,
+    Different,
+    Equal,
+}
+
+fn choice_agrees[T: Choice + Equatable + Release](value: T, choices: mem.Slice[Str], ordinal: UInt64) -> Bool {
+    if ordinal >= choices.length() {
+        return false
+    }
+    let (name, offered) = T.choice_at(ordinal) else {
+        return false
+    }
+    defer let expected = offered
+    name == choices[ordinal] && value == expected
+}
+
+fn check_choice_agreement[T: Choice + Parse + Equatable + Release](value: Str, choices: mem.Slice[Str], ordinal: UInt64) -> ChoiceAgreement {
+    defer let parsed = value.parse[T]() else |_| {
+        return .Invalid
+    }
+    if !registered_choice_value(parsed, choices) {
+        return .Invalid
+    }
+    if choice_agrees(parsed, choices, ordinal) {
+        .Equal
+    } else {
+        .Different
+    }
+}
+
 fn parsed_choice_value[T: Parse + Equatable + Release](parsed: T, choices: mem.Slice[Str]) -> Bool {
     for name in copy(choices) {
         let offered = (*name).parse[T]() else |_| {
@@ -530,6 +577,16 @@ struct NativeMatch {
     value: Option[mem.Slice[UInt8]],
 }
 
+// Each accepted consistency alias remembers its original spelling and
+// checked choice identity. The option itself still has one supplied record.
+@(copyable, derive(Release))
+struct ChoiceAliasReceipt {
+    name: Str,
+    spelling: Str,
+    canonical: Str,
+    ordinal: UInt64,
+}
+
 // Parsed command-line matches for one command. `subcommands` holds the
 // matched subcommand, if any, whose matches hold the next level down.
 @derive(Release)
@@ -539,6 +596,7 @@ pub struct Matches[A: Allocator = mem.SystemAllocator] {
     deferred_values: Bool,
     deferred_ancestor: Bool,
     typed_defaults: Vec[TypedDefault[A], A],
+    choice_aliases: Vec[ChoiceAliasReceipt, A],
     native: Vec[NativeMatch, A],
     help_requested: Bool,
     requested_version: Option[Str],
@@ -557,6 +615,7 @@ fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A]
         deferred_values = false,
         deferred_ancestor = false,
         typed_defaults = Vec.new_in(allocator),
+        choice_aliases = Vec.new_in(allocator),
         native = Vec.new_in(allocator),
         help_requested,
         requested_version = .None,
@@ -569,10 +628,63 @@ fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A]
 }
 
 impl[A: Allocator] Matches[A] {
+    fn choice_alias(self: Self, name: Str) -> Option[ChoiceAliasReceipt] where carries(.Some: self) {
+        for read receipt in self.choice_aliases {
+            if receipt.name == name {
+                return .Some(copy(receipt))
+            }
+        }
+        .None
+    }
+
+    fn accepts_choice_alias(self: Self, alias: FixedAliasBinding, spelling: Str) -> Bool {
+        let ordinal = copy(alias.choice_ordinal) else {
+            return !self.is_supplied(alias.name)
+        }
+        for read receipt in self.choice_aliases {
+            if receipt.name == alias.name && (receipt.spelling == spelling || receipt.ordinal != ordinal) {
+                return false
+            }
+        }
+        true
+    }
+
+    fn accepts_option(self: Self, name: Str, repeatable: Bool) -> Bool {
+        if repeatable || !self.is_supplied(name) {
+            return true
+        }
+        if self.choice_alias(name).is_some() {
+            return self.option_record(name).unwrap().value.is_none()
+        }
+        false
+    }
+
     // Record a present flag in its declaring command's match.
-    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
+    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: self, scoped) {
         match read scoped.alias {
             Some(alias) => {
+                match read alias.choice_ordinal {
+                    Some(ordinal) => {
+                        for read receipt in self.choice_aliases {
+                            if receipt.name == alias.name {
+                                if receipt.spelling == scoped.def.long {
+                                    return .Err(.DuplicateOption(copy(scoped.def.long)))
+                                }
+                                if receipt.ordinal != ordinal {
+                                    return .Err(.ConflictingFields(copy(receipt.spelling), copy(scoped.def.long)))
+                                }
+                            }
+                        }
+                        if !self.is_supplied(alias.name) {
+                            let text = alias_values[alias.slot].to_owned_in(self.allocator)?
+                            &self.typed_defaults.push(.{ name = copy(alias.name), text }).settled()?
+                            &self.options.push(.{ name = copy(alias.name), flag = copy(scoped.def.long), value = .None, supplied = true }).settled()?
+                        }
+                        &self.choice_aliases.push(.{ name = copy(alias.name), spelling = copy(scoped.def.long), canonical = copy(alias.canonical), ordinal }).settled()?
+                        return .Ok(())
+                    },
+                    None => (),
+                }
                 if self.is_supplied(alias.name) {
                     return .Err(.DuplicateOption(copy(alias.canonical)))
                 }
@@ -590,7 +702,7 @@ impl[A: Allocator] Matches[A] {
     // Record a supplied option value in this match.
     fn record_option(inout self: Self, scoped: ScopedOption, value: ArgumentToken) -> Result[(), CliError] where retains(self: scoped, value), carries(.Err: scoped) {
         let def = copy(scoped.def)
-        if !def.repeatable && self.is_supplied(def.name) {
+        if !self.accepts_option(def.name, def.repeatable) {
             return .Err(.DuplicateOption(copy(def.long)))
         }
         if scoped.native_bytes {
@@ -600,7 +712,19 @@ impl[A: Allocator] Matches[A] {
         }
         let text = value.require_text()?
         let record: OptionMatch = .{ name = copy(def.name), flag = copy(def.long), value = .Some(text), supplied = true }
-        &self.options.push(record).settled()?
+        var existing: Option[UInt64] = .None
+        if self.choice_alias(def.name).is_some() {
+            for index in UInt64(0)..self.options.length() {
+                if self.options[index].name == def.name {
+                    existing = .Some(index)
+                    break
+                }
+            }
+        }
+        match existing {
+            Some(index) => self.options[index] = record,
+            None => &self.options.push(record).settled()?,
+        }
         .Ok(())
     }
 
@@ -890,6 +1014,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -965,6 +1090,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1001,6 +1127,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1044,6 +1171,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1079,6 +1207,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1114,6 +1243,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1154,6 +1284,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1209,6 +1340,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1246,6 +1378,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1291,6 +1424,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1326,6 +1460,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1365,6 +1500,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1414,6 +1550,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1488,6 +1625,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1520,6 +1658,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1551,6 +1690,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1568,6 +1708,7 @@ impl[A: Allocator] Matches[A] {
             deferred_values = false,
             deferred_ancestor = false,
             typed_defaults = Vec.new(),
+            choice_aliases = Vec.new(),
             native = Vec.new(),
             help_requested = false,
             requested_version = .None,
@@ -1674,6 +1815,7 @@ pub enum CliError {
 @(copyable, derive(Release))
 enum ReportingScope {
     Replay,
+    StructuralReplay,
     Exact(UInt64),
     Deepest,
 }
@@ -1733,6 +1875,8 @@ struct FixedOptionAlias[A: Allocator] {
     target: FieldKey,
     value: String[A],
     description: String[A],
+    choice_ordinal: Option[UInt64],
+    validate_agreement: Option[fn(value: Str, choices: mem.Slice[Str], ordinal: UInt64) -> ChoiceAgreement where carries()],
 }
 
 @(copyable, derive(Release))
@@ -1740,6 +1884,7 @@ struct FixedAliasBinding {
     name: Str,
     canonical: Str,
     slot: UInt64,
+    choice_ordinal: Option[UInt64],
 }
 
 // A flag, and the depth of the command that declared it, that an argument
@@ -1931,17 +2076,12 @@ impl[A: Allocator] ParseState[A] {
         self.short_flag(letter).is_some() || self.short_option(letter).is_some()
     }
 
-    // Return whether option `name` of the command at `depth` was supplied.
-    fn supplied(self: Self, depth: UInt64, name: Str) -> Bool {
-        self.found[depth].is_supplied(name)
-    }
-
     // Completion must not offer a value for a duplicate nonrepeatable option,
     // even though the ordinary parser reports a missing value before checking
     // duplication. The strict parse's error ordering stays unchanged.
     fn note_completion_value(inout self: Self, scoped: ScopedOption) {
         if self.completing {
-            self.completion_value_allowed = scoped.def.repeatable || !self.supplied(scoped.depth, scoped.def.name)
+            self.completion_value_allowed = self.found[scoped.depth].accepts_option(scoped.def.name, scoped.def.repeatable)
             for index in 0..self.options.length() {
                 if self.options[index].depth == scoped.depth && self.options[index].def.name == scoped.def.name {
                     self.completion_pending = .Some(index)
@@ -1981,7 +2121,7 @@ impl[A: Allocator] ParseState[A] {
     }
 
     // Lend the declaring command's match once; update that owner directly.
-    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
+    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: self, scoped) {
         &self.found[scoped.depth].record_flag(scoped, alias_values)
     }
 
@@ -2539,6 +2679,30 @@ impl[A: Allocator] Command[A] {
     /// Bind a long switch spelling to a typed option's fixed value. All
     /// spellings of the same option share its supplied state and constraints.
     pub fn fixed_alias[T: Parse + fmt.CanonicalText + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T) -> Result[(), CliError] where retains(self: field, spelling), carries() {
+        &self.register_fixed_alias(field, spelling, value, .None, .None)
+    }
+
+    /// Opt a registered, non-range choice option into consistent aliases.
+    /// Different spellings may agree, but each spelling is supplied at
+    /// most once and the explicit value must decode to the same choice.
+    pub fn consistent_choice_alias[T: Choice + Parse + fmt.CanonicalText + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T) -> Result[(), CliError] where retains(self: field, spelling), carries() {
+        defer let selected = value
+        let definition = self.typed_index(field.key()) else {
+            return .Err(.InvalidValue("consistent alias requires a registered choice option"))
+        }
+        if self.typed[definition].range.is_some() {
+            return .Err(.InvalidValue("consistent aliases require an option without a numerical range"))
+        }
+        let choices = self.typed[definition].choices.as_slice()
+        for ordinal in UInt64(0)..choices.length() {
+            if choice_agrees(selected, choices, ordinal) {
+                return &self.register_fixed_alias(field, spelling, selected, .Some(ordinal), .Some(check_choice_agreement[T]))
+            }
+        }
+        .Err(.InvalidValue("consistent alias value is not an offered option choice"))
+    }
+
+    fn register_fixed_alias[T: Parse + fmt.CanonicalText + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T, choice_ordinal: Option[UInt64], validate_agreement: Option[fn(value: Str, choices: mem.Slice[Str], ordinal: UInt64) -> ChoiceAgreement where carries()]) -> Result[(), CliError] where retains(self: field, spelling), carries() {
         defer let selected = value
         let key = field.key()
         let slot = self.field_slot(key) else {
@@ -2548,6 +2712,11 @@ impl[A: Allocator] Command[A] {
             return .Err(.InvalidValue("alias requires a nonrepeatable typed text option"))
         }
         self.check_new_field(spelling, .Some(copy(spelling)), .None)?
+        for read alias in self.aliases {
+            if alias.target == key && alias.choice_ordinal.is_some() != choice_ordinal.is_some() {
+                return .Err(.InvalidValue("fixed and consistent aliases cannot be mixed for one option"))
+            }
+        }
         let definition = self.typed_index(key) else {
             return .Err(.InvalidValue("alias requires a typed option"))
         }
@@ -2565,7 +2734,7 @@ impl[A: Allocator] Command[A] {
         &self.flags.reserve(1)?
         &self.aliases.reserve(1)?
         &self.flags.push(.{ name = copy(spelling), long = copy(spelling), short = .None, about = "", global }).unwrap()
-        &self.aliases.push(.{ spelling, target = key, value = text, description }).unwrap()
+        &self.aliases.push(.{ spelling, target = key, value = text, description, choice_ordinal = copy(choice_ordinal), validate_agreement = copy(validate_agreement) }).unwrap()
         .Ok(())
     }
 
@@ -2626,11 +2795,11 @@ impl[A: Allocator] Command[A] {
     }
 
     fn register_typed_option[T](inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
-        let key = &self.register_option_key(name, long, about: about, short: short, required: required, global: global, witness: mem.type_identity[T](), rendered: rendered, validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, repeatable: repeatable)?
+        let key = &self.register_option_key(name, long, about: about, short: short, required: required, global: global, witness: mem.type_identity[T](), expectation: text.refinement_expectation[T](), rendered: rendered, validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, repeatable: repeatable)?
         .Ok(Field[T] { key })
     }
 
-    fn register_option_key(inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink witness: mem.TypeIdentity, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
+    fn register_option_key(inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink witness: mem.TypeIdentity, sink expectation: Option[Str], sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, long, about, short, rendered, expectation), carries(.Ok: name) {
         defer let initial = rendered
         self.check_new_field(name, .Some(copy(long)), short)?
         &self.options.reserve(1)?
@@ -2638,7 +2807,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Option }
         &self.options.push(.{ name, long, short, about, default = .None, required, repeatable, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
         .Ok(key)
     }
 
@@ -2663,11 +2832,11 @@ impl[A: Allocator] Command[A] {
     }
 
     fn register_typed_positional[T](inout self: Self, sink name: Str, sink about: Str, required: Bool, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[Field[T], CliError] where retains(self: name, about), carries(.Ok: name) {
-        let key = &self.register_positional_key(name, about: about, required: required, witness: mem.type_identity[T](), validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, variadic: variadic)?
+        let key = &self.register_positional_key(name, about: about, required: required, witness: mem.type_identity[T](), expectation: text.refinement_expectation[T](), validates: validates, native_bytes: native_bytes, invalid_byte: invalid_byte, variadic: variadic)?
         .Ok(Field[T] { key })
     }
 
-    fn register_positional_key(inout self: Self, sink name: Str, sink about: Str, required: Bool, sink witness: mem.TypeIdentity, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, about), carries(.Ok: name) {
+    fn register_positional_key(inout self: Self, sink name: Str, sink about: Str, required: Bool, sink witness: mem.TypeIdentity, sink expectation: Option[Str], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[FieldKey, CliError] where retains(self: name, about, expectation), carries(.Ok: name) {
         self.check_new_field(name, .None, .None)?
         for read previous in self.positionals {
             if previous.variadic || (required && !previous.required) {
@@ -2679,7 +2848,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Positional }
         &self.positionals.push(.{ name, about, required, variadic }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
         .Ok(key)
     }
 
@@ -2691,7 +2860,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Flag }
         &self.flags.push(.{ name, long, short, about, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[Bool](), inline_deferred = false, default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator), range = .None }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[Bool](), inline_deferred = false, default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator), range = .None, expectation = .None }).unwrap()
         .Ok(Field[Bool] { key })
     }
 
@@ -2708,6 +2877,11 @@ impl[A: Allocator] Command[A] {
         }
         let index = self.typed_index(key) else {
             return .Err(.InvalidValue("choice field is absent from this command"))
+        }
+        for read alias in self.aliases {
+            if alias.target == key && alias.choice_ordinal.is_some() {
+                return .Err(.InvalidValue("choices cannot be replaced after consistent aliases are registered"))
+            }
         }
         defer let initial: Option[T] = match read self.typed[index].default {
             Some(default) => match default.view().parse[T]() {
@@ -3032,38 +3206,68 @@ impl[A: Allocator] Command[A] {
         false
     }
 
+    fn validate_typed_definition(self: Self, definition: TypedDef[A], matches: Matches[A]) -> Result[(), CliError] where carries(.Err: self, definition, matches) {
+        if definition.native_bytes {
+            match native_failure(definition, matches) {
+                Some(error) => return .Err(error),
+                None => (),
+            }
+            return .Ok(())
+        }
+        let key = copy(definition.key)
+        match key.kind {
+            Option => for read record in matches.options {
+                if record.name == key.name && record.supplied {
+                    match read record.value {
+                        Some(value) => {
+                            match matches.choice_alias(key.name) {
+                                Some(receipt) => {
+                                    let alias = self.fixed_alias_index(receipt.spelling).unwrap()
+                                    let validate = copy(self.aliases[alias].validate_agreement).unwrap()
+                                    match validate(value, definition.choices.as_slice(), receipt.ordinal) {
+                                        Invalid => return .Err(.InvalidOptionValue(copy(record.flag), copy(value))),
+                                        Different => return .Err(.ConflictingFields(copy(receipt.spelling), copy(receipt.canonical))),
+                                        Equal => (),
+                                    }
+                                },
+                                None => if !definition.accepts(value) {
+                                    return .Err(.InvalidOptionValue(copy(record.flag), copy(value)))
+                                },
+                            }
+                        },
+                        None => (),
+                    }
+                }
+            },
+            Positional => for read record in matches.positionals {
+                if record.name == key.name && !definition.accepts(record.value) {
+                    return .Err(.InvalidArgumentValue(copy(key.name), copy(record.value)))
+                }
+            },
+            Flag => (),
+        }
+        .Ok(())
+    }
+
     fn validate_typed_matches(self: Self, matches: Matches[A], complete: Bool = false, defer_inline: Bool = false) -> Result[(), CliError] where carries(.Err: self, matches) {
         let relationship = self.relationship_failure(matches, complete)
         let defer_values = defer_inline && relationship.is_none()
-        for read definition in self.typed {
-            if defer_values && definition.inline_deferred {
+        for index in 0..self.typed.length() {
+            if defer_values && self.typed[index].inline_deferred {
                 continue
             }
-            if definition.native_bytes {
-                match native_failure(definition, matches) {
-                    Some(error) => return .Err(error),
-                    None => (),
-                }
-                continue
-            }
-            let key = copy(definition.key)
-            match key.kind {
-                Option => for read record in matches.options {
-                    if record.name == key.name && record.supplied {
-                        match read record.value {
-                            Some(value) => if !definition.accepts(value) {
-                                return .Err(.InvalidOptionValue(copy(record.flag), copy(value)))
-                            },
-                            None => (),
+            let _ = self.validate_typed_definition(self.typed[index], matches) else |error| {
+                // A refused eager field still has the original typed-field
+                // diagnostic precedence. Only the earlier skipped validators
+                // are needed; no successfully validated field is retried.
+                if defer_values {
+                    for earlier in 0..index {
+                        if self.typed[earlier].inline_deferred {
+                            self.validate_typed_definition(self.typed[earlier], matches)?
                         }
                     }
-                },
-                Positional => for read record in matches.positionals {
-                    if record.name == key.name && !definition.accepts(record.value) {
-                        return .Err(.InvalidArgumentValue(copy(key.name), copy(record.value)))
-                    }
-                },
-                Flag => (),
+                }
+                return .Err(error)
             }
         }
         match relationship {
@@ -3441,15 +3645,26 @@ impl[A: Allocator] Command[A] {
                 append_option_rows(&out, inherited_flags, inherited_options, widest + 4)?
             }
         }
-        if inherited_choices.length() > 0 || self.typed.as_slice().any(|sink field| field.choices.length() > 0) {
+        if copy(inherited_choices).any(|sink field| field.values.length() > 0) || self.typed.as_slice().any(|sink field| field.choices.length() > 0) {
             &out.append("\n\nchoices:")?
             for read field in self.typed {
                 if field.choices.length() > 0 {
-                    append_choices(&out, .{ label = self.field_label(field.key), values = field.choices.as_slice() })?
+                    append_choices(&out, .{ label = self.field_label(field.key), values = field.choices.as_slice(), expectation = copy(field.expectation) })?
                 }
             }
             for read choice in inherited_choices {
-                append_choices(&out, choice)?
+                if choice.values.length() > 0 {
+                    append_choices(&out, choice)?
+                }
+            }
+        }
+        if copy(inherited_choices).any(|sink field| field.expectation.is_some()) || self.typed.as_slice().any(|sink field| field.expectation.is_some()) {
+            &out.append("\n\nexpected values:")?
+            for read field in self.typed {
+                append_expectation(&out, .{ label = self.field_label(field.key), values = field.choices.as_slice(), expectation = copy(field.expectation) })?
+            }
+            for read choice in inherited_choices {
+                append_expectation(&out, choice)?
             }
         }
         if self.constraints.length() > 0 || inherited_constraints.length() > 0 {
@@ -3472,8 +3687,8 @@ impl[A: Allocator] Command[A] {
             Some(reason) => return .Err(reason),
             None => {},
         }
-        defer let no_flags: Vec[Flag, A] = Vec.new_in(self.allocator)
-        defer let no_options: Vec[OptionDef, A] = Vec.new_in(self.allocator)
+        let no_flags: [Flag; 0] = []
+        let no_options: [OptionDef; 0] = []
         let no_constraints: [ConstraintHelp; 0] = []
         let no_choices: [ChoiceHelp; 0] = []
         self.render_help(self.allocator, self.name, no_flags.as_slice(), no_options.as_slice(), no_constraints.as_slice(), no_choices.as_slice())
@@ -3548,8 +3763,8 @@ impl[A: Allocator] Command[A] {
                         }
                     }
                     for read field in self.typed {
-                        if field.choices.length() > 0 && self.global_field(field.key) {
-                            &choices.push(.{ label = self.field_label(field.key), values = field.choices.as_slice() }).settled()?
+                        if (field.choices.length() > 0 || field.expectation.is_some()) && self.global_field(field.key) {
+                            &choices.push(.{ label = self.field_label(field.key), values = field.choices.as_slice(), expectation = copy(field.expectation) }).settled()?
                         }
                     }
                     &path.append(" ")?
@@ -3663,7 +3878,7 @@ impl[A: Allocator] Command[A] {
                     let slot = alias_values.length()
                     &alias_values.push(self.aliases[index].value.view()).settled()?
                     let target = self.field_slot(self.aliases[index].target).unwrap()
-                    .Some(.{ name = copy(self.aliases[index].target.name), canonical = copy(self.options[target.index].long), slot })
+                    .Some(.{ name = copy(self.aliases[index].target.name), canonical = copy(self.options[target.index].long), slot, choice_ordinal = copy(self.aliases[index].choice_ordinal) })
                 },
                 None => .None,
             }
@@ -3922,8 +4137,19 @@ impl[A: Allocator] Command[A] {
         true
     }
 
+    // Mixed checked and custom descriptors may defer the checked slots.
+    // The raw parser still checks every custom slot eagerly.
+    fn has_deferred_values(self: Self) -> Bool {
+        for read definition in self.typed {
+            if definition.inline_deferred {
+                return true
+            }
+        }
+        false
+    }
+
     fn can_defer_inline(self: Self) -> Bool {
-        self.subcommands.length() == 0 && self.can_defer_values()
+        self.subcommands.length() == 0 && (self.can_defer_values() || self.has_deferred_values())
     }
 
     // A diagnostic label is schema text, even when its matching record has
@@ -4014,7 +4240,7 @@ impl[A: Allocator] Command[A] {
     // when the nested record is reached. Keep the same typed receipts but
     // do not stage ancestor checks that require child-first construction.
     fn can_defer_flattened(self: Self) -> Bool {
-        self.scoped_commands && self.flattened_commands && self.can_defer_values()
+        self.scoped_commands && self.flattened_commands
     }
 
     fn can_defer_subcommands(self: Self) -> Bool {
@@ -4467,6 +4693,9 @@ impl[A: Allocator] Command[A] {
     // Return the help for the command `levels` commands down the path
     // `matches` took, or for the deepest one when the path is shorter.
     fn help_at(self: Self, matches: borrow Matches[A], levels: UInt64) -> Result[String[A], mem.Oom] where carries(.Ok: self.allocator) {
+        if levels == 0 || matches.subcommand_name().is_none() {
+            return self.usage()
+        }
         match read self.refusal {
             Some(reason) => return .Err(reason),
             None => {},
@@ -4568,7 +4797,7 @@ impl[A: Allocator] Command[A] {
         let target: ReportingScope = match read scope {
             Exact(depth) => .Exact(depth),
             Deepest => .Deepest,
-            Replay => match read state.stopped {
+            _ => match read state.stopped {
                 Some(depth) => .Exact(depth),
                 None => {
                     // The readers of `Matches` name an option or positional in
@@ -5368,5 +5597,130 @@ test "explicit versions follow command scope and declared spellings" {
     var help_cursor = ArgCursor.from_slice(help.as_slice())
     defer let help_result = root.parse(&help_cursor).unwrap()
     testing.assert(help_result.is_help(), "version suppressed help")?
+    .Ok(())
+}
+
+test "consistent choice aliases share one option across command scopes" {
+    defer var root = Command.new("demo")
+    let field = &root.typed_option[AliasMode]("mode", "--mode", global: true).unwrap()
+    &root.choices(field).unwrap()
+    &root.consistent_choice_alias(field, "--cpu", AliasMode.Cpu).unwrap()
+    &root.consistent_choice_alias(field, "--host", AliasMode.Cpu).unwrap()
+    &root.consistent_choice_alias(field, "--gpu", AliasMode.Gpu).unwrap()
+    &root.subcommand(Command.new("run"))
+    for read args in [
+        ["--cpu", "run", "--mode", "CPU"],
+        ["--mode", "cpu", "run", "--cpu"],
+    ] {
+        var cursor = ArgCursor.from_slice(args.as_slice())
+        defer let matches = root.parse(&cursor).unwrap()
+        testing.assert(matches.value(field).unwrap() == AliasMode.Cpu, "typed alias agreement changed value")?
+        defer let supplied = matches.options_all("mode").unwrap()
+        testing.assert_eq(supplied.length(), UInt64(1), "one typed field was published twice")?
+    }
+    let aliases = ["--host", "run", "--cpu"]
+    var valid = ArgCursor.from_slice(aliases.as_slice())
+    defer let matched = root.parse(&valid).unwrap()
+    testing.assert(matched.value(field).unwrap() == AliasMode.Cpu, "equal aliases refused")?
+    for read args in [
+        ["--cpu", "run", "--mode", "gpu"],
+        ["--mode", "GPU", "run", "--cpu"],
+    ] {
+        var cursor = ArgCursor.from_slice(args.as_slice())
+        defer let refused = root.parse(&cursor)
+        testing.assert(match read refused { Err(ConflictingFields(_, _)) => true, _ => false }, "conflicting alias accepted")?
+    }
+    let conflicts = ["--cpu", "run", "--gpu"]
+    var conflict = ArgCursor.from_slice(conflicts.as_slice())
+    defer let refused = root.parse(&conflict)
+    testing.assert(match read refused { Err(ConflictingFields(_, _)) => true, _ => false }, "distinct alias choices accepted")?
+    let repeated = ["--cpu", "run", "--cpu"]
+    var repeat = ArgCursor.from_slice(repeated.as_slice())
+    defer let duplicate = root.parse(&repeat)
+    testing.assert(match read duplicate { Err(DuplicateOption(_)) => true, _ => false }, "same alias repeated")?
+    let twice = ["--mode", "cpu", "run", "--mode", "CPU"]
+    var explicit = ArgCursor.from_slice(twice.as_slice())
+    defer let duplicate = root.parse(&explicit)
+    testing.assert(match read duplicate { Err(DuplicateOption(_)) => true, _ => false }, "same option repeated")?
+    let invalid = ["--cpu", "run", "--mode", "bad"]
+    var bad = ArgCursor.from_slice(invalid.as_slice())
+    defer let wrong = root.parse(&bad)
+    testing.assert(match read wrong { Err(InvalidOptionValue(_, _)) => true, _ => false }, "invalid choice became a conflict")?
+    let entered = ["--cpu", "run", "--mode"]
+    var completion = ArgCursor.from_slice(entered.as_slice())
+    defer let result = root.complete(&completion, "").unwrap()
+    testing.assert_eq(result.candidates.as_slice(), ["cpu"].as_slice(), "completion offered a conflicting value")
+}
+
+test "consistent choice aliases settle allocation refusal paths" {
+    let result = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), CliError] {
+            defer var root = Command.new_in(allocator, "demo")
+            let field = &root.typed_option[AliasMode]("mode", "--mode", global: true)?
+            &root.choices(field)?
+            &root.consistent_choice_alias(field, "--cpu", AliasMode.Cpu)?
+            &root.consistent_choice_alias(field, "--host", AliasMode.Cpu)?
+            let args = ["--cpu", "--mode", "CPU", "--host"]
+            var cursor = ArgCursor.from_slice(args.as_slice())
+            defer let matches = root.parse(&cursor) else |error| {
+                return match read error {
+                    Allocation(reason) => .Err(.Allocation(reason)),
+                    _ => .Err(.InvalidValue("consistent alias parse failed unexpectedly")),
+                }
+            }
+            if matches.value(field).unwrap() != AliasMode.Cpu {
+                return .Err(.InvalidValue("consistent alias value was lost"))
+            }
+            .Ok(())
+        },
+        |error| match read error { Allocation(_) => true, _ => false },
+    )
+    testing.assert(result.is_ok(), "consistent alias allocation failure escaped")
+}
+
+@(copyable, derive(Release, Display, Equatable, text.Parse, fmt.CanonicalText))
+type ExpectedSteps = UInt64 where it in 1..=1000
+
+@(copyable, derive(Release, text.Parse))
+type ExpectedBit = UInt8 where it in 0..=1
+
+@derive(Release, Arguments)
+struct ExpectationOptions {
+    @cli.option
+    steps: ExpectedSteps = ExpectedSteps(150),
+    @cli(positional: ["A", "B"])
+    bits: Option[(ExpectedBit, ExpectedBit)],
+}
+
+test "derived help exposes the actual field and paired refinement bounds" {
+    defer let schema: ArgumentSchema[ExpectationOptions] = ArgumentSchema.new("expected").unwrap()
+    let help_args = ["--help"]
+    var cursor = ArgCursor.from_slice(help_args.as_slice())
+    defer let result = schema.parse(&cursor).unwrap()
+    testing.assert(match read result {
+        Help(help) => help.view().find("--steps: value in 1..=1000").is_some() && help.view().find("A: value in 0..=1").is_some() && help.view().find("B: value in 0..=1").is_some(),
+        _ => false,
+    }, "help omitted nominal field or pair expectations")?
+    let invalid = ["2", "1"]
+    var bad = ArgCursor.from_slice(invalid.as_slice())
+    defer let refused = schema.parse(&bad)
+    testing.assert(refused.is_err(), "refinement validation was weakened")?
+    .Ok(())
+}
+
+test "dynamic typed schemas preserve global refinement expectations in contextual help" {
+    defer var root = Command.new("expected")
+    let _ = &root.typed_option[ExpectedSteps]("steps", "--steps", global: true).unwrap()
+    var child = Command.new("run")
+    let _ = &child.typed_positional[ExpectedBit]("A").unwrap()
+    &root.subcommand(child)
+    let invalid = ["run", "2"]
+    var cursor = ArgCursor.from_slice(invalid.as_slice())
+    defer let refused = root.parse(&cursor)
+    testing.assert(refused.is_err(), "invalid positional escaped dynamic validation")?
+    var again = ArgCursor.from_slice(invalid.as_slice())
+    defer let help = root.help_for_arguments(&again, CliError.InvalidArgumentValue("A", "2")).unwrap()
+    testing.assert(help.view().find("--steps: value in 1..=1000").is_some() && help.view().find("A: value in 0..=1").is_some(), "contextual help omitted global or local refinement")?
     .Ok(())
 }

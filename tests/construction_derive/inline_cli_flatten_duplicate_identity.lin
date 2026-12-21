@@ -1,0 +1,26 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct First {
+    @cli(option: "--first")
+    count: UInt64 = 0,
+}
+
+@derive(Release, cli.Arguments)
+struct Second {
+    @cli(option: "--second")
+    count: UInt64 = 0,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    first: First,
+    @cli.flatten
+    second: Second,
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { first = First { count = 0 }, second = Second { count = 0 } }
+    0
+}
