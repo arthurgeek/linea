@@ -99,6 +99,7 @@ test "the wait is 30 seconds unless given" {
     defer let defaults = command.parse(&default_cursor).unwrap()
     match read defaults {
         Parsed(options) => testing.assert_eq(copy(options.seconds).unwrap_or(30), UInt64(30), "default wait changed")?,
+        Version(_) => return testing.assert(false, "unexpected help"),
         Help(_) => return testing.assert(false, "unexpected help"),
     }
     let explicit_args = ["5432", "5"]
@@ -106,6 +107,7 @@ test "the wait is 30 seconds unless given" {
     defer let explicit = command.parse(&explicit_cursor).unwrap()
     match read explicit {
         Parsed(options) => testing.assert_eq(options.seconds, .Some(UInt64(5)), "given wait was not read")?,
+        Version(_) => return testing.assert(false, "unexpected help"),
         Help(_) => return testing.assert(false, "unexpected help"),
     }
     let invalid_args = ["5432", "soon"]

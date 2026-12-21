@@ -90,6 +90,10 @@ fn main() -> UInt8 {
     }
     defer let options = match result {
         Parsed(options) => options,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
         Help(help) => {
             defer help.release()
             io.print(help.view()).unwrap()

@@ -3,6 +3,16 @@ status, and structured output formatting.
 
   $ linea build "$LINEA_ROOT"/examples/notes -o notes
 
+Flattened global output options are available for completion at the root
+and after selecting a child command.
+
+  $ ./notes --complete '--for' | tr '\000' '\n'
+  none
+  --format
+  $ ./notes --complete '--for' list | tr '\000' '\n'
+  none
+  --format
+
 With no arguments, the tool displays its usage.
 
   $ ./notes

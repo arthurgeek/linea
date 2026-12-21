@@ -393,6 +393,10 @@ impl[T] ArgumentMatches[T] {
     }
 }
 
+pub fn describe_inline_version(inout command: ArgumentCommand, version: Str) where retains(command: version) {
+    command.version = .Some(copy(version))
+}
+
 pub fn describe_inline_command(inout command: ArgumentCommand, name: Option[Str] = .None, about: Str = "") where retains(command: name, about) {
     match read name {
         Some(spelling) => command.name = copy(spelling),

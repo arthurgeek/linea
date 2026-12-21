@@ -16,6 +16,7 @@ const Kind = enum { option, positional };
 const FieldOptions = struct {
     kind: ?Kind = null,
     subcommand: bool = false,
+    flatten: bool = false,
     other_metadata: bool = false,
     long: ExprId = .none,
     short: ExprId = .none,
@@ -69,26 +70,29 @@ const Validator = struct {
         const range = self.ast.declAnnotationRange(target);
         var about_seen = false;
         var name_seen = false;
+        var version_seen = false;
         for (self.ast.annotations[range.start..range.end]) |annotation| {
             if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
             const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
-            if (member.len != 0 and !std.mem.eql(u8, member, "about")) {
-                try self.at(annotation.name, "unknown CLI record annotation", "declare a command name or about text");
+            if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "version")) {
+                try self.at(annotation.name, "unknown CLI record annotation", "declare a command name, about or version text");
                 continue;
             }
             const arguments = self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end];
             if (arguments.len == 0) {
-                try self.at(annotation.namespace, "CLI record metadata needs a value", "supply a name or about text");
+                try self.at(annotation.namespace, "CLI record metadata needs a value", "supply a name, about or version text");
             }
             for (arguments) |argument| {
                 if (argument.value == .none) continue;
                 const key = if (argument.name != .none) self.ast.tokenText(argument.name) else member;
-                const seen: *bool = if (std.mem.eql(u8, key, "about"))
+                const seen: *bool = if (std.mem.eql(u8, key, "about") and (member.len == 0 or std.mem.eql(u8, member, "about")))
                     &about_seen
                 else if (std.mem.eql(u8, key, "name") and member.len == 0)
                     &name_seen
+                else if (std.mem.eql(u8, key, "version") and (member.len == 0 or std.mem.eql(u8, member, "version")))
+                    &version_seen
                 else {
-                    try self.atValue(argument.value, "unknown CLI record metadata", "choose name or about");
+                    try self.atValue(argument.value, "unknown CLI record metadata", "choose name, about or version");
                     continue;
                 };
                 if (seen.*) try self.atValue(argument.value, "CLI record metadata is already declared", "choose one value for each key");
@@ -96,6 +100,8 @@ const Validator = struct {
                 if (try self.text(argument.value)) |value| {
                     if (seen == &name_seen and (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null))
                         try self.atValue(argument.value, "CLI command name must be nonempty text", "choose a valid executable spelling");
+                    if (seen == &version_seen and (value.len == 0 or std.mem.indexOfAny(u8, value, "\x00\r\n") != null))
+                        try self.atValue(argument.value, "CLI version must be nonempty single-line text", "choose a version string");
                 }
             }
         }
@@ -120,6 +126,12 @@ const Validator = struct {
             if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
             seen = true;
             const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
+            if (std.mem.eql(u8, member, "flatten")) {
+                if (options.flatten) try self.at(annotation.name, "a CLI field already declares flattening", "write the flatten annotation once");
+                options.flatten = true;
+                if (annotation.arguments.len() != 0) try self.at(annotation.name, "a flatten annotation has no values", "declare an argument record as the field type");
+                continue;
+            }
             if (std.mem.eql(u8, member, "subcommand")) {
                 options.subcommand = true;
                 if (annotation.arguments.len() != 0) try self.at(annotation.name, "a subcommand annotation has no values", "declare the command enum or Option of it as the field type");
@@ -128,7 +140,7 @@ const Validator = struct {
             options.other_metadata = true;
             if (std.mem.eql(u8, member, "choice")) options.choice = true;
             if (std.mem.eql(u8, member, "option")) try self.selectKind(&options, .option, annotation.namespace) else if (std.mem.eql(u8, member, "positional")) try self.selectKind(&options, .positional, annotation.namespace) else if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "choice"))
-                try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, about or choice");
+                try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, flatten, about or choice");
             for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
                 if (argument.value == .none) {
                     self.valid = false;
@@ -389,6 +401,15 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
     for (ast.declFields(target), shapes) |field, shape| {
         const options = try validator.readField(field) orelse continue;
         if (field.name == .none) continue;
+        if (options.flatten) {
+            if (options.subcommand or options.other_metadata)
+                try validator.at(field.name, "a flattened CLI field cannot combine other field metadata", "declare metadata on the argument record's own fields");
+            if (field.default_value != .none)
+                try validator.atValue(field.default_value, "a flattened CLI field has no default", "declare defaults on the flattened record's fields");
+            if (Validator.optionalShape(shape))
+                try validator.at(field.name, "a flattened CLI field is a required argument record", "put optionality on the record's leaf fields");
+            continue;
+        }
         if (options.subcommand) {
             if (subcommand_seen) try validator.at(field.name, "a CLI record declares more than one subcommand group", "choose one command field");
             subcommand_seen = true;

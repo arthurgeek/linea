@@ -165,6 +165,7 @@ test "declarative native path owns bytes independently of its cursor" {
     bytes.release()
     match read parsed {
         Parsed(options) => testing.assert_eq(options.path.value.view().as_bytes(), [UInt8(255), 97].as_slice(), "native path owner borrowed the cursor")?,
+        Version(_) => return testing.assert(false, "path argument unexpectedly became help"),
         Help(_) => return testing.assert(false, "path argument unexpectedly became help"),
     }
     .Ok(())
@@ -225,6 +226,7 @@ test "native path record settles a successful first field when the second is ref
             testing.assert_eq(options.certificate.value.view().as_bytes(), "cert.pem".as_bytes(), "certificate path changed")?
             testing.assert_eq(options.key.value.view().as_bytes(), "key.pem".as_bytes(), "key path changed")?
         },
+        Version(_) => return testing.assert(false, "valid certificate and key became help"),
         Help(_) => return testing.assert(false, "valid certificate and key became help"),
     }
     .Ok(())

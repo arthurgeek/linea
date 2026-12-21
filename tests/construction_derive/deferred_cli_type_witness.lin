@@ -32,6 +32,7 @@ fn main() -> Result[UInt8, testing.Failure] {
             testing.assert_eq(right, UInt64(9), "right type witness changed")?
             testing.assert_eq(options.file.value.view().as_bytes(), "fixture".as_bytes(), "native path witness changed")?
         },
+        Version(_) => testing.assert(false, "unexpected version")?,
         Help(_) => {
             testing.assert(false, "unexpected help")?
         },

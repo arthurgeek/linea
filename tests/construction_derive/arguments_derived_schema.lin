@@ -63,6 +63,10 @@ fn checked_values() -> Result[(), testing.Failure] {
     var cursor = ArgCursor.from_slice(args.as_slice())
     defer let options = match schema.parse(&cursor).unwrap() {
         Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
         Help(help) => {
             help.release()
             panic("help was not requested")
@@ -75,6 +79,10 @@ fn checked_values() -> Result[(), testing.Failure] {
     var given_cursor = ArgCursor.from_slice(given.as_slice())
     defer let explicit = match schema.parse(&given_cursor).unwrap() {
         Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
         Help(help) => {
             help.release()
             panic("help was not requested")
@@ -169,6 +177,16 @@ impl Arguments for IncompleteRecord {
     fn decode(inout matches: cli.ArgumentMatches[Self]) -> Result[Self, cli.CliError] where carries(.Err: matches) {
         let _ = borrow matches
         .Ok(.{ value = "unread".to_owned()? })
+    }
+    fn register_group(inout command: cli.ArgumentCommand) -> Result[UInt64, cli.CliError] where carries() {
+        let _ = borrow command
+        .Err(.InvalidValue("argument record does not support flattening"))
+    }
+
+    fn decode_group[R](inout matches: cli.ArgumentMatches[R], finish: Bool) -> Result[Self, cli.CliError] where carries(.Err: matches) {
+        let _ = borrow matches
+        let _ = finish
+        .Err(.InvalidValue("argument record does not support flattening"))
     }
 }
 

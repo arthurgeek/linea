@@ -122,3 +122,18 @@ remains checked; process reporting does not repeat the typed parser.
   parse hidden
   error: invalid value 'hidden' for option '--modes'
   exit 64
+
+An explicit version is a successful informational invocation. Required
+positionals are bypassed, the application is not invoked and an output
+failure reports status one.
+
+  $ linea build "$LINEA_ROOT/tests/cmd/fixtures/cli_single_parse/version_process.lin" --check-storage -O3 -o version_process
+  $ ./version_process --version
+  application 1.0
+  $ ./version_process -V
+  application 1.0
+  $ ./version_process 12
+  run 12
+  $ ./version_process --version >&- 2> version-error.txt
+  [1]
+  $ grep -q '^error: cannot write the version:' version-error.txt

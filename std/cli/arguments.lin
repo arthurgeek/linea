@@ -997,6 +997,13 @@ pub trait Arguments {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries()
 
     fn decode(inout matches: ArgumentMatches[Self]) -> Result[Self, CliError] where carries(.Err: matches)
+
+    // Groups register only their own fields in the enclosing command and
+    // decode against its existing typed match. Handwritten legacy record
+    // implementations must explicitly support this contract before flattening.
+    fn register_group(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries()
+
+    fn decode_group[R](inout matches: ArgumentMatches[R], finish: Bool) -> Result[Self, CliError] where carries(.Err: matches)
 }
 
 pub fn register_argument[F: ArgumentField](inout command: ArgumentCommand, name: Str, long: Str, documentation: Str = "") -> Result[(), CliError] where retains(command: name, long, documentation), carries() {
@@ -1019,6 +1026,32 @@ pub fn register_derived_argument[F: ArgumentDecode](inout command: ArgumentComma
     .Ok(())
 }
 
+pub fn register_argument_group[T: Arguments](inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
+    T.register_group(&command)
+}
+
+pub fn decode_argument_group[T: Arguments, R](inout matches: ArgumentMatches[R], finish: Bool) -> Result[T, CliError] where carries(.Err: matches) {
+    T.decode_group[R](&matches, finish)
+}
+
+pub fn register_flattened_arguments[T: Arguments + Release](inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
+    let before = command.scoped_commands
+    let count = T.register_group(&command)?
+    if !before && command.scoped_commands {
+        // A child nested in a flattened group is decoded at that group's
+        // construction position, not by the root's first-annotation order.
+        // Keep the common parser's ordinary eager ancestor checks here.
+        command.priority_commands = false
+    }
+    .Ok(count)
+}
+
+impl[R] ArgumentMatches[R] {
+    pub fn inline_flattened[T: Arguments + Release](inout self: Self) -> Result[T, CliError] where carries(.Err: self) {
+        T.decode_group[R](&self, false)
+    }
+}
+
 template impl Arguments where reflect.target: struct {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
         if reflect.product.has_annotation("cli", "", "name") {
@@ -1031,9 +1064,24 @@ template impl Arguments where reflect.target: struct {
         } else {
             describe_inline_command(&command, about: reflect.product.documentation)
         }
+        if reflect.product.has_annotation("cli", "version") {
+            describe_inline_version(&command, reflect.product.annotation("cli", "version"))
+        } else if reflect.product.has_annotation("cli", "", "version") {
+            describe_inline_version(&command, reflect.product.annotation("cli", "", "version"))
+        }
+        register_argument_group[Self](&command)
+    }
+
+    fn register_group(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
         var count = UInt64(0)
         for component in reflect.product.components {
-            if component.has_annotation("cli", "subcommand") {
+            if component.has_annotation("cli", "flatten") {
+                let fields = register_flattened_arguments[component.Type](&command)?
+                if fields > UInt64.max - count {
+                    return .Err(.InvalidValue("flattened argument count exceeds the schema range"))
+                }
+                count += fields
+            } else if component.has_annotation("cli", "subcommand") {
                 register_inline_command[component.Type](&command)?
             } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
                 let about: Str = if component.has_annotation("cli", "", "about") {
@@ -1211,19 +1259,27 @@ template impl Arguments where reflect.target: struct {
             } else {
                 register_derived_argument[component.Type](&command, component.name, "--{component.name}", ordinal: count, documentation: component.documentation)?
             }
-            count += 1
+            if !component.has_annotation("cli", "flatten") {
+                count += 1
+            }
         }
         .Ok(count)
     }
 
     fn decode(inout matches: ArgumentMatches[Self]) -> Result[Self, CliError] where carries(.Err: matches) {
+        decode_argument_group[Self, Self](&matches, true)
+    }
+
+    fn decode_group[R](inout matches: ArgumentMatches[R], finish: Bool) -> Result[Self, CliError] where carries(.Err: matches) {
         if matches.is_help() {
             return .Err(.InvalidValue("help was requested"))
         }
         let decoded: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = if component.has_annotation("cli", "subcommand") {
+                defer let field: component.Type = if component.has_annotation("cli", "flatten") {
+                    &matches.inline_flattened()?
+                } else if component.has_annotation("cli", "subcommand") {
                     &matches.inline_command()?
                 } else if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
                     if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
@@ -1301,7 +1357,9 @@ template impl Arguments where reflect.target: struct {
                 field
             },
             {
-                matches.finish()?
+                if finish {
+                    matches.finish()?
+                }
             },
             first_annotation: ("cli", "subcommand"),
         )
@@ -1809,6 +1867,7 @@ impl[R] ArgumentMatches[R] {
 pub enum ArgumentResult[T] {
     Parsed(T),
     Help(String[mem.SystemAllocator]),
+    Version(String[mem.SystemAllocator]),
 }
 
 // A non-terminating decode refusal retains the exact structural scope at
@@ -1902,6 +1961,15 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             }
             return .Ok(.Help(help))
         }
+        match parsed.version() {
+            Some(version) => {
+                let value = fmt.render_owned("{version}\n") else |reason| {
+                    return .Err(.{ reason = .Allocation(reason), scope = .Deepest })
+                }
+                return .Ok(.Version(value))
+            },
+            None => (),
+        }
         var matches = ArgumentMatches[T] {
             matches = borrow parsed,
             command = if self.command.can_defer_inline() || self.command.can_defer_child() {
@@ -1954,6 +2022,9 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         }
         if parsed.is_help() {
             return .Err(self.command.print_help(borrow parsed))
+        }
+        if parsed.version().is_some() {
+            return .Err(parsed.print_version())
         }
         var matches = ArgumentMatches[T] {
             matches = borrow parsed,
@@ -2160,6 +2231,7 @@ test "typed descriptor aliases share defaults choices and program metadata" {
     defer let omitted = schema.parse(&initial).unwrap()
     testing.assert(match read omitted {
         Parsed(options) => options.device.value == .Cpu && !options.device.supplied,
+        Version(_) => false,
         Help(_) => false,
     }, "omission lost the typed default")?
     let supplied = ["--gpu"]
@@ -2167,12 +2239,14 @@ test "typed descriptor aliases share defaults choices and program metadata" {
     defer let selected = schema.parse(&cursor).unwrap()
     testing.assert(match read selected {
         Parsed(options) => options.device.value == .Gpu && options.device.supplied,
+        Version(_) => false,
         Help(_) => false,
     }, "alias did not decode the declared choice")?
     let help_args = ["--help"]
     var help_cursor = ArgCursor.from_slice(help_args.as_slice())
     defer let result = schema.parse(&help_cursor).unwrap()
     testing.assert(match read result {
+        Version(_) => false,
         Help(help) => help.view().find("alias-demo").is_some() && help.view().find("Choose a backend.").is_some() && help.view().find("--gpu").is_some(),
         Parsed(_) => false,
     }, "schema omitted program or alias help")?
@@ -2275,6 +2349,7 @@ test "canonical text preserves refined and nested nominal defaults aliases and h
     defer let omitted = schema.parse(&initial).unwrap()
     testing.assert(match read omitted {
         Parsed(options) => options.steps == CanonicalSteps(150) && options.wrapped == WrappedSteps(CanonicalSteps(20)),
+        Version(_) => false,
         Help(_) => false,
     }, "the canonical defaults changed")?
     let supplied = ["--steps", "17", "--wrapped", "23"]
@@ -2282,6 +2357,7 @@ test "canonical text preserves refined and nested nominal defaults aliases and h
     defer let explicit = schema.parse(&cursor).unwrap()
     testing.assert(match read explicit {
         Parsed(options) => options.steps == CanonicalSteps(17) && options.wrapped == WrappedSteps(CanonicalSteps(23)),
+        Version(_) => false,
         Help(_) => false,
     }, "explicit refined values changed")?
     let alias_args = ["--quick"]
@@ -2289,6 +2365,7 @@ test "canonical text preserves refined and nested nominal defaults aliases and h
     defer let selected = schema.parse(&alias_cursor).unwrap()
     testing.assert(match read selected {
         Parsed(options) => options.steps == CanonicalSteps(12),
+        Version(_) => false,
         Help(_) => false,
     }, "fixed nominal alias changed")?
     for input in [["--steps", "0"], ["--wrapped", "1001"], ["--steps", "CanonicalSteps(150)"]] {
@@ -2300,6 +2377,7 @@ test "canonical text preserves refined and nested nominal defaults aliases and h
     var help_cursor = ArgCursor.from_slice(help_args.as_slice())
     defer let result = schema.parse(&help_cursor).unwrap()
     testing.assert(match read result {
+        Version(_) => false,
         Help(help) => help.view().find("default: 150").is_some() && help.view().find("default: 20").is_some() && help.view().find("Equivalent to --steps 12").is_some() && help.view().find("CanonicalSteps(").is_none(),
         Parsed(_) => false,
     }, "help used the human Display instead of the canonical spelling")

@@ -132,6 +132,9 @@ impl[A: Allocator] ParseState[A] {
         if self.asks_for_help("--help") {
             &clue.consider(given, "--help")
         }
+        if self.asks_for_version("--version") {
+            &clue.consider(given, "--version")
+        }
         if clue.ambiguous {
             .None
         } else {
@@ -323,6 +326,12 @@ impl[A: Allocator] ParseState[A] {
         }
         if self.asks_for_help("-h") {
             complete_candidate(&answer, prefix, "-h")?
+        }
+        if self.asks_for_version("--version") {
+            complete_candidate(&answer, prefix, "--version")?
+        }
+        if self.asks_for_version("-V") {
+            complete_candidate(&answer, prefix, "-V")?
         }
         .Ok(())
     }
@@ -1177,5 +1186,19 @@ test "native byte completion accepts an undecodable prefix only in native fields
     var text_cursor = ArgCursor.from_slice(absent.as_slice())
     defer let rejected = text.complete_token(&text_cursor, ArgumentToken.from_bytes(0, raw.as_slice())).unwrap()
     testing.assert(!rejected.free_argument, "ordinary text positional accepted native prefix")?
+    .Ok(())
+}
+
+test "completion offers only configured command versions" {
+    defer var root = Command.new("tool", version: .Some("1.0"))
+    &root.subcommand(Command.new("child"))
+    let empty: [Str; 0] = []
+    var cursor = ArgCursor.from_slice(empty.as_slice())
+    defer let result = root.complete(&cursor, "--ver").unwrap()
+    testing.assert(completion_has(result, "--version"), "configured version missing in completion")?
+    let nested = ["child"]
+    var nested_cursor = ArgCursor.from_slice(nested.as_slice())
+    defer let child = root.complete(&nested_cursor, "--ver").unwrap()
+    testing.assert(!completion_has(child, "--version"), "absent child version was synthesized")?
     .Ok(())
 }

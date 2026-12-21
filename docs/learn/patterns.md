@@ -450,8 +450,19 @@ its automatic completion entry points.
 
 To parse a supplied argument slice without printing or exiting, open
 `cli.ArgumentSchema[Options]` and call `parse(&cursor)`; it returns
-`.Parsed(options)` or `.Help(text)` inside the result. The imperative
+`.Parsed(options)`, `.Help(text)` or `.Version(text)` inside the result. The imperative
 typed command remains available for dynamic schemas and field relationships.
+A version is opt-in: `@cli(version: "tool 1.2.3")` or
+`@cli.version("tool 1.2.3")` on a derived record supplies the exact
+single-line version text. Dynamic commands can pass
+`version: .Some("tool 1.2.3")` when constructed. The available
+`--version` and `-V` spellings appear in help and completions, and
+`cli.run` exits successfully without invoking the application. An
+unconfigured command declares no version switch. A declared switch
+takes precedence over the automatic spelling, just as with help. In a
+nested command the deepest explicitly requested version wins, while
+help takes precedence if both actions are requested. Version text
+returned by the non-terminating parser is owned and ends in a newline.
 
 ### Repeated arguments
 
@@ -529,6 +540,16 @@ also support a `CommandInfo` metadata type for custom command descriptions.
 `cli.read_commands[Action]` is the process-boundary helper for an application
 whose root is itself a command enum. Automatic help, validation and completion
 use the same parser at every depth.
+
+Use `@cli.flatten` on a nested argument record to reuse its fields in the
+same command. Its option and positional spellings, defaults and relationships
+apply in the enclosing command's scope. Parsing constructs the nested record
+in the application value. The group field is required, with optionality and
+defaults expressed on its own leaf fields. The enclosing record supplies the
+command name, description and version. A group containing a subcommand
+uses eager validation, so its typed values may be parsed again during
+decoding. Handwritten implementations of `Arguments` supply group
+registration and decoding if they support use as a flattened group.
 
 For non-terminating parsing with later diagnostics, use
 `ArgumentSchema.parse_detailed(&cursor)` or `parse_args_detailed(env.args())`.

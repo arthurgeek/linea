@@ -541,6 +541,7 @@ pub struct Matches[A: Allocator = mem.SystemAllocator] {
     typed_defaults: Vec[TypedDefault[A], A],
     native: Vec[NativeMatch, A],
     help_requested: Bool,
+    requested_version: Option[Str],
     flags: Vec[Str, A],
     options: Vec[OptionMatch, A],
     positionals: Vec[PositionalMatch, A],
@@ -558,6 +559,7 @@ fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A]
         typed_defaults = Vec.new_in(allocator),
         native = Vec.new_in(allocator),
         help_requested,
+        requested_version = .None,
         flags = Vec.new_in(allocator),
         options = Vec.new_in(allocator),
         positionals = Vec.new_in(allocator),
@@ -826,6 +828,31 @@ impl[A: Allocator] Matches[A] {
         false
     }
 
+    /// Return the version explicitly requested, preferring the deepest command.
+    pub fn version(self: Self) -> Option[Str] where carries(self) {
+        for read child in self.subcommands {
+            let version = child.matches.version()
+            if version.is_some() {
+                return version
+            }
+        }
+        copy(self.requested_version)
+    }
+
+    /// Print an explicitly requested version and return the process status.
+    pub fn print_version(self: Self) -> UInt8 {
+        let version = self.version() else {
+            return 1
+        }
+        match io.println(version) {
+            Ok(_) => 0,
+            Err(error) => {
+                io.eprintln("error: cannot write the version: {error}")
+                1
+            },
+        }
+    }
+
     test "is_help reports help request" {
         defer var root = Command.new("tool")
         var run_cmd = Command.new("run")
@@ -865,6 +892,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags,
             options = Vec.new(),
             positionals = Vec.new(),
@@ -939,6 +967,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -974,6 +1003,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1016,6 +1046,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1050,6 +1081,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals,
@@ -1084,6 +1116,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals,
@@ -1123,6 +1156,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1177,6 +1211,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1213,6 +1248,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals,
@@ -1257,6 +1293,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals,
@@ -1291,6 +1328,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1329,6 +1367,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1377,6 +1416,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options,
             positionals = Vec.new(),
@@ -1450,6 +1490,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals = Vec.new(),
@@ -1481,6 +1522,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals = Vec.new(),
@@ -1511,6 +1553,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = sub_flags,
             options = Vec.new(),
             positionals = Vec.new(),
@@ -1527,6 +1570,7 @@ impl[A: Allocator] Matches[A] {
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
+            requested_version = .None,
             flags = Vec.new(),
             options = Vec.new(),
             positionals = Vec.new(),
@@ -1733,6 +1777,8 @@ struct ParseState[A: Allocator] {
     found: Vec[Matches[A], A],
     ended: Bool,
     help: Bool,
+    version_requested: Bool,
+    version_available: Bool,
     help_path: Bool,
     lenient: Bool,
     completing: Bool,
@@ -1751,6 +1797,8 @@ fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where
         found = Vec.new_in(allocator),
         ended = false,
         help = false,
+        version_requested = false,
+        version_available = false,
         help_path = false,
         lenient,
         completing = false,
@@ -1779,7 +1827,7 @@ impl[A: Allocator] ParseState[A] {
     // Return whether a command's required positionals and options are
     // checked: not when help was asked for, nor once a lenient parse stopped.
     fn checks_requirements(self: Self) -> Bool {
-        !self.help && !self.completing && self.stopped.is_none()
+        !self.help && !self.version_requested && !self.completing && self.stopped.is_none()
     }
 
     // Return the flag in scope whose long form is `long`, the deepest first.
@@ -1842,13 +1890,26 @@ impl[A: Allocator] ParseState[A] {
         false
     }
 
+    fn asks_for_version(self: Self, arg: Str) -> Bool {
+        if !self.version_available {
+            return false
+        }
+        if arg == "--version" {
+            return self.long_flag(arg).is_none() && self.long_option(arg).is_none()
+        }
+        if arg == "-V" {
+            return self.short_flag("V").is_none() && self.short_option("V").is_none()
+        }
+        false
+    }
+
     // Return whether `token` is read as a switch rather than as an option's
     // value: any word starting with `--`, so a misspelled long option is not
     // swallowed, `-h` asking for help, or a word whose first letter after one
     // dash is a declared short switch. `-5` is a value; `--format=--x` attaches
     // a value that starts with `--`.
     fn names_switch(self: Self, token: Str) -> Bool {
-        if token.starts_with("--") || self.asks_for_help(token) {
+        if token.starts_with("--") || self.asks_for_help(token) || self.asks_for_version(token) {
             return true
         }
         if token.starts_with("-") && token.length() > 1 {
@@ -2254,6 +2315,7 @@ pub struct Command[A: Allocator = mem.SystemAllocator] {
     positional_identities: Vec[PositionalIdentity, A],
     name: Str,
     about: Str,
+    version: Option[Str],
     custom_usage_text: Option[Str],
     flags: Vec[Flag, A],
     options: Vec[OptionDef, A],
@@ -2265,8 +2327,8 @@ pub struct Command[A: Allocator = mem.SystemAllocator] {
 
 impl Command[mem.SystemAllocator] {
     // Create a new command in the system allocator.
-    pub fn new(name: Str, about: Str = "") -> Self where carries(name, about) {
-        Command.new_in(mem.system(), name, about)
+    pub fn new(name: Str, about: Str = "", version: Option[Str] = .None) -> Self where carries(name, about, version) {
+        Command.new_in(mem.system(), name, about, version: version)
     }
 
     test "new creates system command" {
@@ -2280,7 +2342,7 @@ impl Command[mem.SystemAllocator] {
 impl[A: Allocator] Command[A] {
     // Create a new command in the specified allocator. Nothing is allocated
     // until a flag, option, positional or subcommand is added.
-    pub fn new_in(allocator: A, name: Str, about: Str = "") -> Self where carries(allocator, name, about) {
+    pub fn new_in(allocator: A, name: Str, about: Str = "", version: Option[Str] = .None) -> Self where carries(allocator, name, about, version) {
         .{
             identity = 0,
             argument_fields = .None,
@@ -2295,6 +2357,7 @@ impl[A: Allocator] Command[A] {
             positional_identities = Vec.new_in(allocator),
             name = copy(name),
             about = copy(about),
+            version = copy(version),
             custom_usage_text = .None,
             flags = Vec.new_in(allocator),
             options = Vec.new_in(allocator),
@@ -2891,6 +2954,14 @@ impl[A: Allocator] Command[A] {
     }
 
     fn validate_typed_schema(self: Self) -> Result[(), CliError] where carries() {
+        match read self.version {
+            Some(version) => {
+                if version.length() == 0 || version.find("\n").is_some() || version.find("\r").is_some() || version.find("\0").is_some() {
+                    return .Err(.InvalidValue("version must be nonempty single-line text"))
+                }
+            },
+            None => (),
+        }
         if self.identity == 0 {
             return .Ok(())
         }
@@ -3261,8 +3332,19 @@ impl[A: Allocator] Command[A] {
         } else {
             ""
         }
+        let long_version = self.version.is_some() && self.help_spelling_available("--version", inherited_flags, inherited_options)
+        let short_version = self.version.is_some() && self.help_spelling_available("-V", inherited_flags, inherited_options)
+        let version_label = if long_version && short_version {
+            "-V, --version"
+        } else if long_version {
+            "--version"
+        } else if short_version {
+            "-V"
+        } else {
+            ""
+        }
         let completion_help = derived && path == self.name
-        let own_options = self.options.length() > 0 || self.flags.length() > 0 || long_help || short_help || completion_help
+        let own_options = self.options.length() > 0 || self.flags.length() > 0 || long_help || short_help || long_version || short_version || completion_help
         let global_options = inherited_flags.length() > 0 || inherited_options.length() > 0
         if own_options || global_options {
             &out.append(" [options]")?
@@ -3339,6 +3421,12 @@ impl[A: Allocator] Command[A] {
                     &out.append(help_label)?
                     append_spaces(&out, widest + 4 - columns(help_label))?
                     &out.append("show help")?
+                }
+                if version_label.length() > 0 {
+                    &out.append("\n  ")?
+                    &out.append(version_label)?
+                    append_spaces(&out, widest + 4 - columns(version_label))?
+                    &out.append("show version")?
                 }
                 if completion_help {
                     &out.append("\n  --generate-completions <shell>")?
@@ -3584,6 +3672,8 @@ impl[A: Allocator] Command[A] {
         }
 
         let help_registered = self.child_index("help").is_some()
+        state.version_available = self.version.is_some()
+        var version_here = false
         var help_here = state.help
         var filled: UInt64 = 0
         while true {
@@ -3616,6 +3706,11 @@ impl[A: Allocator] Command[A] {
                         if state.asks_for_help(arg) {
                             state.help = true
                             help_here = true
+                            continue
+                        }
+                        if state.asks_for_version(arg) {
+                            state.version_requested = true
+                            version_here = true
                             continue
                         }
                         if arg.starts_with("--") {
@@ -3682,7 +3777,7 @@ impl[A: Allocator] Command[A] {
             match read selected {
                 Some(index) => {
                     let child = self.subcommands[index].descend(depth + 1, &state, &cursor, &alias_values, defer_scope: defer_scope && self.can_defer_child())?
-                    return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
+                    return self.settle(depth, help_here, version_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
                 },
                 None => (),
             }
@@ -3694,7 +3789,7 @@ impl[A: Allocator] Command[A] {
                 },
             }
         }
-        self.settle(depth, help_here, .None, &state, defer_scope: defer_scope)
+        self.settle(depth, help_here, version_here, .None, &state, defer_scope: defer_scope)
     }
 
     fn required_header_failure(self: Self, matches: Matches[A]) -> Option[CliError] where carries(.Some: self) {
@@ -3727,13 +3822,14 @@ impl[A: Allocator] Command[A] {
     // subcommand. Check that it received its required positionals and options
     // unless help was requested or a lenient parse stopped, and record every
     // option it was not given: its default, or no value.
-    fn settle(self: Self, depth: UInt64, help_here: Bool, sink child: Option[SubcommandMatch[A]], inout state: ParseState[A], defer_scope: Bool) -> Result[Matches[A], CliError] where carries(.Ok: self, state, child), carries(.Err: self, state, child) {
+    fn settle(self: Self, depth: UInt64, help_here: Bool, version_here: Bool, sink child: Option[SubcommandMatch[A]], inout state: ParseState[A], defer_scope: Bool) -> Result[Matches[A], CliError] where carries(.Ok: self, state, child), carries(.Err: self, state, child) {
         // Every deeper command has settled, so this command's matches are the
         // last ones recorded.
         defer var matches = &state.found.pop().unwrap()
         matches.identity = self.identity
         matches.argument_fields = copy(self.argument_fields)
         matches.help_requested = help_here
+        matches.requested_version = if version_here { copy(self.version) } else { .None }
         let stage_ancestor = defer_scope && self.priority_commands && self.can_defer_child() && child.is_some() && state.checks_requirements()
         matches.deferred_ancestor = stage_ancestor
         match child {
@@ -3769,7 +3865,7 @@ impl[A: Allocator] Command[A] {
         }
         if stage_ancestor {
             matches.deferred_values = true
-        } else if !state.diagnostic_replay && (state.checks_requirements() || (state.completing && !state.help)) {
+        } else if !state.diagnostic_replay && (state.checks_requirements() || (state.completing && !state.help && !state.version_requested)) {
             let defer_values = defer_scope && self.can_defer_values() && (self.can_defer_inline() || self.can_defer_child()) && matches.subcommand_name().is_none()
             let _ = self.validate_typed_matches(matches, complete: state.completing, defer_inline: defer_values) else |error| {
                 &state.refuse(depth, error)?
@@ -5227,4 +5323,29 @@ test "one-way argument requirement uses explicit supply including aliases" {
     var allowed = ArgCursor.from_slice(independent.as_slice())
     defer let value = command.parse(&allowed).unwrap()
     testing.assert_eq(value.value(output).unwrap(), UInt64(2), "dependency became bidirectional")
+}
+
+test "explicit versions follow command scope and declared spellings" {
+    defer var root = Command.new("tool", version: .Some("tool 1.0"))
+    &root.option("target", "--target", required: true)
+    var child = Command.new("child", version: .Some("child 2.0"))
+    &child.flag("verbose", "--verbose", short: .Some("-V"))
+    &root.subcommand(child)
+    let input = ["--version"]
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    defer let root_result = root.parse(&cursor).unwrap()
+    testing.assert(root_result.version() == .Some("tool 1.0"), "required argument blocked root version")?
+    let nested = ["child", "--version"]
+    var nested_cursor = ArgCursor.from_slice(nested.as_slice())
+    defer let child_result = root.parse(&nested_cursor).unwrap()
+    testing.assert(child_result.version() == .Some("child 2.0"), "child version was not selected")?
+    let override = ["--target", "yes", "child", "-V"]
+    var override_cursor = ArgCursor.from_slice(override.as_slice())
+    defer let override_result = root.parse(&override_cursor).unwrap()
+    testing.assert(override_result.version().is_none(), "declared short flag was shadowed")?
+    let help = ["--version", "--help"]
+    var help_cursor = ArgCursor.from_slice(help.as_slice())
+    defer let help_result = root.parse(&help_cursor).unwrap()
+    testing.assert(help_result.is_help(), "version suppressed help")?
+    .Ok(())
 }

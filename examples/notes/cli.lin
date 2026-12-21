@@ -157,8 +157,7 @@ enum NotesCommand {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "notes", about: "Manage personal notes")
-struct NotesArguments {
+struct OutputArguments {
     /// shortcut for --format json
     @cli(option: "--json", global: true, conflicts: table)
     json: Bool = false,
@@ -168,6 +167,13 @@ struct NotesArguments {
     /// output format: table or json
     @cli(option: "--format", global: true, choice: true)
     format: Option[OutputFormat],
+}
+
+@derive(Release, cli.Arguments)
+@cli(name: "notes", about: "Manage personal notes")
+struct NotesArguments {
+    @cli.flatten
+    output: OutputArguments,
     /// path to configuration file (default: notes.cfg)
     config: path.OptionalOption[ConfigInfo],
     @cli.subcommand
@@ -245,8 +251,10 @@ impl CliParser {
         let parsed = match result {
             Parsed(options) => options,
             Help(help) => return .Ok(.{ action = .Help(help), format = .None, config_path = .None }),
+            Version(version) => return .Ok(.{ action = .Help(version), format = .None, config_path = .None }),
         }
-        let { json, table, format: requested, config, command } = parsed
+        let { output, config, command } = parsed
+        let { json, table, format: requested } = output
         let { value: native_config } = config
         defer let config_path = native_config
         defer let action = command

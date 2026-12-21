@@ -38,6 +38,10 @@ fn check_defaults_and_supply() -> Result[(), testing.Failure] {
     var cursor = cli.ArgCursor.from_slice(omitted.as_slice())
     defer let defaults = match schema.parse(&cursor).unwrap() {
         Parsed(options) => options,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
         Help(help) => {
             help.release()
             panic("help was not requested")
@@ -49,6 +53,10 @@ fn check_defaults_and_supply() -> Result[(), testing.Failure] {
     var provided = cli.ArgCursor.from_slice(supplied.as_slice())
     defer let options = match schema.parse(&provided).unwrap() {
         Parsed(value) => value,
+        Version(version) => {
+            version.release()
+            panic("version was not requested")
+        },
         Help(help) => {
             help.release()
             panic("help was not requested")

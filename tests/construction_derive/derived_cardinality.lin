@@ -100,6 +100,7 @@ fn main() -> Result[UInt8, testing.Failure] {
             testing.assert_eq(options.message.values[0].view(), "a b", "text value boundaries changed")?
             testing.assert_eq(options.message.values[1].view(), "-c", "terminator was ignored")?
         },
+        Version(_) => testing.assert(false, "unexpected help")?,
         Help(_) => testing.assert(false, "unexpected help")?,
     }
     let help_args = ["--help"]
@@ -112,6 +113,7 @@ fn main() -> Result[UInt8, testing.Failure] {
             testing.assert(text.view().find("<CONFIG>").is_some(), "native positional lost public name")?
             testing.assert(text.view().find("--mode: fast, slow").is_some(), "derived choice help missing")?
         },
+        Version(_) => testing.assert(false, "unexpected version")?,
         Parsed(_) => testing.assert(false, "unexpected arguments")?,
     }
     let invalid: Result[cli.ArgumentSchema[InvalidOptions], cli.CliError] = cli.ArgumentSchema.new("invalid")
@@ -146,6 +148,7 @@ fn main() -> Result[UInt8, testing.Failure] {
     testing.assert(
         match read accepted {
             Parsed(options) => options.first.value == .Some(UInt16(10)) && options.second.value == .Some(UInt16(20)) && options.flag.value,
+            Version(_) => false,
             Help(_) => false,
         },
         "renamed structural relationships lost supplied values",
