@@ -1,0 +1,10 @@
+error[T-Mismatch]: the call names `T` as `UInt64` in its brackets, and this is a `Str`
+ --> tests/construction_derive/inline_cli_wrong_default_type.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ one type parameter, two types
+6 |     steps: UInt64 = "banana",
+  |     ----- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |                             &command.typed_option_default[component.Type](component.name, long, default: component.defau ...
+  |                                                                                                          --------------- generated from this template code for `Options.steps`

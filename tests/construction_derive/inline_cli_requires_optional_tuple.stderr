@@ -1,0 +1,24 @@
+error[T-Bound]: `T` requires `InlinePositionalPair`, and `Option[UInt64]` does not implement it
+ --> tests/construction_derive/inline_cli_requires_optional_tuple.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `InlinePairPayload`; wrap it in a type this program declares that implements `InlinePairPayload`
+6 |     bits: Option[UInt64],
+  |     ---- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |                     if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "po ...
+  |                     ---------------------------------------------------------------------------------------------------- generated from this template code for `Options.bits`
+  |
+  = help: `Option[P]` implements `InlinePositionalPair` when `P` implements `InlinePairPayload`, and `UInt64` does not
+error[T-Bound]: `F` requires `InlinePositionalPair`, and `Option[UInt64]` does not implement it
+ --> tests/construction_derive/inline_cli_requires_optional_tuple.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `InlinePairPayload`; wrap it in a type this program declares that implements `InlinePairPayload`
+6 |     bits: Option[UInt64],
+  |     ---- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |                         if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", ...
+  |                         ------------------------------------------------------------------------------------------------ generated from this template code for `Options.bits`
+  |
+  = help: `Option[P]` implements `InlinePositionalPair` when `P` implements `InlinePairPayload`, and `UInt64` does not

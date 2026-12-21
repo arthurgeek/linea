@@ -1,0 +1,13 @@
+error[S-Format]: a format spec is written `[[fill]align][+][0][width][.precision][x|X|?]`
+ --> tests/construction_derive/variant_display_invalid_spec.lin:3:22
+  |
+3 |     @display("bad {0:bogus}")
+  |                      ^^^^^ this part is out of that order or is not one of them
+error[S-Format]: a format spec is written `[[fill]align][+][0][width][.precision][x|X|?]`
+ --> tests/construction_derive/variant_display_invalid_spec.lin:1:9
+  |
+1 | @derive(Display)
+  |         ^^^^^^^ this part is out of that order or is not one of them
+ ::: std/fmt/traits.lin
+L |                 return Display.fmt(reflect.case.display(self), &w)
+  |                                    -------------------------- generated from this template code for `Failure.Value`

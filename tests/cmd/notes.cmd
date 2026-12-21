@@ -568,3 +568,22 @@ The help of a subcommand lists the global options too.
   
   constraints:
     --json and --table cannot be supplied together
+
+A closed output stream after persistence reports confirmation failure without
+panicking. Each mutation still takes effect.
+
+  $ ./notes add "Saved without confirmation" >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ grep -q '"id":4,"title":"Saved without confirmation","status":"open"' state
+  $ ./notes done 4 >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ grep -q '"id":4,"title":"Saved without confirmation","status":"done"' state
+  $ ./notes remove 4 >&- 2> err
+  [1]
+  $ grep -q 'note changes were saved, but the confirmation could not be written' err
+  $ ./notes list --format=json > state
+  $ ! grep -q '"id":4' state

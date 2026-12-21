@@ -90,8 +90,7 @@ fn main() -> UInt8 {
                     return 1
                 },
             }
-            io.println("added note {id}: \"{title.view()}\" [{prio_str}]").unwrap()
-            0
+            saved_confirmation(io.println("added note {id}: \"{title.view()}\" [{prio_str}]"))
         },
         List(opts) => {
             let { status: list_status, tag: list_tag } = opts
@@ -122,8 +121,7 @@ fn main() -> UInt8 {
                 },
             }
             let note = store.get(id).unwrap()
-            io.println("completed note {id}: \"{note.title.view()}\"").unwrap()
-            0
+            saved_confirmation(io.println("completed note {id}: \"{note.title.view()}\""))
         },
         Remove(id) => {
             defer let removed = &store.remove(id) else {
@@ -138,8 +136,7 @@ fn main() -> UInt8 {
                     return 1
                 },
             }
-            io.println("removed note {id}: \"{removed.title.view()}\"").unwrap()
-            0
+            saved_confirmation(io.println("removed note {id}: \"{removed.title.view()}\""))
         },
         Show(opts) => {
             let note = store.get(opts.id) else {
@@ -154,6 +151,18 @@ fn main() -> UInt8 {
         Help(text) => {
             text.release()
             0
+        },
+    }
+}
+
+// Persistence has already succeeded; report a confirmation failure
+// separately so a caller knows the mutation took effect.
+fn saved_confirmation(sink printed: Result[(), io.IoError]) -> UInt8 {
+    match printed {
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = io.eprintln("note changes were saved, but the confirmation could not be written: {error}")
+            1
         },
     }
 }

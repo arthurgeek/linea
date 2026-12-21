@@ -116,6 +116,11 @@ type DatabaseHandle = UInt64
 @(opaque, linear)
 type StatementHandle = UInt64
 
+// Native managed-transaction observation state. Its storage belongs to the
+// exclusive Database loan; the authorizer does not retain its address.
+@(opaque, linear)
+type GuardHandle = UInt64
+
 // `sqlite3_open_v2` writes the new `sqlite3 *` into `database` even when
 // opening fails, so the address arrives as a `UInt64` and is wrapped in
 // `DatabaseHandle` once checked against zero.
@@ -141,6 +146,14 @@ handles in `@(opaque, linear)` structs in `examples/guest-book/sqlite/sqlite.lin
 @(opaque, linear)
 struct Database {
     handle: DatabaseHandle,
+    guard: Option[GuardHandle],
+    recovery_required: Bool,
+}
+
+impl Release for GuardHandle {
+    fn release(sink self: Self) {
+        sqlite_shim_guard_release(self)
+    }
 }
 
 // One compiled SQL statement, stepped a row at a time. It must be finished.
@@ -222,9 +235,22 @@ fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
 
 The wrapper's `transaction` operation also owns commit and rollback around a
 callback. While a callback has the connection loan, its authorizer refuses
-transaction-control and savepoint SQL. The authorizer is removed before
-settlement, so manual transaction operations outside the wrapper remain
-available. A single signature is already one atomic INSERT.
+transaction-control and savepoint SQL. SQLite can also roll back implicitly,
+for example through an `OR ROLLBACK` conflict or a trigger's `RAISE(ROLLBACK)`.
+The wrapper checks the native autocommit state before and after executing
+statements, including prepared statements. If SQLite has rolled back, further
+SQL in that managed callback is refused, even if the callback handled the
+original error. `TransactionError.Aborted` retains that first SQLite failure,
+any independent callback failure and any guard restoration failure. There is
+no redundant rollback when SQLite has already settled the transaction.
+
+The authorizer is removed before ordinary settlement, so manual transactions
+and savepoints outside the wrapper remain available. A failed restoration or
+rollback marks the connection as requiring recovery, which the caller can
+observe with `requires_recovery()`. SQL and timeout changes then fail with
+`RecoveryRequired`; close the connection to settle its native state. A clean
+implicit rollback remains reusable. `is_autocommit()` reports the native
+transaction state. A single signature is already one atomic INSERT.
 
 The query uses that decoder in `Book.newest`:
 
@@ -272,6 +298,8 @@ pub enum Error {
     EmptySql,
     SingleThreaded,
     InvalidName,
+    TransactionRolledBack,
+    RecoveryRequired,
 }
 ```
 

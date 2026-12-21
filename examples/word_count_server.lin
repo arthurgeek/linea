@@ -32,24 +32,8 @@ struct Counts {
 // Count `text` as `wc` does: a line ends at each line feed, and a word is a
 // run of bytes that are not a space, a tab or a line break.
 fn counted(text: Str) -> Counts {
-    var lines: UInt64 = 0
-    var words: UInt64 = 0
-    var in_word = false
-    for byte in text.as_bytes() {
-        // `byte` views an element of the text; `*byte` reads its value.
-        let code = *byte
-        let blank = code == 32 || code == 9 || code == 10 || code == 13
-        if code == 10 {
-            lines += 1
-        }
-        if blank {
-            in_word = false
-        } else if !in_word {
-            in_word = true
-            words += 1
-        }
-    }
-    .{ lines, words, bytes = text.length() }
+    let stats = text.statistics()
+    .{ lines = stats.lines, words = stats.words, bytes = stats.bytes }
 }
 
 test "words are runs between blanks" {
@@ -103,16 +87,21 @@ test "counting needs a post" {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "word_count_server", about: "Count the lines, words and bytes of posted text.")
 struct Options {
     /// TCP port to listen on
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("word_count_server", "Count the lines, words and bytes of posted text.") else |status| {
-        return status
+    match cli.parse[Options]() {
+        Run(options) => {
+            defer let arguments = options
+            serve(arguments.port)
+        },
+        Exit(status) => status,
     }
-    serve(options.port.value)
 }
 
 // A serving task's router, or the reason a route was refused. The router it
@@ -123,9 +112,13 @@ fn serving_router() -> Result[http.Router[()], http.RouteError] {
     .Ok(router)
 }
 
+fn announce(address: net.Address) {
+    io.eprintln("listening on http://127.0.0.1:{address.port}")
+}
+
 fn serve(port: UInt16) -> UInt8 {
-    io.eprintln("listening on http://127.0.0.1:{port}")
-    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router, limits: service_limits()) else |error| {
+    let make = || serving_router().map(|sink router: http.Router[()]| http.on_listening(router, announce))
+    let _ = http.listen_and_serve(net.Address.loopback(port), make, limits: service_limits()) else |error| {
         io.eprintln("{error}")
         return 1
     }

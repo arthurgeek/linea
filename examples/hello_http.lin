@@ -42,18 +42,10 @@ fn echo(message: Message) -> Reply where carries(message), borrows(message) {
     .{ echo = message.text.view() }
 }
 
-// A route pairs a method and a path with a handler. `?` stops at a pattern
-// the router refuses.
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route("GET /health", health)?
-    &router.route("POST /echo", http.json_to_json(echo))
-}
-
 // A test builds a request in an arena, as the server does, and sends it
 // through the routes, so no socket is involved.
 test "health answers ok" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/health").unwrap()
     let response = &sent.send(&router).unwrap()
@@ -61,8 +53,7 @@ test "health answers ok" {
 }
 
 test "echo answers the text it was sent" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r#"{"text":"hello"}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
@@ -72,8 +63,7 @@ test "echo answers the text it was sent" {
 }
 
 test "echo refuses a body without text" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/echo", r"{}").unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
@@ -104,30 +94,35 @@ test "json endpoint preserves content type and syntax refusals" {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "hello_http", about: "Serve a health check and a JSON echo endpoint.")
 struct Options {
     /// TCP port to listen on
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("hello_http", "Serve a health check and a JSON echo endpoint.") else |status| {
-        return status
+    match cli.parse[Options]() {
+        Run(options) => {
+            defer let arguments = options
+            serve(arguments.port)
+        },
+        Exit(status) => status,
     }
-    serve(options.port.value)
 }
 
 // A serving task's router. Registering a route can be refused, so the
 // function answers with the router or with the reason, and releases the
 // router it could not finish.
 fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    var router: http.Router[()] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("GET /health", health)?
+    &router.route("POST /echo", http.json_to_json(echo))?
+    .Ok(router)
+}
+
+fn announce(address: net.Address) {
+    io.eprintln("listening on http://127.0.0.1:{address.port}")
 }
 
 fn serve(port: UInt16) -> UInt8 {
@@ -136,20 +131,8 @@ fn serve(port: UInt16) -> UInt8 {
         io.eprintln("{error}")
         return 1
     }
-    // Port zero asks the OS to choose a free port. Keep the listener open
-    // from the moment it binds until the serving tasks finish.
-    let listener = net.listen(net.Address.loopback(port), backlog: net.Backlog(1024)) else |error| {
-        io.eprintln("listening failed: {error}")
-        return 1
-    }
-    let bound = listener.local_address() else |error| {
-        match listener.close() { _ => {} }
-        io.eprintln("listening failed: {error}")
-        return 1
-    }
-    io.eprintln("listening on http://127.0.0.1:{bound.port}")
-    // Each serving task builds its own router before accepting requests.
-    let _ = http.serve(listener, serving_router, on: execution) else |error| {
+    let make = || serving_router().map(|sink router: http.Router[()]| http.on_listening(router, announce))
+    let _ = http.listen_and_serve(net.Address.loopback(port), make, on: execution) else |error| {
         io.eprintln("{error}")
         return 1
     }

@@ -10,9 +10,9 @@ use collections.Map
 // invalid sequence of values, containers nested past hard_depth, or a number
 // was not finite. A writer's own error is an encoding failure of that writer,
 // so an encoder propagates a direct write with `?`.
-@derive(From[E], Release, Debug)
+@derive(Release, Debug)
 pub enum EncodeError[E] {
-    Writer(E),
+    Writer(@from E),
     InvalidState,
     DepthLimit,
     NonFiniteNumber,

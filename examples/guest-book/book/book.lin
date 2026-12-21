@@ -28,9 +28,9 @@ let schema = embed("../schema.sql")
 // - `InvalidTimestamp` when a stored Unix timestamp is outside Linea's
 //   representable range (years 0000..9999);
 // - `OutOfMemory` when allocating an entry or growing a collection fails.
-@derive(Debug, Release, From[sqlite.Error])
+@derive(Debug, Release)
 pub enum BookError {
-    Sqlite(sqlite.Error),
+    Sqlite(@from sqlite.Error),
     NegativeLimit(Int64),
     InvalidTimestamp(Int64),
     OutOfMemory,

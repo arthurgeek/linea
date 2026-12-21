@@ -1784,13 +1784,40 @@ are its extractors, named in the handler's signature as axum names them.
 
 For a handler that only transforms a body into a JSON reply, the route can
 register `http.text_to_json(transform)` or `http.json_to_json(transform)`.
-The transform takes either text or a typed decoded document and returns a
-`json.Encode` value. The adapters preserve the request's body limits,
-settle the values they extract and encode, and report the existing body and
-JSON refusals before the transform runs. See
-[Word Count Server](../../examples/word_count_server.lin) and
+For text, the transform reads a `Str`; for JSON, its input implements
+`json.Decode[mem.Handle[P]]` and `Release` for the router's arena parent `P`.
+Its output implements both `json.Encode` and `Release`. The output can own
+its storage or borrow the decoded input through a checked function contract.
+The adapter serializes the output before releasing it, then releases the
+input. Admission, body reads, UTF-8 and JSON refusals use the same checks as
+`http.Json`, and a JSON transform does not prepare form fields.
+
+`http.JsonTransform` gives an independent named callable and a callable
+borrowing its decoded input a common endpoint interface with explicit `Input`
+and `Output` types. A read-only transform object can implement the trait to
+retain configuration. A captured anonymous closure's concrete type does not
+implement this trait. The original `text_to_json` takes a function pointer,
+so it accepts independent and input-borrowing functions and refuses capturing
+closures. Both adapter wrapper types are opaque but can be returned by a
+factory and passed to a router.
+
+For a transform returning `Result[T, E]`, register `http.text_to_json_result`
+or `http.json_to_json_result` with an explicit `on_error` function mapping
+`E` to an HTTP `Status`. The mapper reads the error; the adapter releases it
+on return. A success is serialized as JSON, and a domain failure produces
+an HTTP error with the selected status. The fallible text adapter also accepts
+a generic read callable with safely retained captures. Use an exhaustive
+match in the mapper to select the status for each domain error. Transport and
+decoding failures take their existing statuses before the transform runs.
+
+See [Word Count Server](../../examples/word_count_server.lin) and
 [Hello HTTP](../../examples/hello_http.lin). In tests, `&sent.send(&router)`
 sends to a stateless router; use `send_to` when the test lends application state.
+`http.expect_response` checks the returned response's status and can check
+its text body and content type. `http.expect_handler_error` checks a handler's
+refusal and optionally its message. `http.expect_request_error` consumes the
+request-construction result to check a pre-dispatch refusal. A returned
+response with an error status and a handler refusal stay distinct.
 
 `http.Path`, `http.Query`, `http.Json` and `http.Form` wrap the value they
 read, so a handler writes `query.value.days`. A type that implements
@@ -3310,7 +3337,10 @@ The [GitHub issues](../../examples/github-issues/main.lin) example is a
 client for a real API: a token from the environment, pages followed through
 the `Link` header, the rate limit read from the response's headers, and tests
 that run against a local server answering recorded responses, over HTTP and
-over HTTPS. The [link
+over HTTPS. The environment token is scoped to GitHub’s HTTPS origin by
+default. A custom HTTPS origin needs `--trust-api`; HTTP cannot receive
+the environment token. A failed Link paginator reports the same terminal
+error until released. The [link
 checker](../../examples/link-checker/main.lin) checks many links at once, one
 client per task, through `task.lazy_map`, and reports each link as its check
 finishes with `order: .Completion`.

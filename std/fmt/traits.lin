@@ -21,7 +21,9 @@ pub trait Display {
 template impl Display where reflect.components: Display {
     fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         let text_after = match read self {
-            reflect.case => {
+            reflect.case => if reflect.case.has_display {
+                return Display.fmt(reflect.case.display(self), &w)
+            } else {
                 for component in reflect.components {
                     if component.ordinal != 0 && reflect.case.components_named {
                         Writer.write_str(&w, ", {component.name}: ")?

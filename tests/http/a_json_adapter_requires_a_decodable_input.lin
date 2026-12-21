@@ -1,0 +1,14 @@
+import std.http
+
+@derive(Release)
+struct Input { size: UInt64 }
+
+fn wrong(input: Input) -> UInt64 where carries() {
+    input.size
+}
+
+fn main() -> UInt8 {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /", http.json_to_json(wrong)).unwrap()
+    0
+}

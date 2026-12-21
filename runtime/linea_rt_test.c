@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "identity.h"
+
 unsigned long linea_alloc(unsigned long size, unsigned long align);
 void linea_free(unsigned long at, unsigned long size, unsigned long align);
 void linea_set_args(int argc, char **argv);
@@ -499,7 +501,46 @@ static void *claim_identities(void *argument) {
     return NULL;
 }
 
+struct identity_boundary_claim {
+    uint64_t *counter;
+    uint64_t result;
+};
+
+static void *claim_identity_boundary(void *argument) {
+    struct identity_boundary_claim *claim = argument;
+    claim->result = linea_next_identity(claim->counter);
+    return NULL;
+}
+
 static void identities(void) {
+    uint64_t boundary = UINT64_MAX - 1;
+    assert(linea_next_identity(&boundary) == UINT64_MAX);
+    assert(linea_next_identity(&boundary) == 0);
+    assert(linea_next_identity(&boundary) == 0);
+    assert(boundary == UINT64_MAX);
+
+    /* More concurrent claimants than remaining identities: exactly the last
+     * four are issued, no wraparound and no duplicate nonzero result. */
+    uint64_t remaining = UINT64_MAX - 4;
+    pthread_t boundary_threads[8];
+    struct identity_boundary_claim claims[8];
+    for (int i = 0; i < 8; i++) {
+        claims[i] = (struct identity_boundary_claim){ .counter = &remaining };
+        assert(pthread_create(&boundary_threads[i], NULL, claim_identity_boundary,
+                              &claims[i]) == 0);
+    }
+    for (int i = 0; i < 8; i++) assert(pthread_join(boundary_threads[i], NULL) == 0);
+    unsigned issued = 0;
+    for (int i = 0; i < 8; i++) {
+        const uint64_t value = claims[i].result;
+        if (value == 0) continue;
+        ++issued;
+        assert(value >= UINT64_MAX - 3);
+        for (int j = 0; j < i; j++) assert(value != claims[j].result);
+    }
+    assert(issued == 4 && remaining == UINT64_MAX);
+    assert(linea_next_identity(&remaining) == 0);
+
     pthread_t threads[identity_threads];
     uint64_t values[identity_threads * identities_per_thread];
     for (int i = 0; i < identity_threads; i++) {

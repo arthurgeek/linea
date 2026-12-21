@@ -403,13 +403,48 @@ noon: NoColon
 ```
 
 The output is the same as with the written `impl`, because the derive writes
-that `impl` for you. This is what `derive_more`'s `#[derive(From)]` and
-`thiserror`'s `#[from]` do in Rust, except that Linea asks for the conversion by
-the source's type on the enum, not by marking the variant. Write one entry per
-source: `@derive(From[text.ParseError], From[io.IoError])` converts both. Each
-entry is a request. Converting every variant that holds one field would give
+that `impl` for you. Write one entry per source:
+`@derive(From[text.ParseError], From[io.IoError])` converts both. Each entry is
+an explicit request. Converting every variant that holds one field would give
 `TimeError` a `From[Str]` the moment it gained a `Key(Str)` variant, and then a
 `?` on any `Str` error anywhere would convert into it without a word.
+
+You can put that request beside the field instead. `Number(@from
+text.ParseError)` requests the same conversion as `@derive(From[text.ParseError])`.
+The error type still declares which failures it permits.
+
+```linea
+import std.io
+import std.text
+
+@(copyable, derive(Debug))
+enum ConfigError {
+    Number(@from text.ParseError),
+    Missing(Str),
+}
+
+fn port(value: Str) -> Result[UInt16, ConfigError] {
+    .Ok(value.parse[UInt16]()?)
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    match port("8080") {
+        Ok(value) => io.println("Port: {value}")?,
+        Err(error) => io.println("{error:?}")?,
+    }
+    .Ok(0)
+}
+```
+
+```
+Port: 8080
+```
+
+The unmarked `Missing(Str)` can still be constructed explicitly. A new call
+returning a `Str` error cannot use `?` in `port` unless the programmer adds a
+conversion. Two variants holding the same source type still make a wrapping
+conversion ambiguous; use a written implementation when the choice requires
+context. A variant with multiple fields cannot be marked `@from`.
 
 A source that is an array is matched by what its length counts, not by how it
 is written. Here the entry names the length with a constant and the variant
@@ -757,6 +792,44 @@ error[T-Discard]: this expression produces a `Result[(), Str]` that is discarded
 `main` answers with an `io.IoError`, and a `Str` failure does not convert to
 one, so `?` is not offered: the help names the `let _ = … else` the loop above
 already uses.
+
+## Giving a derived error a message
+
+`Display` ordinarily prints an enum variant's name and payload. A variant may
+supply its own message with `@display`. Each placeholder names a payload
+position, starting at zero, and accepts the same format spec as an ordinary
+interpolation. A variant without an annotation keeps its structural display.
+
+```linea
+import std.io
+
+@(copyable, derive(Display, Debug))
+enum ReadError {
+    @display("the file is missing")
+    Missing,
+    @display("invalid byte at offset {0}")
+    Invalid(UInt64),
+    Interrupted,
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(ReadError.Missing)?
+    io.println(ReadError.Invalid(42))?
+    io.println(ReadError.Interrupted)?
+    .Ok(0)
+}
+```
+
+```text
+the file is missing
+invalid byte at offset 42
+Interrupted
+```
+
+Each payload type still implements `Display`, and the compiler checks the
+placeholder positions as part of derivation. `Debug` keeps its structural
+meaning. A handwritten `Display` implementation remains available for messages
+that require computation or conditional formatting.
 
 ## Converting at one call with `map_err`, and reporting from `main`
 
@@ -1751,7 +1824,7 @@ Out of range input refused: true
 | a value that may be missing | `Option[T]`: `.Some(value)` or `.None` |
 | a failure that says why | `Result[T, E]`: `.Ok(value)` or `.Err(error)` |
 | to pass a failure up | `value?` |
-| `?` to wrap another module's error in yours | `@derive(From[TheirError])` on your enum, or `impl From[TheirError] for YourError` |
+| `?` to wrap another module's error in yours | `Variant(@from TheirError)`, `@derive(From[TheirError])` on your enum, or `impl From[TheirError] for YourError` |
 | to wrap the error of one call | `call().map_err(.Variant)?` |
 | to convert with a known destination | `let x: Target = value.into()` |
 | a conversion that may not fit | `impl TryFrom[Source] for Target`, then `value.try_into()` |

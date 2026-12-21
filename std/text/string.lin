@@ -32,10 +32,10 @@ pub struct Utf8Failure[A: Allocator] {
 // A TextError says why appending bytes failed: they were not UTF-8, or the
 // allocator refused the storage. `?` wraps invalid UTF-8 in `TextError.Encoding`
 // and a refused allocation in `TextError.Allocation`.
-@derive(Debug, Release, From[Utf8Error], From[Oom])
+@derive(Debug, Release)
 pub enum TextError {
-    Encoding(Utf8Error),
-    Allocation(Oom),
+    Encoding(@from Utf8Error),
+    Allocation(@from Oom),
 }
 
 impl TextError {

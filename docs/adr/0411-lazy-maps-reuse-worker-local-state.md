@@ -21,7 +21,10 @@ locally and only publishes results through the session.
 
 The sequential policy and allocator-refusal fallback construct a single
 caller-local state lazily, only when there is an item for it. They reuse
-it for subsequent caller-local jobs. An unstarted or empty map constructs
+it for subsequent caller-local jobs. Once constructed, the caller-local
+state occupies one of the policy's worker slots, so the policy bounds the
+number of resource-owning workers regardless of a preparation refusal. An
+unstarted or empty map constructs
 nothing. The scheduler chooses the sequence of items a particular worker
 handles. The result order follows the selected
 `Order` and existing wait-set contract.
@@ -31,7 +34,9 @@ settled when the map finishes. `stop` prevents further pulls, and `release`
 waits for jobs already started and settles both results and workers. A
 successful `finish` or release joins every worker after the started jobs
 finish. A `Result` held as worker state can represent resource construction
-failure, which the transform can report in its owned result values.
+failure, which the transform can report in its owned result values. It is
+retained as that worker's state, so later jobs never implicitly retry its
+factory.
 
 The stateless lazy and collected maps use a factory whose local state is
 unit, and retain the same scheduling and allocation behavior. The new

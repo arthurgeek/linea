@@ -153,11 +153,11 @@ test "two hex digits spell one byte" {
 // hexadecimal digit, at the offset `NotADigit` holds; an odd count of digits
 // (`OddLength`), since each byte is two; or an allocator that refused the
 // storage (`Allocation`). `?` wraps an `Oom` in `Allocation`.
-@(copyable, derive(Equatable, Debug, From[mem.Oom]))
+@(copyable, derive(Equatable, Debug))
 pub enum HexError {
     NotADigit(UInt64),
     OddLength,
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for HexError {

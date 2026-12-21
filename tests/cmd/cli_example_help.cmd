@@ -9,6 +9,15 @@ fetching a page or requiring operands.
   $ linea build "$LINEA_ROOT/examples/github-issues" -o issues
   $ ./issues --help > help
   $ grep -q -- '--pages' help
+  $ grep -q -- '--trust-api' help
+  $ GITHUB_TOKEN=fixture-token ./issues owner/repo --api HTTP://127.0.0.1:1 --trust-api > out 2> err
+  [1]
+  $ test ! -s out && grep -q 'requires an HTTPS API' err
+  $ GITHUB_TOKEN=fixture-token ./issues owner/repo --api https://127.0.0.1:1 > out 2> err
+  [1]
+  $ test ! -s out && grep -q 'use --trust-api' err
+  $ GITHUB_TOKEN=fixture-token ./issues owner/repo --api HTTPS://API.GITHUB.COM:443 --pages 0
+  0 open in owner/repo, 0 pages
   $ ./issues -h > short-help
   $ cmp help short-help
   $ linea build "$LINEA_ROOT/examples/wait_for_service.lin" -o wait_for_service

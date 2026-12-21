@@ -1,0 +1,5 @@
+error[T-Reflection]: derive std.cli.Arguments for this record
+ --> tests/construction_derive/inline_cli_orphan_annotation.lin:1:2
+  |
+1 | @cli.about("No schema consumer.")
+  |  ^^^ CLI metadata has no schema consumer

@@ -987,6 +987,8 @@ fn appendReflectionSelections(
             try appendReflectionItem(gpa, offered, "ordinal", .Field);
             try appendReflectionItem(gpa, offered, "components_named", .Field);
             try appendReflectionItem(gpa, offered, "component_count", .Field);
+            try appendReflectionItem(gpa, offered, "has_display", .Field);
+            if (!context.in_components) try appendReflectionItem(gpa, offered, "display", .Method);
         }
         return true;
     }

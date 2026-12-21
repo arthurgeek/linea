@@ -51,6 +51,7 @@ const node = @import("../syntax/node.zig");
 const constfold = @import("constfold.zig");
 const Constraints = @import("constraints.zig").Constraints;
 const reflection = @import("reflection.zig");
+const cli_annotations = @import("cli_annotations.zig");
 const ComponentLoopPlan = reflection.ComponentLoopPlan;
 const ComponentPlacePlan = reflection.ComponentPlacePlan;
 const MetadataPlan = reflection.MetadataPlan;
@@ -2712,6 +2713,25 @@ pub fn preludeDeclIn(ast: *const Ast, prelude: []const DeclId, name: []const u8)
     return null;
 }
 
+/// Identity of the standard structural Display trait. Name equality alone
+/// cannot distinguish an application trait that happens to use the name.
+pub fn isStandardDisplay(program: *const Program, trait: DeclId) bool {
+    if (trait == .none or program.ast.declTag(trait) != .trait_) return false;
+    const module = program.moduleOf(trait);
+    return program.get(module).library and
+        std.mem.eql(u8, program.modulePath(module), "std.fmt") and
+        std.mem.eql(u8, program.ast.tokenText(program.ast.declName(trait)), "Display");
+}
+
+/// Identity of the standard CLI structural record trait.
+pub fn isStandardArguments(program: *const Program, trait: DeclId) bool {
+    if (trait == .none or program.ast.declTag(trait) != .trait_) return false;
+    const module = program.moduleOf(trait);
+    return program.get(module).library and
+        std.mem.eql(u8, program.modulePath(module), "std.cli") and
+        std.mem.eql(u8, program.ast.tokenText(program.ast.declName(trait)), "Arguments");
+}
+
 test "a prelude declaration is found by its name among the prelude's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4471,6 +4491,7 @@ fn resolveInternal(
     defer undeclared_derive_targets.deinit(gpa);
     // Template identity and derive targets use the source module scopes. No
     // body or exact-domain table is read until expansion has frozen the tree.
+    const from_marker_binding = r.fromMarkerBinding();
     for (program.modules, 0..) |*m, i| {
         // A resumed run read the library's headers with the library.
         if (resumed != null and m.library) continue;
@@ -4501,9 +4522,18 @@ fn resolveInternal(
                         early_bounds_checked.set(d, true);
                     }
                     if (ast.declTag(d) != .newtype) {
-                        for (ast.declFields(d)) |field| try r.useRef(field.written);
+                        for (ast.declFields(d)) |field| {
+                            try r.useRef(field.written);
+                            if (field.default_value != .none) try r.expr(field.default_value);
+                            try r.resolveAnnotationValues(field.annotations);
+                        }
+                        try r.resolveAnnotationValues(ast.declAnnotationRange(d));
                         for (ast.declVariants(d)) |variant| {
-                            for (ast.variantFields(variant)) |field| try r.useRef(field.written);
+                            const fields = ast.variantFields(variant);
+                            for (fields) |field| {
+                                try r.useRef(field.written);
+                                if (field.from_marker != .none) try r.resolveFromMarker(field.from_marker, fields.len, from_marker_binding);
+                            }
                         }
                         try r.reportUnusedTypeParams(d);
                     }
@@ -4543,8 +4573,12 @@ fn resolveInternal(
                                 }
                                 if (sink.error_count != clause_errors) try r.refused_clauses.put(gpa, clause_item, {});
                             }
-                            _ = try r.implTraitRef(trait.ref);
-                            for (ast.typeArgs(trait.ref.args)) |arg| try r.useRef(arg);
+                            // A marker's source type and canonical trait were resolved
+                            // with the payload above, in the same generic environment.
+                            if (!trait.from_marker) {
+                                _ = try r.implTraitRef(trait.ref);
+                                for (ast.typeArgs(trait.ref.args)) |arg| try r.useRef(arg);
+                            }
                         }
                         r.clause_binders = &.{};
                         r.clause_predicates = &.{};
@@ -4593,6 +4627,8 @@ fn resolveInternal(
     }
     if (undeclared_derive_targets.count() != 0) try r.reviseUndeclaredDeriveTargets(&undeclared_derive_targets);
     try r.checkDeriveTemplates(if (resumed) |input| input.prefix.result.expanded.source.ast.declCount() else 0);
+
+    try r.checkDisplayAnnotations(if (resumed) |input| input.prefix.result.expanded.source.ast.declCount() else 0);
 
     // What the tables sized by the syntax covered before expansion: the
     // source program, or the library's expansion a resumed run continues.
@@ -9818,6 +9854,28 @@ const Resolver = struct {
         return self.traitRefReaching(ref, false);
     }
 
+    /// A payload opts into the same conversion trait that `?` consults. A
+    /// module-local trait named From cannot change the marker's meaning.
+    fn fromMarkerBinding(self: *const Resolver) BindingId {
+        const trait = self.libraryTrait("convert", "From") orelse return .none;
+        const binding = self.reachable_at.get(hereKey(self.program.moduleOf(trait), self.ast.tokenName(self.ast.declName(trait)))) orelse unreachable;
+        std.debug.assert(self.bindings.items[binding.index()].decl == trait);
+        return binding;
+    }
+
+    fn resolveFromMarker(self: *Resolver, marker: TokenId, fields: usize, binding: BindingId) !void {
+        if (fields != 1) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "`@from` requires a variant with exactly one payload field", "write a conversion implementation explicitly when other payload fields require context");
+            return;
+        }
+        if (binding == .none) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "`@from` requires the standard library's From trait", "load the standard library to derive its From trait");
+            return;
+        }
+        self.bindings.items[binding.index()].used = true;
+        self.reached(marker, binding);
+    }
+
     /// A qualified name at the end of a trait reference: a trait, or in a
     /// bound, where `aliases` is set, an alias -- which bounds by the function
     /// type it names and is no trait, so it answers `.none` once marked.
@@ -9981,6 +10039,40 @@ const Resolver = struct {
                     "declare `template impl` in the trait's module, or write the implementation by hand",
                     "this trait has no structural template",
                 );
+            }
+        }
+    }
+
+    /// Variant display annotations are consumed only by the standard
+    /// structural Display implementation. Their holes are payload ordinals,
+    /// not unrestricted expressions in declaration scope.
+    fn checkDisplayAnnotations(self: *Resolver, first: usize) !void {
+        for (first..self.ast.declCount()) |i| {
+            const d = DeclId.at(@intCast(i));
+            if (self.ast.declTag(d) != .enum_) continue;
+            var derived_display = false;
+            const range = self.ast.attachedDeriveTraitRange(d);
+            for (self.ast.derive_traits[range.start..range.end]) |entry| {
+                const trait = self.declReachedBy(entry.ref.name);
+                if (isStandardDisplay(self.program, trait)) derived_display = true;
+            }
+            for (self.ast.declVariants(d)) |variant| {
+                if (variant.display_marker == .none) continue;
+                if (!derived_display) try self.sink.addError(.t_derive, self.ast.fileOf(variant.display_marker), self.ast.tokenSpan(variant.display_marker), "this display annotation has no derived Display implementation", "derive the standard library's `Display` trait on the enum");
+                const expression = variant.display;
+                if (expression == .none or self.ast.exprTag(expression) == .err or self.ast.exprTag(expression) == .str_literal) continue;
+                if (self.ast.exprTag(expression) != .interp) {
+                    try self.sink.addError(.t_derive, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this display annotation is not a string literal", "write a string literal with optional payload placeholders");
+                    continue;
+                }
+                for (self.ast.interpolation(expression).pieces, 0..) |piece, index| {
+                    if (index % 2 == 0 or self.ast.exprTag(piece) == .err) continue;
+                    const ordinal = reflection.displayOrdinal(self.ast, piece) orelse {
+                        try self.sink.addError(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "this display placeholder is not a payload ordinal", "use a zero-based decimal payload ordinal, such as `{0}`");
+                        continue;
+                    };
+                    if (ordinal >= self.ast.variantFields(variant).len) try self.sink.addError(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "this display placeholder is outside the variant payload", "name a position carried by this variant");
+                }
             }
         }
     }
@@ -10828,6 +10920,38 @@ const Resolver = struct {
         );
     }
 
+    fn reflectedFieldShape(self: *const Resolver, field: node.Field) reflection.FieldShape {
+        return self.reflectedTypeShape(field.written);
+    }
+
+    fn reflectedTypeShape(self: *const Resolver, written: node.TypeRef) reflection.FieldShape {
+        const binding = self.throughAlias(self.writtenBinding(written.name));
+        if (binding == .none) return .unknown;
+        const held = self.bindings.items[binding.index()];
+        if (held.kind == .builtin_type) return if (held.builtin == .bool_) .boolean else .ordinary;
+        if (held.kind != .declared_type or held.decl == .none) return .unknown;
+        const ast = self.ast;
+        if (preludeDeclIn(ast, self.prelude_decls, "Option") == @as(?DeclId, held.decl)) {
+            const arguments = ast.typeArgs(written.args);
+            if (arguments.len == 1) switch (self.reflectedTypeShape(arguments[0])) {
+                .owned_text => return .optional_text,
+                .payloadless_enum => return .optional_choice,
+                else => {},
+            };
+            return .optional;
+        }
+        const module = self.program.moduleOf(held.decl);
+        if (self.program.get(module).library and
+            std.mem.eql(u8, self.program.modulePath(module), "std.text") and
+            std.mem.eql(u8, ast.tokenText(ast.declName(held.decl)), "String"))
+            return .owned_text;
+        if (ast.declTag(held.decl) != .enum_) return .ordinary;
+        for (ast.declVariants(held.decl)) |variant| {
+            if (ast.variantFields(variant).len != 0) return .ordinary;
+        }
+        return .payloadless_enum;
+    }
+
     fn appendSourceRangeReplacingBindings(
         self: *const Resolver,
         out: *std.ArrayList(u8),
@@ -10858,6 +10982,7 @@ const Resolver = struct {
         const ast = &self.program.ast;
         const arguments = ast.typeArgs(entry.ref.args);
         const start = arguments[index].at;
+        if (entry.from_marker) return .{ .start = start, .end = entry.tokens.end };
         var end = if (index + 1 < arguments.len) arguments[index + 1].at.index() else entry.tokens.end.index();
         while (end > start.index() and ast.tokenTag(TokenId.at(end - 1)).isTrivia()) end -= 1;
         if (end > start.index()) end -= 1;
@@ -11498,6 +11623,38 @@ const Resolver = struct {
         return .{ .start = TokenId.at(start), .end = TokenId.at(end) };
     }
 
+    const SiteConsumer = struct { defaults: bool = false, cli: bool = false };
+
+    fn cliAnnotationToken(self: *const Resolver, range: node.AnnotationRange) TokenId {
+        for (self.ast.siteAnnotations(range)) |annotation| {
+            if (annotation.namespace != .none and std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) return annotation.namespace;
+        }
+        return .none;
+    }
+
+    fn hasUnsettledSiteMetadata(self: *const Resolver, target: DeclId) bool {
+        if (self.ast.declTag(target) != .struct_) return false;
+        if (self.cliAnnotationToken(self.ast.declAnnotationRange(target)) != .none) return true;
+        for (self.ast.declFields(target)) |field| {
+            if (field.default_value != .none or self.cliAnnotationToken(field.annotations) != .none) return true;
+        }
+        return false;
+    }
+
+    fn reportUnconsumedSiteMetadata(self: *Resolver, target: DeclId, consumer: SiteConsumer) !void {
+        if (self.ast.declTag(target) != .struct_) return;
+        var cli_at = self.cliAnnotationToken(self.ast.declAnnotationRange(target));
+        for (self.ast.declFields(target)) |field| {
+            if (cli_at == .none) cli_at = self.cliAnnotationToken(field.annotations);
+            if (!consumer.defaults and field.default_value != .none) {
+                try self.sink.addError(.t_reflection, self.ast.fileOfExpr(field.default_value), self.ast.exprSpan(field.default_value), "derive a structural trait that consumes the field default", "field defaults currently supply derive metadata, not implicit initialization");
+            }
+        }
+        if (!consumer.cli and cli_at != .none) {
+            try self.sink.addError(.t_reflection, self.ast.fileOf(cli_at), self.ast.tokenSpan(cli_at), "derive std.cli.Arguments for this record", "CLI metadata has no schema consumer");
+        }
+    }
+
     /// Expands every derive request the program writes into generated
     /// declarations. A resumed run expands only the application's requests,
     /// after the library's generated declarations `resumed` already holds,
@@ -11521,7 +11678,7 @@ const Resolver = struct {
         for (first_decl..self.program.ast.declCount()) |i| {
             switch (self.program.ast.declTag(DeclId.at(@intCast(i)))) {
                 .template_impl => break,
-                .struct_, .enum_, .newtype => if (self.program.ast.attachedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0) break,
+                .struct_, .enum_, .newtype => if (self.program.ast.attachedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0 or self.hasUnsettledSiteMetadata(DeclId.at(@intCast(i)))) break,
                 .err => if (self.program.ast.refusedDeriveTraitRange(DeclId.at(@intCast(i))).len() != 0) break,
                 else => {},
             }
@@ -11631,6 +11788,8 @@ const Resolver = struct {
 
         // Reports from a recovered entry are dropped before the next entry
         // is read and once every request has expanded.
+        var site_consumers: std.AutoHashMapUnmanaged(DeclId, SiteConsumer) = .empty;
+        defer site_consumers.deinit(self.gpa);
         var before_recovered_entry: ?Sink.Checkpoint = null;
         for (first_decl..self.program.ast.declCount()) |i| {
             const request = DeclId.at(@intCast(i));
@@ -11714,9 +11873,20 @@ const Resolver = struct {
                 }
                 // An argument list the parser found unclosed ends the entry
                 // before its bracket, so there is no complete entry to copy.
-                if (self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
+                if (!entry.from_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
                     self.program.ast.tokenTag(TokenId.at(entry.tokens.end.index() - 1)) != .r_bracket) readable = false;
                 if (!readable) continue;
+                const standard_arguments = isStandardArguments(self.program, trait);
+                if (self.hasUnsettledSiteMetadata(target)) {
+                    const consumer = try site_consumers.getOrPut(self.gpa, target);
+                    if (!consumer.found_existing) consumer.value_ptr.* = .{};
+                    consumer.value_ptr.cli = consumer.value_ptr.cli or standard_arguments;
+                    for (template_plan.reflection_members) |reflected_member| {
+                        for (reflected_member.metadata) |metadata| {
+                            if (metadata.kind == .component_default) consumer.value_ptr.defaults = true;
+                        }
+                    }
+                }
                 const trait_module = self.program.moduleOf(trait);
                 const supported = self.program.moduleOf(template_plan.template) == trait_module;
                 if (!supported) {
@@ -11754,6 +11924,13 @@ const Resolver = struct {
                     }
                 }
                 if (!shape_matches) continue;
+                if (standard_arguments and target_tag == .struct_) {
+                    const fields = self.program.ast.declFields(target);
+                    const shapes = try self.gpa.alloc(reflection.FieldShape, fields.len);
+                    defer self.gpa.free(shapes);
+                    for (shapes, fields) |*shape, field| shape.* = self.reflectedFieldShape(field);
+                    if (!try cli_annotations.validate(self.gpa, &self.program.ast, self.sink, target, shapes)) continue;
+                }
 
                 // A request is for the target's whole family, or for the one
                 // application `for` names. Two applications are two requests,
@@ -11846,14 +12023,18 @@ const Resolver = struct {
                 var component_offsets: std.ArrayList(u32) = .empty;
                 defer component_offsets.deinit(self.gpa);
                 var needs_component_types = false;
+                var needs_component_shapes = false;
                 var checked_newtype = false;
                 for (template_plan.reflection_members) |reflected_member| {
                     if (reflected_member.component_types.len != 0) needs_component_types = true;
+                    for (reflected_member.metadata) |metadata| {
+                        if (metadata.kind == .component_payloadless_enum or metadata.kind == .component_optional or metadata.kind == .component_boolean or metadata.kind == .component_owned_text) needs_component_shapes = true;
+                    }
                     for (reflected_member.constructions) |construction| {
                         if (construction.selector == .checked_newtype) checked_newtype = true;
                     }
                 }
-                if (needs_component_types) switch (target_tag) {
+                if (needs_component_types or needs_component_shapes) switch (target_tag) {
                     .struct_ => {
                         try component_offsets.append(self.gpa, 0);
                         try component_fields.appendSlice(self.gpa, self.program.ast.declFields(target));
@@ -11908,7 +12089,7 @@ const Resolver = struct {
                             try predicate_fields.append(self.gpa, .{ .written = base, .type_end = newtypeBaseEnd(&self.program.ast, target) });
                     }
                 }
-                for (component_fields.items) |field| try copied_ranges.append(self.gpa, .{
+                if (needs_component_types) for (component_fields.items) |field| try copied_ranges.append(self.gpa, .{
                     .start = field.written.at,
                     .end = TokenId.at(field.type_end.index() + 1),
                 });
@@ -11916,6 +12097,20 @@ const Resolver = struct {
                     .start = field.written.at,
                     .end = TokenId.at(field.type_end.index() + 1),
                 });
+                var metadata_ids: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+                defer metadata_ids.deinit(self.gpa);
+                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, target, template_plan.reflection_members, &metadata_ids);
+                const metadata_order = try self.gpa.alloc(ExprId, metadata_ids.count());
+                defer self.gpa.free(metadata_order);
+                var metadata_iterator = metadata_ids.keyIterator();
+                var metadata_index: usize = 0;
+                while (metadata_iterator.next()) |expression| : (metadata_index += 1) metadata_order[metadata_index] = expression.*;
+                std.mem.sort(ExprId, metadata_order, {}, struct {
+                    fn less(_: void, a: ExprId, b: ExprId) bool {
+                        return a.index() < b.index();
+                    }
+                }.less);
+                for (metadata_order) |expression| try copied_ranges.append(self.gpa, self.program.ast.exprTokens(expression));
                 copied: for (copied_ranges.items) |copied_range| {
                     for (copied_range.start.index()..copied_range.end.index()) |token_index| {
                         if (token_index >= self.written.items.len) continue;
@@ -11959,7 +12154,7 @@ const Resolver = struct {
                     for (component_type_text.items) |field_text| self.gpa.free(field_text);
                     component_type_text.deinit(self.gpa);
                 }
-                for (component_fields.items) |field| {
+                if (needs_component_types) for (component_fields.items) |field| {
                     var field_text: std.ArrayList(u8) = .empty;
                     defer field_text.deinit(self.gpa);
                     try self.appendSourceRangeReplacingBindings(&field_text, .{
@@ -11968,6 +12163,25 @@ const Resolver = struct {
                     }, &replacements);
                     const owned = try field_text.toOwnedSlice(self.gpa);
                     component_type_text.append(self.gpa, owned) catch |err| {
+                        self.gpa.free(owned);
+                        return err;
+                    };
+                };
+                const component_shapes = try self.gpa.alloc(reflection.FieldShape, if (needs_component_shapes) component_fields.items.len else 0);
+                defer self.gpa.free(component_shapes);
+                for (component_shapes, component_fields.items[0..component_shapes.len]) |*shape, field| shape.* = self.reflectedFieldShape(field);
+
+                var metadata_expressions: std.ArrayList(reflection.CopiedMetadataExpression) = .empty;
+                defer {
+                    for (metadata_expressions.items) |expression| self.gpa.free(expression.text);
+                    metadata_expressions.deinit(self.gpa);
+                }
+                for (metadata_order) |expression| {
+                    var rendered_expression: std.ArrayList(u8) = .empty;
+                    defer rendered_expression.deinit(self.gpa);
+                    try self.appendSourceRangeReplacingBindings(&rendered_expression, self.program.ast.exprTokens(expression), &replacements);
+                    const owned = try rendered_expression.toOwnedSlice(self.gpa);
+                    metadata_expressions.append(self.gpa, .{ .expression = expression, .text = owned }) catch |err| {
                         self.gpa.free(owned);
                         return err;
                     };
@@ -12184,6 +12398,7 @@ const Resolver = struct {
                 var entry_wraps: std.ArrayList(PendingWrap) = .empty;
                 defer entry_wraps.deinit(self.gpa);
                 var representable = true;
+                var missing_metadata = false;
                 for (imports.items) |import_plan| {
                     try text.appendSlice(self.gpa, "import ");
                     try text.appendSlice(self.gpa, import_plan.syntax);
@@ -12205,7 +12420,13 @@ const Resolver = struct {
                     try text.append(self.gpa, '.');
                 }
                 try text.appendSlice(self.gpa, self.program.ast.tokenText(self.program.ast.declName(trait)));
-                try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
+                if (entry.from_marker) {
+                    try text.append(self.gpa, '[');
+                    try text.appendSlice(self.gpa, template_arguments[0]);
+                    try text.append(self.gpa, ']');
+                } else {
+                    try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
+                }
                 // The last trait of an item with a clause ends where the
                 // clause's keyword begins, after the space between them.
                 while (text.items.len > 0 and std.ascii.isWhitespace(text.items[text.items.len - 1])) text.items.len -= 1;
@@ -12256,9 +12477,16 @@ const Resolver = struct {
                         alias,
                         template_arguments,
                         .{ .offsets = component_offsets.items, .text = component_type_text.items },
+                        metadata_expressions.items,
+                        component_shapes,
                         checked_option_qualifier,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
+                            representable = false;
+                            break;
+                        },
+                        error.MissingAnnotationValue => {
+                            missing_metadata = true;
                             representable = false;
                             break;
                         },
@@ -12307,7 +12535,7 @@ const Resolver = struct {
                     try text.append(self.gpa, '\n');
                 }
                 if (!representable) {
-                    try self.refuseUnsupportedDeriveEntry(entry.ref.name, "the generated implementation exceeds compiler representation limits");
+                    try self.refuseUnsupportedDeriveEntry(entry.ref.name, if (missing_metadata) "a selected metadata expression has no declared value" else "the generated implementation exceeds compiler representation limits");
                     continue;
                 }
                 try text.appendSlice(self.gpa, "}\n");
@@ -12366,6 +12594,11 @@ const Resolver = struct {
             }
         }
         if (before_recovered_entry) |kept| self.sink.restore(kept);
+        for (first_decl..self.program.ast.declCount()) |i| {
+            const target = DeclId.at(@intCast(i));
+            if (!self.hasUnsettledSiteMetadata(target)) continue;
+            try self.reportUnconsumedSiteMetadata(target, site_consumers.get(target) orelse .{});
+        }
 
         var paths: std.ArrayList([]const u8) = .empty;
         defer {
@@ -14939,6 +15172,101 @@ const Resolver = struct {
         return self.targets.items[id.index()] == binder;
     }
 
+    fn resolveAnnotationValues(self: *Resolver, range: node.AnnotationRange) !void {
+        const Key = struct { namespace: StringId, member: StringId };
+        var annotations: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer annotations.deinit(self.gpa);
+        for (self.ast.annotations[range.start..range.end]) |annotation| {
+            if (annotation.namespace == .none) continue;
+            const key = Key{
+                .namespace = self.ast.tokenName(annotation.namespace),
+                .member = if (annotation.name == .none) .none else self.ast.tokenName(annotation.name),
+            };
+            const entered = try annotations.getOrPut(self.gpa, key);
+            if (entered.found_existing) {
+                try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
+            }
+            var arguments: std.AutoHashMapUnmanaged(StringId, void) = .empty;
+            defer arguments.deinit(self.gpa);
+            for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
+                if (argument.value == .none) continue;
+                if (argument.name != .none) {
+                    const seen = try arguments.getOrPut(self.gpa, self.ast.tokenName(argument.name));
+                    if (seen.found_existing) {
+                        try self.reportReflection(argument.value, "write one value per annotation key", "this annotation argument is repeated");
+                    }
+                }
+                // CLI relationships name sibling fields, not lexical values.
+                if (argument.name != .none and self.ast.exprTag(argument.value) == .name_ref and
+                    std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli"))
+                {
+                    const spelling = self.ast.tokenText(argument.name);
+                    if (std.mem.eql(u8, spelling, "conflicts") or std.mem.eql(u8, spelling, "requires") or std.mem.eql(u8, spelling, "together_with")) continue;
+                }
+                try self.expr(argument.value);
+            }
+        }
+    }
+
+    fn annotationSelectorToken(self: *const Resolver, id: ExprId, allow_empty: bool) ?TokenId {
+        if (self.ast.exprTag(id) != .str_literal) return null;
+        const literal = self.ast.exprMain(id);
+        const raw = self.ast.tokenText(literal);
+        if (raw.len < 2) return null;
+        const name = raw[1 .. raw.len - 1];
+        if (name.len == 0) return if (allow_empty) literal else null;
+        if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return null;
+        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return null;
+        return literal;
+    }
+
+    fn reflectionAnnotation(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const call = self.ast.call(id);
+        if (self.ast.exprTag(call.callee) != .field) return false;
+        const receiver = self.ast.unaryOperand(call.callee);
+        const name = self.ast.tokenText(self.ast.exprMain(call.callee));
+        const product = self.isReflectionField(receiver, "product");
+        const component = if (context.active_loop) |loop|
+            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null)
+        else
+            false;
+        if (!product and !component) return false;
+        const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "has_annotation"))
+            if (product) .product_has_annotation else .component_has_annotation
+        else if (std.mem.eql(u8, name, "annotation"))
+            if (product) .product_annotation else .component_annotation
+        else if (std.mem.eql(u8, name, "annotation_count"))
+            if (product) .product_annotation_count else .component_annotation_count
+        else if (component and std.mem.eql(u8, name, "annotation_name"))
+            .component_annotation_name
+        else
+            return false;
+        if (context.target_shape != .struct_ or call.args.len < 2 or call.args.len > 3 or self.ast.callMarked(id)) {
+            try self.reportReflection(id, "select product metadata with two or three literal identifier strings", "annotation access requires a structural product and literal namespace, annotation, optional key");
+            return true;
+        }
+        for (self.ast.callNames(id)) |argument_name| if (argument_name != .none) {
+            try self.reportReflection(id, "pass the literal annotation selector positionally", "annotation selectors have no named arguments");
+            return true;
+        };
+        const namespace = self.annotationSelectorToken(call.args[0], false);
+        const annotation = self.annotationSelectorToken(call.args[1], true);
+        const key: ?TokenId = if (call.args.len == 3) self.annotationSelectorToken(call.args[2], false) else TokenId.none;
+        if (namespace == null or annotation == null or key == null) {
+            try self.reportReflection(id, "write literal identifier names without escapes", "annotation selectors are compile-time names");
+            return true;
+        }
+        if (component) {
+            context.component_receiver = true;
+            defer context.component_receiver = false;
+            try self.expr(receiver);
+        }
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = .{ .namespace = namespace.?, .annotation = annotation.?, .key = key.? } });
+        return true;
+    }
+
     fn reflectionMetadata(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const context = validation.reflection;
@@ -14946,6 +15274,14 @@ const Resolver = struct {
 
         if (self.ast.exprTag(id) == .field) {
             const receiver = self.ast.unaryOperand(id);
+            if (self.isReflectionField(receiver, "product") and std.mem.eql(u8, name, "documentation")) {
+                if (context.target_shape != .struct_) {
+                    try self.reportReflection(id, "read product documentation in a structural product", "this target is not a struct");
+                    return true;
+                }
+                try context.metadata.append(self.gpa, .{ .expression = id, .kind = .product_documentation });
+                return true;
+            }
             const static_case = try self.staticCaseReceiver(receiver);
             if (static_case and std.mem.eql(u8, name, "value")) {
                 try context.constructions.append(self.gpa, .{
@@ -14964,6 +15300,8 @@ const Resolver = struct {
                     .case_lower_name
                 else if (static_case and std.mem.eql(u8, name, "documentation"))
                     .case_documentation
+                else if (!static_case and std.mem.eql(u8, name, "has_display"))
+                    .case_has_display
                 else if (std.mem.eql(u8, name, "ordinal"))
                     .case_ordinal
                 else if (std.mem.eql(u8, name, "components_named"))
@@ -14989,8 +15327,24 @@ const Resolver = struct {
                 .component_documentation
             else if (std.mem.eql(u8, name, "ordinal"))
                 .component_ordinal
+            else if (std.mem.eql(u8, name, "has_default"))
+                .component_has_default
+            else if (std.mem.eql(u8, name, "default"))
+                .component_default
+            else if (std.mem.eql(u8, name, "payloadless_enum"))
+                .component_payloadless_enum
+            else if (std.mem.eql(u8, name, "boolean"))
+                .component_boolean
+            else if (std.mem.eql(u8, name, "owned_text"))
+                .component_owned_text
+            else if (std.mem.eql(u8, name, "optional"))
+                .component_optional
             else
                 return false;
+            if ((kind == .component_has_default or kind == .component_default or kind == .component_payloadless_enum or kind == .component_optional or kind == .component_boolean or kind == .component_owned_text) and context.target_shape != .struct_) {
+                try self.reportReflection(id, "read field defaults in a structural product", "this descriptor has no product field default");
+                return true;
+            }
             context.component_receiver = true;
             try self.expr(receiver);
             context.component_receiver = false;
@@ -15017,7 +15371,12 @@ const Resolver = struct {
         const values = interpolation.pieces.len / 2;
         if (context.metadata.items.len - metadata_start != values) return;
         for (0..values) |value| {
-            if (context.metadata.items[metadata_start + value].expression != interpolation.pieces[2 * value + 1]) return;
+            const descriptor = context.metadata.items[metadata_start + value];
+            if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
+            switch (descriptor.kind) {
+                .case_display, .component_default, .component_annotation, .component_annotation_name, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_owned_text => return,
+                else => {},
+            }
             if (!interpolation.formats[value].eql(.display)) return;
         }
         try context.texts.append(self.gpa, .{ .literal = id, .metadata_start = metadata_start });
@@ -15096,6 +15455,30 @@ const Resolver = struct {
         // own scope and contracts, even when its enclosing recipe is copied.
         return held.kind != .capture and
             !(held.kind == .parameter and held.parameter_owner == .closure);
+    }
+
+    fn reflectionDisplay(self: *Resolver, id: ExprId) !bool {
+        const call = self.ast.call(id);
+        const receiver = self.fieldOver(call.callee, "display") orelse return false;
+        if (!self.isReflectedCase(receiver)) return false;
+        const validation = self.template_validation orelse {
+            try self.reportReflection(id, "use the display template within a structural template", "no reflected case is active");
+            return true;
+        };
+        const context = validation.reflection;
+        for (call.args) |arg| try self.expr(arg);
+        if (call.args.len != 1 or context.active_case_depth == 0 or context.active_loop != null or context.recipe_floor != null) {
+            try self.reportReflection(id, "pass the active reflected subject outside a component loop or recipe", "the case display needs exactly one active reflected subject");
+            return true;
+        }
+        const subject = call.args[0];
+        const binding = self.targets.items[subject.index()];
+        if (std.mem.indexOfScalar(BindingId, context.active_subjects.items, binding) == null) {
+            try self.reportReflection(subject, "name the subject matched by the active `reflect.case`", "this is not an active reflected subject");
+            return true;
+        }
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = .case_display, .subject = binding });
+        return true;
     }
 
     fn reflectionConstruction(self: *Resolver, id: ExprId) !bool {
@@ -16664,6 +17047,8 @@ const Resolver = struct {
             // something callable is a question about the symbol it found, and
             // the checker asks it.
             .call => {
+                if (try self.reflectionDisplay(id)) return;
+                if (try self.reflectionAnnotation(id)) return;
                 if (try self.reflectionConstruction(id)) return;
                 if (try self.reflectionOrdinal(id)) return;
                 if (try self.reflectionWrap(id)) return;

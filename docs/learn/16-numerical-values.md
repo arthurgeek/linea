@@ -335,10 +335,10 @@ import std.io
 import std.num
 import std.testing
 
-@derive(Display, Release, From[gpu.GpuError], From[io.IoError])
+@derive(Display, Release)
 enum ExampleError {
-    Gpu(gpu.GpuError),
-    Output(io.IoError),
+    Gpu(@from gpu.GpuError),
+    Output(@from io.IoError),
 }
 
 fn project(point: [Float32; 2]) -> [Float32; 2] {

@@ -38,6 +38,11 @@ type DatabaseHandle = UInt64
 @(opaque, linear)
 type StatementHandle = UInt64
 
+// Native managed-transaction observation state. Its storage belongs to the
+// exclusive Database loan; the authorizer does not retain its address.
+@(opaque, linear)
+type GuardHandle = UInt64
+
 // `sqlite3_open_v2` writes the new `sqlite3 *` into `database` even when
 // opening fails, so the address arrives as a `UInt64` and is wrapped in
 // `DatabaseHandle` once checked against zero.
@@ -73,7 +78,29 @@ test "the linked sqlite allows a connection per thread" {
 // borrowed from it earlier ends before the call.
 extern fn sqlite3_busy_timeout(database: DatabaseHandle, milliseconds: Int32) -> Int32
 
-extern fn sqlite_shim_guard_transaction(database: DatabaseHandle, enabled: Int32) -> Int32
+extern fn sqlite3_get_autocommit(read database: DatabaseHandle) -> Int32
+
+extern fn sqlite_shim_guard_start(database: DatabaseHandle, inout guard: UInt64) -> Int32
+
+extern fn sqlite_shim_guard_end(database: DatabaseHandle) -> Int32
+
+extern fn sqlite_shim_guard_release(sink guard: GuardHandle)
+
+extern fn sqlite_shim_guard_failure_code(read guard: GuardHandle) -> Int32
+
+extern fn sqlite_shim_guard_failure_message(read guard: GuardHandle) -> ffi.CText where borrows(guard)
+
+extern fn sqlite_shim_guard_exec(database: DatabaseHandle, read guard: GuardHandle, sql: ffi.CText) -> Int32
+
+extern fn sqlite_shim_guard_prepare(read database: DatabaseHandle, read guard: GuardHandle, sql: ffi.Bytes, length: Int32, inout statement: UInt64, inout unused: Int32) -> Int32
+
+extern fn sqlite_shim_guard_step(statement: StatementHandle, read guard: GuardHandle) -> Int32
+
+extern fn sqlite_shim_guard_finalize(sink statement: StatementHandle, read guard: GuardHandle) -> Int32
+
+// The shim uses a negative code outside SQLite's result-code domain when a
+// previous implicit rollback prevents any further statement execution.
+let managed_rollback: Int32 = -100
 
 extern fn sqlite3_exec(database: DatabaseHandle, sql: ffi.CText, callback: UInt64, context: UInt64, message: UInt64) -> Int32
 
@@ -179,6 +206,8 @@ pub enum Error {
     EmptySql,
     SingleThreaded,
     InvalidName,
+    TransactionRolledBack,
+    RecoveryRequired,
 }
 
 impl Display for Error {
@@ -208,6 +237,8 @@ impl Display for Error {
             EmptySql => "the SQL string contains no statement".fmt(&w),
             SingleThreaded => "the linked SQLite was compiled with SQLITE_THREADSAFE=0".fmt(&w),
             InvalidName => "an in-memory database name holds only ASCII letters, digits, `-` and `_`".fmt(&w),
+            TransactionRolledBack => "SQLite already rolled back the managed transaction".fmt(&w),
+            RecoveryRequired => "connection recovery failed; close the database before continuing".fmt(&w),
         }
     }
 }
@@ -250,10 +281,12 @@ pub enum Parameter {
 pub enum TransactionError[E: Release] {
     Begin(Error),
     GuardStart(Error, Option[Error]),
+    GuardStartAndRestore(Error, Error, Option[Error]),
     Body(E, Option[Error]),
     BodyAndGuardEnd(E, Error, Option[Error]),
     GuardEnd(Error, Option[Error]),
     Commit(Error, Option[Error]),
+    Aborted(Error, Option[E], Option[Error]),
 }
 
 // A connection to a SQLite database file, or to one in memory. It must be
@@ -261,6 +294,14 @@ pub enum TransactionError[E: Release] {
 @(opaque, linear)
 struct Database {
     handle: DatabaseHandle,
+    guard: Option[GuardHandle],
+    recovery_required: Bool,
+}
+
+impl Release for GuardHandle {
+    fn release(sink self: Self) {
+        sqlite_shim_guard_release(self)
+    }
 }
 
 // One compiled SQL statement, stepped a row at a time. It must be finished.
@@ -291,7 +332,7 @@ impl Database {
         if address == 0 {
             return .Err(.OutOfMemory)
         }
-        let database = Database { handle = DatabaseHandle(address) }
+        let database = Database { handle = DatabaseHandle(address), guard = .None, recovery_required = false }
         if code != ok {
             let message = database.message()
             database.release()
@@ -385,13 +426,52 @@ impl Database {
     }
 
     fn refused(self: Self, code: Int32) -> Error {
+        if code == managed_rollback {
+            return .TransactionRolledBack
+        }
+        match read self.guard {
+            Some(guard) => {
+                // A finalize can change SQLite's last error. The guard copied
+                // the first implicit rollback's cause before that happened.
+                if sqlite_shim_guard_failure_code(guard) == code {
+                    return .Refused(code, said(sqlite_shim_guard_failure_message(guard)))
+                }
+            },
+            None => (),
+        }
         .Refused(code, self.message())
+    }
+
+    fn ensure_usable(self: Self) -> Result[(), Error] {
+        if self.recovery_required {
+            return .Err(.RecoveryRequired)
+        }
+        match read self.guard {
+            Some(guard) => {
+                if sqlite_shim_guard_failure_code(guard) != ok {
+                    return .Err(.TransactionRolledBack)
+                }
+            },
+            None => (),
+        }
+        .Ok(())
+    }
+
+    // These read-only observations remain available even on a poisoned
+    // connection. All SQL execution and preparation require a usable one.
+    pub fn is_autocommit(self: Self) -> Bool {
+        sqlite3_get_autocommit(self.handle) != 0
+    }
+
+    pub fn requires_recovery(self: Self) -> Bool {
+        self.recovery_required
     }
 
     // Wait up to `milliseconds` when another connection, in this process or
     // another, holds the lock on the database a write needs, instead of
     // failing at once with `SQLITE_BUSY`.
     pub fn wait_when_busy(inout self: Self, milliseconds: Int32) -> Result[(), Error] {
+        self.ensure_usable()?
         let code = sqlite3_busy_timeout(self.handle, milliseconds)
         if code != ok {
             return .Err(self.refused(code))
@@ -408,6 +488,13 @@ impl Database {
     // Run every semicolon-separated SQL statement in `sql`. Parameters are not
     // bound and any result rows are ignored.
     pub fn execute(inout self: Self, sql: Str) -> Result[(), Error] {
+        self.ensure_usable()?
+        &self.execute_sql(sql, guarded: true)
+    }
+
+    // Recovery executes ROLLBACK even if a failed guard restoration poisoned
+    // the connection. The public execution path never bypasses admission.
+    fn execute_sql(inout self: Self, sql: Str, guarded: Bool) -> Result[(), Error] {
         if sql.length() > max_int32_length {
             return .Err(.TooLong)
         }
@@ -417,7 +504,14 @@ impl Database {
                 Allocation(_) => .OutOfMemory,
             })
         }
-        let code = sqlite3_exec(self.handle, script.text(), 0, 0, 0)
+        let code = if guarded {
+            match read self.guard {
+                Some(guard) => sqlite_shim_guard_exec(self.handle, guard, script.text()),
+                None => sqlite3_exec(self.handle, script.text(), 0, 0, 0),
+            }
+        } else {
+            sqlite3_exec(self.handle, script.text(), 0, 0, 0)
+        }
         script.release()
         if code != ok {
             return .Err(self.refused(code))
@@ -439,12 +533,16 @@ impl Database {
     // The statement borrows the database until it is finished; several
     // statements may be open on one database at once.
     pub fn prepare(self: Self, sql: Str) -> Result[Statement, Error] where borrows(.Ok: self) {
+        self.ensure_usable()?
         if sql.length() > max_int32_length {
             return .Err(.TooLong)
         }
         var address: UInt64 = 0
         var unused: Int32 = 0
-        let code = sqlite_shim_prepare(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, &unused)
+        let code = match read self.guard {
+            Some(guard) => sqlite_shim_guard_prepare(self.handle, guard, ffi.bytes(sql), Int32(sql.length()), &address, &unused),
+            None => sqlite_shim_prepare(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, &unused),
+        }
         if code != ok {
             return .Err(self.refused(code))
         }
@@ -465,18 +563,44 @@ impl Database {
     }
 
     // This owns one transaction over the exclusive connection loan. The
-    // connection's authorizer refuses transaction-control SQL in the callback.
-    // Guard and rollback failures are preserved alongside the operation failure.
+    // authorizer denies explicit transaction control and guarded operations
+    // stop after SQLite implicitly rolls back. Cleanup failure poisons the
+    // connection until its owner closes it.
     pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout database: Self) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
         let _ = &self.execute("BEGIN") else |error| {
             return .Err(.Begin(error))
         }
-        let _ = &self.set_transaction_guard(enabled: true) else |error| {
+        let _ = &self.start_guard() else |error| {
+            let restored = &self.end_guard()
             let rollback = &self.rollback_failure()
-            return .Err(.GuardStart(error, rollback))
+            return match restored {
+                Ok(_) => .Err(.GuardStart(error, rollback)),
+                Err(restoration) => .Err(.GuardStartAndRestore(error, restoration, rollback)),
+            }
         }
         let outcome = &body(&self)
-        let _ = &self.set_transaction_guard(enabled: false) else |error| {
+        let aborted = self.first_rollback()
+        let restored = &self.end_guard()
+        match aborted {
+            Some(first) => {
+                let body_error: Option[E] = match outcome {
+                    Ok(value) => {
+                        value.release()
+                        .None
+                    },
+                    Err(error) => .Some(error),
+                }
+                let recovery: Option[Error] = match restored {
+                    Ok(_) => .None,
+                    Err(error) => .Some(error),
+                }
+                // The guard prevented every subsequent statement after the
+                // implicit rollback, so no new transaction could have begun.
+                return .Err(.Aborted(first, body_error, recovery))
+            },
+            None => (),
+        }
+        let _ = restored else |error| {
             let rollback = &self.rollback_failure()
             return match outcome {
                 Ok(value) => {
@@ -495,28 +619,81 @@ impl Database {
             let rollback = &self.rollback_failure()
             return .Err(.Commit(error, rollback))
         }
+        if !self.is_autocommit() {
+            self.recovery_required = true
+            value.release()
+            let rollback = &self.rollback_failure()
+            return .Err(.Commit(.RecoveryRequired, rollback))
+        }
         .Ok(value)
     }
 
-    fn set_transaction_guard(inout self: Self, enabled: Bool) -> Result[(), Error] {
-        let code = sqlite_shim_guard_transaction(
-            self.handle,
-            if enabled {
-                1
-            } else {
-                0
-            },
-        )
+    fn start_guard(inout self: Self) -> Result[(), Error] {
+        var address: UInt64 = 0
+        let code = sqlite_shim_guard_start(self.handle, &address)
+        if address == 0 {
+            return .Err(.OutOfMemory)
+        }
+        let previous = mem.replace(&self.guard, Option.Some(GuardHandle(address)))
+        previous.release()
         if code != ok {
             return .Err(self.refused(code))
         }
         .Ok(())
     }
 
+    fn first_rollback(self: Self) -> Option[Error] {
+        match read self.guard {
+            Some(guard) => {
+                let code = sqlite_shim_guard_failure_code(guard)
+                if code != ok {
+                    return .Some(.Refused(code, said(sqlite_shim_guard_failure_message(guard))))
+                }
+                if self.is_autocommit() {
+                    return .Some(.TransactionRolledBack)
+                }
+                .None
+            },
+            None => .None,
+        }
+    }
+
+    // The guard's observation storage is independent of the authorizer
+    // context, so it can be released even if restoration is refused.
+    // The private fault switch exercises the ambiguous recovery branch.
+    fn end_guard(inout self: Self, refuse: Bool = false) -> Result[(), Error] {
+        let code = if refuse {
+            Int32(23)
+        } else {
+            sqlite_shim_guard_end(self.handle)
+        }
+        let empty: Option[GuardHandle] = .None
+        let previous = mem.replace(&self.guard, empty)
+        previous.release()
+        if code != ok {
+            self.recovery_required = true
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
     fn rollback_failure(inout self: Self) -> Option[Error] {
-        match &self.execute("ROLLBACK") {
-            Ok(_) => .None,
-            Err(error) => .Some(error),
+        // An implicit rollback has already settled the native transaction.
+        if self.is_autocommit() {
+            return .None
+        }
+        match &self.execute_sql("ROLLBACK", guarded: false) {
+            Ok(_) => {
+                if !self.is_autocommit() {
+                    self.recovery_required = true
+                    return .Some(.RecoveryRequired)
+                }
+                .None
+            },
+            Err(error) => {
+                self.recovery_required = true
+                .Some(error)
+            },
         }
     }
 
@@ -740,8 +917,9 @@ impl Database {
     // prepared on, so the compiler refuses `close` while one is still open,
     // and with none open `sqlite3_close_v2` closes the connection at once.
     pub fn close(sink self: Self) {
-        let Database { handle } = self
+        let Database { handle, guard, recovery_required: _ } = self
         let _ = sqlite3_close_v2(handle)
+        guard.release()
     }
 
     test "close consumes the connection once its statements finish" {
@@ -903,7 +1081,11 @@ impl Statement {
     // Advance the statement. Answers `true` when a row is ready to read, and
     // `false` when the statement has finished.
     pub fn step(inout self: Self) -> Result[Bool, Error] {
-        let code = sqlite3_step(self.handle)
+        self.database.ensure_usable()?
+        let code = match read self.database.guard {
+            Some(guard) => sqlite_shim_guard_step(self.handle, guard),
+            None => sqlite3_step(self.handle),
+        }
         if code == row {
             return .Ok(true)
         }
@@ -1235,8 +1417,15 @@ impl Statement {
     // and repeats the result code of the most recent `step`, which `step` and
     // `run` have already reported as `Error`.
     pub fn finish(sink self: Self) {
-        let Statement { handle, database: _ } = self
-        let _ = sqlite3_finalize(handle)
+        let Statement { handle, database } = self
+        match read database.guard {
+            Some(guard) => {
+                let _ = sqlite_shim_guard_finalize(handle, guard)
+            },
+            None => {
+                let _ = sqlite3_finalize(handle)
+            },
+        }
     }
 
     test "finish consumes the statement" {
@@ -1379,4 +1568,219 @@ test "typed bound rows preserve every SQLite storage class and reject coercion" 
     testing.assert(match read wrong { Err(ColumnType(column, expected, actual)) => column == 1 && expected == .Integer && actual == .Text, _ => false }, "typed reader silently cast text to integer")?
     defer let wide: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real, bytes, 0 FROM t", [])
     testing.assert(match read wide { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "extra column was ignored")?
+}
+
+// Check every retained row, including its order and the absence of trailing
+// rows. A count alone would miss a compensating unwanted autocommit write.
+fn expect_managed_rows[let n: UInt64](database: Database, expected: [Int64; n]) -> Result[(), testing.Failure] where carries() {
+    defer var rows = database.prepare("SELECT n FROM t ORDER BY n").unwrap()
+    for read number in expected {
+        testing.assert(&rows.step().unwrap(), "expected a retained row")?
+        testing.assert_eq(rows.integer(0).unwrap(), number, "transaction published an unexpected row")?
+    }
+    testing.assert(!&rows.step().unwrap(), "transaction published an extra row")
+}
+
+fn is_rollback_refusal[T: Release](sink result: Result[T, Error]) -> Bool {
+    match result {
+        Err(TransactionRolledBack) => true,
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn is_recovery_refusal[T: Release](sink result: Result[T, Error]) -> Bool {
+    match result {
+        Err(RecoveryRequired) => true,
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn is_constraint[T: Release](sink result: Result[T, Error], expected: Str) -> Bool {
+    match result {
+        Err(Refused(code, message)) => {
+            let matched = code == 19 && message.view() == expected
+            message.release()
+            matched
+        },
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+}
+
+fn expect_implicit_rollback(sink outcome: Result[(), TransactionError[Error]], message: Str, callback_refused: Bool) -> Result[(), testing.Failure] where carries() {
+    let matched = match outcome {
+        Err(Aborted(first, body, restoration)) => {
+            let failure: Result[(), Error] = .Err(first)
+            let cause = is_constraint(failure, message)
+            let body_matched = if callback_refused {
+                match read body { Some(InvalidName) => true, _ => false }
+            } else {
+                body.is_none()
+            }
+            let restored = restoration.is_none()
+            body.release()
+            restoration.release()
+            cause && body_matched && restored
+        },
+        Err(error) => {
+            error.release()
+            false
+        },
+        Ok(_) => false,
+    }
+    testing.assert(matched, "implicit rollback lost its first cause or callback outcome")
+}
+
+test "managed transaction refuses subsequent writes after caught OR ROLLBACK and remains reusable" {
+    defer var database = Database.open_in_memory("managed_constraint_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        if !is_constraint(&connection.execute("INSERT OR ROLLBACK INTO t VALUES(1); INSERT INTO t VALUES(9)"), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&connection.execute("INSERT INTO t VALUES(4)")) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    testing.assert(database.is_autocommit() && !database.requires_recovery(), "clean implicit rollback poisoned the connection")?
+    expect_managed_rows(database, [Int64(1)])?
+    var reuse = |inout connection: Database| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(5)")
+    }
+    &database.transaction(&reuse).unwrap()
+    &database.execute("SAVEPOINT manual; INSERT INTO t VALUES(6); RELEASE manual").unwrap()
+    expect_managed_rows(database, [Int64(1), 5, 6])
+}
+
+test "managed transaction preserves trigger rollback and independent callback error" {
+    defer var database = Database.open_in_memory("managed_trigger_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1); CREATE TRIGGER refuse BEFORE INSERT ON t WHEN new.n=3 BEGIN SELECT RAISE(ROLLBACK, 'trigger rollback'); END").unwrap()
+    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        if !is_constraint(&connection.execute("INSERT INTO t VALUES(3)"), "trigger rollback") {
+            return .Err(.RecoveryRequired)
+        }
+        if !is_rollback_refusal(connection.prepare("INSERT INTO t VALUES(4)")) {
+            return .Err(.RecoveryRequired)
+        }
+        .Err(.InvalidName)
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "trigger rollback", callback_refused: true)?
+    expect_managed_rows(database, [Int64(1)])?
+    &database.execute("INSERT INTO t VALUES(5)").unwrap()
+    expect_managed_rows(database, [Int64(1), 5])
+}
+
+test "prepared statements cannot step after another statement implicitly rolls back" {
+    defer var database = Database.open_in_memory("managed_prepared_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        defer var bad = connection.prepare("INSERT OR ROLLBACK INTO t VALUES(1)")?
+        defer var later = connection.prepare("INSERT INTO t VALUES(4)")?
+        if !is_constraint(&bad.step(), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&later.step()) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    expect_managed_rows(database, [Int64(1)])
+}
+
+test "bound execution cannot publish writes after implicit rollback" {
+    defer var database = Database.open_in_memory("managed_bound_rollback").unwrap()
+    &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+        &connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(2)])?
+        if !is_constraint(&connection.execute_bound("INSERT OR ROLLBACK INTO t VALUES(?1)", [Parameter.Integer(1)]), "UNIQUE constraint failed: t.n") {
+            return .Err(.InvalidName)
+        }
+        if !is_rollback_refusal(&connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(4)])) {
+            return .Err(.InvalidName)
+        }
+        .Ok(())
+    }
+    expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
+    expect_managed_rows(database, [Int64(1)])
+}
+
+test "caught ABORT and FAIL constraints preserve an active managed transaction" {
+    for command in ["INSERT OR ABORT INTO t VALUES(1)", "INSERT OR FAIL INTO t VALUES(1)"] {
+        defer var database = Database.open_in_memory("managed_non_rollback").unwrap()
+        &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+        var callback = [command] |inout connection: Database| -> Result[(), Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES(2)")?
+            if !is_constraint(&connection.execute(command), "UNIQUE constraint failed: t.n") || connection.is_autocommit() {
+                return .Err(.InvalidName)
+            }
+            &connection.execute("INSERT INTO t VALUES(4)")
+        }
+        &database.transaction(&callback).unwrap()
+        expect_managed_rows(database, [Int64(1), 2, 4])?
+    }
+    .Ok(())
+}
+
+test "failed guard restoration and rollback poison connection until close" {
+    defer var witness = Database.open_in_memory("managed_failed_recovery").unwrap()
+    &witness.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    defer var database = Database.open_in_memory("managed_failed_recovery").unwrap()
+    &database.execute("BEGIN").unwrap()
+    &database.start_guard().unwrap()
+    &database.execute("INSERT INTO t VALUES(2)").unwrap()
+    let restoration = &database.end_guard(refuse: true)
+    let failed_restore = restoration.is_err()
+    restoration.release()
+    let rollback = &database.rollback_failure()
+    let failed_rollback = rollback.is_some()
+    rollback.release()
+    testing.assert(failed_restore && failed_rollback && database.requires_recovery(), "failed cleanup did not poison the connection")?
+    testing.assert(is_recovery_refusal(&database.execute("INSERT INTO t VALUES(4)")), "poisoned connection accepted SQL")?
+    testing.assert(is_recovery_refusal(database.prepare("SELECT n FROM t")), "poisoned connection accepted preparation")?
+    testing.assert(is_recovery_refusal(&database.wait_when_busy(1)), "poisoned connection accepted configuration")?
+    database.close()
+    expect_managed_rows(witness, [Int64(1)])
+}
+
+test "failed rollback alone poisons connection and close settles its native transaction" {
+    defer var witness = Database.open_in_memory("managed_failed_rollback").unwrap()
+    &witness.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    defer var database = Database.open_in_memory("managed_failed_rollback").unwrap()
+    &database.execute("BEGIN").unwrap()
+    &database.start_guard().unwrap()
+    &database.execute("INSERT INTO t VALUES(2)").unwrap()
+    // The authorizer remains installed and refuses the real ROLLBACK.
+    let rollback = &database.rollback_failure()
+    let failed = rollback.is_some()
+    rollback.release()
+    testing.assert(failed && database.requires_recovery(), "failed rollback did not poison the connection")?
+    testing.assert(is_recovery_refusal(&database.execute("INSERT INTO t VALUES(4)")), "poisoned connection accepted a second write")?
+    database.close()
+    expect_managed_rows(witness, [Int64(1)])
 }

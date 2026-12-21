@@ -9,54 +9,49 @@
 // answers as GitHub's API does, such as a GitHub Enterprise host or a local
 // server answering recorded responses. GitHub's API is served over HTTPS,
 // and `http.Client` checks its certificate against the operating system's
-// roots, so the default needs no setup.
+// roots, so the default needs no setup. Custom HTTPS origins require
+// --trust-api before the environment token is sent; HTTP never receives it.
 import std.cli
 import std.env
 import std.http
 import std.io
 
-struct DefaultApi {}
-
-impl cli.ArgumentDefault[Str] for DefaultApi {
-    fn argument_default() -> Str where carries() {
-        "https://api.github.com"
-    }
-}
-
-struct DefaultPages {}
-
-impl cli.ArgumentDefault[UInt64] for DefaultPages {
-    fn argument_default() -> UInt64 where carries() {
-        10
-    }
-}
-
 @derive(Release, cli.Arguments)
+@cli(name: "github-issues", about: "List a GitHub repository's open issues")
 struct Options {
     /// the repository, as owner/name
-    repo: cli.RequiredTextPositional,
+    @cli.positional
+    repo: String,
     /// the API's address
-    api: cli.DefaultTextOption[DefaultApi],
+    @cli(option: "--api")
+    api: String = "https://api.github.com",
     /// the most pages of 100 issues to fetch
-    pages: cli.DefaultOption[UInt64, DefaultPages],
+    @cli(option: "--pages")
+    pages: UInt64 = 10,
+    /// allow GITHUB_TOKEN to be sent to a custom HTTPS API origin
+    @cli(option: "--trust-api")
+    trust_api: Bool = false,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("github-issues", "List a GitHub repository's open issues") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
-    let api = options.api.value.view().trim_ascii()
-    let repo = options.repo.value.view()
+    let api = http.Url.parse(options.api.view()) else |error| {
+        io.eprintln("error: {error}")
+        return 1
+    }
+    let repo = options.repo.view()
+    let token = env.variable("GITHUB_TOKEN")
+    let _ = validate_api_credentials(api, token, trust_api: options.trust_api) else |error| {
+        io.eprintln("error: {error}")
+        return 1
+    }
     // A client keeps the connection to the API open between pages, so every
     // page after the first is fetched without connecting again.
     var client = http.Client.new()
-    let token = env.variable("GITHUB_TOKEN")
-    // Over plain `http` the token crosses the network unencrypted, where
-    // anyone between here and the server can read it.
-    if token.is_some() && api.starts_with("http://") {
-        io.eprintln("warning: GITHUB_TOKEN is sent unencrypted to {api}")
-    }
-    let fetched = fetch_open_issues(&client, api, repo, token, options.pages.value)
+    let fetched = fetch_open_issues_at(&client, api, repo, token, options.pages)
     client.release()
     defer let report = match fetched {
         Ok(report) => report,

@@ -50,10 +50,10 @@ struct Report {
     files: UInt64,
 }
 
-@derive(Display, Release, From[fs.FsError], From[mem.Oom])
+@derive(Display, Release)
 enum MeasureError {
-    Filesystem(fs.FsError),
-    Allocation(mem.Oom),
+    Filesystem(@from fs.FsError),
+    Allocation(@from mem.Oom),
     Overflow,
     AggregationKey,
 }

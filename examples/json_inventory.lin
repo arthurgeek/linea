@@ -20,25 +20,17 @@ import std.testing
 // matching derived `From` implementation. The one written below keeps nothing
 // of a refused allocation.
 @copyable
-@derive(
-    Debug,
-    Release,
-    From[json.ParseFileError],
-    From[json.ParseError],
-    From[json.NumberAccessError],
-    From[json.MutationReason],
-    From[io.IoError],
-)
+@derive(Debug, Release)
 enum InventoryError {
-    File(json.ParseFileError),
-    Json(json.ParseError),
+    File(@from json.ParseFileError),
+    Json(@from json.ParseError),
     Products,
     Product,
-    Units(json.NumberAccessError),
+    Units(@from json.NumberAccessError),
     Overflow,
     Allocation,
-    Mutation(json.MutationReason),
-    Output(io.IoError),
+    Mutation(@from json.MutationReason),
+    Output(@from io.IoError),
 }
 
 // A refused allocation becomes `Allocation`. `mem.Oom` has the one case

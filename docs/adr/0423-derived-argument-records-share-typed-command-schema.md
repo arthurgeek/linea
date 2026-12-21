@@ -8,6 +8,8 @@ Extends [0414](0414-typed-command-fields-share-one-parser.md) and
 Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) and
 [0431](0431-typed-repeated-fields-preserve-command-schema.md).
 
+Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
+
 ## Context
 
 A command with an arguments record has two related operations: constructing a

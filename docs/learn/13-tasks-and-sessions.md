@@ -1764,7 +1764,11 @@ or a scratch buffer. Give `task.lazy_map_with` an operation that takes
 `inout` state and a factory that makes the state. Each worker calls the factory once and
 lends its state to the operation for each item it processes. The state is
 released when the worker ends. In sequential execution or when a worker
-cannot be prepared, one local state serves the caller's items.
+cannot be prepared, one local state serves the caller's items. That state
+occupies one of the same policy slots as the other workers. A factory may
+return a `Result` as its state. A failure belongs to that worker and the
+transform can report it for each item it receives; the scheduler does not
+implicitly retry resource construction.
 
 ```linea
 import std.io

@@ -5,10 +5,10 @@ import std.bench
 import std.io
 import std.mem
 
-@derive(Display, Release, From[io.IoError], From[mem.Oom])
+@derive(Display, Release)
 enum Error {
-    Output(io.IoError),
-    Allocation(mem.Oom),
+    Output(@from io.IoError),
+    Allocation(@from mem.Oom),
 }
 
 fn main() -> Result[UInt8, Error] {

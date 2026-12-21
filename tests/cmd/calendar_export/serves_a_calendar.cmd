@@ -83,7 +83,7 @@ The same derived record supplies shell completions before server startup and
 rejects completion after a malformed supplied typed field.
 
   $ ./calendar --generate-completions zsh calendar | tail -1
-  compdef _linea_complete 'calendar'
+  compdef _linea_63616c656e646172_complete 'calendar'
   $ ./calendar --complete --po | tr '\000' '\n'
   none
   --port

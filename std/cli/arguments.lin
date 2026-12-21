@@ -1,6 +1,8 @@
 import std.env
 import std.io
 import std.mem
+import std.text
+import std.testing
 
 // Declarative argument records use the ordinary typed Command parser.
 // Field types select option or positional behavior; the generated field name
@@ -88,6 +90,20 @@ impl ArgumentInfo for NoArgumentInfo {
     }
 }
 
+/// Typed fixed spellings belong to the canonical option's Field[T].
+/// A descriptor without alias metadata retains its ordinary behavior.
+pub trait ArgumentAliases[T] {
+    fn register_aliases(inout command: ArgumentCommand, field: Field[T]) -> Result[(), CliError] where retains(command: field), carries()
+}
+
+pub struct NoArgumentAliases {}
+
+impl[T] ArgumentAliases[T] for NoArgumentAliases {
+    fn register_aliases(inout _command: ArgumentCommand, _field: Field[T]) -> Result[(), CliError] where retains(_command: _field), carries() {
+        .Ok(())
+    }
+}
+
 pub trait ArgumentDefault[T] {
     fn argument_default() -> T where carries()
 }
@@ -99,15 +115,16 @@ pub trait ArgumentField: Release {
 }
 
 @derive(Release)
-pub struct RequiredOption[T, phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct RequiredOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
 }
 
-impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for RequiredOption[T, I] {
+impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for RequiredOption[T, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
-        let _ = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global)?
+        let field = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -118,16 +135,17 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for RequiredOption[T, I]
 }
 
 @derive(Release)
-pub struct RequiredChoiceOption[T, phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct RequiredChoiceOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
 }
 
-impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for RequiredChoiceOption[T, I] {
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for RequiredChoiceOption[T, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
         let field = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global)?
         &command.choices(field)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -138,15 +156,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 }
 
 @derive(Release)
-pub struct OptionalOption[T, phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct OptionalOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: Option[T],
 }
 
-impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for OptionalOption[T, I] {
+impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for OptionalOption[T, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
-        let _ = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global)?
+        let field = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -157,16 +176,17 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for OptionalOption[T, I]
 }
 
 @derive(Release)
-pub struct OptionalChoiceOption[T, phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct OptionalChoiceOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: Option[T],
 }
 
-impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for OptionalChoiceOption[T, I] {
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for OptionalChoiceOption[T, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
         let field = &command.typed_option[T](copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global)?
         &command.choices(field)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -177,16 +197,17 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 }
 
 @derive(Release)
-pub struct DefaultOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct DefaultOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
     supplied: Bool,
 }
 
-impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo] ArgumentField for DefaultOption[T, D, I] {
+impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultOption[T, D, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
-        let _ = &command.typed_option_default[T](copy(name), copy(info.long).unwrap_or(copy(long)), default: D.argument_default(), about: copy(info.about), short: copy(info.short), global: info.global)?
+        let field = &command.typed_option_default[T](copy(name), copy(info.long).unwrap_or(copy(long)), default: D.argument_default(), about: copy(info.about), short: copy(info.short), global: info.global)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -203,17 +224,18 @@ impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: Argumen
 }
 
 @derive(Release)
-pub struct DefaultChoiceOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentInfo = NoArgumentInfo] {
+pub struct DefaultChoiceOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
     supplied: Bool,
 }
 
-impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo] ArgumentField for DefaultChoiceOption[T, D, I] {
+impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField for DefaultChoiceOption[T, D, I, A] {
     fn register(inout command: ArgumentCommand, name: Str, long: Str) -> Result[(), CliError] where retains(command: name, long), carries() {
         let info = I.details()
         info.option()?
         let field = &command.typed_option_default[T](copy(name), copy(info.long).unwrap_or(copy(long)), default: D.argument_default(), about: copy(info.about), short: copy(info.short), global: info.global)?
         &command.choices(field)?
+        A.register_aliases(&command, field)?
         info.relationships(&command, name)?
         .Ok(())
     }
@@ -511,7 +533,7 @@ impl[I: ArgumentInfo] ArgumentField for RequiredTextOption[I] {
     }
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        .Ok(.{ value = matches.required_option(name)?.to_owned()? })
+        .Ok(.{ value = matches.own_required_option(name)? })
     }
 }
 
@@ -526,11 +548,7 @@ impl[I: ArgumentInfo] ArgumentField for OptionalTextOption[I] {
     }
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        let value: Option[String[mem.SystemAllocator]] = match matches.option(name) {
-            Some(text) => .Some(text.to_owned()?),
-            None => .None,
-        }
-        .Ok(.{ value })
+        .Ok(.{ value = matches.own_option(name)? })
     }
 }
 
@@ -546,7 +564,7 @@ impl[D: ArgumentDefault[Str], I: ArgumentInfo] ArgumentField for DefaultTextOpti
     }
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        .Ok(.{ value = matches.required_option(name)?.to_owned()?, supplied = matches.is_supplied(name) })
+        .Ok(.{ value = matches.own_required_option(name)?, supplied = matches.is_supplied(name) })
     }
 }
 
@@ -691,11 +709,196 @@ pub fn register_argument[F: ArgumentField](inout command: ArgumentCommand, name:
     .Ok(())
 }
 
-template impl Arguments where reflect.target: struct, reflect.components: ArgumentField {
+template impl Arguments where reflect.target: struct {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
+        if reflect.product.has_annotation("cli", "", "name") {
+            describe_inline_command(&command, name: .Some(reflect.product.annotation("cli", "", "name")))
+        }
+        if reflect.product.has_annotation("cli", "about") {
+            describe_inline_command(&command, about: reflect.product.annotation("cli", "about"))
+        } else if reflect.product.has_annotation("cli", "", "about") {
+            describe_inline_command(&command, about: reflect.product.annotation("cli", "", "about"))
+        } else {
+            describe_inline_command(&command, about: reflect.product.documentation)
+        }
         var count = UInt64(0)
         for component in reflect.product.components {
-            register_argument[component.Type](&command, component.name, "--{component.name}", documentation: component.documentation)?
+            if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                let about: Str = if component.has_annotation("cli", "", "about") {
+                    component.annotation("cli", "", "about")
+                } else if component.has_annotation("cli", "option", "about") {
+                    component.annotation("cli", "option", "about")
+                } else if component.has_annotation("cli", "about") {
+                    component.annotation("cli", "about")
+                } else {
+                    component.documentation
+                }
+                if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
+                    if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "positional") == 2 {
+                        let names: [Str; 2] = if component.has_annotation("cli", "", "positional") {
+                            component.annotation("cli", "", "positional")
+                        } else {
+                            component.annotation("cli", "positional")
+                        }
+                        inline_pair[component.Type](&command, names, about)?
+                    } else {
+                        let name: Str = if component.has_annotation("cli", "", "positional") {
+                            component.annotation("cli", "", "positional")
+                        } else if component.annotation_count("cli", "positional") == 1 {
+                            component.annotation("cli", "positional")
+                        } else {
+                            component.name
+                        }
+                        if component.owned_text {
+                            inline_text_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
+                        } else {
+                            let _field = inline_positional[component.Type](&command, name, about: about, identity: component.name)?
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                &command.choices(_field)?
+                            }
+                            if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
+                                inline_range[component.Type](
+                                    &command,
+                                    _field,
+                                    minimum: if component.has_annotation("cli", "", "min") {
+                                        .Some(.{ value = component.annotation("cli", "", "min"), inclusive = true })
+                                    } else if component.has_annotation("cli", "", "min_exclusive") {
+                                        .Some(.{ value = component.annotation("cli", "", "min_exclusive"), inclusive = false })
+                                    } else if component.has_annotation("cli", "positional", "min") {
+                                        .Some(.{ value = component.annotation("cli", "positional", "min"), inclusive = true })
+                                    } else if component.has_annotation("cli", "positional", "min_exclusive") {
+                                        .Some(.{ value = component.annotation("cli", "positional", "min_exclusive"), inclusive = false })
+                                    } else {
+                                        .None
+                                    },
+                                    maximum: if component.has_annotation("cli", "", "max") {
+                                        .Some(.{ value = component.annotation("cli", "", "max"), inclusive = true })
+                                    } else if component.has_annotation("cli", "", "max_exclusive") {
+                                        .Some(.{ value = component.annotation("cli", "", "max_exclusive"), inclusive = false })
+                                    } else if component.has_annotation("cli", "positional", "max") {
+                                        .Some(.{ value = component.annotation("cli", "positional", "max"), inclusive = true })
+                                    } else if component.has_annotation("cli", "positional", "max_exclusive") {
+                                        .Some(.{ value = component.annotation("cli", "positional", "max_exclusive"), inclusive = false })
+                                    } else {
+                                        .None
+                                    },
+                                )?
+                            }
+                        }
+                    }
+                } else {
+                    let long: Str = if component.has_annotation("cli", "", "long") {
+                        component.annotation("cli", "", "long")
+                    } else if component.has_annotation("cli", "", "option") {
+                        component.annotation("cli", "", "option")
+                    } else if component.has_annotation("cli", "option", "long") {
+                        component.annotation("cli", "option", "long")
+                    } else if component.annotation_count("cli", "option") == 1 {
+                        component.annotation("cli", "option")
+                    } else {
+                        "--{component.name}"
+                    }
+                    let short: Option[Str] = if component.has_annotation("cli", "", "short") {
+                        .Some(component.annotation("cli", "", "short"))
+                    } else if component.has_annotation("cli", "option", "short") {
+                        .Some(component.annotation("cli", "option", "short"))
+                    } else {
+                        .None
+                    }
+                    let global: Bool = if component.has_annotation("cli", "", "global") {
+                        component.annotation("cli", "", "global")
+                    } else if component.has_annotation("cli", "option", "global") {
+                        component.annotation("cli", "option", "global")
+                    } else {
+                        false
+                    }
+                    if component.boolean {
+                        let _ = &command.typed_flag(component.name, long, about: about, short: short, global: global)?
+                    } else if component.owned_text {
+                        let default: Option[Str] = if component.has_default && !component.optional {
+                            .Some(component.default)
+                        } else {
+                            .None
+                        }
+                        inline_text_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional && !component.has_default, default: default)?
+                    } else {
+                        let _field = if component.has_default && !component.optional {
+                            &command.typed_option_default[component.Type](component.name, long, default: component.default, about: about, short: short, global: global)?
+                        } else {
+                            inline_option[component.Type](&command, component.name, long, about: about, short: short, global: global)?
+                        }
+                        if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                            &command.choices(_field)?
+                        }
+                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                            inline_range[component.Type](
+                                &command,
+                                _field,
+                                minimum: if component.has_annotation("cli", "", "min") {
+                                    .Some(.{ value = component.annotation("cli", "", "min"), inclusive = true })
+                                } else if component.has_annotation("cli", "", "min_exclusive") {
+                                    .Some(.{ value = component.annotation("cli", "", "min_exclusive"), inclusive = false })
+                                } else if component.has_annotation("cli", "option", "min") {
+                                    .Some(.{ value = component.annotation("cli", "option", "min"), inclusive = true })
+                                } else if component.has_annotation("cli", "option", "min_exclusive") {
+                                    .Some(.{ value = component.annotation("cli", "option", "min_exclusive"), inclusive = false })
+                                } else {
+                                    .None
+                                },
+                                maximum: if component.has_annotation("cli", "", "max") {
+                                    .Some(.{ value = component.annotation("cli", "", "max"), inclusive = true })
+                                } else if component.has_annotation("cli", "", "max_exclusive") {
+                                    .Some(.{ value = component.annotation("cli", "", "max_exclusive"), inclusive = false })
+                                } else if component.has_annotation("cli", "option", "max") {
+                                    .Some(.{ value = component.annotation("cli", "option", "max"), inclusive = true })
+                                } else if component.has_annotation("cli", "option", "max_exclusive") {
+                                    .Some(.{ value = component.annotation("cli", "option", "max_exclusive"), inclusive = false })
+                                } else {
+                                    .None
+                                },
+                            )?
+                        }
+                        if component.has_annotation("cli", "", "aliases") {
+                            inline_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
+                        } else if component.has_annotation("cli", "option", "aliases") {
+                            inline_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                        }
+                    }
+                }
+                inline_relationships(
+                    &command,
+                    component.name,
+                    conflicts: if component.has_annotation("cli", "", "conflicts") {
+                        .Some(component.annotation_name("cli", "", "conflicts"))
+                    } else if component.has_annotation("cli", "option", "conflicts") {
+                        .Some(component.annotation_name("cli", "option", "conflicts"))
+                    } else if component.has_annotation("cli", "positional", "conflicts") {
+                        .Some(component.annotation_name("cli", "positional", "conflicts"))
+                    } else {
+                        .None
+                    },
+                    together: if component.has_annotation("cli", "", "together_with") {
+                        .Some(component.annotation_name("cli", "", "together_with"))
+                    } else if component.has_annotation("cli", "option", "together_with") {
+                        .Some(component.annotation_name("cli", "option", "together_with"))
+                    } else if component.has_annotation("cli", "positional", "together_with") {
+                        .Some(component.annotation_name("cli", "positional", "together_with"))
+                    } else {
+                        .None
+                    },
+                    requires: if component.has_annotation("cli", "", "requires") {
+                        .Some(component.annotation_name("cli", "", "requires"))
+                    } else if component.has_annotation("cli", "option", "requires") {
+                        .Some(component.annotation_name("cli", "option", "requires"))
+                    } else if component.has_annotation("cli", "positional", "requires") {
+                        .Some(component.annotation_name("cli", "positional", "requires"))
+                    } else {
+                        .None
+                    },
+                )?
+            } else {
+                register_argument[component.Type](&command, component.name, "--{component.name}", documentation: component.documentation)?
+            }
             count += 1
         }
         .Ok(count)
@@ -708,7 +911,49 @@ template impl Arguments where reflect.target: struct, reflect.components: Argume
         let decoded: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = &matches.decode_field(component.name)?
+                defer let field: component.Type = if component.has_default || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                    if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
+                        if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "positional") == 2 {
+                            let names: [Str; 2] = if component.has_annotation("cli", "", "positional") {
+                                component.annotation("cli", "", "positional")
+                            } else {
+                                component.annotation("cli", "positional")
+                            }
+                            &matches.inline_pair(names)?
+                        } else {
+                            let name: Str = if component.has_annotation("cli", "", "positional") {
+                                component.annotation("cli", "", "positional")
+                            } else if component.annotation_count("cli", "positional") == 1 {
+                                component.annotation("cli", "positional")
+                            } else {
+                                component.name
+                            }
+                            if component.owned_text {
+                                if component.optional {
+                                    &matches.inline_optional_text(name, positional: true)?
+                                } else {
+                                    &matches.inline_text(name, positional: true)?
+                                }
+                            } else {
+                                &matches.inline_value(name, positional: true)?
+                            }
+                        }
+                    } else if component.boolean {
+                        &matches.inline_flag(component.name)?
+                    } else if component.owned_text {
+                        if component.optional {
+                            &matches.inline_optional_text(component.name)?
+                        } else {
+                            &matches.inline_text(component.name)?
+                        }
+                    } else if component.has_default && !component.optional {
+                        &matches.inline_default(component.name)?
+                    } else {
+                        &matches.inline_value(component.name)?
+                    }
+                } else {
+                    &matches.decode_field(component.name)?
+                }
                 field
             },
             {
@@ -1031,6 +1276,69 @@ pub fn read_arguments[T: Arguments + Release](name: Str, about: Str = "", report
     schema.parse_process(env.args(), report_error: report_error)
 }
 
+/// User-facing program metadata is separate from the record's argument
+/// fields, so existing handwritten Arguments implementations keep working.
+@(copyable, derive(Release))
+pub struct ArgumentMetadataDetails {
+    name: Option[Str],
+    about: Str,
+}
+
+pub trait ArgumentMetadata {
+    fn command_metadata() -> ArgumentMetadataDetails where carries()
+}
+
+default impl[T: Arguments] ArgumentMetadata for T {
+    fn command_metadata() -> ArgumentMetadataDetails where carries() {
+        .{ name = .None, about = "" }
+    }
+}
+
+fn invoked_command_name() -> Str {
+    let raw = env.args().at(0).unwrap_or("command")
+    var segments = raw.split("/").unwrap()
+    var name: Str = "command"
+    for part in &segments {
+        if part.length() > 0 {
+            name = part
+        }
+    }
+    name
+}
+
+/// Construct a reusable parser. Parsing its supplied cursor is
+/// non-terminating and produces either an owned record or help text.
+pub fn argument_schema[T: Arguments + ArgumentMetadata + Release]() -> Result[ArgumentSchema[T], CliError] where carries() {
+    let metadata = T.command_metadata()
+    ArgumentSchema.new(copy(metadata.name).unwrap_or(invoked_command_name()), metadata.about)
+}
+
+/// Process invocation distinguishes a completed CLI action from an
+/// application invocation. A successful help request has status zero,
+/// and is never represented as a failed argument parse.
+@derive(Release)
+pub enum Invocation[T] {
+    Run(T),
+    Exit(UInt8),
+}
+
+pub fn parse[T: Arguments + ArgumentMetadata + Release]() -> Invocation[T] where carries() {
+    let metadata = T.command_metadata()
+    match read_arguments[T](copy(metadata.name).unwrap_or(invoked_command_name()), metadata.about) {
+        Ok(arguments) => .Run(arguments),
+        Err(status) => .Exit(status),
+    }
+}
+
+/// Execute an application only after successful argument decoding. Its
+/// ordinary typed Result is returned to the existing process boundary.
+pub fn run[T: Arguments + ArgumentMetadata + Release, E](application: fn(sink options: T) -> Result[UInt8, E] where carries()) -> Result[UInt8, E] where carries() {
+    match parse[T]() {
+        Run(arguments) => application(arguments),
+        Exit(status) => .Ok(status),
+    }
+}
+
 @derive(Release, Arguments)
 struct CommandRecord[E: Commands + Release] {
     command: Subcommands[E],
@@ -1040,4 +1348,104 @@ pub fn read_commands[E: Commands + Release](name: Str, about: Str = "") -> Resul
     let { command } = read_arguments[CommandRecord[E]](name, about)?
     let { value } = command
     .Ok(value)
+}
+
+// A generated inline field adapter needs only the same descriptor metadata
+// contracts used by ordinary hand-written ArgumentInfo implementations.
+@derive(Release, Equatable, Display, text.Parse, text.Choice)
+enum AliasMode {
+    Cpu,
+    Gpu,
+}
+
+struct AliasModeDefault {}
+
+impl ArgumentDefault[AliasMode] for AliasModeDefault {
+    fn argument_default() -> AliasMode where carries() {
+        .Cpu
+    }
+}
+
+struct AliasModeInfo {}
+
+impl ArgumentInfo for AliasModeInfo {
+    fn details() -> ArgumentDetails where carries() {
+        ArgumentDetails.new(about: "Execution device")
+    }
+}
+
+impl ArgumentAliases[AliasMode] for AliasModeInfo {
+    fn register_aliases(inout command: ArgumentCommand, field: Field[AliasMode]) -> Result[(), CliError] where retains(command: field), carries() {
+        &command.fixed_alias(field, "--cpu", AliasMode.Cpu)?
+        &command.fixed_alias(field, "--gpu", AliasMode.Gpu)
+    }
+}
+
+@derive(Release, Arguments)
+struct AliasModeOptions {
+    device: DefaultChoiceOption[AliasMode, AliasModeDefault, AliasModeInfo, AliasModeInfo],
+}
+
+impl ArgumentMetadata for AliasModeOptions {
+    fn command_metadata() -> ArgumentMetadataDetails where carries() {
+        .{ name = .Some("alias-demo"), about = "Choose a backend." }
+    }
+}
+
+test "typed descriptor aliases share defaults choices and program metadata" {
+    defer let schema = argument_schema[AliasModeOptions]().unwrap()
+    let empty: [Str; 0] = []
+    var initial = ArgCursor.from_slice(empty.as_slice())
+    defer let omitted = schema.parse(&initial).unwrap()
+    testing.assert(match read omitted {
+        Parsed(options) => options.device.value == .Cpu && !options.device.supplied,
+        Help(_) => false,
+    }, "omission lost the typed default")?
+    let supplied = ["--gpu"]
+    var cursor = ArgCursor.from_slice(supplied.as_slice())
+    defer let selected = schema.parse(&cursor).unwrap()
+    testing.assert(match read selected {
+        Parsed(options) => options.device.value == .Gpu && options.device.supplied,
+        Help(_) => false,
+    }, "alias did not decode the declared choice")?
+    let help_args = ["--help"]
+    var help_cursor = ArgCursor.from_slice(help_args.as_slice())
+    defer let result = schema.parse(&help_cursor).unwrap()
+    testing.assert(match read result {
+        Help(help) => help.view().find("alias-demo").is_some() && help.view().find("Choose a backend.").is_some() && help.view().find("--gpu").is_some(),
+        Parsed(_) => false,
+    }, "schema omitted program or alias help")?
+    .Ok(())
+}
+
+@derive(Release, Equatable, Display, text.Parse)
+enum PartialAliasMode {
+    Allowed,
+    Hidden,
+}
+
+impl text.Choice for PartialAliasMode {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries() {
+        if index == 0 {
+            .Some(("allowed", .Allowed))
+        } else {
+            .None
+        }
+    }
+}
+
+test "fixed aliases respect choices independently of declaration order" {
+    defer var before = ArgumentCommand.new("demo")
+    let first = &before.typed_option[PartialAliasMode]("mode", "--mode").unwrap()
+    &before.fixed_alias(first, "--hidden", PartialAliasMode.Hidden).unwrap()
+    testing.assert((&before.choices(first)).is_err(), "choices accepted a hidden earlier alias")?
+    defer var after = ArgumentCommand.new("demo")
+    let second = &after.typed_option[PartialAliasMode]("mode", "--mode").unwrap()
+    &after.choices(second).unwrap()
+    testing.assert((&after.fixed_alias(second, "--hidden", PartialAliasMode.Hidden)).is_err(), "alias accepted an unoffered choice")?
+    &after.fixed_alias(second, "--allowed", PartialAliasMode.Allowed).unwrap()
+    let input = ["--allowed"]
+    var cursor = ArgCursor.from_slice(input.as_slice())
+    defer let parsed = after.parse(&cursor).unwrap()
+    testing.assert(parsed.value(second).unwrap() == PartialAliasMode.Allowed, "accepted choice changed during alias refusal")
 }

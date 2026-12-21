@@ -1,0 +1,14 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--same")
+    first: UInt64 = 1,
+    @cli(option: "--same")
+    second: UInt64 = 2,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { first = 1, second = 2 }
+    0
+}

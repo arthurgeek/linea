@@ -7,6 +7,8 @@ Extended by [0423](0423-derived-argument-records-share-typed-command-schema.md) 
 
 Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md).
 
+Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
+
 ## Context
 
 The command library records a schema independently of the type an application
@@ -19,7 +21,10 @@ Applications repeat validation of independent settings and related arguments.
 Typed declarations extend `Command` and produce opaque `Field[T]` handles.
 A field has the name and category it declared and a process-local identity
 of its command. A lazily claimed, saturating native counter supplies nonzero
-identities without allocation or reuse. A borrow of a mutable command could
+identities without allocation or reuse. Exhaustion returns the reserved zero
+without advancing or wrapping the counter; the command refuses the typed
+field and retains its unclaimed identity. The generic native identity entry
+has the same ABI in CPU-only and GPU-enabled runtimes. A borrow of a mutable command could
 not remain live through subsequent declarations or moving a subcommand into
 its parent. The opaque handle instead remains valid across those operations
 and is checked against the originating command's matches.

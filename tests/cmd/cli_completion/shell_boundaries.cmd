@@ -27,6 +27,10 @@ all adapters. Exercise each installed shell without changing its configuration.
   $ ./probe --generate-completions fish probe > probe.fish
   $ ./probe --generate-completions bash probe > probe.bash
   $ ./probe --generate-completions zsh probe > probe.zsh
+  $ linea build "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/other.lin" -o other
+  $ ./other --generate-completions fish other > other.fish
+  $ ./other --generate-completions bash other > other.bash
+  $ ./other --generate-completions zsh other > other.zsh
   $ touch media-file
   $ if command -v fish >/dev/null 2>&1; then fish --no-config "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/fish.fish"; fi
   $ if test -x /bin/bash; then /bin/bash "$LINEA_ROOT/tests/cmd/fixtures/cli_completion/bash.bash"; fi

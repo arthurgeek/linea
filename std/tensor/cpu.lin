@@ -421,9 +421,9 @@ impl CpuPromote[UInt64] for Int64 {
     }
 }
 
-@derive(Equatable, Display, Debug, Release, From[CpuError])
+@derive(Equatable, Display, Debug, Release)
 pub enum CpuPromotionError {
-    Storage(CpuError),
+    Storage(@from CpuError),
     Inexact(UInt64),
 }
 

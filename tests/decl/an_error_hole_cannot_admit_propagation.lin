@@ -1,0 +1,3 @@
+fn main() -> Result[UInt8, _] {
+    .Ok("7".parse[UInt8]()?)
+}

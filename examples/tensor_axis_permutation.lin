@@ -7,10 +7,10 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[tensor.CpuError], From[IoError])
+@derive(Display, Release)
 enum TransposeError {
-    Cpu(tensor.CpuError),
-    Output(IoError),
+    Cpu(@from tensor.CpuError),
+    Output(@from IoError),
 }
 
 fn transpose[T, S: tensor.PermutationStorage[T]](values: tensor.Matrix[T, S]) -> Result[tensor.Matrix[T, S], S.Error] where carries(.Ok: values) {

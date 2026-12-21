@@ -99,7 +99,10 @@ path         ::= name ("." name)*
 declaration  ::= visibility? "export"? (external | trait | reexport | constant | alias)
                | attribute* visibility? "export"? (function | typedecl) | test | impl | template_impl
 visibility   ::= "pub" | "internal"
-attribute    ::= "@" attribute_item | "@" "(" attribute_item ("," attribute_item)* ","? ")"
+attribute    ::= "@" attribute_item | "@" "(" attribute_item ("," attribute_item)* ","? ")" | site_annotation
+site_annotation ::= "@" name "." name annotation_arguments? | "@" "cli" annotation_arguments
+annotation_arguments ::= "(" (annotation_argument ("," annotation_argument)* ","?)? ")"
+annotation_argument ::= (name (":" | "="))? expression
 attribute_item ::= "opaque" | "linear" | "copyable" | "carrier" | "unshareable" | "shareable" | "derive" generics? "(" derive_item ")"
 derive_item  ::= trait_ref ("," trait_ref)* ","? | clause_item
 clause_item  ::= trait_ref derive_clause | trait_ref "," clause_item
@@ -167,7 +170,7 @@ capture ::= convention? name ("=" expression)?
 convention   ::= "read" | "inout" | "sink"
 
 fields       ::= field ("," field)* ","?
-field        ::= name ":" type_name
+field        ::= site_annotation* name ":" type_name ("=" expression)?
 variants     ::= variant ("," variant)* ","?
 variant      ::= name ("(" type_name ("," type_name)* ","? ")")?
 
@@ -1147,16 +1150,22 @@ construction supplies its payload, as in `Shape.Circle(3)`, using the same form
 as the declaration.
 
 **[S-Struct]** A struct declares a name and a brace-enclosed, comma-separated
-field list. Each field is a name, `:`, and a type. A trailing comma is allowed.
+field list. Each field is a name, `:`, and a type, optionally preceded by site
+metadata and followed by a default expression for a consuming derive. A
+trailing comma is allowed.
 
 A type's braces contain only its representation. A function among its fields
 is diagnosed with a reference to `impl`, where behaviour is declared
-([§3.8](#38-visibility)). A field or variant takes no visibility or attribute
-of its own: the type's reaches its parts. Each such misplaced member is
+([§3.8](#38-visibility)). A field or variant takes no visibility or declaration-policy attribute
+of its own: the type's reaches its parts. Site metadata on a struct field
+is separate from those policy attributes. Each such misplaced member is
 diagnosed where it is written, and the parts after it are still read.
 
 **[S-Field]** A field requires a name and an explicit type; there is no
-initialiser from which to infer one.
+initializer from which to infer one. A field default written with `=`
+provides metadata to a structural template. It does not change the
+construction rules of struct literals. An unconsumed field default is
+[T-Reflection].
 
 **[S-Mutation]** A place passed to an `inout` parameter must carry `&`; an
 argument to a `read` or `sink` parameter must not. A value that is not a place,
@@ -3681,7 +3690,7 @@ supertraits must take no type arguments; a generic direct supertrait is rejected
 once here. The predicate checks provenance. It neither requests a new
 implementation nor adds a bound to the generated header.
 
-Declaration attributes form a closed set. `@opaque`, `@linear`, `@copyable`,
+Declaration-policy attributes form a closed set. Site annotations carry separate metadata and do not declare a policy. `@opaque`, `@linear`, `@copyable`,
 `@carrier`, `@unshareable`, `@shareable`, and `@derive(Traits...)` may be written separately or
 as items of one `@(...)` group. Every group precedes the struct, enum, or
 newtype it modifies, before ordinary visibility. An empty group, unknown item,
@@ -3779,6 +3788,22 @@ the rules of ordinary implementations: two that are one implementation are
 request for every application does with a request, or a written
 implementation, for one.
 
+An enum variant may carry `@display("…")` immediately before its name.
+The enum must derive the standard library's `Display` trait, and each
+variant has at most one annotation. Its format is a quoted string or an
+interpolated literal. Each hole is a zero-based decimal payload ordinal,
+optionally followed by an ordinary interpolation format spec. It names a
+field of that variant, so a missing ordinal or an arbitrary expression is
+[T-Derive] at the hole. A payload-free variant permits a literal message
+with no holes. The existing structural requirement that every component
+implements `Display` applies to annotated variants too; any additional
+format requirement is checked as an ordinary interpolation. An annotation
+without an applicable `Display` derive is [T-Derive] at the annotation.
+The derived member observes the variant's payload through its ordinary
+read pattern, renders the message through the supplied writer and preserves
+the writer's failure. Variants without an annotation retain structural
+formatting. `Debug` continues to show the variant's structure and payload.
+
 `@derive(From[S])` on an enum requests the implementation `From[S]` for it that
 wraps the source in the one variant whose only field has type `S`
 (`std.convert` declares the template with `reflect.wrap`). The entry names the
@@ -3786,7 +3811,15 @@ source, so no variant converts without being named, and each entry names one
 conversion: two entries of one source are refused as two implementations of one
 key are. A struct or newtype target, a source no variant holds, and a source two
 variants hold are [T-Derive] at the entry; a conversion that does more than wrap
-is written as an `impl`. The source is a written type and is held to what any
+is written as an `impl`. A variant may alternatively write `Variant(@from S)`:
+the marker requests the ordinary attached derive for the standard library's
+`From[S]` trait, in the same generic environment as the enum declaration.
+A local trait with that name does not change the marker's meaning. The marked
+variant must have exactly one payload field ([T-Derive]); even if another
+variant holding the same type is unmarked, source selection is still ambiguous.
+The existing implementation coherence rules also reject a duplicate explicit
+derive or overlapping written conversion. An unmarked payload alone introduces
+no implementation. The source is a written type and is held to what any
 written type is held to, whether or not a variant holds it: a source refused as
 a type, such as an array whose length is not a count ([T-ArraySize]), is
 reported as that, once, and not as a missing variant. That holds for every
@@ -3977,15 +4010,54 @@ metadata are substituted before the ordinary generated call is checked.
 Inside an active case, `reflect.case.name`, `reflect.case.ordinal`,
 `reflect.case.components_named` and `reflect.case.component_count` are
 respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
-`component.name` and `component.ordinal` are a `Str` and `UInt64`. Struct
+`component.name` and `component.ordinal` are a `Str` and `UInt64`. Inside an
+active case, `reflect.case.has_display` is a `Bool` descriptor that says
+whether the selected enum variant carries a display annotation.
+`reflect.case.display(subject)` expands to the annotation's literal or
+ordinary interpolation using the selected case's bound payload places.
+It takes the active named subject outside a component loop or recipe.
+An unannotated case yields empty text. The operation is an ordinary value
+in the generated body, not a compile-time text descriptor. Struct
 component names are field names; positional enum and newtype components use
 the decimal spelling of their ordinal. A component descriptor also exposes
 `component.documentation` as a `Str`. A static enum case descriptor exposes
 `variant.documentation` as a `Str`. These denote the text of the consecutive
 `///` comment tokens immediately preceding the name, stripped of their marker
 and one optional separating space, joined with a newline. Whitespace between
-tokens does not change that association. Any other token interrupts it.
-An undocumented name or positional component yields the empty string.
+tokens does not change that association. A display annotation before an enum variant allows an immediately preceding
+documentation comment to describe the variant as well. Any other token
+interrupts the association. An undocumented name or positional component
+yields the empty string.
+
+Type-only product components and product construction recipes expose
+`component.has_default` as a Bool and `component.default` as the field's
+written expression. The latter requires a declared default. They expose
+`component.optional`, `component.boolean`, `component.owned_text` and
+`component.payloadless_enum` for the corresponding resolved structural
+shapes, including canonical String and an Option of String or a
+payload-free enum where appropriate. A product exposes
+`reflect.product.documentation` as its declaration's documentation.
+
+A site annotation has a namespace, optional member name and positional or
+named expression arguments. A namespace and member are unique on their site;
+named argument keys are unique. A type-only product or component selects
+metadata with `has_annotation(namespace, member, key?)`,
+`annotation(namespace, member, key?)` or `annotation_count(namespace, member,
+key?)`. The selector strings are identifier spellings known to expansion.
+The empty member name selects shorthand metadata. An absent key selects the
+annotation itself for presence and its positional argument for value access.
+Count is zero for no matching argument, one for a scalar expression and the
+element count for an array or tuple literal. Value access to absent metadata
+is refused. `component.annotation_name` instead reads a name or string,
+including the structural sibling names used in CLI relationships.
+
+Copied defaults and annotation expressions retain source bindings through
+expansion and are checked as ordinary generated expressions. The descriptor
+has no runtime representation. Struct-level CLI metadata and field CLI
+metadata require the canonical `std.cli.Arguments` derive. It checks literal
+schema spellings and statically decidable range contradictions, then emits
+ordinary typed registration and decoding calls. A field's documentation
+may precede its site annotations. These rules extend ADR 0443.
 
 An interpolated literal whose every value is a descriptor written without a
 format spec is the plain `Str` literal it spells: each value is written as

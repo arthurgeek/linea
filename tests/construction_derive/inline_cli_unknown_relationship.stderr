@@ -1,0 +1,5 @@
+error[T-Derive]: CLI relationship must name a different declared field
+ --> tests/construction_derive/inline_cli_unknown_relationship.lin:5:39
+  |
+5 |     @cli(option: "--steps", requires: missing)
+  |                                       ^^^^^^^ unknown or self-dependent argument

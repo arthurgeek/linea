@@ -43,7 +43,11 @@ the adapter completes the value and restores the attachment without mistaking
 it for a path. A pending duplicate nonrepeatable option offers no value. Both names are reserved only when a command opts in and leaves them
 unclaimed in its schema. The ordinary parser and report exit statuses keep
 their existing contracts. Schema strings used in shell registration are quoted
-for that shell. Leading-dash executable names require an explicit path;
+for that shell. Each executable's adapter and helper functions have their
+own namespace, formed by hex-encoding the exact executable-name bytes.
+Loading a completion for a different executable cannot overwrite those
+functions; regenerating the same executable's script replaces its own
+registration. Leading-dash executable names require an explicit path;
 Zsh registrations containing `=` are refused because `compdef` interprets
 them as command-to-service mappings. Fish uses non-evaluating tokenized reads of the literal command line, keeping
 embedded newlines in a single word; a candidate containing a control separator

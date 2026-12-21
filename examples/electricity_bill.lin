@@ -17,11 +17,11 @@ let cents_per_kwh: UInt64 = 23
 // Debug let the tests compare whole results with `testing.assert_eq`.
 // `From[text.ParseError]` derives the conversion that wraps a meter number's
 // parse error in `MeterNumber`, so `?` converts it.
-@(copyable, derive(Equatable, Debug, From[text.ParseError]))
+@(copyable, derive(Equatable, Debug))
 enum BillError {
     Document(json.ParseError),
     Reading(json.DecodeReason),
-    MeterNumber(text.ParseError),
+    MeterNumber(@from text.ParseError),
     Allocation,
     RunsBackward,
     Overflow,

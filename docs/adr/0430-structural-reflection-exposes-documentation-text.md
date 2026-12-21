@@ -8,6 +8,8 @@ Extends [0419](0419-type-only-product-components-expand-without-a-subject.md),
 
 Extended by [0431](0431-typed-repeated-fields-preserve-command-schema.md).
 
+Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
+
 ## Context
 
 A derived command can register its typed fields and enum cases without

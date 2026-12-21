@@ -4,6 +4,8 @@ Status: Accepted — 2026-12-20
 
 Refines [0431](0431-typed-repeated-fields-preserve-command-schema.md).
 
+Extended by [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
+
 ## Context
 
 An argument record may name a field `port` while exposing `PORT` in help and

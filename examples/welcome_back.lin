@@ -116,14 +116,13 @@ fn main() -> UInt8 {
 // function answers with the router or with the reason, and releases the
 // router it could not finish.
 fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    var router: http.Router[()] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+    defer var router: http.Router[()] = http.Router.new()
+    routes(&router)?
+    .Ok(router)
+}
+
+fn announce(address: net.Address) {
+    io.eprintln("listening on http://127.0.0.1:{address.port}")
 }
 
 fn serve(port: UInt16) -> UInt8 {
@@ -132,11 +131,11 @@ fn serve(port: UInt16) -> UInt8 {
         io.eprintln("{error}")
         return 1
     }
-    io.eprintln("listening on http://127.0.0.1:{port}")
     // Each serving task builds its own router with `serving_router`, and a
     // task whose router is refused ends serving before a connection is
     // accepted.
-    let _ = http.listen_and_serve(net.Address.loopback(port), serving_router, on: execution) else |error| {
+    let make = || serving_router().map(|sink router: http.Router[()]| http.on_listening(router, announce))
+    let _ = http.listen_and_serve(net.Address.loopback(port), make, on: execution) else |error| {
         io.eprintln("{error}")
         return 1
     }

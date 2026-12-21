@@ -15,11 +15,11 @@ type CText = UInt64
 
 // Why C's text could not be copied: C answered a null pointer, the bytes are
 // not UTF-8, or the allocator refused the copy.
-@derive(Debug, Release, From[text.Utf8Error], From[mem.Oom])
+@derive(Debug, Release)
 pub enum CTextError {
     Null,
-    Encoding(text.Utf8Error),
-    Allocation(mem.Oom),
+    Encoding(@from text.Utf8Error),
+    Allocation(@from mem.Oom),
 }
 
 // Copy `length` bytes from the C address `at` into storage from `allocator`.

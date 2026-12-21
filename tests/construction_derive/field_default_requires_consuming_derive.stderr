@@ -1,0 +1,5 @@
+error[T-Reflection]: derive a structural trait that consumes the field default
+ --> tests/construction_derive/field_default_requires_consuming_derive.lin:2:21
+  |
+2 |     steps: UInt64 = 150,
+  |                     ^^^ field defaults currently supply derive metadata, not implicit initialization

@@ -118,13 +118,13 @@ executable name lets a completion script register the name this test built.
 
   $ ./units --generate-completions fish units > units.fish
   $ tail -n 1 units.fish
-  complete -c 'units' -f -a '(__linea_complete)'
+  complete -c 'units' -f -a '(__linea_756e697473_complete)'
   $ ./units --generate-completions bash units > units.bash
   $ tail -n 1 units.bash
-  complete -o filenames -F _linea_complete -- 'units'
+  complete -o filenames -F _linea_756e697473_complete -- 'units'
   $ ./units --generate-completions zsh units > units.zsh
   $ tail -n 1 units.zsh
-  compdef _linea_complete 'units'
+  compdef _linea_756e697473_complete 'units'
   $ ./units --complete le | tr '\000' '\n'
   none
   length

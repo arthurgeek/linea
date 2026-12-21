@@ -89,12 +89,14 @@ pub struct Report {
 // repository that does not exist or that the token cannot see, `403` once
 // the rate limit is spent), or a page was not the JSON list of issues the API
 // documents.
-@(copyable, derive(Debug, Release, From[http.ClientError], From[mem.Oom]))
+@(copyable, derive(Debug, Release))
 pub enum FetchError {
-    Request(http.ClientError),
-    Allocation(mem.Oom),
+    Request(@from http.ClientError),
+    Allocation(@from mem.Oom),
     Status(UInt16),
     NotIssues,
+    PlaintextCredential,
+    UntrustedCredentialOrigin,
 }
 
 impl Display for FetchError {
@@ -104,6 +106,8 @@ impl Display for FetchError {
             Allocation(error) => error.fmt(&w),
             Status(code) => "GitHub answered {code}".fmt(&w),
             NotIssues => &w.write_str("GitHub answered something other than a list of issues"),
+            PlaintextCredential => &w.write_str("GITHUB_TOKEN requires an HTTPS API"),
+            UntrustedCredentialOrigin => &w.write_str("use --trust-api to authorize GITHUB_TOKEN for this custom HTTPS origin"),
         }
     }
 }
@@ -116,28 +120,65 @@ let max_page_bytes: UInt64 = 4194304
 // of its body.
 let page_seconds: UInt64 = 30
 
+// The ambient environment token is authorized for GitHub's HTTPS origin.
+// An explicitly trusted custom origin must also use HTTPS.
+fn validate_api_credentials(api: http.Url, token: Option[Str], trust_api: Bool = false) -> Result[(), FetchError] {
+    if token.is_some() {
+        if !api.is_https() {
+            return .Err(.PlaintextCredential)
+        }
+        let github = http.Url.parse("https://api.github.com").unwrap().origin()
+        if api.origin() != github && !trust_api {
+            return .Err(.UntrustedCredentialOrigin)
+        }
+    }
+    .Ok(())
+}
+
+test "ambient GitHub credentials require HTTPS and a trusted origin" {
+    let token = Option.Some("fixture-token")
+    for read address in ["http://api.github.com", "HTTP://api.github.com", "Http://localhost:8080"] {
+        let refused = validate_api_credentials(http.Url.parse(address).unwrap(), token, trust_api: true)
+        testing.assert(match refused { Err(PlaintextCredential) => true, _ => false }, "plaintext credentials were accepted")?
+    }
+    testing.assert(validate_api_credentials(http.Url.parse("HTTPS://API.GITHUB.COM:443").unwrap(), token).is_ok(), "the GitHub origin was refused")?
+    let alternate = http.Url.parse("https://api.github.com:444").unwrap()
+    testing.assert(match validate_api_credentials(alternate, token) { Err(UntrustedCredentialOrigin) => true, _ => false }, "an alternate port was implicitly trusted")?
+    let enterprise = http.Url.parse("https://enterprise.example.test/api").unwrap()
+    testing.assert(match validate_api_credentials(enterprise, token) { Err(UntrustedCredentialOrigin) => true, _ => false }, "a custom origin was implicitly trusted")?
+    testing.assert(validate_api_credentials(enterprise, token, trust_api: true).is_ok(), "a trusted HTTPS origin was refused")?
+    testing.assert(validate_api_credentials(http.Url.parse("HTTP://localhost:8080").unwrap(), .None).is_ok(), "an unauthenticated fixture was refused")
+}
+
 // Fetch the open issues of `repo` (`owner/name`) from the API at `api`, at
-// most `max_pages` pages of 100, sending `token` as a bearer token when
-// there is one. Each page's `Link` header names the next.
+// most `max_pages` pages of 100, sending an explicit token only over HTTPS
+// on that origin. Each page's `Link` header names the next.
 pub fn fetch_open_issues(inout client: http.Client, api: Str, repo: Str, token: Option[Str], max_pages: UInt64) -> Result[Report, FetchError] {
+    let base = http.Url.parse(api) else |error| {
+        return .Err(.Request(.Url(error)))
+    }
+    fetch_open_issues_at(&client, base, repo, token, max_pages)
+}
+
+fn fetch_open_issues_at(inout client: http.Client, base: http.Url, repo: Str, token: Option[Str], max_pages: UInt64, allow_plaintext: Bool = false) -> Result[Report, FetchError] {
+    if token.is_some() && !base.is_https() && !allow_plaintext {
+        return .Err(.PlaintextCredential)
+    }
     let (owner, name) = repo.split_once("/") else {
         return .Err(.Request(.InvalidRequest))
     }
     if name.find("/").is_some() {
         return .Err(.Request(.InvalidRequest))
     }
-    let base = http.Url.parse(api) else |error| {
-        return .Err(.Request(.Url(error)))
-    }
     let origin = base.origin()
-    defer let first = http.ClientRequest.new("GET", api)?.with_path_segment("repos")?.with_path_segment(owner)?.with_path_segment(name)?.with_path_segment("issues")?.with_query("state", "open")?.with_query("per_page", 100)?
+    defer let first = http.ClientRequest.new("GET", base)?.with_path_segments(["repos", owner, name, "issues"].as_slice())?.with_query("state", "open")?.with_query("per_page", 100)?
     defer var pages = http.LinkPages.new(first.url(), max_pages)?
     defer var report = Report { issues = mem.Vec.new(), pages = 0, remaining = .None, resets_at = .None }
-    // The CLI warns before an explicitly selected HTTP API sends credentials.
-    // The scoped builder adds them only for the API origin, even if the
-    // pages lead away from it and then return.
-    let prepare = [origin, token] |url: Str| -> Result[http.ClientRequest, http.ClientError] {
-        http.ClientRequest.new("GET", url)?.with_header("User-Agent", "linea-github-issues")?.with_header("Accept", "application/vnd.github+json")?.with_header("X-GitHub-Api-Version", "2022-11-28")?.with_scoped_bearer(origin, token, allow_plaintext: true)
+    // The scoped builder adds credentials only for the API origin, even
+    // if the pages lead away from it and then return. Plaintext opt-in is
+    // used only by the private recorded-response fixture.
+    let prepare = [origin, token, allow_plaintext] |url: Str| -> Result[http.ClientRequest, http.ClientError] {
+        http.ClientRequest.new("GET", url)?.with_header("User-Agent", "linea-github-issues")?.with_header("Accept", "application/vnd.github+json")?.with_header("X-GitHub-Api-Version", "2022-11-28")?.with_scoped_bearer(origin, token, allow_plaintext: allow_plaintext)
     }
     while true {
         let response = &pages.next(&client, prepare, deadline: time.Deadline.after(time.Duration.from_seconds(page_seconds)))? else {
@@ -205,6 +246,13 @@ test "the open issues are fetched over HTTPS from recorded responses" {
     .Ok(())
 }
 
+test "authenticated plaintext fetch is refused before opening a response" {
+    defer var client = http.Client.new()
+    defer let refused = fetch_open_issues(&client, "HTTP://127.0.0.1:1", "linea-lang/linea", .Some("fixture-token"), max_pages: 1)
+    testing.assert(match read refused { Err(PlaintextCredential) => true, _ => false }, "plaintext credentials reached the network")?
+    testing.assert_eq(client.outstanding(), UInt64(0), "a refused credential opened a response")
+}
+
 test "pagination stops at zero, one and the limit of a Link cycle" {
     defer var client = http.Client.new()
     defer let empty = fetch_open_issues(&client, "http://127.0.0.1:1", "linea-lang/linea", .None, max_pages: 0).unwrap()
@@ -269,7 +317,8 @@ fn fetched_from_recording(token: Option[Str], secure: Bool, max_pages: UInt64 = 
             } else {
                 .None
             }
-            let fetched = fetch_open_issues(&client, api.view(), "linea-lang/linea", sent, max_pages: max_pages)
+            let base = http.Url.parse(api.view()).unwrap()
+            let fetched = fetch_open_issues_at(&client, base, "linea-lang/linea", sent, max_pages: max_pages, allow_plaintext: !secure)
             api.release()
             secret.release()
             client.release()

@@ -103,16 +103,23 @@ impl[P: Allocator] RequestBody[P] {
         }
     }
 
+    // Read the canonical body admission or the first stream failure without
+    // allocating the body's storage. A rejected length takes precedence over
+    // the handler's media-type checks.
+    fn check_admission(self: Self) -> Result[(), Error[P]] where carries() {
+        match read self.failure {
+            Some(error) => .Err(copy(error).into()),
+            None => .Ok(()),
+        }
+    }
+
     // Materialize the remaining stream once into the request arena. Repeated
     // materialization reads the cache, and never reads into the next request.
     fn prepare(inout self: Self) -> Result[(), Error[P]] where carries(), retains(self: self) {
         if self.cache.is_some() {
             return .Ok(())
         }
-        match read self.failure {
-            Some(error) => return .Err(copy(error).into()),
-            None => {},
-        }
+        self.check_admission()?
         let length = self.remaining
         let payload: Vec[UInt8, mem.Handle[P]] = if length == 0 {
             Vec.new_in(self.memory)

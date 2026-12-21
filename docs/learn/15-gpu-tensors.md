@@ -534,11 +534,11 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[tensor.CpuError], From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum PipelineError {
-    Cpu(tensor.CpuError),
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Cpu(@from tensor.CpuError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
 fn scale(value: Float32, factor: Float32) -> Float32 {
@@ -1021,10 +1021,10 @@ import std.testing
 use io.IoError
 use io.println
 
-@derive(Display, Release, From[gpu.GpuError], From[IoError])
+@derive(Display, Release)
 enum MatrixError {
-    Gpu(gpu.GpuError),
-    Output(IoError),
+    Gpu(@from gpu.GpuError),
+    Output(@from IoError),
 }
 
 fn half(value: Float32) -> Float32 {

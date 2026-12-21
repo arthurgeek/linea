@@ -1,0 +1,10 @@
+error[T-Derive]: `Failure` has two variants wrapping `Missing`
+ --> tests/derive_from/from_marker_refuses_ambiguous_source.lin:6:13
+  |
+6 |     Absent(@from Missing),
+  |     ------ this variant holds the source's type
+  |             ^^^^^^^^^^^^ the conversion would wrap the source in either variant
+7 |     Lost(Missing),
+  |     ---- this variant holds the source's type
+  |
+  = help: write the conversion by hand, or give each variant its own type

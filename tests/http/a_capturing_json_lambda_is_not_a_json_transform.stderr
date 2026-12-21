@@ -1,0 +1,14 @@
+error[T-Bound]: `F` requires `JsonTransform`, and `<closure>` does not implement it
+ --> tests/http/a_capturing_json_lambda_is_not_a_json_transform.lin:6:34
+  |
+6 |     &router.route("POST /", http.json_to_json([amount] |input: UInt64| input % amount)).unwrap()
+  |                                  ^^^^^^^^^^^^ no `impl` can name `<closure>`; pass a value whose type implements it
+  |
+  = help: a closure's type is its own, so it matches none of the callable types `JsonTransform` is implemented for; pass a named function
+error[T-Bound]: `H` requires `Endpoint[(), SystemAllocator]`, and `http.JsonToJson[<closure>]` does not implement it
+ --> tests/http/a_capturing_json_lambda_is_not_a_json_transform.lin:6:13
+  |
+6 |     &router.route("POST /", http.json_to_json([amount] |input: UInt64| input % amount)).unwrap()
+  |             ^^^^^ no `impl` can name `<closure>`; pass a value whose type implements it
+  |
+  = help: `http.JsonToJson[F]` implements `Endpoint[(), SystemAllocator]` when `F` implements `JsonTransform`, and `<closure>` does not

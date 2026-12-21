@@ -8,13 +8,13 @@ import std.mem
 
 let benchmark_size = Dimensions { width = 640, height = 360 }
 
-@derive(Display, Release, From[DemoError], From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[bench.SampleError[DemoError]])
+@derive(Display, Release)
 enum FrameBenchmarkError {
-    Frame(DemoError),
-    Allocation(mem.Oom),
-    Device(gpu.GpuError),
-    Execution(io.IoError),
-    Sampling(bench.SampleError[DemoError]),
+    Frame(@from DemoError),
+    Allocation(@from mem.Oom),
+    Device(@from gpu.GpuError),
+    Execution(@from io.IoError),
+    Sampling(@from bench.SampleError[DemoError]),
 }
 
 fn measure_cpu(axes: FrameAxes, sequential: Bool) -> Result[bench.Measurement, FrameBenchmarkError] {

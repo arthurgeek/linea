@@ -29,9 +29,9 @@ impl fmt.Display for StorageError {
 }
 
 // Adding a note may fail before allocation when every ID is exhausted.
-@(copyable, derive(Debug, Release, From[mem.Oom]))
+@(copyable, derive(Debug, Release))
 pub enum AddError {
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
     IdExhausted,
 }
 

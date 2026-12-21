@@ -1,7 +1,9 @@
 import std.env
+import std.fmt
 import std.io
 import std.mem
 import std.testing
+import std.text
 
 // A completion owns its candidate list. The spellings borrow the schema.
 @derive(Release)
@@ -269,7 +271,11 @@ impl[A: Allocator] ParseState[A] {
 
     fn complete_switches(self: Self, command: Command[A], matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
         for read flag in self.flags {
-            if command.completion_excludes(matches, flag.depth, flag.def.name, .Flag) {
+            let excluded = match read flag.alias {
+                Some(alias) => supplied_at(matches, flag.depth, alias.name) || command.completion_excludes(matches, flag.depth, alias.name, .Option),
+                None => command.completion_excludes(matches, flag.depth, flag.def.name, .Flag),
+            }
+            if excluded {
                 continue
             }
             if long_spelling(flag.def.long) {
@@ -351,6 +357,7 @@ impl[A: Allocator] Command[A] {
                     return true
                 },
                 Together => (),
+                Requires => (),
             }
         }
         match matches.subcommand() {
@@ -377,7 +384,7 @@ impl[A: Allocator] Command[A] {
         }
         let key = FieldKey { identity = self.identity, name = copy(name), kind }
         for read constraint in self.constraints {
-            if match read constraint.relationship { Exclusive => true, Together => false } {
+            if match read constraint.relationship { Exclusive => true, Together => false, Requires => false } {
                 let first = self.field_key(constraint.first)
                 let second = self.field_key(constraint.second)
                 if (first == key && matches.supplied_key(second)) || (second == key && matches.supplied_key(first)) {
@@ -510,8 +517,9 @@ impl[A: Allocator] Command[A] {
 }
 
 // Shell adapters carry tokens in argv, and read NUL-delimited data rather
-// than evaluating any candidate as shell source. Each adapter can serve any
-// command that opts into this protocol.
+// than evaluating any candidate as shell source. Each executable gets its
+// own namespace, including helper functions, so sourcing a script for one
+// executable cannot replace another executable's completion implementation.
 let fish_completion = [
     r#"function __linea_complete"#,
     r#"    # Read literal shell tokens without expansion, including embedded newlines."#,
@@ -728,12 +736,27 @@ let zsh_completion = [
     r#"compdef _linea_complete "#,
 ]
 
-fn append_script[A: Allocator, let n: UInt64](inout out: String[A], lines: [Str; n]) -> Result[(), mem.Oom] {
+fn append_script[A: Allocator, let n: UInt64](inout out: String[A], lines: [Str; n], namespace: Str) -> Result[(), mem.Oom] {
     for index in 0..n {
         if index != 0 {
             &out.append("\n")?
         }
-        &out.append(lines[index])?
+        var rest = copy(lines[index])
+        loop {
+            match rest.split_once("_linea_") {
+                Some((before, after)) => {
+                    &out.append(before)?
+                    &out.append("_linea_")?
+                    &out.append(namespace)?
+                    &out.append("_")?
+                    rest = after
+                },
+                None => {
+                    &out.append(rest)?
+                    break
+                },
+            }
+        }
     }
     .Ok(())
 }
@@ -775,11 +798,15 @@ impl[A: Allocator] Command[A] {
         if shell == .Zsh && executable.find("=").is_some() {
             return .Err(.InvalidValue("Zsh completion cannot register an executable name containing ="))
         }
+        // Hex encodes the exact bytes without collisions or shell syntax.
+        // A regenerated script for the same executable replaces only its
+        // own functions, even when another script came from another version.
+        defer let namespace = fmt.render_owned_in(self.allocator, text.hex_encoded(executable.as_bytes()))?
         defer var script = String.new_in(self.allocator)
         match read shell {
-            Fish => append_script(&script, fish_completion)?,
-            Bash => append_script(&script, bash_completion)?,
-            Zsh => append_script(&script, zsh_completion)?,
+            Fish => append_script(&script, fish_completion, namespace.view())?,
+            Bash => append_script(&script, bash_completion, namespace.view())?,
+            Zsh => append_script(&script, zsh_completion, namespace.view())?,
         }
         if shell == .Fish {
             &script.append(
@@ -791,13 +818,13 @@ impl[A: Allocator] Command[A] {
             )?
         }
         shell_word(&script, executable, shell)?
-        &script.append(
-            if shell == .Fish {
-                " -f -a '(__linea_complete)'\n"
-            } else {
-                "\n"
-            },
-        )?
+        if shell == .Fish {
+            &script.append(" -f -a '(__linea_")?
+            &script.append(namespace.view())?
+            &script.append("_complete)'\n")?
+        } else {
+            &script.append("\n")?
+        }
         .Ok(script)
     }
 
@@ -895,6 +922,20 @@ impl[A: Allocator] Command[A] {
 
 fn completion_has[A: Allocator](answer: Completion[A], name: Str) -> Bool {
     answer.candidates.as_slice().any([name] |sink candidate| *candidate == name)
+}
+
+test "fixed aliases complete only when their typed option may be supplied" {
+    defer var command = Command.new("demo")
+    let field = &command.typed_option_default[UInt64]("count", "--count", default: 1).unwrap()
+    &command.fixed_alias(field, "--two", UInt64(2)).unwrap()
+    let empty: [Str; 0] = []
+    var before = ArgCursor.from_slice(empty.as_slice())
+    defer let answer = command.complete(&before, "--").unwrap()
+    testing.assert(completion_has(answer, "--two") && completion_has(answer, "--count"), "completion omitted a free alias")?
+    let supplied = ["--two"]
+    var after = ArgCursor.from_slice(supplied.as_slice())
+    defer let used = command.complete(&after, "--").unwrap()
+    testing.assert(!completion_has(used, "--two") && !completion_has(used, "--count"), "completion offered an already supplied option")?
 }
 
 fn completion_command() -> Command {
@@ -1080,7 +1121,7 @@ test "completion scripts quote registration names and share one parser protocol"
     defer let zsh = cmd.completion_script(.Zsh, name: .Some(name)).unwrap()
     testing.assert(fish.view().find("complete -c 'tool\\'s \\\\ $name'").is_some(), "Fish registration was not quoted")?
     testing.assert(bash.view().find("-- 'tool'\\''s \\ $name'").is_some(), "Bash registration was not quoted")?
-    testing.assert(zsh.view().find("compdef _linea_complete 'tool'\\''s \\ $name'").is_some(), "Zsh registration was not quoted")?
+    testing.assert(zsh.view().find("compdef _linea_746f6f6c2773205c20246e616d65_complete 'tool'\\''s \\ $name'").is_some(), "Zsh registration was not quoted")?
     for script in [fish.view(), bash.view(), zsh.view()] {
         testing.assert(script.find("--complete").is_some() && script.find("eval").is_none(), "completion did not delegate to parser protocol")?
     }

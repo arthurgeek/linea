@@ -31,12 +31,12 @@ struct Dimensions {
     height: UInt64,
 }
 
-@derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[sdl.WindowError])
+@derive(Display, Release)
 enum DemoError {
-    Allocation(mem.Oom),
-    Device(gpu.GpuError),
-    Output(io.IoError),
-    Window(sdl.WindowError),
+    Allocation(@from mem.Oom),
+    Device(@from gpu.GpuError),
+    Output(@from io.IoError),
+    Window(@from sdl.WindowError),
 }
 
 @derive(Release)

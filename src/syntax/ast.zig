@@ -116,6 +116,8 @@ pub const Ast = struct {
     derive_traits: []const node.DeriveTrait,
     attribute_items: []const node.AttributeItem,
     attribute_groups: []const node.AttributeGroup,
+    annotations: []const node.Annotation,
+    annotation_arguments: []const node.AnnotationArgument,
     template_requirements: []const node.TemplateRequirement,
     type_refs: []const node.TypeRef,
     callable_types: []const node.CallableType,
@@ -166,6 +168,8 @@ pub const Ast = struct {
         gpa.free(self.derive_traits);
         gpa.free(self.attribute_items);
         gpa.free(self.attribute_groups);
+        gpa.free(self.annotations);
+        gpa.free(self.annotation_arguments);
         gpa.free(self.template_requirements);
         gpa.free(self.type_refs);
         gpa.free(self.callable_types);
@@ -748,6 +752,18 @@ pub const Ast = struct {
 
     pub fn declAttributeGroupRange(self: *const Ast, id: DeclId) node.AttributeGroupRange {
         return self.decl_attribute_groups[id.index()];
+    }
+
+    pub fn declAnnotationRange(self: *const Ast, id: DeclId) node.AnnotationRange {
+        return self.decls.items(.annotations)[id.index()];
+    }
+
+    pub fn siteAnnotations(self: *const Ast, range: node.AnnotationRange) []const node.Annotation {
+        return self.annotations[range.start..range.end];
+    }
+
+    pub fn annotationArguments(self: *const Ast, annotation: node.Annotation) []const node.AnnotationArgument {
+        return self.annotation_arguments[annotation.arguments.start..annotation.arguments.end];
     }
 
     pub fn declAttributeGroups(self: *const Ast, id: DeclId) []const node.AttributeGroup {
@@ -2046,6 +2062,8 @@ pub const Ast = struct {
         derive_traits: std.ArrayList(node.DeriveTrait) = .empty,
         attribute_items: std.ArrayList(node.AttributeItem) = .empty,
         attribute_groups: std.ArrayList(node.AttributeGroup) = .empty,
+        annotations: std.ArrayList(node.Annotation) = .empty,
+        annotation_arguments: std.ArrayList(node.AnnotationArgument) = .empty,
         template_requirements: std.ArrayList(node.TemplateRequirement) = .empty,
         type_refs: std.ArrayList(node.TypeRef) = .empty,
         callable_types: std.ArrayList(node.CallableType) = .empty,
@@ -2084,6 +2102,8 @@ pub const Ast = struct {
             try out.derive_traits.appendSlice(gpa, source.derive_traits);
             try out.attribute_items.appendSlice(gpa, source.attribute_items);
             try out.attribute_groups.appendSlice(gpa, source.attribute_groups);
+            try out.annotations.appendSlice(gpa, source.annotations);
+            try out.annotation_arguments.appendSlice(gpa, source.annotation_arguments);
             try out.template_requirements.appendSlice(gpa, source.template_requirements);
             try out.type_refs.appendSlice(gpa, source.type_refs);
             try out.callable_types.appendSlice(gpa, source.callable_types);
@@ -2116,6 +2136,8 @@ pub const Ast = struct {
             self.derive_traits.deinit(self.gpa);
             self.attribute_items.deinit(self.gpa);
             self.attribute_groups.deinit(self.gpa);
+            self.annotations.deinit(self.gpa);
+            self.annotation_arguments.deinit(self.gpa);
             self.template_requirements.deinit(self.gpa);
             self.type_refs.deinit(self.gpa);
             self.callable_types.deinit(self.gpa);
@@ -2796,6 +2818,10 @@ pub const Ast = struct {
             errdefer self.gpa.free(finished_attribute_items);
             const finished_attribute_groups = try self.attribute_groups.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(finished_attribute_groups);
+            const finished_annotations = try self.annotations.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(finished_annotations);
+            const finished_annotation_arguments = try self.annotation_arguments.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(finished_annotation_arguments);
             const finished_template_requirements = try self.template_requirements.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(finished_template_requirements);
             const finished_type_refs = try self.type_refs.toOwnedSlice(self.gpa);
@@ -2834,6 +2860,8 @@ pub const Ast = struct {
                 .derive_traits = finished_derive_traits,
                 .attribute_items = finished_attribute_items,
                 .attribute_groups = finished_attribute_groups,
+                .annotations = finished_annotations,
+                .annotation_arguments = finished_annotation_arguments,
                 .template_requirements = finished_template_requirements,
                 .type_refs = finished_type_refs,
                 .callable_types = finished_callable_types,

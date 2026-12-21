@@ -34,6 +34,54 @@ fn link_boundary(text: Str, separator: UInt8) -> UInt64 {
     text.length()
 }
 
+// Decode a quoted relation value while scanning its space-delimited types.
+// Reject a broken quoted pair or embedded unescaped quote even if an earlier
+// token matched.
+fn relation_has_next(value: Str) -> Bool {
+    let trimmed = value.trim_ascii()
+    let quoted = trimmed.starts_with(r#"""#)
+    if quoted && (trimmed.length() < 2 || !trimmed.ends_with(r#"""#)) {
+        return false
+    }
+    let types = if quoted {
+        trimmed.slice(1, trimmed.length() - 1).unwrap()
+    } else {
+        trimmed
+    }
+    let wanted = "next"
+    var matched = false
+    var escaped = false
+    var length: UInt64 = 0
+    var equal = true
+    for index in UInt64(0)..types.length() {
+        let byte = types.byte(index).unwrap()
+        if !escaped {
+            if byte == 34 {
+                return false
+            }
+            if quoted && byte == 92 {
+                escaped = true
+                continue
+            }
+        }
+        escaped = false
+        if byte == 32 {
+            matched = matched || (equal && length == wanted.length())
+            length = 0
+            equal = true
+        } else {
+            let folded = if byte >= 65 && byte <= 90 {
+                byte + 32
+            } else {
+                byte
+            }
+            equal = equal && length < wanted.length() && folded == wanted.byte(length).unwrap()
+            length += 1
+        }
+    }
+    !escaped && (matched || (equal && length == wanted.length()))
+}
+
 fn link_has_next(parameters: Str) -> Bool {
     var rest = copy(parameters)
     while rest.length() > 0 {
@@ -42,20 +90,15 @@ fn link_has_next(parameters: Str) -> Bool {
         match parameter.split_once("=") {
             Some((name, value)) => {
                 if name.trim_ascii().equals_ascii_folded("rel") {
-                    let quoted = value.trim_ascii()
-                    let types = if quoted.length() >= 2 && quoted.starts_with(r#"""#) && quoted.ends_with(r#"""#) {
-                        quoted.slice(1, quoted.length() - 1).unwrap()
-                    } else {
-                        quoted
-                    }
-                    for kind in types.split(" ").unwrap() {
-                        if kind.equals_ascii_folded("next") {
-                            return true
-                        }
-                    }
+                    // The first rel parameter determines the relation.
+                    return relation_has_next(value)
                 }
             },
-            None => {},
+            None => {
+                if parameter.trim_ascii().equals_ascii_folded("rel") {
+                    return false
+                }
+            },
         }
         if boundary == rest.length() {
             break
@@ -66,7 +109,8 @@ fn link_has_next(parameters: Str) -> Bool {
 }
 
 // The target of the first Link value naming the relation `next`. Unrelated
-// and malformed values are ignored. Returns a borrowed URL reference.
+// and malformed values with identifiable boundaries are ignored. Only the
+// first rel parameter of an entry is used. Returns a borrowed URL reference.
 pub fn next_link(link: Str) -> Option[Str] where carries(.Some: link) {
     var rest = copy(link)
     while rest.length() > 0 {
@@ -75,7 +119,7 @@ pub fn next_link(link: Str) -> Option[Str] where carries(.Some: link) {
         let end = link_boundary(entry, 59)
         if end < entry.length() {
             let url = entry.slice(0, end).unwrap().trim_ascii()
-            if url.length() >= 2 && url.starts_with("<") && url.ends_with(">") && link_has_next(entry.slice(end + 1, entry.length()).unwrap()) {
+            if url.length() > 2 && url.starts_with("<") && url.ends_with(">") && link_has_next(entry.slice(end + 1, entry.length()).unwrap()) {
                 return url.slice(1, url.length() - 1)
             }
         }
@@ -94,15 +138,27 @@ test "link pagination recognizes relative targets and quoted delimiters" {
     testing.assert_eq(next_link("malformed"), .None, "malformed link supplied a target")
 }
 
+test "link pagination honors the first relation and skips malformed entries" {
+    testing.assert_eq(next_link(r#"</wrong>; rel="last"; rel="next", </right>; REL="NEXT""#), .Some("/right"), "a duplicate relation overrode the first")?
+    testing.assert_eq(next_link(r#"</right>; rel=next; rel=last"#), .Some("/right"), "a later relation hid the first")?
+    testing.assert_eq(next_link(r#"<>; rel=next, broken; rel=next, </right>; rel=next"#), .Some("/right"), "an empty or malformed target was selected")?
+    testing.assert_eq(next_link(r#"</wrong>; rel; rel=next, </right>; rel=next"#), .Some("/right"), "a broken first relation was overridden")?
+    testing.assert_eq(next_link(r#"</right?x=1,2;3>; title="a\"b,c"; rel="n\ext""#), .Some("/right?x=1,2;3"), "quoted pairs changed link boundaries or relation")?
+    testing.assert_eq(next_link(r#"</wrong>; rel="next previous"#), .None, "an unclosed quoted relation was accepted")
+}
+
 // A bounded stream of Link pages. Only the next URL is stored. Each request
 // is made by the caller's factory, so headers and origin-scoped credentials
 // are constructed anew. A returned response is settled through the client
 // before asking for another page, under the usual ClientResponse contract.
+// A preparation, request or cursor error is terminal: subsequent calls
+// return that same error. Construct a new paginator to deliberately retry.
 @(opaque, derive(Release))
 struct LinkPages[A: Allocator = mem.SystemAllocator] {
     allocator: A,
     next_url: Option[String[A]],
     remaining: UInt64,
+    failure: Option[ClientError],
 }
 
 impl LinkPages[mem.SystemAllocator] {
@@ -119,14 +175,19 @@ impl[A: Allocator] LinkPages[A] {
         let _ = Url.parse(first_url.view()) else |error| {
             return .Err(.Url(error))
         }
-        .Ok(.{ allocator = copy(allocator), next_url = .Some(first_url), remaining = max_pages })
+        .Ok(.{ allocator = copy(allocator), next_url = .Some(first_url), remaining = max_pages, failure = .None })
     }
 
     // The limit is checked before issuing a request, including a zero limit.
     // Relative next links resolve against the actual URL after redirects. A
     // response other than 200 is returned normally and ends pagination.
-    // A request or cursor failure settles any response it has obtained.
+    // A request or cursor failure settles any response it has obtained and
+    // is retained as the terminal failure.
     pub fn next[F: fn(url: Str) -> Result[ClientRequest[A], ClientError]](inout self: Self, inout client: Client[A], prepare: F, deadline: time.Deadline = time.never) -> Result[Option[ClientResponse[A]], ClientError] where carries(.Ok: client), retains(self: self) {
+        match read self.failure {
+            Some(error) => return .Err(copy(error)),
+            None => (),
+        }
         if self.remaining == 0 {
             return .Ok(.None)
         }
@@ -134,19 +195,47 @@ impl[A: Allocator] LinkPages[A] {
             return .Ok(.None)
         }
         defer let url = current
-        let request = prepare(url.view())?
-        let response = &client.send(request, deadline)?
+        let request = prepare(url.view()) else |error| {
+            self.failure = .Some(copy(error))
+            return .Err(error)
+        }
+        let response = &client.send(request, deadline) else |error| {
+            self.failure = .Some(copy(error))
+            return .Err(error)
+        }
         self.remaining -= 1
         let code = response.status().code()
         if self.remaining > 0 && code == 200 {
             let next = page_link(self.allocator, response) else |error| {
                 &client.discard(response)
+                self.failure = .Some(copy(error))
                 return .Err(error)
             }
             mem.exchange(&self.next_url, next).release()
         }
         .Ok(.Some(response))
     }
+}
+
+test "link page preparation failure remains distinguishable from exhaustion" {
+    defer var client = Client.new()
+    defer var pages = LinkPages.new("http://127.0.0.1:1/page", 3).unwrap()
+    for read error in [ClientError.InvalidRequest, ClientError.Allocation] {
+        let prepare = [error] |_url: Str| -> Result[ClientRequest, ClientError] {
+            .Err(copy(error))
+        }
+        let result = &pages.next(&client, prepare)
+        let failed = match result {
+            Err(error) => error == ClientError.InvalidRequest,
+            Ok(Some(response)) => {
+                &client.discard(response)
+                false
+            },
+            Ok(None) => false,
+        }
+        testing.assert(failed, "a failed cursor was exhausted or retried")?
+    }
+    testing.assert_eq(client.outstanding(), UInt64(0), "a failed preparation opened a response")
 }
 
 // Examine every Link header in order, resolving the first next relation.

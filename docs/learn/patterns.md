@@ -332,8 +332,47 @@ explicitly present. Custom types, including refined types, may implement
 
 ### Derived argument records
 
-For a fixed arguments record, derive `cli.Arguments` using the field
-descriptors. The derive registers the declared fields and decodes them
+For a fixed arguments record, derive `cli.Arguments`. Inline field metadata
+declares ordinary typed scalar options and positionals. A typed default
+supplies an omitted option, while `Option[T]` keeps absence distinct from a
+provided value. A Boolean option is a switch. An owned String field copies
+its argument into the record using the existing fallible text path. A
+String's written literal default supplies the text that will be copied
+if no explicit value was provided.
+
+<!-- guide: check requires command-line arguments -->
+```linea
+import std.cli
+import std.io
+
+@derive(Release, cli.Arguments)
+@cli.about("Print a greeting.")
+struct Options {
+    /// number of greetings
+    @cli(short: "-n", long: "--count", min: 1)
+    count: UInt64 = 1,
+}
+
+fn greet(sink options: Options) -> Result[UInt8, io.IoError] {
+    defer let args = options
+    for _ in UInt64(0)..args.count {
+        io.println("Hello!")?
+    }
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    cli.run[Options, io.IoError](greet)
+}
+```
+
+`cli.parse[Options]()` returns an invocation. Its Run alternative carries
+the owned arguments and its Exit alternative carries the process status,
+including zero for help or completion. `cli.run` handles that distinction
+and calls the application only with successfully parsed arguments.
+
+For advanced argument types and explicit-supply state, the same derive
+accepts field descriptors. The derive registers the declared fields and decodes them
 through the same typed command parser. Names used in registration and
 decoding come from the record, so the application does not repeat them.
 The process-boundary helper handles errors, help and shell completion
@@ -646,7 +685,9 @@ The unit converter also calls `completion_action(env.args())` before parsing
 ordinary arguments. An application using this action can generate a Fish,
 Bash or Zsh adapter with `--generate-completions fish`, `bash` or `zsh` respectively.
 An optional executable name registers a binary whose name differs from the
-command schema's. The shell invokes that binary with a partial-argument query,
+command schema's. Each executable's generated helper functions use their
+own namespace, so you may source scripts for several binaries in one shell.
+The shell invokes that binary with a partial-argument query,
 and the same parser supplies candidate data. Literal quoting and escaped
 arguments retain their boundaries, and attached option values identify the
 part to complete. The adapters do not evaluate command substitutions. No

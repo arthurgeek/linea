@@ -31,11 +31,11 @@ import std.text as strings
 // decoded bytes are not UTF-8 (`Encoding`, at an offset into the decoded
 // bytes), or the allocator refused the storage (`Allocation`). `?` wraps an
 // `Oom` in `Allocation` and a `text.Utf8Error` in `Encoding`.
-@(copyable, derive(Equatable, Debug, Release, From[mem.Oom], From[strings.Utf8Error]))
+@(copyable, derive(Equatable, Debug, Release))
 pub enum PercentError {
     Escape(UInt64),
-    Encoding(strings.Utf8Error),
-    Allocation(mem.Oom),
+    Encoding(@from strings.Utf8Error),
+    Allocation(@from mem.Oom),
 }
 
 impl Display for PercentError {

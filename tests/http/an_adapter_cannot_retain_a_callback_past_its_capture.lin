@@ -1,0 +1,31 @@
+import std.http
+import std.json
+
+@derive(json.Encode, Release)
+struct Reply { size: UInt64 }
+
+fn map_error(_: UInt8) -> http.Status where carries() {
+    .BadRequest
+}
+
+fn main() -> UInt8 {
+    defer var router: http.Router[()] = http.Router.new()
+    {
+        defer let local = "hello".to_owned().unwrap()
+        let saved = local.view()
+        &router.route(
+            "POST /",
+            http.text_to_json_result(
+                [saved] |input: Str| -> Result[Reply, UInt8] {
+                    let _ = input.length()
+                    .Ok(.{ size = saved.length() })
+                },
+                on_error: map_error,
+            ),
+        ).unwrap()
+    }
+    defer let exchange = http.TestExchange.open()
+    defer var request = exchange.request("POST", "/", body: "body").unwrap()
+    let reply = &request.send(&router).unwrap()
+    UInt8(reply.text().unwrap().length())
+}

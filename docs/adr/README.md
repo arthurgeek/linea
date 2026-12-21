@@ -210,10 +210,10 @@ true of a different implementation.
 | [0109](0109-text-io-and-formatting-have-separate-modules.md) | Text, I/O and formatting have separate modules | Accepted |
 | [0110](0110-a-trait-reference-may-be-qualified.md) | A trait reference may be qualified | Accepted; supersedes ADR 0080's bare trait-slot clause |
 | [0112](0112-comparable-carries-equality-compatible-order.md) | Comparable carries an equality-compatible order | Accepted; extends 0082 |
-| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424 |
+| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424; extended by 0437 |
 | [0258](0258-a-template-decides-what-its-descriptors-settle.md) | A template decides what its descriptors settle | Accepted; extends 0113 |
 | [0261](0261-an-owning-task-holds-nothing-that-waits.md) | An owning task holds nothing that waits | Accepted; supersedes the owning-task clause of 0250 §9 and the `Owned` job clause of 0253 §4; extends 0250 §5 |
-| [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303 |
+| [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303; extended by 0437 |
 | [0165](0165-an-attached-derive-requires-each-field-type.md) | An attached derive requires each field type | Accepted; partially supersedes 0142, 0145 and 0148; extended by 0241 and 0303; standalone clause superseded by 0303 |
 | [0303](0303-a-derive-is-requested-only-by-an-attribute-on-its-type.md) | A derive is requested only by an attribute on its type: binders name trait-only parameters, `where` states an environment, `for` one application | Accepted; supersedes the standalone-derive clauses of 0145, 0165 and 0272 and the derive-binder clauses of 0142; extends 0145, 0165 and 0272 |
 | [0122](0122-a-traversal-may-read-its-receiver.md) | A traversal may read its receiver | Accepted; extended by 0135 |
@@ -261,8 +261,9 @@ true of a different implementation.
 | [0222](0222-a-route-pattern-matches-its-own-path.md) | A route pattern matches its own path | Accepted; supersedes the subtree clause of 0154 |
 | [0263](0263-an-arena-grows-in-chunks-up-to-its-size-and-a-rewind-returns-them.md) | An arena grows in chunks up to its size, and a rewind returns them | Accepted; supersedes the arena-memory clause of 0154; disposal clause superseded by 0283 |
 | [0283](0283-an-arena-disposes-without-rechecking-where-a-buffer-lies.md) | An arena disposes of a buffer without rechecking where it lies | Accepted; supersedes the disposal clause of 0263 |
-| [0297](0297-a-handler-test-sends-a-request-built-in-the-arena-serve-would-give-it.md) | A handler test sends a request built in the arena `serve` would give it | Accepted; supersedes the test clause of 0154, the `new_request` example of 0220 and the `Message.add_header` sentence of 0185; extended by 0410 |
-| [0410](0410-http-adapts-body-transformations-into-endpoints.md) | HTTP adapts body transformations into endpoints | Accepted; extends 0185, 0214 and 0297 |
+| [0297](0297-a-handler-test-sends-a-request-built-in-the-arena-serve-would-give-it.md) | A handler test sends a request built in the arena `serve` would give it | Accepted; supersedes the test clause of 0154, the `new_request` example of 0220 and the `Message.add_header` sentence of 0185; extended by 0410; extended by 0442 |
+| [0410](0410-http-adapts-body-transformations-into-endpoints.md) | HTTP adapts body transformations into endpoints | Accepted; extends 0185, 0214 and 0297; extended by 0442 |
+| [0442](0442-fallible-body-adapters-map-domain-errors-and-share-json-decoding.md) | Fallible body adapters map domain errors and share JSON decoding | Accepted; extends 0410 and 0297 |
 | [0232](0232-a-cookie-value-is-percent-encoded-text.md) | A cookie value is percent-encoded text: `set_cookie` takes any text and `Request.cookie` decodes it, reading a value that does not decode as absent | Accepted; extended by 0416 |
 | [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) | An HTTP client settles each response through the client that sent it | Accepted; extends 0154, 0299 and 0300; extended by 0416 |
 | [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232 |
@@ -273,7 +274,7 @@ true of a different implementation.
 | [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
 | [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422 |
 | [0425](0425-type-only-sum-cases-expand-without-a-subject.md) | Type-only sum cases expand without a subject | Accepted; extends 0142 and 0419; extended by 0428 and 0430 |
-| [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431 |
+| [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431; extended by 0437; extended by 0443 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
 | [0146](0146-payload-free-variants-are-constant-expressions.md) | Payload-free variants are constant expressions | Accepted; extends 0020, 0059 and 0127; refines 0033 and 0077 |
 | [0157](0157-a-newtype-built-from-a-constant-is-a-constant-expression.md) | A newtype built from a constant is a constant expression | Accepted; extends 0020, 0127 and 0140 |
@@ -327,8 +328,9 @@ ones most likely to be superseded as the compiler grows.
 
 | # | Decision | Status |
 | --- | --- | --- |
-| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted; extended by 0426 |
+| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted; extended by 0426; refined by 0444 |
 | [0426](0426-typed-sql-rows-preserve-storage-classes.md) | Typed SQL rows preserve their storage classes | Accepted; extends 0412 |
+| [0444](0444-managed-sqlite-transactions-observe-native-rollback-and-poison-failed-recovery.md) | Managed SQLite transactions observe native rollback and poison failed recovery | Accepted; refines 0412 |
 | [0427](0427-local-html-paths-and-line-ending-normalization.md) | Local HTML paths and line ending normalization carry explicit contracts | Accepted |
 | [0429](0429-owned-native-paths-preserve-validated-bytes.md) | Owned native paths preserve validated bytes | Accepted; extends 0414, 0423 and 0428 |
 | [0413](0413-validated-gregorian-dates-own-calendar-arithmetic.md) | Validated Gregorian dates own calendar arithmetic | Accepted |
@@ -378,8 +380,9 @@ ones most likely to be superseded as the compiler grows.
 | [0220](0220-a-constructor-or-function-that-allocates-pairs-a-system-form-with-an-in-form.md) | A constructor or function that allocates pairs a system form with an `_in` form | Accepted; supersedes the every-allocating-API clause of 0191; server-parent clause superseded by 0225; `new_request` example superseded by 0297 |
 | [0225](0225-a-library-signature-states-its-allocator.md) | A library's public signature states its allocator | Accepted; extends 0215 and 0219; supersedes the server-parent clause of 0220 |
 | [0206](0206-allocator-spelling-is-shortened-by-alias-never-by-default.md) | Allocator spelling is shortened by an alias, never by a default type argument | Superseded by 0215; extends 0098 and 0194; extended by 0211 |
-| [0209](0209-a-from-derive-converts-the-variant-the-source-names.md) | A `From` derive converts the variant its source type names | Accepted; extends 0113 and 0145; variant selection superseded by 0274 |
-| [0274](0274-a-from-derive-selects-its-variant-by-type-identity.md) | A `From` derive selects its variant by type identity | Accepted; supersedes the variant selection of 0209 and the erasure of `reflect.wrap` before checking in 0113; extends 0093 |
+| [0209](0209-a-from-derive-converts-the-variant-the-source-names.md) | A `From` derive converts the variant its source type names | Accepted; extends 0113 and 0145; variant selection superseded by 0274; extended by 0437 |
+| [0274](0274-a-from-derive-selects-its-variant-by-type-identity.md) | A `From` derive selects its variant by type identity | Accepted; supersedes the variant selection of 0209 and the erasure of `reflect.wrap` before checking in 0113; extends 0093; extended by 0437 |
+| [0437](0437-enum-member-annotations-select-ordinary-display-and-from-derives.md) | Enum member annotations select ordinary Display and From derives | Accepted; extends 0113, 0145, 0209, 0274 and 0430 |
 | [0213](0213-a-trait-may-be-implemented-for-a-callable-type.md) | A trait may be implemented for a callable type, keyed by its shape | Accepted; extends 0081, 0093 and 0148; parameter cap superseded by 0271; Duplicates clause superseded by 0272 |
 | [0271](0271-a-callable-head-of-any-length-has-a-shape.md) | A callable head of any length has a shape | Accepted; supersedes the parameter cap of 0213 |
 | [0214](0214-a-route-takes-a-function-whose-parameters-name-its-inputs.md) | A route is a function whose parameters name its inputs | Accepted; refines 0185; extends 0180; `where carries(request)` clause superseded by 0216; extended by 0410 |
@@ -430,11 +433,12 @@ ones most likely to be superseded as the compiler grows.
 | [0204](0204-mir-verification-re-derives-storage-safety.md) | MIR verification re-derives the storage safety ownership promised | Accepted; extends 0049 and 0050; extended by 0246 |
 | [0257](0257-the-driver-keeps-the-checked-standard-library-on-disk.md) | The driver keeps the checked standard library on disk | Accepted |
 | [0296](0296-a-command-answers-main-for-a-mistake-and-for-help.md) | A command answers `main` for a mistake and for help | Accepted |
-| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431 |
-| [0423](0423-derived-argument-records-share-typed-command-schema.md) | Derived argument records share the typed command schema | Accepted; extends 0414 and 0419; extended by 0428, 0429 and 0431 |
+| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431; extended by 0443 |
+| [0423](0423-derived-argument-records-share-typed-command-schema.md) | Derived argument records share the typed command schema | Accepted; extends 0414 and 0419; extended by 0428, 0429 and 0431; extended by 0443 |
 | [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
-| [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431 |
+| [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434 |
 
 ## Open questions
 

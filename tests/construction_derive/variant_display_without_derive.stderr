@@ -1,0 +1,5 @@
+error[T-Derive]: this display annotation has no derived Display implementation
+ --> tests/construction_derive/variant_display_without_derive.lin:2:6
+  |
+2 |     @display("missing")
+  |      ^^^^^^^ derive the standard library's `Display` trait on the enum

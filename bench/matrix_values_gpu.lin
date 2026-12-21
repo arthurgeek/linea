@@ -35,11 +35,11 @@ test "matrix reference retains independent contraction and cancellation known an
     testing.assert_eq(reference(2, 0, Float32.from_bits(3238107546)).to_bits(), UInt32(3258470892), "cancellation order changed")?
 }
 
-@derive(Display, Release, From[gpu.GpuError], From[io.IoError], From[mem.Oom])
+@derive(Display, Release)
 enum BenchError {
-    Gpu(gpu.GpuError),
-    Output(io.IoError),
-    Allocation(mem.Oom),
+    Gpu(@from gpu.GpuError),
+    Output(@from io.IoError),
+    Allocation(@from mem.Oom),
     Mismatch,
 }
 

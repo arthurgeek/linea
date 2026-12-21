@@ -106,9 +106,9 @@ impl[A: Allocator] DecodeFailure[A] {
 // DecodeError says why decoding failed: the text did not parse, a value did
 // not fit the type, or storage was refused. `?` wraps a document that did not
 // parse in `DecodeError.Parse`.
-@derive(Release, From[ParseError])
+@derive(Release)
 pub enum DecodeError[A: Allocator = mem.SystemAllocator] {
-    Parse(ParseError),
+    Parse(@from ParseError),
     Value(DecodeFailure[A]),
     Allocation,
 }

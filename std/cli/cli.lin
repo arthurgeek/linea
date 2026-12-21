@@ -303,12 +303,14 @@ struct TypedDef[A: Allocator] {
     invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()],
     validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(),
     choices: Vec[Str, A],
+    range: Option[TypedRange[A]],
 }
 
 @(copyable, derive(Release, Equatable))
 enum Relationship {
     Exclusive,
     Together,
+    Requires,
 }
 
 // During schema construction an explicitly renamed positional has both a
@@ -373,8 +375,22 @@ fn append_constraint[A: Allocator](inout out: String[A], constraint: ConstraintH
     match constraint.relationship {
         Exclusive => "\n  {first} and {second} cannot be supplied together".fmt(&out)?,
         Together => "\n  {first} and {second} must be supplied together".fmt(&out)?,
+        Requires => "\n  {first} requires {second}".fmt(&out)?,
     }
     .Ok(())
+}
+
+fn checked_option_rendering[T: Parse + Display + Equatable + Release, A: Allocator](allocator: A, value: T, syntax_error: Str, changed_error: Str) -> Result[String[A], CliError] where carries(.Ok: allocator), carries(.Err: syntax_error, changed_error) {
+    defer let text = fmt.render_owned_in(allocator, value)?
+    let parsed = text.view().parse[T]() else |_| {
+        return .Err(.InvalidValue(copy(syntax_error)))
+    }
+    let equal = parsed == value
+    parsed.release()
+    if !equal {
+        return .Err(.InvalidValue(copy(changed_error)))
+    }
+    .Ok(text)
 }
 
 fn parses_value[T: Parse + Release](value: Str, _choices: mem.Slice[Str]) -> Bool {
@@ -391,6 +407,10 @@ fn parses_choice_value[T: Parse + Equatable + Release](value: Str, choices: mem.
     defer let parsed = value.parse[T]() else |_| {
         return false
     }
+    parsed_choice_value(parsed, choices)
+}
+
+fn parsed_choice_value[T: Parse + Equatable + Release](parsed: T, choices: mem.Slice[Str]) -> Bool {
     for name in copy(choices) {
         let offered = (*name).parse[T]() else |_| {
             return false
@@ -434,7 +454,7 @@ pub struct SubcommandMatch[A: Allocator = mem.SystemAllocator] {
     matches: Matches[A],
 }
 
-// The rendered default of an omitted typed field belongs to the match
+// A checked typed default or fixed alias rendering belongs to the match
 // collection. Dynamic option records remain borrowed argument views.
 @derive(Release)
 struct TypedDefault[A: Allocator] {
@@ -756,12 +776,44 @@ impl[A: Allocator] Matches[A] {
         .None
     }
 
-    // Return the value of an option (supplied or default), if present.
-    pub fn option(self: Self, name: Str) -> Option[Str] where carries(.Some: self) {
-        match self.option_record(name) {
-            Some(record) => copy(record.value),
-            None => .None,
+    // Alias values are owned by Matches; ordinary option values observe
+    // the input. Both raw views must now borrow the match for their use.
+    fn supplied_alias_text(self: Self, name: Str) -> Option[Str] where borrows(self), carries(.Some: self) {
+        for read stored in self.typed_defaults {
+            if stored.name == name {
+                return .Some(stored.text.view())
+            }
         }
+        .None
+    }
+
+    pub fn option(self: Self, name: Str) -> Option[Str] where borrows(self), carries(.Some: self) {
+        let record = self.option_record(name) else {
+            return .None
+        }
+        if record.value.is_none() && record.supplied {
+            return self.supplied_alias_text(name)
+        }
+        copy(record.value)
+    }
+
+    // Text descriptors return independent owned values, even when raw
+    // retrieval observes a value owned by this match.
+    fn own_option(self: Self, name: Str) -> Result[Option[String[mem.SystemAllocator]], CliError] where carries() {
+        match self.option(name) {
+            Some(value) => .Ok(.Some(value.to_owned()?)),
+            None => .Ok(.None),
+        }
+    }
+
+    fn own_required_option(self: Self, name: Str) -> Result[String[mem.SystemAllocator], CliError] where carries(.Err: self, name) {
+        let value = self.own_option(name)? else {
+            let record = self.option_record(name) else {
+                return .Err(.MissingOption(copy(name)))
+            }
+            return .Err(.MissingOption(copy(record.flag)))
+        }
+        .Ok(value)
     }
 
     test "option retrieves matched option value" {
@@ -819,13 +871,18 @@ impl[A: Allocator] Matches[A] {
     }
 
     // Return all values supplied for a repeatable option, in the order given.
-    pub fn options_all(self: Self, name: Str) -> Result[Vec[Str, A], mem.Oom] where carries(.Ok: self.allocator, self) {
+    pub fn options_all(self: Self, name: Str) -> Result[Vec[Str, A], mem.Oom] where borrows(self), carries(.Ok: self.allocator, self) {
         defer var result: Vec[Str, A] = Vec.new_in(self.allocator)
         for read opt in self.options {
             if opt.name == name {
                 match read opt.value {
                     Some(v) => &result.push(copy(v)).settled()?,
-                    None => {},
+                    None => if opt.supplied {
+                        match self.supplied_alias_text(name) {
+                            Some(value) => &result.push(value).settled()?,
+                            None => (),
+                        }
+                    },
                 }
             }
         }
@@ -923,17 +980,13 @@ impl[A: Allocator] Matches[A] {
     // `MissingOption` and a value that does not parse is `InvalidOptionValue`,
     // both naming the option's flag.
     pub fn get[T: Parse](self: Self, name: Str) -> Result[T, CliError] where carries(.Err: self, name) {
-        let record = self.option_record(name) else {
-            return .Err(.MissingOption(copy(name)))
+        match self.get_optional[T](name)? {
+            Some(value) => .Ok(value),
+            None => match self.option_record(name) {
+                Some(record) => .Err(.MissingOption(copy(record.flag))),
+                None => .Err(.MissingOption(copy(name))),
+            },
         }
-        let val = match copy(record.value) {
-            Some(v) => v,
-            None => return .Err(.MissingOption(copy(record.flag))),
-        }
-        let parsed = val.parse[T]() else |_| {
-            return .Err(.InvalidOptionValue(copy(record.flag), val))
-        }
-        .Ok(parsed)
     }
 
     test "get parses typed option values" {
@@ -969,7 +1022,19 @@ impl[A: Allocator] Matches[A] {
         }
         let val = match copy(record.value) {
             Some(v) => v,
-            None => return .Ok(.None),
+            None => {
+                if record.supplied {
+                    for read stored in self.typed_defaults {
+                        if stored.name == name {
+                            let parsed = stored.text.view().parse[T]() else |_| {
+                                return .Err(.InvalidValue("stored typed alias cannot be parsed"))
+                            }
+                            return .Ok(.Some(parsed))
+                        }
+                    }
+                }
+                return .Ok(.None)
+            },
         }
         let parsed = val.parse[T]() else |_| {
             return .Err(.InvalidOptionValue(copy(record.flag), val))
@@ -1075,11 +1140,11 @@ impl[A: Allocator] Matches[A] {
     }
 
     // Retrieve a required option value as a borrowed string slice.
-    pub fn required_option(self: Self, name: Str) -> Result[Str, CliError] where carries(.Ok: self), carries(.Err: self, name) {
+    pub fn required_option(self: Self, name: Str) -> Result[Str, CliError] where borrows(self), carries(.Ok: self), carries(.Err: self, name) {
         let record = self.option_record(name) else {
             return .Err(.MissingOption(copy(name)))
         }
-        match copy(record.value) {
+        match self.option(name) {
             Some(v) => .Ok(v),
             None => .Err(.MissingOption(copy(record.flag))),
         }
@@ -1107,11 +1172,11 @@ impl[A: Allocator] Matches[A] {
     }
 
     // Retrieve an optional option parsed with a conversion function.
-    pub fn optional_parsed[T, F: fn(value: Str) -> Option[T]](self: Self, name: Str, parse: F) -> Result[Option[T], CliError] where carries(.Ok: self, parse), carries(.Err: self) {
+    pub fn optional_parsed[T, F: fn(value: Str) -> Option[T]](self: Self, name: Str, parse: F) -> Result[Option[T], CliError] where borrows(self), carries(.Ok: self, parse), carries(.Err: self) {
         let record = self.option_record(name) else {
             return .Ok(.None)
         }
-        let val = match copy(record.value) {
+        let val = match self.option(name) {
             Some(v) => v,
             None => return .Ok(.None),
         }
@@ -1153,11 +1218,11 @@ impl[A: Allocator] Matches[A] {
     }
 
     // Retrieve a required option parsed with a conversion function.
-    pub fn required_parsed[T, F: fn(value: Str) -> Option[T]](self: Self, name: Str, parse: F) -> Result[T, CliError] where carries(.Ok: self, parse), carries(.Err: self, name) {
+    pub fn required_parsed[T, F: fn(value: Str) -> Option[T]](self: Self, name: Str, parse: F) -> Result[T, CliError] where borrows(self), carries(.Ok: self, parse), carries(.Err: self, name) {
         let record = self.option_record(name) else {
             return .Err(.MissingOption(copy(name)))
         }
-        let val = match copy(record.value) {
+        let val = match self.option(name) {
             Some(v) => v,
             None => return .Err(.MissingOption(copy(record.flag))),
         }
@@ -1361,7 +1426,7 @@ impl[A: Allocator] Matches[A] {
 
     // Search for an option from the deepest matched subcommand up to this
     // command, and return the first value found.
-    pub fn find_option(self: Self, name: Str) -> Option[Str] where carries(.Some: self) {
+    pub fn find_option(self: Self, name: Str) -> Option[Str] where borrows(self), carries(.Some: self) {
         match self.subcommand() {
             Some(sub) => {
                 let found = sub.matches.find_option(name)
@@ -1398,7 +1463,7 @@ pub let usage_status: UInt8 = 64
 // Errors produced during command-line argument parsing. A `Str` payload is
 // the argument or the schema text the error is about; `NotText` holds the
 // index of an argument that is not UTF-8, counting the executable as 0.
-@(copyable, derive(Debug, Release, Equatable, From[mem.Oom]))
+@(copyable, derive(Debug, Release, Equatable))
 pub enum CliError {
     UnknownCommand(Str),
     UnknownOption(Str),
@@ -1413,9 +1478,10 @@ pub enum CliError {
     InvalidValue(Str),
     ConflictingFields(Str, Str),
     RequiredTogether(Str, Str),
+    RequiredWith(Str, Str),
     NotText(UInt64),
     InvalidNativeValue(Str, UInt64),
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl fmt.Display for CliError {
@@ -1433,6 +1499,7 @@ impl fmt.Display for CliError {
             InvalidArgumentValue(arg, value) => "invalid value '{value}' for argument '{arg}'".fmt(&w),
             InvalidValue(msg) => &w.write_str(msg),
             ConflictingFields(first, second) => "fields '{first}' and '{second}' cannot be supplied together".fmt(&w),
+            RequiredWith(first, second) => "field '{first}' requires '{second}'".fmt(&w),
             RequiredTogether(first, second) => "fields '{first}' and '{second}' must be supplied together".fmt(&w),
             NotText(index) => "argument {index} is not valid UTF-8".fmt(&w),
             InvalidNativeValue(name, offset) => "invalid native argument '{name}' at byte {offset}".fmt(&w),
@@ -1457,12 +1524,30 @@ test "cli errors display what went wrong" {
     .Ok(())
 }
 
+// A fixed-value switch is a spelling of one existing typed option. Its
+// owned rendering belongs to the command, like a checked typed default.
+@derive(Release)
+struct FixedOptionAlias[A: Allocator] {
+    spelling: Str,
+    target: FieldKey,
+    value: String[A],
+    description: String[A],
+}
+
+@(copyable, derive(Release))
+struct FixedAliasBinding {
+    name: Str,
+    canonical: Str,
+    slot: UInt64,
+}
+
 // A flag, and the depth of the command that declared it, that an argument
 // may name while parsing.
 @(copyable, derive(Release))
 struct ScopedFlag {
     depth: UInt64,
     def: Flag,
+    alias: Option[FixedAliasBinding],
 }
 
 // An option, and the depth of the command that declared it, that an
@@ -1487,6 +1572,7 @@ struct ScopedOption {
 @derive(Release)
 struct ParseState[A: Allocator] {
     flags: Vec[ScopedFlag, A],
+    alias_values: Vec[Option[String[A]], A],
     options: Vec[ScopedOption, A],
     found: Vec[Matches[A], A],
     ended: Bool,
@@ -1504,6 +1590,7 @@ struct ParseState[A: Allocator] {
 fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where carries(allocator) {
     .{
         flags = Vec.new_in(allocator),
+        alias_values = Vec.new_in(allocator),
         options = Vec.new_in(allocator),
         found = Vec.new_in(allocator),
         ended = false,
@@ -1676,7 +1763,19 @@ impl[A: Allocator] ParseState[A] {
     }
 
     // Record a present flag for the command that declared it.
-    fn record_flag(inout self: Self, scoped: ScopedFlag) -> Result[(), CliError] where retains(self: scoped) {
+    fn record_flag(inout self: Self, scoped: ScopedFlag) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
+        match read scoped.alias {
+            Some(alias) => {
+                if self.supplied(scoped.depth, alias.name) {
+                    return .Err(.DuplicateOption(copy(alias.canonical)))
+                }
+                let text = mem.exchange(&self.alias_values[alias.slot], .None).unwrap()
+                &self.found[scoped.depth].typed_defaults.push(.{ name = copy(alias.name), text }).settled()?
+                &self.found[scoped.depth].options.push(.{ name = copy(alias.name), flag = copy(scoped.def.long), value = .None, supplied = true }).settled()?
+                return .Ok(())
+            },
+            None => (),
+        }
         &self.found[scoped.depth].flags.push(copy(scoped.def.name)).settled()?
         .Ok(())
     }
@@ -1996,6 +2095,7 @@ pub struct Command[A: Allocator = mem.SystemAllocator] {
     argument_fields: Option[UInt64],
     required_subcommand: Bool,
     typed: Vec[TypedDef[A], A],
+    aliases: Vec[FixedOptionAlias[A], A],
     constraints: Vec[Constraint, A],
     pending_constraints: Vec[NamedConstraint, A],
     positional_identities: Vec[PositionalIdentity, A],
@@ -2033,6 +2133,7 @@ impl[A: Allocator] Command[A] {
             argument_fields = .None,
             required_subcommand = false,
             typed = Vec.new_in(allocator),
+            aliases = Vec.new_in(allocator),
             constraints = Vec.new_in(allocator),
             pending_constraints = Vec.new_in(allocator),
             positional_identities = Vec.new_in(allocator),
@@ -2076,13 +2177,26 @@ impl[A: Allocator] Command[A] {
 
     fn typed_identity(inout self: Self) -> Result[UInt64, CliError] where carries() {
         if self.identity == 0 {
-            let identity = linea_claim_identity()
-            if identity == 0 {
-                return .Err(.InvalidValue("command identities exhausted"))
-            }
-            self.identity = identity
+            &self.accept_identity(linea_claim_identity())?
         }
         .Ok(self.identity)
+    }
+
+    fn accept_identity(inout self: Self, identity: UInt64) -> Result[(), CliError] where carries() {
+        if identity == 0 {
+            return .Err(.InvalidValue("command identities exhausted"))
+        }
+        self.identity = identity
+        .Ok(())
+    }
+
+    test "command identity exhaustion refuses the field without publishing zero" {
+        defer var command = Command.new("demo")
+        let refused = &command.accept_identity(0)
+        testing.assert(refused.is_err() && command.identity == 0, "exhaustion published an identity")?
+        let field = &command.typed_option[UInt64]("count", "--count").unwrap()
+        testing.assert(command.identity != 0, "a subsequent valid claim did not establish identity")?
+        testing.assert_eq(field.key().identity, command.identity, "field identity diverged from command")?
     }
 
     fn name_count(self: Self, name: Str) -> UInt64 {
@@ -2190,12 +2304,12 @@ impl[A: Allocator] Command[A] {
 
     /// Declare a typed option without a default.
     pub fn typed_option[T: Parse + Release](inout self: Self, sink name: Str, sink long: Str, sink about: Str = "", sink short: Option[Str] = .None, required: Bool = false, global: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
-        &self.register_typed_option[T](name, long, about, short, required, global, .None, parses_value[T], native_bytes: false)
+        &self.register_typed_option[T](name, long, about: about, short: short, required: required, global: global, rendered: .None, validates: parses_value[T])
     }
 
     /// An option may occur more than once, in argument order.
     pub fn typed_repeated_option[T: Parse + Release](inout self: Self, sink name: Str, sink long: Str, sink about: Str = "", sink short: Option[Str] = .None, required: Bool = false, global: Bool = false) -> Result[RepeatedField[T], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
-        let field = &self.register_typed_option[T](name, long, about, short, required, global, .None, parses_value[T], native_bytes: false, repeatable: true)?
+        let field = &self.register_typed_option[T](name, long, about: about, short: short, required: required, global: global, rendered: .None, validates: parses_value[T], repeatable: true)?
         .Ok(RepeatedField[T] { key = field.key() })
     }
 
@@ -2203,19 +2317,72 @@ impl[A: Allocator] Command[A] {
     /// survive display and parsing unchanged. Its rendering is owned here.
     pub fn typed_option_default[T: Parse + Display + Equatable + Release](inout self: Self, sink name: Str, sink long: Str, sink default: T, sink about: Str = "", sink short: Option[Str] = .None, global: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
         defer let initial = default
-        defer let text = fmt.render_owned_in(self.allocator, initial)?
-        let parsed = text.view().parse[T]() else |_| {
-            return .Err(.InvalidValue("typed default cannot be parsed from its display"))
-        }
-        let equal = parsed == initial
-        parsed.release()
-        if !equal {
-            return .Err(.InvalidValue("typed default changes when parsed from its display"))
-        }
-        &self.register_typed_option[T](name, long, about, short, false, global, .Some(text), parses_value[T], native_bytes: false)
+        let text = checked_option_rendering[T, A](self.allocator, initial, "typed default cannot be parsed from its display", "typed default changes when parsed from its display")?
+        &self.register_typed_option[T](name, long, about: about, short: short, required: false, global: global, rendered: .Some(text), validates: parses_value[T])
     }
 
-    fn register_typed_option[T](inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
+    /// Bind a long switch spelling to a typed option's fixed value. All
+    /// spellings of the same option share its supplied state and constraints.
+    pub fn fixed_alias[T: Parse + Display + Equatable + Release](inout self: Self, field: Field[T], sink spelling: Str, sink value: T) -> Result[(), CliError] where retains(self: field, spelling), carries() {
+        defer let selected = value
+        let key = field.key()
+        let slot = self.field_slot(key) else {
+            return .Err(.InvalidValue("alias requires an option of this command"))
+        }
+        if slot.kind != .Option || self.options[slot.index].repeatable || self.native_field(key.name, .Option) {
+            return .Err(.InvalidValue("alias requires a nonrepeatable typed text option"))
+        }
+        self.check_new_field(spelling, .Some(copy(spelling)), .None)?
+        let definition = self.typed_index(key) else {
+            return .Err(.InvalidValue("alias requires a typed option"))
+        }
+        defer let text = checked_option_rendering[T, A](self.allocator, selected, "typed alias cannot be parsed from its display", "typed alias changes when parsed from its display")?
+        if !self.typed[definition].accepts(text.view()) {
+            return .Err(.InvalidValue("alias value is not an offered option value"))
+        }
+        let long = copy(self.options[slot.index].long)
+        let global = self.options[slot.index].global
+        defer let description = fmt.render_owned_in(self.allocator, "Equivalent to {long} {text.view()}")?
+        &self.flags.reserve(1)?
+        &self.aliases.reserve(1)?
+        &self.flags.push(.{ name = copy(spelling), long = copy(spelling), short = .None, about = "", global }).unwrap()
+        &self.aliases.push(.{ spelling, target = key, value = text, description }).unwrap()
+        .Ok(())
+    }
+
+    fn typed_index(self: Self, key: FieldKey) -> Option[UInt64] {
+        var index = UInt64(0)
+        while index < self.typed.length() && self.typed[index].key != key {
+            index += 1
+        }
+        if index == self.typed.length() {
+            .None
+        } else {
+            .Some(index)
+        }
+    }
+
+    fn fixed_alias_index(self: Self, spelling: Str) -> Option[UInt64] {
+        for index in UInt64(0)..self.aliases.length() {
+            if self.aliases[index].spelling == spelling {
+                return .Some(index)
+            }
+        }
+        .None
+    }
+
+    fn resolved_flag(self: Self, sink flag: Flag) -> Flag where borrows(self), carries(flag) {
+        var value = flag
+        for read alias in self.aliases {
+            if alias.spelling == value.name {
+                value.about = alias.description.view()
+                break
+            }
+        }
+        value
+    }
+
+    fn register_typed_option[T](inout self: Self, sink name: Str, sink long: Str, sink about: Str, sink short: Option[Str], required: Bool, global: Bool, sink rendered: Option[String[A]], validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, repeatable: Bool = false) -> Result[Field[T], CliError] where retains(self: name, long, about, short, rendered), carries(.Ok: name) {
         defer let initial = rendered
         self.check_new_field(name, .Some(copy(long)), short)?
         &self.options.reserve(1)?
@@ -2223,31 +2390,31 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Option }
         &self.options.push(.{ name, long, short, about, default = .None, required, repeatable, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator) }).unwrap()
+        &self.typed.push(.{ key = copy(key), default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
         .Ok(Field[T] { key })
     }
 
     /// Declare an option whose value is an uninterpreted native byte slice.
     pub fn bytes_option(inout self: Self, sink name: Str, sink long: Str, sink about: Str = "", sink short: Option[Str] = .None, required: Bool = false, global: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None) -> Result[Field[mem.Slice[UInt8]], CliError] where retains(self: name, long, about, short), carries(.Ok: name) {
-        &self.register_typed_option[mem.Slice[UInt8]](name, long, about, short, required, global, .None, accepts_flag, native_bytes: true, invalid_byte: invalid_byte)
+        &self.register_typed_option[mem.Slice[UInt8]](name, long, about: about, short: short, required: required, global: global, rendered: .None, validates: accepts_flag, native_bytes: true, invalid_byte: invalid_byte)
     }
 
     /// Declare a single positional with its result type fixed.
     pub fn typed_positional[T: Parse + Release](inout self: Self, sink name: Str, sink about: Str = "", required: Bool = true) -> Result[Field[T], CliError] where retains(self: name, about), carries(.Ok: name) {
-        &self.register_typed_positional[T](name, about, required, parses_value[T], native_bytes: false)
+        &self.register_typed_positional[T](name, about: about, required: required, validates: parses_value[T])
     }
 
     /// A variadic positional is final and contains zero or more typed values.
     pub fn typed_variadic_positional[T: Parse + Release](inout self: Self, sink name: Str, sink about: Str = "", required: Bool = true) -> Result[RepeatedField[T], CliError] where retains(self: name, about), carries(.Ok: name) {
-        let field = &self.register_typed_positional[T](name, about, required, parses_value[T], native_bytes: false, variadic: true)?
+        let field = &self.register_typed_positional[T](name, about: about, required: required, validates: parses_value[T], variadic: true)?
         .Ok(RepeatedField[T] { key = field.key() })
     }
 
     pub fn bytes_positional(inout self: Self, sink name: Str, sink about: Str = "", required: Bool = true, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None) -> Result[Field[mem.Slice[UInt8]], CliError] where retains(self: name, about), carries(.Ok: name) {
-        &self.register_typed_positional[mem.Slice[UInt8]](name, about, required, accepts_flag, native_bytes: true, invalid_byte: invalid_byte)
+        &self.register_typed_positional[mem.Slice[UInt8]](name, about: about, required: required, validates: accepts_flag, native_bytes: true, invalid_byte: invalid_byte)
     }
 
-    fn register_typed_positional[T](inout self: Self, sink name: Str, sink about: Str, required: Bool, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[Field[T], CliError] where retains(self: name, about), carries(.Ok: name) {
+    fn register_typed_positional[T](inout self: Self, sink name: Str, sink about: Str, required: Bool, validates: fn(value: Str, choices: mem.Slice[Str]) -> Bool where carries(), native_bytes: Bool = false, invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()] = .None, variadic: Bool = false) -> Result[Field[T], CliError] where retains(self: name, about), carries(.Ok: name) {
         self.check_new_field(name, .None, .None)?
         for read previous in self.positionals {
             if previous.variadic || (required && !previous.required) {
@@ -2259,7 +2426,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Positional }
         &self.positionals.push(.{ name, about, required, variadic }).unwrap()
-        &self.typed.push(.{ key = copy(key), default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator) }).unwrap()
+        &self.typed.push(.{ key = copy(key), default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None }).unwrap()
         .Ok(Field[T] { key })
     }
 
@@ -2271,7 +2438,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Flag }
         &self.flags.push(.{ name, long, short, about, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator) }).unwrap()
+        &self.typed.push(.{ key = copy(key), default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator), range = .None }).unwrap()
         .Ok(Field[Bool] { key })
     }
 
@@ -2286,11 +2453,7 @@ impl[A: Allocator] Command[A] {
         if self.identity == 0 || key.identity != self.identity || key.kind == .Flag {
             return .Err(.InvalidValue("choices require a typed argument of this command"))
         }
-        var index = UInt64(0)
-        while index < self.typed.length() && self.typed[index].key != key {
-            index += 1
-        }
-        if index == self.typed.length() {
+        let index = self.typed_index(key) else {
             return .Err(.InvalidValue("choice field is absent from this command"))
         }
         defer let initial: Option[T] = match read self.typed[index].default {
@@ -2311,6 +2474,12 @@ impl[A: Allocator] Command[A] {
             defer let expected = value
             if name.length() == 0 || name.find("\0").is_some() {
                 return .Err(.InvalidValue("a choice must have a nonempty text spelling"))
+            }
+            match read self.typed[index].range {
+                Some(range) => if !range.accepts(name) {
+                    return .Err(.InvalidValue("choice is outside its declared range"))
+                },
+                None => (),
             }
             let parsed = name.parse[T]() else |_| {
                 return .Err(.InvalidValue("choice cannot be parsed from its spelling"))
@@ -2338,6 +2507,11 @@ impl[A: Allocator] Command[A] {
         }
         if !default_offered {
             return .Err(.InvalidValue("choice default is not an offered value"))
+        }
+        for read alias in self.aliases {
+            if alias.target == key && !parses_choice_value[T](alias.value.view(), values.as_slice()) {
+                return .Err(.InvalidValue("alias value is not an offered option value"))
+            }
         }
         mem.exchange(&self.typed[index].choices, values).release()
         self.typed[index].validates = parses_choice_value[T]
@@ -2387,7 +2561,7 @@ impl[A: Allocator] Command[A] {
                 copy(name)
             },
         }
-        if self.identity == 0 || self.name_count(effective) != 1 {
+        if self.identity == 0 || self.name_count(effective) != 1 || self.fixed_alias_index(effective).is_some() {
             return .Err(.InvalidValue("an argument relationship must name a unique field of this command"))
         }
         match self.find_field(effective, .Flag) {
@@ -2440,7 +2614,9 @@ impl[A: Allocator] Command[A] {
                     if existing.relationship != relationship.relationship {
                         return .Err(.InvalidValue("argument relationship is contradictory"))
                     }
-                    already = true
+                    if relationship.relationship != .Requires || existing.first == first {
+                        already = true
+                    }
                 }
             }
             if !already {
@@ -2478,12 +2654,21 @@ impl[A: Allocator] Command[A] {
         &self.constrain(first, second, .Together)
     }
 
+    /// If the first field is explicitly supplied, so must the second be.
+    pub fn requires(inout self: Self, sink first: FieldKey, sink second: FieldKey) -> Result[(), CliError] where carries() {
+        &self.constrain(first, second, .Requires)
+    }
+
     fn resolved_option(self: Self, sink option: OptionDef) -> OptionDef where borrows(self), carries(option) {
         var resolved = option
         for read definition in self.typed {
             if definition.key.kind == .Option && definition.key.name == resolved.name {
                 match read definition.default {
                     Some(text) => resolved.default = .Some(text.view()),
+                    None => (),
+                }
+                match read definition.range {
+                    Some(range) => resolved.about = range.description.view(),
                     None => (),
                 }
                 break
@@ -2597,7 +2782,7 @@ impl[A: Allocator] Command[A] {
                 Option => for read record in matches.options {
                     if record.name == key.name && record.supplied {
                         match read record.value {
-                            Some(value) => if !(definition.validates)(value, definition.choices.as_slice()) {
+                            Some(value) => if !definition.accepts(value) {
                                 return .Err(.InvalidOptionValue(copy(record.flag), copy(value)))
                             },
                             None => (),
@@ -2605,7 +2790,7 @@ impl[A: Allocator] Command[A] {
                     }
                 },
                 Positional => for read record in matches.positionals {
-                    if record.name == key.name && !(definition.validates)(record.value, definition.choices.as_slice()) {
+                    if record.name == key.name && !definition.accepts(record.value) {
                         return .Err(.InvalidArgumentValue(copy(key.name), copy(record.value)))
                     }
                 },
@@ -2622,6 +2807,9 @@ impl[A: Allocator] Command[A] {
                 Together => if !complete && first != second {
                     return .Err(.RequiredTogether(self.slot_label(constraint.first), self.slot_label(constraint.second)))
                 },
+                Requires => if !complete && first && !second {
+                    return .Err(.RequiredWith(self.slot_label(constraint.first), self.slot_label(constraint.second)))
+                },
             }
         }
         .Ok(())
@@ -2635,6 +2823,98 @@ impl[A: Allocator] Command[A] {
             Ok(_) => {},
             Err(reason) => &self.refuse(reason),
         }
+    }
+
+    test "fixed option aliases share the typed field and reject repeated spellings" {
+        defer var command = Command.new("demo")
+        let field = &command.typed_option_default[UInt64]("count", "--count", default: 1).unwrap()
+        &command.fixed_alias(field, "--two", UInt64(2)).unwrap()
+        &command.fixed_alias(field, "--three", UInt64(3)).unwrap()
+        let args = ["--three"]
+        var cursor = ArgCursor.from_slice(args.as_slice())
+        defer let matches = command.parse(&cursor).unwrap()
+        testing.assert_eq(matches.get[UInt64]("count").unwrap(), UInt64(3), "alias did not populate its typed field")?
+        testing.assert(matches.is_supplied("count"), "alias lost explicit supply")?
+        testing.assert(!matches.flag("--three"), "alias appeared as an independent flag")?
+        defer let help = command.usage().unwrap()
+        testing.assert(help.view().find("Equivalent to --count 3").is_some(), "help omitted fixed value")?
+        for words in [["--two", "--three"], ["--two", "--count=4"], ["--count=4", "--two"]] {
+            var duplicate = ArgCursor.from_slice(words.as_slice())
+            let rejected = command.parse(&duplicate)
+            let correct = match rejected {
+                Ok(parsed) => {
+                    parsed.release()
+                    false
+                },
+                Err(DuplicateOption(_)) => true,
+                Err(_) => false,
+            }
+            testing.assert(correct, "two spellings of one option were accepted")?
+        }
+        defer var other = Command.new("other")
+        testing.assert((&other.fixed_alias(field, "--foreign", UInt64(3))).is_err(), "foreign field identity was accepted")?
+        .Ok(())
+    }
+
+    test "global fixed aliases apply at subcommand depth and appear in its help" {
+        defer var root = Command.new("demo")
+        let field = &root.typed_option_default[UInt64]("count", "--count", default: 1, global: true).unwrap()
+        &root.fixed_alias(field, "--two", UInt64(2)).unwrap()
+        let child = Command.new("run")
+        &root.subcommand(child)
+        let args = ["run", "--two"]
+        var cursor = ArgCursor.from_slice(args.as_slice())
+        defer let matched = root.parse(&cursor).unwrap()
+        testing.assert_eq(matched.value(field).unwrap(), UInt64(2), "global alias did not populate its declaring command")?
+        testing.assert(matched.is_supplied("count"), "global alias lost its supplied state")?
+        defer let help = root.format_help(borrow matched).unwrap()
+        testing.assert(help.view().find("Equivalent to --count 2").is_some(), "global alias help lost its checked value")?
+        .Ok(())
+    }
+
+    test "fixed alias matches own their checked values independently of the schema" {
+        let args = ["--two"]
+        var cursor = ArgCursor.from_slice(args.as_slice())
+        defer let matches = {
+            defer var command = Command.new("demo")
+            let field = &command.typed_option_default[UInt64]("count", "--count", default: 1).unwrap()
+            &command.fixed_alias(field, "--two", UInt64(2)).unwrap()
+            command.parse(&cursor).unwrap()
+        }
+        testing.assert_eq(matches.get[UInt64]("count").unwrap(), UInt64(2), "alias kept a view into the released command")?
+        testing.assert_eq(matches.option("count"), .Some("2"), "raw retrieval lost alias")?
+        testing.assert_eq(matches.required_option("count").unwrap(), "2", "required retrieval lost alias")?
+        testing.assert_eq(matches.find_option("count"), .Some("2"), "hierarchical retrieval lost alias")?
+        defer let values = matches.options_all("count").unwrap()
+        testing.assert(values.length() == 1 && values[0] == "2", "multi-value retrieval lost alias")?
+        testing.assert(matches.is_supplied("count"), "alias lost explicit supply when command retired")
+    }
+
+    test "fixed aliases settle all allocation refusal paths" {
+        let result = testing.each_allocation_failure(
+            mem.system(),
+            |allocator| -> Result[(), CliError] {
+                defer var command = Command.new_in(allocator, "demo")
+                let field = &command.typed_option_default[UInt64]("count", "--count", default: 1)?
+                &command.fixed_alias(field, "--two", UInt64(2))?
+                &command.fixed_alias(field, "--three", UInt64(3))?
+                let args = ["--two"]
+                var cursor = ArgCursor.from_slice(args.as_slice())
+                defer let matches = command.parse(&cursor) else |error| {
+                    return match read error {
+                        Allocation(reason) => .Err(.Allocation(reason)),
+                        _ => .Err(.InvalidValue("alias parse failed unexpectedly")),
+                    }
+                }
+                if matches.get[UInt64]("count").unwrap() != 2 {
+                    return .Err(.InvalidValue("alias value was lost"))
+                }
+                defer let help = command.usage()?
+                .Ok(())
+            },
+            |error| match read error { Allocation(_) => true, _ => false },
+        )
+        testing.assert(result.is_ok(), "fixed alias allocation failure escaped")
     }
 
     test "flag registers boolean switches" {
@@ -2766,13 +3046,15 @@ impl[A: Allocator] Command[A] {
             &out.append("\n\n")?
             &out.append(self.about)?
         }
-        if self.positionals.as_slice().any(|sink positional| positional.about.length() > 0) {
+        let has_positional_range = self.typed.as_slice().any(|sink definition| definition.key.kind == .Positional && definition.range.is_some())
+        if has_positional_range || self.positionals.as_slice().any(|sink positional| positional.about.length() > 0) {
             &out.append("\n\narguments:")?
             var widest = UInt64(16)
             for read positional in self.positionals {
                 widest = larger(widest, positionals_length([copy(positional)].as_slice()))
             }
-            for read positional in self.positionals {
+            for read raw_positional in self.positionals {
+                let positional = self.resolved_positional(copy(raw_positional))
                 &out.append("\n ")?
                 append_positionals(&out, [copy(positional)].as_slice())?
                 if positional.about.length() > 0 {
@@ -2821,7 +3103,10 @@ impl[A: Allocator] Command[A] {
                 &out.append("\n\noptions:")?
                 let no_options: [OptionDef; 0] = []
                 let no_flags: [Flag; 0] = []
-                append_option_rows(&out, self.flags.as_slice(), no_options.as_slice(), widest + 4)?
+                for read flag in self.flags {
+                    let resolved = self.resolved_flag(copy(flag))
+                    append_option_rows(&out, [resolved].as_slice(), no_options.as_slice(), widest + 4)?
+                }
                 for read option in self.options {
                     let resolved = self.resolved_option(copy(option))
                     append_option_rows(&out, no_flags.as_slice(), [resolved].as_slice(), widest + 4)?
@@ -2927,7 +3212,7 @@ impl[A: Allocator] Command[A] {
 
     // Collect the help for the subcommand `matches` names under this command,
     // descending at most `levels` commands down the path `matches` took.
-    fn help_for(self: Self, allocator: A, matches: borrow Matches[A], levels: UInt64, inout path: String[A], inout flags: Vec[Flag, A], inout options: Vec[OptionDef, A], inout constraints: Vec[ConstraintHelp, A], inout choices: Vec[ChoiceHelp, A]) -> Result[String[A], mem.Oom] where carries(.Ok: allocator), retains(flags: self), retains(options: borrow self), retains(constraints: self), retains(choices: borrow self) {
+    fn help_for(self: Self, allocator: A, matches: borrow Matches[A], levels: UInt64, inout path: String[A], inout flags: Vec[Flag, A], inout options: Vec[OptionDef, A], inout constraints: Vec[ConstraintHelp, A], inout choices: Vec[ChoiceHelp, A]) -> Result[String[A], mem.Oom] where carries(.Ok: allocator), retains(flags: borrow self), retains(options: borrow self), retains(constraints: self), retains(choices: borrow self) {
         if levels == 0 {
             return self.render_help(allocator, path.view(), flags.as_slice(), options.as_slice(), constraints.as_slice(), choices.as_slice())
         }
@@ -2936,7 +3221,7 @@ impl[A: Allocator] Command[A] {
                 Some(index) => {
                     for read f in self.flags {
                         if f.global {
-                            &flags.push(copy(f)).settled()?
+                            &flags.push(self.resolved_flag(copy(f))).settled()?
                         }
                     }
                     for read o in self.options {
@@ -3058,7 +3343,17 @@ impl[A: Allocator] Command[A] {
         }
         &state.options.truncate(kept)
         for read f in self.flags {
-            &state.flags.push(.{ depth, def = copy(f) }).settled()?
+            let alias: Option[FixedAliasBinding] = match self.fixed_alias_index(f.name) {
+                Some(index) => {
+                    let slot = state.alias_values.length()
+                    let text = self.aliases[index].value.view().to_owned_in(self.allocator)?
+                    &state.alias_values.push(.Some(text)).settled()?
+                    let target = self.field_slot(self.aliases[index].target).unwrap()
+                    .Some(.{ name = copy(self.aliases[index].target.name), canonical = copy(self.options[target.index].long), slot })
+                },
+                None => .None,
+            }
+            &state.flags.push(.{ depth, def = copy(f), alias }).settled()?
         }
         for read o in self.options {
             &state.options.push(.{ depth, def = copy(o), native_bytes = self.native_field(o.name, .Option) }).settled()?
@@ -4497,4 +4792,24 @@ test "typed repeated values settle every allocation refusal and preserve argumen
         |error| match read error { Allocation(_) => true, _ => false },
     )
     testing.assert(checked.is_ok(), "repeated CLI allocation failure escaped")
+}
+
+test "one-way argument requirement uses explicit supply including aliases" {
+    defer var command = Command.new("demo")
+    let input = &command.typed_option[UInt64]("input", "--input").unwrap()
+    let output = &command.typed_option_default[UInt64]("output", "--output", default: 1).unwrap()
+    &command.fixed_alias(output, "--two", UInt64(2)).unwrap()
+    &command.requires(input.key(), output.key()).unwrap()
+    let bare = ["--input", "3"]
+    var rejected = ArgCursor.from_slice(bare.as_slice())
+    defer let refused = command.parse(&rejected)
+    testing.assert(match read refused { Err(RequiredWith(_, _)) => true, _ => false }, "default improperly satisfied explicit dependency")?
+    let paired = ["--input", "3", "--two"]
+    var accepted = ArgCursor.from_slice(paired.as_slice())
+    defer let parsed = command.parse(&accepted).unwrap()
+    testing.assert_eq(parsed.value(output).unwrap(), UInt64(2), "explicit alias did not satisfy dependency")?
+    let independent = ["--two"]
+    var allowed = ArgCursor.from_slice(independent.as_slice())
+    defer let value = command.parse(&allowed).unwrap()
+    testing.assert_eq(value.value(output).unwrap(), UInt64(2), "dependency became bidirectional")
 }

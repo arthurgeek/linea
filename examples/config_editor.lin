@@ -31,9 +31,9 @@ struct ConfigError {
 
 // `?` in `render` turns a refused allocation into `RenderError.Allocation`
 // through the derived `From[mem.Oom]`.
-@(copyable, derive(Debug, Release, From[mem.Oom]))
+@(copyable, derive(Debug, Release))
 enum RenderError {
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
     Limit,
 }
 
@@ -212,31 +212,23 @@ let input_capacity: UInt64 = 1024
 // so a ConfigFailure holds only the details that `report` prints. Each step's
 // own error becomes its `ConfigFailure` variant when `?` propagates it from
 // `edit_configuration`, through the `From` implementation that
-// `@derive(From[...])` writes for the one variant holding that error type.
-@derive(
-    From[io.ReadTextError[io.IoError]],
-    From[fs.ReadTextError],
-    From[ConfigError],
-    From[io.PromptError[io.IoError, io.IoError]],
-    From[RenderError],
-    From[fs.FsFailure],
-)
+// `@from` requests for the one variant holding that error type.
 enum ConfigFailure {
     Usage,
     Arguments,
     ArgumentEncoding,
     Key,
-    Input(io.ReadTextError[io.IoError]),
-    File(fs.ReadTextError),
-    Parse(ConfigError),
+    Input(@from io.ReadTextError[io.IoError]),
+    File(@from fs.ReadTextError),
+    Parse(@from ConfigError),
     ValueLimit,
     ValueAllocation,
     PromptBuffer,
-    Prompt(io.PromptError[io.IoError, io.IoError]),
+    Prompt(@from io.PromptError[io.IoError, io.IoError]),
     NoValue,
     Value,
-    Render(RenderError),
-    Save(fs.FsFailure),
+    Render(@from RenderError),
+    Save(@from fs.FsFailure),
 }
 
 @derive(Release, cli.Arguments)

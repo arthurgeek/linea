@@ -1,0 +1,5 @@
+error[T-Derive]: CLI range is empty or inverted
+ --> tests/construction_derive/inline_cli_inverted_range.lin:5:43
+  |
+5 |     @cli(option: "--steps", min: 10, max: 1)
+  |                                           ^ choose compatible lower and upper bounds

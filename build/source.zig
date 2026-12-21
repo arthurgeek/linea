@@ -964,6 +964,8 @@ pub const discards_allowed = [_]DiscardAllowed{
     .{ .path = "mir/lower.zig", .function = "layOutOne", .callee = "std.unicode.utf8Encode", .reason = "the fill is a scalar the format specification already decoded, and four bytes hold any scalar" },
     .{ .path = "mir/lower.zig", .function = "inherentHead", .callee = "instantiate_mod.inherentHead", .reason = "the recorded arguments are read through an empty error set" },
     .{ .path = "ownership/check.zig", .function = "everyCutRefusesOrReports", .callee = "else", .reason = "a test helper that counts the refusals it induces and checks each is OutOfMemory" },
+    .{ .path = "sema/cli_annotations.zig", .function = "literalNumber", .callee = "std.fmt.parseInt", .reason = "a literal outside this conservative static range comparison has no comparable value; its ordinary typed check still runs" },
+    .{ .path = "sema/cli_annotations.zig", .function = "literalNumber", .callee = "std.fmt.parseFloat", .reason = "a literal outside the floating grammar has no comparable value; its ordinary typed check still runs" },
     .{ .path = "sema/constants.zig", .function = "display", .callee = "self.writeDisplay", .reason = "the fixed buffer filling is how a long display is cut, and the cut text is what is returned" },
     .{ .path = "sema/constfold.zig", .function = "literalValue", .callee = "std.fmt.parseInt", .reason = "a literal too wide to parse has no value, which is the answer" },
     .{ .path = "sema/constfold.zig", .function = "negated", .callee = "else", .reason = "overflow of the negation leaves the constant without a value, which is the answer" },

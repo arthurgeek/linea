@@ -20,10 +20,10 @@ pub struct LineEncodingError {
 // the failed line: resume, take or discard it before reading another, or the
 // next read is `RecoveryRequired`. `?` turns a refused allocation into
 // `LineError.Allocation`.
-@(copyable, derive(From[mem.Oom], Debug, Release))
+@(copyable, derive(Debug, Release))
 pub enum LineError[E] {
     Input(InputFailure[E]),
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
     Limit,
     Encoding(LineEncodingError),
     RecoveryRequired,

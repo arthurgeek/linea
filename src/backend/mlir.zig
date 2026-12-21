@@ -4579,7 +4579,7 @@ fn linkSymbols(gpa: std.mem.Allocator, module: *const Module, foreign_symbols: [
 /// The name a function is emitted under. Read from the module rather than
 /// rebuilt, because a name computed twice is a name that can differ, and every
 /// reference to a declaration must spell it the way its definition does.
-fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
+pub fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
     const parts = primarySymbol(module, id);
     std.debug.assert(symbol_names.holds(parts.name));
     if (!module.isExternal(id)) std.debug.assert(parts.name.len <= symbol_names.max_len);

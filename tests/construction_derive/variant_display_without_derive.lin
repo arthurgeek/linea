@@ -1,0 +1,9 @@
+enum Failure {
+    @display("missing")
+    Missing,
+}
+
+fn main() -> UInt8 {
+    let _ = Failure.Missing
+    0
+}

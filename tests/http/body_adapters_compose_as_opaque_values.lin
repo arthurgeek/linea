@@ -1,0 +1,35 @@
+import std.http
+
+fn count_text(input: Str) -> UInt64 where carries() {
+    input.length()
+}
+
+fn count_json(input: UInt64) -> UInt64 where carries() {
+    input
+}
+
+fn text_endpoint() -> http.TextToJson[UInt64] {
+    http.text_to_json[UInt64](count_text)
+}
+
+fn json_endpoint() -> http.JsonToJson[fn(input: UInt64) -> UInt64 where carries()] {
+    http.json_to_json(count_json)
+}
+
+fn main() -> UInt8 {
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /text", text_endpoint()).unwrap()
+    &router.route("POST /json", json_endpoint()).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var text_sent = exchange.request("POST", "/text", body: "hello").unwrap()
+    let text_response = &text_sent.send(&router).unwrap()
+    if text_response.text().unwrap() != "5" {
+        return 1
+    }
+    defer var json_sent = exchange.request("POST", "/json", body: "7", content_type: "application/json").unwrap()
+    let json_response = &json_sent.send(&router).unwrap()
+    if json_response.text().unwrap() != "7" {
+        return 2
+    }
+    0
+}

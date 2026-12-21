@@ -1,7 +1,8 @@
 # 412. Typed SQL operations own statement settlement
 
 Status: Accepted, 2026-12-20. Extended by
-[0426](0426-typed-sql-rows-preserve-storage-classes.md).
+[0426](0426-typed-sql-rows-preserve-storage-classes.md). Refined by
+[0444](0444-managed-sqlite-transactions-observe-native-rollback-and-poison-failed-recovery.md).
 
 ## Context
 

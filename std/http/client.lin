@@ -362,19 +362,35 @@ impl[A: Allocator] ClientRequest[A] {
     // Append one unencoded path segment, retaining the existing query.
     // Empty and dot segments are refused instead of changing path structure.
     pub fn with_path_segment(sink self: Self, segment: Str) -> Result[ClientRequest[A], ClientError] where carries(.Ok: self) {
+        self.with_path_segments([copy(segment)].as_slice())
+    }
+
+    // Append multiple unencoded segments in a single URL construction.
+    // Each segment follows the same rules as with_path_segment.
+    pub fn with_path_segments(sink self: Self, segments: mem.Slice[Str]) -> Result[ClientRequest[A], ClientError] where carries(.Ok: self) {
         defer var request = self
-        if segment.length() == 0 || segment == "." || segment == ".." {
-            return .Err(.InvalidRequest)
+        if segments.length() == 0 {
+            return .Ok(request)
+        }
+        for read segment in segments {
+            if segment.length() == 0 || segment == "." || segment == ".." {
+                return .Err(.InvalidRequest)
+            }
         }
         let url = Url.parse(request.url.view()).unwrap()
         defer var target = String.new_in(request.allocator)
-        let separator = if url.path().ends_with("/") {
-            ""
-        } else {
-            "/"
-        }
-        let _ = "{url.origin()}{url.path()}{separator}{percent_encoded(segment)}".fmt(&target) else |_| {
+        let _ = "{url.origin()}{url.path()}".fmt(&target) else |_| {
             return .Err(.Allocation)
+        }
+        for read segment in segments {
+            let separator = if target.view().ends_with("/") {
+                ""
+            } else {
+                "/"
+            }
+            let _ = "{separator}{percent_encoded(segment)}".fmt(&target) else |_| {
+                return .Err(.Allocation)
+            }
         }
         if url.query().is_some() {
             let _ = "?{url.query().unwrap()}".fmt(&target) else |_| {
@@ -383,6 +399,36 @@ impl[A: Allocator] ClientRequest[A] {
         }
         mem.exchange(&request.url, target).release()
         .Ok(request)
+    }
+
+    test "path segments preserve the result of successive appends" {
+        let start = "https://example.test/api/?old=1#fragment"
+        defer let separate = ClientRequest.new("GET", start).unwrap().with_path_segment("a/b").unwrap().with_path_segment("Ada López").unwrap()
+        defer let together = ClientRequest.new("GET", start).unwrap().with_path_segments(["a/b", "Ada López"].as_slice()).unwrap()
+        testing.assert_eq(together.url(), separate.url(), "bulk segments changed the path or query")?
+        testing.assert_eq(together.url(), "https://example.test/api/a%2Fb/Ada%20L%C3%B3pez?old=1", "bulk segments changed encoding")?
+        let no_segments: [Str; 0] = []
+        defer let empty = ClientRequest.new("GET", start).unwrap().with_path_segments(no_segments.as_slice()).unwrap()
+        testing.assert_eq(empty.url(), start, "no segments changed the original URL")?
+        defer let refused = ClientRequest.new("GET", start).unwrap().with_path_segments(["a", ".."].as_slice())
+        testing.assert(match read refused { Err(InvalidRequest) => true, _ => false }, "a dot segment was accepted")
+    }
+
+    test "bulk path construction avoids rebuilding each prefix" {
+        defer let separate = testing.TestAllocator.open(mem.system()).unwrap()
+        defer let together = testing.TestAllocator.open(mem.system()).unwrap()
+        let base = "https://example.test/api?old=1"
+        {
+            defer let request = ClientRequest.new_in(separate.handle(), "GET", base).unwrap().with_path_segment("repos").unwrap().with_path_segment("owner").unwrap().with_path_segment("project").unwrap().with_path_segment("issues").unwrap()
+            testing.assert_eq(request.url(), "https://example.test/api/repos/owner/project/issues?old=1", "the sequential prefix changed")?
+        }
+        {
+            defer let request = ClientRequest.new_in(together.handle(), "GET", base).unwrap().with_path_segments(["repos", "owner", "project", "issues"].as_slice()).unwrap()
+            testing.assert_eq(request.url(), "https://example.test/api/repos/owner/project/issues?old=1", "the bulk prefix changed")?
+        }
+        testing.assert_eq(together.outstanding(), UInt64(0), "bulk construction retained storage")?
+        testing.assert_eq(separate.outstanding(), UInt64(0), "separate construction retained storage")?
+        testing.assert(together.attempts() < separate.attempts(), "bulk construction did not reduce allocation attempts")
     }
 
     // Append a query pair, percent-encoding its name and rendered value.
@@ -463,7 +509,7 @@ impl[A: Allocator] ClientRequest[A] {
             mem.system(),
             |allocator| -> Result[(), ClientError] {
                 let origin = Url.parse("https://example.test/").unwrap().origin()
-                defer let request = ClientRequest.new_in(allocator, "GET", "https://example.test/")?.with_path_segment("a/b")?.with_query("q", "a&b")?.with_scoped_bearer(origin, .Some("secret"))?
+                defer let request = ClientRequest.new_in(allocator, "GET", "https://example.test/")?.with_path_segments(["a/b", "c d"].as_slice())?.with_query("q", "a&b")?.with_scoped_bearer(origin, .Some("secret"))?
                 .Ok(())
             },
             |error| error == ClientError.Allocation,
@@ -2451,6 +2497,131 @@ fn ask_pages(port: UInt16) -> String {
 test "link pages follow a relative cycle only to the page limit" {
     defer let said = asked_while_serving(1, ask_pages)
     testing.assert_eq(said.view(), "count=7 sum=7 outstanding=0", "pagination did not settle its pages or honor the limit")
+}
+
+// A malformed next reference is discovered after a response arrives.
+fn ask_invalid_page_link(port: UInt16) -> String {
+    defer var client = Client.new()
+    defer var pages = LinkPages.new("http://127.0.0.1:{port}/page-auth?next=ftp://example.test/next", 3).unwrap()
+    var failed: UInt64 = 0
+    for _ in UInt64(0)..2 {
+        let result = &pages.next(
+            &client,
+            |url: Str| -> Result[ClientRequest, ClientError] {
+                ClientRequest.new("GET", url)
+            },
+        )
+        match result {
+            Err(Url(UnsupportedScheme)) => failed += 1,
+            Ok(Some(response)) => &client.discard(response),
+            Err(_) => (),
+            Ok(None) => (),
+        }
+    }
+    fmt.render_owned("failures={failed} outstanding={client.outstanding()}").unwrap()
+}
+
+test "invalid next link retains the failure and settles its response" {
+    defer let said = asked_while_serving(1, ask_invalid_page_link, server_idle_ms: 50)
+    testing.assert_eq(said.view(), "failures=2 outstanding=0", "invalid next link did not retain its failure or settle the response")
+}
+
+// With the same request and response, the last allocation attempted
+// before a successful next() belongs to resolving its nonempty Link.
+// Refuse that allocation on an otherwise identical connection.
+fn measure_link_resolution(port: UInt16, fail_at: Option[UInt64]) -> (UInt64, Bool) {
+    defer let log = testing.TestAllocator.open(mem.system(), fail_at: fail_at).unwrap()
+    var attempts: UInt64 = 0
+    var checked = false
+    {
+        let allocator = log.handle()
+        defer var client = Client.new_in(allocator, ClientLimits { max_idle_connections = 0, ..ClientLimits.default() })
+        defer var pages = LinkPages.new_in(allocator, "http://127.0.0.1:{port}/page", 3).unwrap()
+        let prepare = [allocator] |url: Str| -> Result[ClientRequest[testing.TestHandle[mem.SystemAllocator]], ClientError] where borrows(allocator) {
+            ClientRequest.new_in(allocator, "GET", url)
+        }
+        let first = &pages.next(&client, prepare)
+        attempts = log.attempts()
+        checked = match first {
+            Ok(Some(response)) => {
+                &client.discard(response)
+                fail_at.is_none()
+            },
+            Err(Allocation) => fail_at.is_some(),
+            Err(_) => false,
+            Ok(None) => false,
+        }
+        if fail_at.is_some() {
+            let again = &pages.next(
+                &client,
+                |_url: Str| -> Result[ClientRequest[testing.TestHandle[mem.SystemAllocator]], ClientError] {
+                    .Err(.InvalidRequest)
+                },
+            )
+            let same = match again {
+                Err(Allocation) => true,
+                Ok(Some(response)) => {
+                    &client.discard(response)
+                    false
+                },
+                Err(_) => false,
+                Ok(None) => false,
+            }
+            checked = checked && same
+        }
+        checked = checked && client.outstanding() == 0
+    }
+    (attempts, checked && log.outstanding() == 0)
+}
+
+fn ask_link_allocation(port: UInt16) -> String {
+    let (allocation, baseline) = measure_link_resolution(port, .None)
+    let (attempts, refused) = measure_link_resolution(port, .Some(allocation))
+    fmt.render_owned("{baseline && refused && attempts == allocation}").unwrap()
+}
+
+test "link resolution allocation refusal settles the response and retains the error" {
+    defer let said = asked_while_serving(2, ask_link_allocation, server_idle_ms: 50)
+    testing.assert_eq(said.view(), "true", "link allocation refusal was retried, lost or leaked")
+}
+
+test "link page send failure does not retry a consumed cursor" {
+    defer var client = Client.new()
+    defer var pages = LinkPages.new("http://127.0.0.1:1/page", 2).unwrap()
+    // An expired request deadline makes the failure deterministic without
+    // relying on whether a port is available.
+    let expired = time.Deadline.after(time.Duration.from_seconds(0))
+    let prepare = |url: Str| -> Result[ClientRequest, ClientError] {
+        ClientRequest.new("GET", url)
+    }
+    let first = &pages.next(&client, prepare, deadline: expired)
+    let failure: Option[ClientError] = match first {
+        Err(error) => .Some(error),
+        Ok(Some(response)) => {
+            &client.discard(response)
+            .None
+        },
+        Ok(None) => .None,
+    }
+    let error = failure else {
+        return testing.assert(false, "expired page request did not fail")
+    }
+    let again = &pages.next(
+        &client,
+        |_url: Str| -> Result[ClientRequest, ClientError] {
+            .Err(.InvalidRequest)
+        },
+    )
+    let same = match again {
+        Err(repeated) => repeated == error,
+        Ok(Some(response)) => {
+            &client.discard(response)
+            false
+        },
+        Ok(None) => false,
+    }
+    testing.assert(same, "send failure was lost or retried")?
+    testing.assert_eq(client.outstanding(), UInt64(0), "failed request left an outstanding response")
 }
 
 test "zero link pages do not open a request" {

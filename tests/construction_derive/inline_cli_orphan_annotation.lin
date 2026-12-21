@@ -1,0 +1,9 @@
+@cli.about("No schema consumer.")
+struct Options {
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { count = 1 }
+    0
+}

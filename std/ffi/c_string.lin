@@ -14,10 +14,10 @@ struct CString[A: Allocator = mem.SystemAllocator] {
 
 // Why text could not become a `CString`: it holds a NUL of its own, which
 // would end it early in C, or the allocator refused the copy.
-@derive(Debug, Release, From[mem.Oom])
+@derive(Debug, Release)
 pub enum CStringError {
     InteriorNul(UInt64),
-    Allocation(mem.Oom),
+    Allocation(@from mem.Oom),
 }
 
 impl CString[mem.SystemAllocator] {

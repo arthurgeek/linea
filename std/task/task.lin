@@ -1082,6 +1082,13 @@ where I.Item: Owned {
         results
     }
 
+    fn completed_here(inout self: Self, number: UInt64, sink chunk: mem.Vec[I.Item, mem.SystemAllocator]) {
+        let results = &self.map_chunk_here(chunk)
+        let at = self.finished_place(number)
+        self.finished += 1
+        put_place(&self.places, at, .Done(results))
+    }
+
     // Reserve the places, the room for the workers and the names of the
     // wait set's slots, and open the wait set, before the first worker
     // starts. Where they cannot be had, every item is mapped on the caller
@@ -1207,6 +1214,11 @@ where I.Item: Owned {
                 Some(worker) => .Some(worker.enter().choose_left().send(chunk)),
                 None => panic("a lazy map lost a free worker"),
             }
+        } else if me.local.is_some() && me.workers + 1 >= me.running_at_most {
+            // A caller-local worker retained after a refusal occupies one
+            // of the same policy slots as every remote worker.
+            &me.completed_here(number, chunk)
+            .None
         } else {
             let handout: Handout[I.Item, F] = .{ chunk, transform = copy(me.transform) }
             let body = sink [sink handout] |sink end: Chan[Send[mem.Vec[R, mem.SystemAllocator], Assigned[I, R]]]| {
@@ -1224,10 +1236,7 @@ where I.Item: Owned {
                     let Unstarted { body, reason: _ } = failure
                     let { handout } = body.into_captures()
                     let Handout { chunk: first, transform: _ } = handout
-                    let results = &me.map_chunk_here(first)
-                    let at = me.finished_place(number)
-                    me.finished += 1
-                    put_place(&me.places, at, .Done(results))
+                    &me.completed_here(number, first)
                     .None
                 },
             }
@@ -1990,6 +1999,8 @@ pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(s
 // across items. The state may own resources and is released on the worker.
 // Each result is owned (including Result for a fallible operation).
 // Sequential execution and allocation refusal use one caller-local state.
+// Once created, that state occupies one of the policy's worker slots for
+// the rest of the map; the policy bounds both remote and local resources.
 pub fn lazy_map_with[S: Sequence, R: Owned, W: Owned + Release, M: Owned + Copyable + Shareable + fn(inout state: W, sink item: S.Iter.Item) -> R, F: Owned + Copyable + Shareable + fn() -> W](sink items: S, sink transform: M, sink worker: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, StatefulWorker[F, M, W], mem.SystemAllocator, W] where
     carries(items, transform, worker),
     S.Iter.Item: Owned
@@ -2044,34 +2055,78 @@ test "a worker-local map reuses state in sequential and bounded parallel work" {
     }
 }
 
-test "allocation refusal reuses caller-local worker state" {
-    for refused in UInt64(1)..=9 {
+test "allocation refusal keeps caller-local state within the worker limit" {
+    for refused in UInt64(1)..=16 {
         let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(refused)).unwrap()
         var mapped = lazy_map_with_in(
             log.handle(),
             UInt64(1)..=20,
-            |inout seen: UInt64, sink item: UInt64| {
-                seen += 1
-                (item, seen)
+            |inout held: mem.Vec[UInt64], sink item: UInt64| {
+                &held.push(item).unwrap()
+                (item, held.length())
             },
-            worker: || UInt64(0),
+            worker: || -> mem.Vec[UInt64] {
+                mem.Vec.new()
+            },
             policy: .Threads(2),
         )
         var starts = UInt64(0)
+        var peak = UInt64(0)
         var sum = UInt64(0)
-        for result in &mapped {
+        loop {
+            let result = &mapped.next() else {
+                break
+            }
             let (item, seen) = result
             sum += item
             if seen == 1 {
                 starts += 1
+            }
+            let occupied = mapped.workers + if mapped.local.is_some() {
+                UInt64(1)
+            } else {
+                UInt64(0)
+            }
+            if occupied > peak {
+                peak = occupied
             }
         }
         mapped.release()
         let settled = log.all_disposed()
         log.release()
         testing.assert_eq(sum, UInt64(210), "refusal lost worker-local items")?
-        testing.assert(starts <= 3, "refusal recreated caller-local state")?
+        testing.assert(starts > 0 && starts <= 2, "refusal created too many distinct resource-owning workers")?
+        testing.assert(peak <= 2, "caller and remote workers exceeded the same policy limit")?
         testing.assert(settled, "refusal left map allocations alive")?
+    }
+}
+
+// A Result can itself be the worker-local state. The failure is constructed
+// once, kept on that worker, and reported for every item assigned to it;
+// no retry or new worker resource is implied by an error value.
+test "a fallible worker factory retains its failure across assigned items" {
+    for policy in [Policy.Sequential, .Threads(2)] {
+        defer var mapped = lazy_map_with(
+            UInt64(1)..=20,
+            |inout state: Result[mem.Vec[UInt64], UInt64], sink item: UInt64| -> Result[UInt64, UInt64] {
+                let _ = item
+                match read state {
+                    Ok(_) => panic("a refused worker must not apply its transform"),
+                    Err(reason) => .Err(reason),
+                }
+            },
+            worker: || -> Result[mem.Vec[UInt64], UInt64] {
+                .Err(17)
+            },
+            policy: policy,
+        )
+        var count = UInt64(0)
+        let expected: Result[UInt64, UInt64] = .Err(17)
+        for result in &mapped {
+            testing.assert_eq(result, expected, "factory refusal was lost or retried")?
+            count += 1
+        }
+        testing.assert_eq(count, UInt64(20), "a failed factory lost an assigned item")?
     }
 }
 

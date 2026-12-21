@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--steps", min: 10, max: 1)
+    steps: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { steps = 5 }
+    0
+}

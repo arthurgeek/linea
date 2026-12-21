@@ -1120,7 +1120,13 @@ observed component loops become one ordinary block per component of the active
 case, and `component.of(subject)` becomes the binding introduced for that
 subject. Type-only product loops require a struct target and expand its one
 product's fields without a subject binding. Their written component types use
-the same substituted source ranges as construction recipes. Metadata becomes ordinary literals and `reflect.ordinal_of` becomes one
+the same substituted source ranges as construction recipes. Site annotation
+and field-default expressions have typed source IDs. Reflection selects them
+during expansion, collects requested expressions once per derive, and copies
+them through the same binding/import replacement as component type text.
+Presence/count/shape descriptors become ordinary literals. The canonical CLI
+schema's literal validation occurs before generated-body checking.
+`reflect.ordinal_of` becomes one
 ordinary match that evaluates its operand once. An uninhabited enum produces an
 ordinary empty match. `reflect.wrap(parameter)` becomes the contextual
 variant reference `.wrap(parameter)`, which names no variant, and expansion

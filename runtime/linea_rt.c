@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "host_action.h"
+#include "identity.h"
 #include "pipe_signal.h"
 
 /* A sanitizer installs a fault handler of its own, which reports a stack
@@ -1284,15 +1285,7 @@ void linea_set_args(int argc, char **argv) {
  * values are never recycled even after their resource is retired. */
 uint64_t linea_claim_identity(void) {
     static uint64_t last = 0;
-    uint64_t current = __atomic_load_n(&last, __ATOMIC_RELAXED);
-    for (;;) {
-        if (current == UINT64_MAX) return 0;
-        const uint64_t next = current + 1;
-        if (__atomic_compare_exchange_n(&last, &current, next, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            return next;
-        }
-    }
+    return linea_next_identity(&last);
 }
 
 unsigned long linea_arg_count(void) {
