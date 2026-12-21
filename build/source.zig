@@ -3523,7 +3523,7 @@ fn sortedKeys(gpa: std.mem.Allocator, keys: []const []const u8) []const []const 
     return copy;
 }
 
-/// One file or directory beneath `examples/`, by path relative to it.
+/// One file or directory beneath an example or package directory, by relative path.
 pub const ExampleEntry = struct {
     path: []const u8,
     directory: bool,
@@ -3581,7 +3581,7 @@ pub fn exampleLayout(
 
 const manifest_name = "linea.json";
 
-/// Which paths to hand to `linea test`, relative to `examples/`: each `.lin`
+/// Which paths to hand to `linea test`, relative to its source directory: each `.lin`
 /// file directly in it, each directory directly in it (an example is a root
 /// with or without a manifest), and each deeper directory holding a
 /// `linea.json`, which is a library or application of its own.
@@ -3644,7 +3644,7 @@ pub const Unreached = struct {
     problems: []const []const u8,
 };
 
-/// The directory, relative to `examples/`, whose files `root` reaches: the
+/// The directory, relative to its source directory, whose files `root` reaches: the
 /// root itself, or its manifest's `source` directory. A manifest that cannot
 /// be read, or whose `source` leaves the root, is a problem and has no reach.
 ///
@@ -3677,7 +3677,7 @@ fn reachOf(gpa: std.mem.Allocator, root: []const u8, entries: []const ExampleEnt
     return manifest_source.directory(gpa, root, named) catch @panic("out of memory");
 }
 
-/// The `.lin` files beneath `examples/` that no root reaches, so that no run of
+/// The `.lin` files beneath the source directory that no root reaches, so that no run of
 /// `linea test` would load them, and the manifests whose `source` cannot be
 /// applied. A file belongs to the deepest root enclosing it, and is reached
 /// when it lies inside that root's source directory.

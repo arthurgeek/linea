@@ -1,5 +1,5 @@
-// A small SQLite wrapper for the guest book. This library is the only code the
-// application's manifest trusts with C: every `extern` declaration is private
+// A reusable SQLite wrapper. The library is the only code a dependent
+// application needs to trust with C: every `extern` declaration is private
 // to this file, and the rest of the program works with the linear types
 // `Database` and `Statement` and the value error `Error`.
 //
@@ -298,6 +298,15 @@ struct Database {
     recovery_required: Bool,
 }
 
+// The callback receives a private, scoped capability rather than the
+// replaceable connection owner. The scope observation makes Transaction
+// non-Owned; no caller can construct, close, or release one.
+@(opaque, linear)
+struct Transaction {
+    database: Database,
+    scope: borrow UInt64,
+}
+
 impl Release for GuardHandle {
     fn release(sink self: Self) {
         sqlite_shim_guard_release(self)
@@ -566,7 +575,7 @@ impl Database {
     // authorizer denies explicit transaction control and guarded operations
     // stop after SQLite implicitly rolls back. Cleanup failure poisons the
     // connection until its owner closes it.
-    pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout database: Self) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
+    pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout connection: Transaction) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
         let _ = &self.execute("BEGIN") else |error| {
             return .Err(.Begin(error))
         }
@@ -578,7 +587,14 @@ impl Database {
                 Err(restoration) => .Err(.GuardStartAndRestore(error, restoration, rollback)),
             }
         }
-        let outcome = &body(&self)
+        // The body may refuse, but both paths return normally to this
+        // scope. No fallible operation separates moving the owner out and
+        // restoring it; only this module can take the capability apart.
+        let scope = UInt64(0)
+        var connection = Transaction { database = self, scope = borrow scope }
+        let outcome = &body(&connection)
+        let Transaction { database, scope: _ } = connection
+        self = database
         let aborted = self.first_rollback()
         let restored = &self.end_guard()
         match aborted {
@@ -700,12 +716,12 @@ impl Database {
     test "transaction commits successful work and rolls back a refused operation" {
         defer var database = Database.open_in_memory("transaction_settlement").unwrap()
         &database.execute("CREATE TABLE t (n INTEGER UNIQUE)").unwrap()
-        var success = |inout connection: Database| -> Result[UInt64, Error] where carries() {
+        var success = |inout connection: Transaction| -> Result[UInt64, Error] where carries() {
             &connection.execute("INSERT INTO t VALUES (1)")?
             .Ok(1)
         }
         testing.assert_eq(&database.transaction(&success).unwrap(), UInt64(1), "successful result")?
-        var failure = |inout connection: Database| -> Result[UInt64, Error] where carries() {
+        var failure = |inout connection: Transaction| -> Result[UInt64, Error] where carries() {
             &connection.execute("INSERT INTO t VALUES (2)")?
             &connection.execute("INSERT INTO t VALUES (1)")?
             .Ok(2)
@@ -734,7 +750,7 @@ impl Database {
         defer var database = Database.open_in_memory("transaction_guard").unwrap()
         &database.execute("CREATE TABLE t (n INTEGER)").unwrap()
         for command in ["COMMIT", "ROLLBACK", "SAVEPOINT early"] {
-            var attempt = [command] |inout connection: Database| -> Result[(), Error] where carries() {
+            var attempt = [command] |inout connection: Transaction| -> Result[(), Error] where carries() {
                 &connection.execute("INSERT INTO t VALUES (4)")?
                 &connection.execute(command)
             }
@@ -756,7 +772,7 @@ impl Database {
             testing.assert(settled, "callback transaction control was not denied and rolled back")?
         }
         // The guard is removed before both successful commit and rollback.
-        var success = |inout connection: Database| -> Result[(), Error] where carries() {
+        var success = |inout connection: Transaction| -> Result[(), Error] where carries() {
             &connection.execute("INSERT INTO t VALUES (1)")
         }
         &database.transaction(&success).unwrap()
@@ -783,8 +799,23 @@ impl Database {
     /// Collect rows in the supplied allocator; the decoder owns each row's
     /// fields independently of the vector.
     pub fn query_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
+        self.query_with_width_in(allocator, sql, parameters, .None, decode)
+    }
+
+    // The projected width is available before a first row or any execution.
+    // Handwritten query callbacks may deliberately leave it dynamic.
+    fn query_with_width_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], width: Option[UInt64], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
         defer var statement = self.prepare(sql)?
         &statement.bind(parameters)?
+        match read width {
+            Some(expected) => {
+                let actual = UInt64(statement.column_count())
+                if actual != expected {
+                    return .Err(E.from(Error.ColumnCount(expected, actual)))
+                }
+            },
+            None => (),
+        }
         defer var rows: Vec[T, A] = Vec.new_in(allocator)
         while &statement.step()? {
             let row = decode(statement)?
@@ -799,10 +830,11 @@ impl Database {
     }
 
     pub fn query_rows_in[A: Allocator, T: Owned + DecodeRow, let count: UInt64](self: Self, allocator: A, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, A], Error] where carries(.Ok: allocator) {
-        self.query_in(
+        self.query_with_width_in(
             allocator,
             sql,
             parameters,
+            T.expected_columns(),
             |row| -> Result[T, Error] where carries() {
                 T.decode_row(row)
             },
@@ -928,6 +960,52 @@ impl Database {
         statement.finish()
         database.close()
         .Ok(())
+    }
+}
+
+impl Transaction {
+    pub fn execute(inout self: Self, sql: Str) -> Result[(), Error] {
+        &self.database.execute(sql)
+    }
+
+    pub fn execute_bound[let count: UInt64](inout self: Self, sql: Str, parameters: [Parameter; count]) -> Result[(), Error] {
+        &self.database.execute_bound(sql, parameters)
+    }
+
+    pub fn prepare(self: Self, sql: Str) -> Result[Statement, Error] where borrows(.Ok: self) {
+        self.database.prepare(sql)
+    }
+
+    pub fn query[T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, mem.SystemAllocator], E] where carries() {
+        self.database.query(sql, parameters, decode)
+    }
+
+    pub fn query_in[A: Allocator, T: Owned + Release, E: From[Error] + From[mem.Oom], let count: UInt64, F: fn(row: Statement) -> Result[T, E] where carries()](self: Self, allocator: A, sql: Str, parameters: [Parameter; count], decode: F) -> Result[Vec[T, A], E] where carries(.Ok: allocator) {
+        self.database.query_in(allocator, sql, parameters, decode)
+    }
+
+    pub fn query_rows[T: Owned + DecodeRow, let count: UInt64](self: Self, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, mem.SystemAllocator], Error] where carries() {
+        self.database.query_rows(sql, parameters)
+    }
+
+    pub fn query_rows_in[A: Allocator, T: Owned + DecodeRow, let count: UInt64](self: Self, allocator: A, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, A], Error] where carries(.Ok: allocator) {
+        self.database.query_rows_in(allocator, sql, parameters)
+    }
+
+    pub fn wait_when_busy(inout self: Self, milliseconds: Int32) -> Result[(), Error] {
+        &self.database.wait_when_busy(milliseconds)
+    }
+
+    pub fn changes(self: Self) -> Int64 {
+        self.database.changes()
+    }
+
+    pub fn is_autocommit(self: Self) -> Bool {
+        self.database.is_autocommit()
+    }
+
+    pub fn requires_recovery(self: Self) -> Bool {
+        self.database.requires_recovery()
     }
 }
 
@@ -1516,23 +1594,41 @@ impl[T: DecodeColumn] DecodeColumn for Option[T] {
 }
 
 pub trait DecodeRow: Release {
+    // Select a fixed projection width or explicitly leave it dynamic for a
+    // handwritten decoder. Derived records always declare their exact width.
+    fn expected_columns() -> Option[UInt64] where carries()
+
     fn decode_row(row: Statement) -> Result[Self, Error] where carries()
 }
 
-// Fields consume columns in declaration order. The final width check owns
-// settlement of any already decoded fields if the record does not fit.
+pub fn validate_projection[T: DecodeRow](row: Statement) -> Result[(), Error] {
+    let columns = T.expected_columns() else {
+        return .Ok(())
+    }
+    row.require_column_count(columns)
+}
+
+// Derived records validate both the prepared projection and the current row
+// (SQLite may reprepare a statement). Construction settles already decoded
+// owners if any subsequent field fails.
 template impl DecodeRow where reflect.target: struct, reflect.components: DecodeColumn {
+    fn expected_columns() -> Option[UInt64] where carries() {
+        var columns = UInt64(0)
+        for _component in reflect.product.components {
+            columns += 1
+        }
+        .Some(columns)
+    }
+
     fn decode_row(row: Statement) -> Result[Self, Error] where carries() {
-        var columns: UInt64 = 0
         let decoded: Self = reflect.construct(
             reflect.product,
             |component| {
                 defer let field: component.Type = DecodeColumn.decode_column(row, UInt32(component.ordinal))?
-                columns += 1
                 field
             },
             {
-                row.require_column_count(columns)?
+                validate_projection[Self](row)?
             },
         )
         .Ok(decoded)
@@ -1568,6 +1664,37 @@ test "typed bound rows preserve every SQLite storage class and reject coercion" 
     testing.assert(match read wrong { Err(ColumnType(column, expected, actual)) => column == 1 && expected == .Integer && actual == .Text, _ => false }, "typed reader silently cast text to integer")?
     defer let wide: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real, bytes, 0 FROM t", [])
     testing.assert(match read wide { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "extra column was ignored")?
+}
+
+@derive(Release)
+struct OpenProjection {
+    number: Int64,
+}
+
+impl DecodeRow for OpenProjection {
+    fn expected_columns() -> Option[UInt64] where carries() {
+        .None
+    }
+
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries() {
+        .Ok(.{ number = row.get[Int64](0)? })
+    }
+}
+
+test "derived row projections validate prepared width even when no rows are returned" {
+    defer var database = Database.open_in_memory("empty_typed_projection").unwrap()
+    &database.execute("CREATE TABLE t (name, number, real, bytes)").unwrap()
+    defer let correct: Vec[TypedRow] = database.query_rows("SELECT name, number, real, bytes FROM t", []).unwrap()
+    testing.assert_eq(correct.length(), UInt64(0), "empty valid projection")?
+    defer let missing: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real FROM t", [])
+    testing.assert(match read missing { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 3, _ => false }, "empty short projection accepted")?
+    defer let extra: Result[Vec[TypedRow], Error] = database.query_rows_in(mem.system(), "SELECT name, number, real, bytes, 0 FROM t", [])
+    testing.assert(match read extra { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "empty wide projection accepted")?
+    defer let dynamic: Vec[OpenProjection] = database.query_rows("SELECT number, name FROM t", []).unwrap()
+    testing.assert_eq(dynamic.length(), UInt64(0), "handwritten projection should remain dynamic")?
+    &database.execute("INSERT INTO t VALUES('Ada', 7, NULL, X'')").unwrap()
+    defer let rows: Vec[OpenProjection] = database.query_rows("SELECT number, name FROM t", []).unwrap()
+    testing.assert_eq(rows[0].number, Int64(7), "handwritten projection retained its decoder")
 }
 
 // Check every retained row, including its order and the absence of trailing
@@ -1654,7 +1781,7 @@ fn expect_implicit_rollback(sink outcome: Result[(), TransactionError[Error]], m
 test "managed transaction refuses subsequent writes after caught OR ROLLBACK and remains reusable" {
     defer var database = Database.open_in_memory("managed_constraint_rollback").unwrap()
     &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
-    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
         &connection.execute("INSERT INTO t VALUES(2)")?
         if !is_constraint(&connection.execute("INSERT OR ROLLBACK INTO t VALUES(1); INSERT INTO t VALUES(9)"), "UNIQUE constraint failed: t.n") {
             return .Err(.InvalidName)
@@ -1667,7 +1794,7 @@ test "managed transaction refuses subsequent writes after caught OR ROLLBACK and
     expect_implicit_rollback(&database.transaction(&callback), "UNIQUE constraint failed: t.n", callback_refused: false)?
     testing.assert(database.is_autocommit() && !database.requires_recovery(), "clean implicit rollback poisoned the connection")?
     expect_managed_rows(database, [Int64(1)])?
-    var reuse = |inout connection: Database| -> Result[(), Error] where carries() {
+    var reuse = |inout connection: Transaction| -> Result[(), Error] where carries() {
         &connection.execute("INSERT INTO t VALUES(5)")
     }
     &database.transaction(&reuse).unwrap()
@@ -1678,7 +1805,7 @@ test "managed transaction refuses subsequent writes after caught OR ROLLBACK and
 test "managed transaction preserves trigger rollback and independent callback error" {
     defer var database = Database.open_in_memory("managed_trigger_rollback").unwrap()
     &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1); CREATE TRIGGER refuse BEFORE INSERT ON t WHEN new.n=3 BEGIN SELECT RAISE(ROLLBACK, 'trigger rollback'); END").unwrap()
-    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
         &connection.execute("INSERT INTO t VALUES(2)")?
         if !is_constraint(&connection.execute("INSERT INTO t VALUES(3)"), "trigger rollback") {
             return .Err(.RecoveryRequired)
@@ -1697,7 +1824,7 @@ test "managed transaction preserves trigger rollback and independent callback er
 test "prepared statements cannot step after another statement implicitly rolls back" {
     defer var database = Database.open_in_memory("managed_prepared_rollback").unwrap()
     &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
-    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
         &connection.execute("INSERT INTO t VALUES(2)")?
         defer var bad = connection.prepare("INSERT OR ROLLBACK INTO t VALUES(1)")?
         defer var later = connection.prepare("INSERT INTO t VALUES(4)")?
@@ -1716,7 +1843,7 @@ test "prepared statements cannot step after another statement implicitly rolls b
 test "bound execution cannot publish writes after implicit rollback" {
     defer var database = Database.open_in_memory("managed_bound_rollback").unwrap()
     &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
-    var callback = |inout connection: Database| -> Result[(), Error] where carries() {
+    var callback = |inout connection: Transaction| -> Result[(), Error] where carries() {
         &connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(2)])?
         if !is_constraint(&connection.execute_bound("INSERT OR ROLLBACK INTO t VALUES(?1)", [Parameter.Integer(1)]), "UNIQUE constraint failed: t.n") {
             return .Err(.InvalidName)
@@ -1734,7 +1861,7 @@ test "caught ABORT and FAIL constraints preserve an active managed transaction" 
     for command in ["INSERT OR ABORT INTO t VALUES(1)", "INSERT OR FAIL INTO t VALUES(1)"] {
         defer var database = Database.open_in_memory("managed_non_rollback").unwrap()
         &database.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
-        var callback = [command] |inout connection: Database| -> Result[(), Error] where carries() {
+        var callback = [command] |inout connection: Transaction| -> Result[(), Error] where carries() {
             &connection.execute("INSERT INTO t VALUES(2)")?
             if !is_constraint(&connection.execute(command), "UNIQUE constraint failed: t.n") || connection.is_autocommit() {
                 return .Err(.InvalidName)
@@ -1745,6 +1872,29 @@ test "caught ABORT and FAIL constraints preserve an active managed transaction" 
         expect_managed_rows(database, [Int64(1), 2, 4])?
     }
     .Ok(())
+}
+
+test "independent nested transaction capabilities settle their own connection" {
+    defer var outer = Database.open_in_memory("managed_outer_scope").unwrap()
+    defer var inner = Database.open_in_memory("managed_inner_scope").unwrap()
+    &outer.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(1)").unwrap()
+    &inner.execute("CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(10)").unwrap()
+    var callback = inout [inout inner] |inout connection: Transaction| -> Result[(), Error] where carries() {
+        &connection.execute("INSERT INTO t VALUES(2)")?
+        var nested = |inout other: Transaction| -> Result[(), Error] where carries() {
+            &other.execute("INSERT INTO t VALUES(20)")?
+            .Err(.InvalidName)
+        }
+        defer let refused = &inner.transaction(&nested)
+        if !refused.is_err() || !inner.is_autocommit() || connection.is_autocommit() {
+            return .Err(.RecoveryRequired)
+        }
+        &connection.execute_bound("INSERT INTO t VALUES(?1)", [Parameter.Integer(3)])
+    }
+    &outer.transaction(&callback).unwrap()
+    testing.assert(outer.is_autocommit() && inner.is_autocommit(), "nested scopes did not settle")?
+    expect_managed_rows(outer, [Int64(1), 2, 3])?
+    expect_managed_rows(inner, [Int64(10)])
 }
 
 test "failed guard restoration and rollback poison connection until close" {

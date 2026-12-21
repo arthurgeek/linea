@@ -141,4 +141,4 @@ HTTP routing, request bodies, and responses, from two routes to a full JSON serv
 
 A complete program combining a C library wrapper, embedded assets, and HTTP routing.
 
-- [guest-book](guest-book/main.lin): HTTP fibers call a restricted system-thread SQLite owner to sign and list a guest book; a library trusted with C, linear statements, embedded templates, a cookie and escaped HTML.
+- [guest-book](guest-book/main.lin): HTTP fibers call a restricted system-thread SQLite owner to sign and list a guest book; the reusable [SQLite package](../packages/sqlite/), linear statements, embedded templates, a cookie and escaped HTML.

@@ -27,10 +27,6 @@ examples/guest-book/
 │   └── page.lin
 ├── store/
 │   └── store.lin
-├── sqlite/
-│   ├── linea.json
-│   ├── shim.c
-│   └── sqlite.lin
 └── templates/
     ├── entry.html
     └── page.html
@@ -38,7 +34,7 @@ examples/guest-book/
 
 It is split into five layers:
 
-- `sqlite/` is a standalone library project that wraps SQLite's C API in linear
+- [`packages/sqlite/`](../../packages/sqlite/) is a standalone library project that wraps SQLite's C API in linear
   `Database` and `Statement` handles and a value error `sqlite.Error`.
 - `book/book.lin` is the application's storage module: it embeds `schema.sql`,
   opens the guest book, inserts signatures, and reads the newest entries.
@@ -51,8 +47,8 @@ It is split into five layers:
 
 ## The library trusted with C
 
-Only `examples/guest-book/sqlite/` talks to C. Its manifest in
-`examples/guest-book/sqlite/linea.json` declares a library named `sqlite`,
+Only `packages/sqlite/` talks to C. Its manifest in
+`packages/sqlite/linea.json` declares a library named `sqlite`,
 grants `extern` to its root module, compiles `shim.c` beside it, and links the
 system's `libsqlite3`:
 
@@ -73,7 +69,7 @@ that dependency to consent to the C declarations inside the library:
 ```json
 {
     "dependencies": {
-        "sqlite": { "path": "sqlite", "extern": true }
+        "sqlite": { "path": "../../packages/sqlite", "extern": true }
     }
 }
 ```
@@ -86,21 +82,21 @@ compiler refuses the manifest before compiling any source:
 error[M-Dependency]: the manifest of `sqlite` grants it `extern`, and this entry does not consent to it
  --> app/linea.json:1:21
   |
-1 | { "dependencies": { "sqlite": { "path": "$LINEA_ROOT/examples/guest-book ...
+1 | { "dependencies": { "sqlite": { "path": "$LINEA_ROOT/packages/sqlite ...
   |                     ^^^^^^^^ write `"extern": true` in this entry to trust the signatures it declares
 ```
 
-Small helpers in `examples/guest-book/sqlite/shim.c` bridge C idioms that
+Small helpers in `packages/sqlite/shim.c` bridge C idioms that
 do not cross an `extern fn` signature directly: `SQLITE_TRANSIENT` is `(void
 (*)(void *))-1`, a sentinel function pointer that asks SQLite to copy bound
 text and blobs before returning; and `sqlite3_prepare_v2` reports uncompiled trailing SQL
 through a `const char **` tail pointer, which the shim turns into a byte count.
 
-Inside `examples/guest-book/sqlite/sqlite.lin`, the C pointers `sqlite3 *` and
+Inside `packages/sqlite/sqlite.lin`, the C pointers `sqlite3 *` and
 `sqlite3_stmt *` are wrapped in `@(opaque, linear)` handle types and private
 `extern fn` declarations:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // A `sqlite3 *` connection pointer C allocated. `@opaque` keeps the address
 // inside this module, and `@linear` makes every connection reach
@@ -136,10 +132,10 @@ extern fn sqlite3_close_v2(sink database: DatabaseHandle) -> Int32
 extern fn sqlite3_errmsg(read database: DatabaseHandle) -> ffi.CText where borrows(database)
 ```
 
-Callers outside `sqlite` see only `Database` and `Statement`, which wrap those
-handles in `@(opaque, linear)` structs in `examples/guest-book/sqlite/sqlite.lin`:
+Callers outside `sqlite` use `Database`, `Transaction` and `Statement`. Their
+`@(opaque, linear)` structs keep the native handles private in `packages/sqlite/sqlite.lin`:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // A connection to a SQLite database file, or to one in memory. It must be
 // closed.
@@ -148,6 +144,15 @@ struct Database {
     handle: DatabaseHandle,
     guard: Option[GuardHandle],
     recovery_required: Bool,
+}
+
+// The callback receives a private, scoped capability rather than the
+// replaceable connection owner. The scope observation makes Transaction
+// non-Owned; no caller can construct, close, or release one.
+@(opaque, linear)
+struct Transaction {
+    database: Database,
+    scope: borrow UInt64,
 }
 
 impl Release for GuardHandle {
@@ -212,7 +217,10 @@ The SQLite wrapper also offers `execute_bound` to check the exact parameter
 count and execute a statement, and `query` to bind parameters, decode each
 owned row, and release all partially decoded rows if a later step fails.
 For ordinary records, `@derive(sqlite.DecodeRow)` and `query_rows` check the
-stored types and record width. A nullable field uses `Option[T]`. The
+prepared projection width before execution, even if the query returns no rows.
+Each current row is decoded through its exact stored types and width. A
+nullable field uses `Option[T]`. A handwritten `DecodeRow` declares an expected
+width or explicitly accepts a dynamic projection. The
 application supplies its own domain decoder here, which also checks the
 supported range of a timestamp:
 
@@ -234,7 +242,9 @@ fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
 ```
 
 The wrapper's `transaction` operation also owns commit and rollback around a
-callback. While a callback has the connection loan, its authorizer refuses
+callback. The callback receives an exclusive `Transaction` capability whose
+borrowed scope prevents replacement or escape. It exposes SQL operations while
+the wrapper owns the underlying connection, and its authorizer refuses
 transaction-control and savepoint SQL. SQLite can also roll back implicitly,
 for example through an `OR ROLLBACK` conflict or a trigger's `RAISE(ROLLBACK)`.
 The wrapper checks the native autocommit state before and after executing
@@ -270,10 +280,10 @@ The query uses that decoder in `Book.newest`:
 
 When SQLite refuses an operation, `sqlite3_errmsg` points into memory owned by
 the connection. `sqlite.Error` copies that sentence into an owned `String` as
-soon as the failure happens, in `examples/guest-book/sqlite/sqlite.lin`, so the
+soon as the failure happens, in `packages/sqlite/sqlite.lin`, so the
 error value outlives the statement and connection:
 
-<!-- guide: excerpt examples/guest-book/sqlite/sqlite.lin -->
+<!-- guide: excerpt packages/sqlite/sqlite.lin -->
 ```linea
 // Why SQLite, or this wrapper, refused an operation. `Refused` carries a
 // `String` copied from `sqlite3_errmsg` when the failure happened, so the
