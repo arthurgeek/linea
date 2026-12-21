@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2267 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2276 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -34,8 +34,12 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.completion honors typed constraints and supplied values across commands
   ok    cli.completion offers only configured command versions
   ok    cli.completion scripts quote registration names and share one parser protocol
+  ok    cli.consistent choice aliases settle allocation refusal paths
+  ok    cli.consistent choice aliases share one option across command scopes
   ok    cli.custom_usage overrides usage output
   ok    cli.deferred inline decoding proves exact type and cannot commit a parse refusal
+  ok    cli.derived help exposes the actual field and paired refinement bounds
+  ok    cli.dynamic typed schemas preserve global refinement expectations in contextual help
   ok    cli.expect_end verifies all tokens consumed
   ok    cli.explicit argument metadata name takes precedence over invocation name
   ok    cli.explicit versions follow command scope and declared spellings
@@ -97,6 +101,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.parse_args parses process arguments
   ok    cli.path.declarative native path owns bytes independently of its cursor
   ok    cli.path.declarative native path rejects a synthetic NUL with its byte offset
+  ok    cli.path.direct native paths and conventional option names retain exact argument bytes
   ok    cli.path.native path copies settle every allocation for certificate and key
   ok    cli.path.native path record settles a successful first field when the second is refused
   ok    cli.peek inspects token without advancing
@@ -262,6 +267,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    env.args start with the executable path
   ok    env.at reads an argument as text and refuses an index past the end
   ok    env.available_parallelism is positive
+  ok    env.checked variable lookup distinguishes absence from existing text
   ok    env.every entry has a name
   ok    env.every variable has a name and no equals sign in it
   ok    env.raw arguments preserve existing storage and missing indices
@@ -1241,6 +1247,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    json.decoded yields typed values
   ok    json.decoding a file keeps read and decode failures distinct
   ok    json.decoding a file that is not utf8 fails to parse
+  ok    json.derived JSON honors shared declared defaults only for absent fields
   ok    json.derived JSON record policies distinguish absence null and explicit values
   ok    json.derived JSON record policies preserve nested strictness and malformed input errors
   ok    json.derived JSON record policies settle fields and error paths on allocation refusal
@@ -1261,6 +1268,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    json.failure starts a value error at the root
   ok    json.failure starts a value error in the system allocator
   ok    json.field takes the missing value of an absent member
+  ok    json.field_or settles owned defaults on present and refused paths
   ok    json.finish refuses a member no field read
   ok    json.float observations are independent of the document
   ok    json.float64 writes the shortest digits and refuses nan
@@ -2130,6 +2138,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.parse selects its implementation from a named type argument
   ok    text.parse selects its implementation from a result annotation
   ok    text.parsed values and errors outlive their input text
+  ok    text.refinement expectations reflect exact inclusive bounds through nominal wrappers
   ok    text.refused conversions held in a vector release in generic code
   ok    text.scalar iteration preserves nul bom and scalar extrema
   ok    text.scalar iteration reports values and byte positions
@@ -2272,4 +2281,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2233 passed, 0 failed
+  non-GPU: 2242 passed, 0 failed

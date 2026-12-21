@@ -1,0 +1,31 @@
+import std.gpu
+
+fn twice(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn main() -> UInt8 {
+    defer let device = match gpu.Device.open() {
+        Ok(device) => device,
+        Err(error) => return if error == .Unavailable {
+            0
+        } else {
+            1
+        },
+    }
+    defer var arena = gpu.Arena.open(device, 65536).unwrap()
+    let values = [Float32(1.0), 2.0]
+    let input = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let first = gpu.submit_map(input, twice).unwrap()
+    let dependent = first.then_map(Float32.to_bits).unwrap()
+    dependent.release()
+    &arena.reset().unwrap()
+    let next = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    defer let result = gpu.submit_map(next, twice).unwrap().wait().unwrap()
+    defer let downloaded = gpu.download(result).unwrap()
+    if downloaded[0] == 2.0 && downloaded[1] == 4.0 {
+        0
+    } else {
+        1
+    }
+}

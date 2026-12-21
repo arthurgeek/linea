@@ -16,6 +16,11 @@ pub enum Oom {
     Exhausted,
 }
 
+@(opaque, copyable)
+struct Str {
+    bytes: std.mem.Slice[UInt8],
+}
+
 @(copyable, derive(Equatable, Debug, Release))
 pub enum WriteFailureKind {
     Underlying,
@@ -89,25 +94,11 @@ struct Gathered {
 }
 
 @(opaque, copyable)
-struct Str {
-    bytes: std.mem.Slice[UInt8],
-}
-
-@(opaque, copyable)
 struct Location {
     // The file as the compiler was given it, relative to where it ran.
     file: std.text.Str,
     line: UInt32,
     column: UInt32,
-}
-
-@derive(Equatable, Equivalent, Debug, Release)
-pub struct Range[UInt64] {
-    lo: UInt64,
-    hi: UInt64,
-    /// Include hi when true. Keeping this flag permits inclusive ranges at
-    /// a type's maximum, such as 0..=255 for UInt8, without a larger endpoint.
-    inclusive: Bool,
 }
 
 @(opaque, copyable, derive(Release))
@@ -156,13 +147,6 @@ pub enum Option[Buffer[SystemAllocator]] {
 
 @(opaque, copyable)
 type Address[UInt8] = UInt64
-
-@copyable
-@derive(Equatable, Equivalent, Comparable, Ordered, Debug, Release)
-pub enum Option[UInt64] {
-    None,
-    Some(UInt64),
-}
 
 @copyable
 @derive(Equatable, Equivalent, Comparable, Ordered, Debug, Release)
@@ -218,6 +202,13 @@ pub enum Result[(),Oom] {
 @derive(Equatable, Equivalent, Debug, Release)
 pub enum Result[Buffer[SystemAllocator],Oom] {
     Ok(std.mem.Buffer[std.mem.SystemAllocator]),
+    Err(std.mem.Oom),
+}
+
+@copyable
+@derive(Equatable, Equivalent, Debug, Release)
+pub enum Result[UInt64,Oom] {
+    Ok(UInt64),
     Err(std.mem.Oom),
 }
 
@@ -519,48 +510,12 @@ pub fn std.mem;Slice[UInt8].length(self: std.mem.Slice[UInt8]) -> UInt64 {
 }
 
 pub fn std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve(inout self: std.mem.Vec[UInt8,std.mem.SystemAllocator], additional: UInt64) -> std.result.Result[(),std.mem.Oom] where carries() {
-    let shape: std.mem.SlotType[UInt8] = .Type
-    let stride = slot_stride(shape)
-    let limit = UInt64.max / stride
-    if additional > limit - self.len {
-        return .Err(Oom.Exhausted)
-    }
-    let required = self.len + additional
-    let capacity = std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self, stride)
-    if required <= capacity {
+    // A valid vector's live length never exceeds its existing capacity,
+    // which also proves this no-growth request fits the byte-size limit.
+    if additional <= std.mem;Vec[UInt8,std.mem.SystemAllocator].spare_capacity(self) {
         return .Ok(())
     }
-    // Start with four element slots, then double capacity to avoid an
-    // allocation per push. Clamp both choices to the byte-size limit.
-    let doubled = if capacity == 0 {
-        if limit < 4 {
-            limit
-        } else {
-            4
-        }
-    } else {
-        if capacity > limit / 2 {
-            limit
-        } else {
-            capacity * 2
-        }
-    }
-    let grown = if required > doubled {
-        required
-    } else {
-        doubled
-    }
-    let acquired = std.mem.SystemAllocator;std.mem;Allocator.acquire(std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self.storage), grown * stride)?
-    let Vec { storage: previous, len: length } = self
-    var storage = previous
-    var next: std.mem.Storage[UInt8,std.mem.SystemAllocator] = std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer(acquired)
-    for i in 0..length {
-        let element: UInt8 = slot_take(&storage, i * stride)
-        slot_put(&next, i * stride, element)
-    }
-    std.mem;Storage[UInt8,std.mem.SystemAllocator].dispose(storage)
-    self = .{ storage = next, len = length }
-    .Ok(())
+    std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve_growing(&self, additional)
 }
 
 fn std.mem.Slice[UInt8];std.iter;Sequence.iterate(sink self: std.mem.Slice[UInt8]) -> std.mem.SliceIter[UInt8] {
@@ -638,10 +593,10 @@ fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Releas
         None => {
             {}
         },
-        Some(_linea_derive_3587_1_0_0) => {
+        Some(_linea_derive_3624_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3587_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3624_1_0_0)
                 }
             }
         },
@@ -682,67 +637,32 @@ fn std.fmt;scale_unsigned(n: UInt64) -> UInt64 {
     p
 }
 
-fn std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self: std.mem.Vec[UInt8,std.mem.SystemAllocator], stride: UInt64) -> UInt64 {
-    std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self.storage) / stride
+internal fn std.mem;Vec[UInt8,std.mem.SystemAllocator].spare_capacity(self: std.mem.Vec[UInt8,std.mem.SystemAllocator]) -> UInt64 {
+    let shape: std.mem.SlotType[UInt8] = .Type
+    std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self, slot_stride(shape)) - self.len
 }
 
-fn std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> std.mem.SystemAllocator where carries(self) {
-    copy(self.allocator)
-}
-
-fn std.mem.SystemAllocator;std.mem;Allocator.acquire(self: std.mem.SystemAllocator, size: UInt64) -> std.result.Result[std.mem.Buffer[std.mem.SystemAllocator],std.mem.Oom] where carries() {
-    match read self {
-        System => {
-            let at = linea_alloc(size, Buffer.alignment)
-            if at == 0 {
-                .Err(Oom.Exhausted)
-            } else {
-                // Empty buffers reserve one byte. Retain that size for disposal,
-                // while reporting the requested length to callers.
-                let reserved = if size == 0 {
-                    1
-                } else {
-                    size
-                }
-                std.result.Result[std.mem.Buffer[std.mem.SystemAllocator],std.mem.Oom].Ok(.{ at = at, len = size, allocated = reserved, allocator = self, obligation = .{} })
-            }
-        },
+fn std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve_growing(inout self: std.mem.Vec[UInt8,std.mem.SystemAllocator], additional: UInt64) -> std.result.Result[(),std.mem.Oom] where carries() {
+    let shape: std.mem.SlotType[UInt8] = .Type
+    let stride = slot_stride(shape)
+    let bytes = std.mem;vec_growth_bytes(std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self.storage), self.len, additional, stride)?
+    if bytes == 0 {
+        return .Ok(())
     }
-}
-
-fn std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer(sink buffer: std.mem.Buffer[std.mem.SystemAllocator]) -> std.mem.Storage[UInt8,std.mem.SystemAllocator] where carries(buffer) {
-    let allocator = copy(buffer.allocator)
-    let at: std.mem.address.Address[UInt8] = owned_address_in(buffer, 0)
-    let length = buffer.len
-    .{ buffer = .Some(buffer), allocator, at, len = length }
-}
-
-fn std.range.Range[UInt64];std.iter;Sequence.iterate(sink self: std.range.Range[UInt64]) -> std.range.Range[UInt64] where carries(self) {
-    self
-}
-
-fn std.range.Range[UInt64];std.iter;Iterator.next(inout self: std.range.Range[UInt64]) -> std.option.Option[UInt64] {
-    // lo < hi guarantees that a forward step cannot exceed the maximum.
-    if self.lo.less(self.hi) {
-        let out = copy(self.lo)
-        self.lo = self.lo.forward()
-        return .Some(out)
+    // Empty storage has no initialized slots to relocate. Its fresh
+    // allocation and publication also supplies the private-destination
+    // proof used by the dynamic numerical optimizer.
+    if self.len == 0 {
+        return std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve_empty(&self, bytes)
     }
-
-    // lo > hi guarantees that a backward step cannot pass the minimum.
-    if self.hi.less(self.lo) {
-        let out = copy(self.lo)
-        self.lo = self.lo.backward()
-        return .Some(out)
+    let acquired = std.mem.SystemAllocator;std.mem;Allocator.acquire(std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self.storage), bytes)?
+    var next: std.mem.Storage[UInt8,std.mem.SystemAllocator] = std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer(acquired)
+    if !slot_relocate_rows(&next, &self.storage, self.len) {
+        std.mem;Storage[UInt8,std.mem.SystemAllocator].dispose(next)
+        return .Err(.Exhausted)
     }
-
-    // Yield the included endpoint once, then leave an empty range.
-    if self.inclusive && self.lo.equals(self.hi) {
-        self.inclusive = false
-        return .Some(copy(self.lo))
-    }
-
-    .None
+    std.mem;Storage[UInt8,std.mem.SystemAllocator].dispose(std.mem;exchange[std.mem.Storage[UInt8,std.mem.SystemAllocator]](&self.storage, next))
+    .Ok(())
 }
 
 pub fn std.mem;Slice[UInt8].get(self: std.mem.Slice[UInt8], i: UInt64) -> std.option.Option[borrow(UInt8)] where carries(self) {
@@ -1082,11 +1002,97 @@ pub fn std.option;Option[std.text.Str].unwrap_or(sink self: std.option.Option[st
     }
 }
 
+fn std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self: std.mem.Vec[UInt8,std.mem.SystemAllocator], stride: UInt64) -> UInt64 {
+    std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self.storage) / stride
+}
+
 fn std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> UInt64 {
     self.len
 }
 
-extern fn linea_alloc(size: UInt64, align: UInt64) -> UInt64
+fn std.mem;vec_growth_bytes(capacity_bytes: UInt64, live: UInt64, additional: UInt64, stride: UInt64) -> std.result.Result[UInt64,std.mem.Oom] where carries() {
+    let limit = UInt64.max / stride
+    if additional > limit - live {
+        return .Err(.Exhausted)
+    }
+    let required = live + additional
+    let capacity = capacity_bytes / stride
+    if required <= capacity {
+        return .Ok(0)
+    }
+    // Start with four element slots, then double capacity to avoid an
+    // allocation per push. Clamp both choices to the byte-size limit.
+    let doubled = if capacity == 0 {
+        if limit < 4 {
+            limit
+        } else {
+            4
+        }
+    } else {
+        if capacity > limit / 2 {
+            limit
+        } else {
+            capacity * 2
+        }
+    }
+    let grown = if required > doubled {
+        required
+    } else {
+        doubled
+    }
+    .Ok(grown * stride)
+}
+
+fn std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve_empty(inout self: std.mem.Vec[UInt8,std.mem.SystemAllocator], bytes: UInt64) -> std.result.Result[(),std.mem.Oom] where carries() {
+    if self.len != 0 {
+        return .Err(.Exhausted)
+    }
+    let acquired = std.mem.SystemAllocator;std.mem;Allocator.acquire(std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self.storage), bytes)?
+    let Vec { storage: previous, len: length } = self
+    let next: std.mem.Storage[UInt8,std.mem.SystemAllocator] = std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer(acquired)
+    std.mem;Storage[UInt8,std.mem.SystemAllocator].dispose(previous)
+    self = .{ storage = next, len = length }
+    .Ok(())
+}
+
+fn std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> std.mem.SystemAllocator where carries(self) {
+    copy(self.allocator)
+}
+
+fn std.mem.SystemAllocator;std.mem;Allocator.acquire(self: std.mem.SystemAllocator, size: UInt64) -> std.result.Result[std.mem.Buffer[std.mem.SystemAllocator],std.mem.Oom] where carries() {
+    match read self {
+        System => {
+            let at = linea_alloc(size, Buffer.alignment)
+            if at == 0 {
+                .Err(Oom.Exhausted)
+            } else {
+                // Empty buffers reserve one byte. Retain that size for disposal,
+                // while reporting the requested length to callers.
+                let reserved = if size == 0 {
+                    1
+                } else {
+                    size
+                }
+                std.result.Result[std.mem.Buffer[std.mem.SystemAllocator],std.mem.Oom].Ok(.{ at = at, len = size, allocated = reserved, allocator = self, obligation = .{} })
+            }
+        },
+    }
+}
+
+fn std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer(sink buffer: std.mem.Buffer[std.mem.SystemAllocator]) -> std.mem.Storage[UInt8,std.mem.SystemAllocator] where carries(buffer) {
+    let allocator = copy(buffer.allocator)
+    let at: std.mem.address.Address[UInt8] = owned_address_in(buffer, 0)
+    let length = buffer.len
+    .{ buffer = .Some(buffer), allocator, at, len = length }
+}
+
+extern fn linea_storage_relocate_rows(destination: UInt64, destination_extent: UInt64, source: UInt64, source_extent: UInt64, live: UInt64, size: UInt64) -> UInt8
+
+internal fn std.mem;exchange[std.mem.Storage[UInt8,std.mem.SystemAllocator]](inout slot: std.mem.Storage[UInt8,std.mem.SystemAllocator], sink next: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> std.mem.Storage[UInt8,std.mem.SystemAllocator] where carries(slot), retains(slot: next) {
+    let previous = slot
+    slot = next
+    previous
+}
 
 internal fn std.mem.address;raw[UInt8](at: std.mem.address.Address[UInt8]) -> UInt64 {
     let Address(number) = copy(at)
@@ -1120,6 +1126,8 @@ fn std.text;starts_a_character(s: std.text.Str, at: UInt64) -> Bool {
         }
     }
 }
+
+extern fn linea_alloc(size: UInt64, align: UInt64) -> UInt64
 
 extern fn linea_free(at: UInt64, size: UInt64, align: UInt64)
 
