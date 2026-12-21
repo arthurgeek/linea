@@ -19,6 +19,7 @@ impl FactorFloat for Float64 {
 
 /// An owned lower factor for repeated positive-definite solves.
 @opaque
+@derive(Release)
 struct Cholesky[T: FactorFloat + Owned, A: Allocator = mem.SystemAllocator] {
     lower: Matrix[T, Cpu[A, T]],
 }
@@ -81,13 +82,6 @@ impl[T: FactorFloat + Owned, S: CpuValues[T]] Tensor[T, 2, S] {
     /// Retain the Cholesky factor for solves with different right-hand sides.
     pub fn factor_cholesky(self: Self) -> Result[Cholesky[T, S.Alloc], LinearError] where carries(.Ok: self) {
         .Ok(.{ lower = self.cholesky()? })
-    }
-}
-
-impl[T: FactorFloat + Owned, A: Allocator] Release for Cholesky[T, A] {
-    fn release(sink self: Self) {
-        let Cholesky { lower } = self
-        lower.release()
     }
 }
 

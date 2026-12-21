@@ -9,12 +9,13 @@
 import book
 import page
 import store
+import std.cli
 import std.env
 import std.http
+import std.html
 import std.io
 import std.iter
 import std.log
-import std.mem
 import std.net
 import std.process
 import std.testing
@@ -93,7 +94,7 @@ test "the longest non ascii signature fits the body limit" {
 // Whether `text` holds a character that does not belong in a signature. A
 // name is one line, so it holds no control character. A message comes from a
 // `<textarea>`, whose tabs and line breaks are kept: `\t` and `\n` are allowed
-// there, after `with_lf_line_breaks` has turned every CR into LF. Refused in
+// there, after line ending normalization has turned every CR into LF. Refused in
 // both are the C0 controls below U+0020, DEL (U+007F), the C1 controls U+0080
 // to U+009F, the line and paragraph separators U+2028 and U+2029, the
 // bidirectional controls U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069,
@@ -112,31 +113,6 @@ fn holds_disallowed_character(text: Str, keeps_line_breaks: Bool) -> Bool {
         }
     }
     false
-}
-
-// A browser sends each line break in a `<textarea>` as CRLF, and the form's
-// `maxlength` counts it as one character. `with_lf_line_breaks` writes every
-// CRLF, and every lone CR, as LF, so a message is counted and stored with one
-// character per line break.
-fn with_lf_line_breaks[A: Allocator](allocator: A, text: Str) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
-    defer var written = String.new_in(allocator)
-    var start: UInt64 = 0
-    var at: UInt64 = 0
-    while at < text.length() {
-        if text.byte(at).unwrap() == 13 {
-            &written.append(text.slice(start, at).unwrap())?
-            &written.append("\n")?
-            at += 1
-            if at < text.length() && text.byte(at).unwrap() == 10 {
-                at += 1
-            }
-            start = at
-        } else {
-            at += 1
-        }
-    }
-    &written.append(text.slice(start, text.length()).unwrap())?
-    .Ok(written)
 }
 
 // Read the database file's path from `GUEST_BOOK_DATABASE`, without the spaces
@@ -219,7 +195,7 @@ fn home(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody)
         Some(text) => text.view(),
         None => "",
     }
-    http.html(request, Page { action = "/sign", name, entries = entries.as_slice() })
+    http.html(request, Page { action = html.LocalPath.parse("/sign").unwrap(), name, entries = entries.as_slice() })
 }
 
 fn favicon(inout _: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
@@ -238,7 +214,7 @@ fn sign(inout ctx: Ctx, form: http.Form[Signature], request: http.Request) -> Re
         return .Err(http.error(request, .Forbidden, "a signature is accepted only from this guest book's own page"))
     }
     let name = form.value.name.trim_ascii()
-    let message_text = with_lf_line_breaks(request.allocator(), form.value.message.trim_ascii())?
+    let message_text = form.value.message.trim_ascii().normalized_lf_in(request.allocator())?
     let message = message_text.view()
     if name.length() == 0 || message.length() == 0 {
         return .Err(http.error(request, .UnprocessableContent, "a signature needs a name and a message"))
@@ -527,19 +503,17 @@ fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteErro
     }
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// TCP port to listen on
+    port: cli.RequiredPositional[UInt16],
+}
+
 fn main() -> UInt8 {
-    let port_arg = env.args().at(1) else {
-        io.eprintln("usage: guest-book PORT")
-        return 64
+    defer let options = cli.read_arguments[Options]("guest-book", "Serve a guest book stored in SQLite.") else |status| {
+        return status
     }
-    if env.args().count() > 2 {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
-    let port = port_arg.parse[UInt16]() else |_| {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
+    let port = options.port.value
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
     // Client sockets and readiness registrations need two descriptors each.

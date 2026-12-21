@@ -1,11 +1,10 @@
 import std.cli
+import std.cli.path
 import std.env
 import std.fs
 import std.mem
 import std.testing
 import std.text
-
-use cli.Command
 
 // Subcommand actions.
 @derive(Release)
@@ -40,7 +39,7 @@ pub struct SingleOptions {
 pub struct CliInvocation {
     action: Action,
     format: Option[OutputFormat],
-    config_path: Option[fs.Path],
+    config_path: Option[fs.OwnedPath[mem.SystemAllocator]],
 }
 
 // `parse_tags_in` splits comma-separated tags into owned strings from
@@ -76,7 +75,7 @@ test "parse_tags_in keeps every tag or reports the refusal" {
     .Ok(())
 }
 
-@(copyable, derive(Release))
+@(copyable, derive(Release, Equatable))
 enum StatusFilter {
     All,
     Only(Status),
@@ -87,66 +86,145 @@ impl text.Parse for StatusFilter {
         if text.equals_ascii_folded("all") {
             return .Ok(.All)
         }
-        let status = Status.parse(text) else {
+        let status = text.parse[Status]() else |_| {
             return .Err(.Syntax(0))
         }
         .Ok(.Only(status))
     }
 }
 
-// Keep the handles with the command that declared them. Each field has its
-// own command identity, including the identically named subcommand IDs.
-@derive(Release)
-struct NotesCli {
-    command: Command,
-    json: cli.Field[Bool],
-    table: cli.Field[Bool],
-    format: cli.Field[OutputFormat],
-    priority: cli.Field[Priority],
-    status: cli.Field[StatusFilter],
-    done_id: cli.Field[UInt64],
-    remove_id: cli.Field[UInt64],
-    show_id: cli.Field[UInt64],
+impl text.Choice for StatusFilter {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries() {
+        match index {
+            0 => .Some(("all", .All)),
+            1 => .Some(("open", .Only(.Open))),
+            2 => .Some(("done", .Only(.Done))),
+            _ => .None,
+        }
+    }
 }
 
+struct JsonInfo {}
+
+impl cli.ArgumentInfo for JsonInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true, exclusive_with: .Some("table"))
+    }
+}
+
+struct TableInfo {}
+
+impl cli.ArgumentInfo for TableInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true)
+    }
+}
+
+struct FormatInfo {}
+
+impl cli.ArgumentInfo for FormatInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true)
+    }
+}
+
+struct ConfigInfo {}
+
+impl cli.ArgumentInfo for ConfigInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true)
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct AddArguments {
+    /// note title
+    title: cli.RequiredTextPositional,
+    /// comma-separated list of tags
+    tags: cli.OptionalTextOption,
+    /// note priority (low, normal, high)
+    priority: cli.OptionalChoiceOption[Priority],
+}
+
+@derive(Release, cli.Arguments)
+struct ListArguments {
+    /// filter by status (open, done, all)
+    status: cli.OptionalChoiceOption[StatusFilter],
+    /// filter by tag
+    tag: cli.OptionalTextOption,
+}
+
+@derive(Release, cli.Arguments)
+struct IdArguments {
+    /// note id
+    id: cli.RequiredPositional[UInt64],
+}
+
+@derive(Release, cli.Commands)
+enum NotesCommand {
+    /// add a new note
+    Add(AddArguments),
+    /// list matching notes
+    List(ListArguments),
+    /// mark a note as completed
+    Done(IdArguments),
+    /// delete a note by ID
+    Remove(IdArguments),
+    /// display single note details
+    Show(IdArguments),
+}
+
+@derive(Release, cli.Arguments)
+struct NotesArguments {
+    /// shortcut for --format json
+    json: cli.Switch[JsonInfo],
+    /// shortcut for --format table
+    table: cli.Switch[TableInfo],
+    /// output format: table or json
+    format: cli.OptionalChoiceOption[OutputFormat, FormatInfo],
+    /// path to configuration file (default: notes.cfg)
+    config: path.OptionalOption[ConfigInfo],
+    command: cli.OptionalSubcommands[NotesCommand],
+}
+
+alias NotesCli = cli.ArgumentSchema[NotesArguments]
+
 pub fn build_cli() -> Result[NotesCli, cli.CliError] where carries() {
-    defer var cmd = Command.new("notes", "Manage personal notes")
+    cli.ArgumentSchema.new("notes", "Manage personal notes")
+}
 
-    let json = &cmd.typed_flag("json", "--json", "shortcut for --format json", global: true)?
-    let table = &cmd.typed_flag("table", "--table", "shortcut for --format table", global: true)?
-    &cmd.mutually_exclusive(json.key(), table.key())?
-    let format = &cmd.typed_option[OutputFormat]("format", "--format", "output format: table or json", global: true)?
-    &cmd.option("config", "--config", "path to configuration file", default: .Some("notes.cfg"), global: true)
-
-    defer var add_cmd = Command.new("add", "add a new note")
-    &add_cmd.positional("title", "note title", required: true)
-    &add_cmd.option("tags", "--tags", "comma-separated list of tags")
-    let priority = &add_cmd.typed_option[Priority]("priority", "--priority", "note priority (low, normal, high)")?
-    &cmd.subcommand(add_cmd)
-
-    defer var list_cmd = Command.new("list", "list matching notes")
-    let status = &list_cmd.typed_option[StatusFilter]("status", "--status", "filter by status (open, done, all)")?
-    &list_cmd.option("tag", "--tag", "filter by tag")
-    &cmd.subcommand(list_cmd)
-
-    defer var done_cmd = Command.new("done", "mark a note as completed")
-    let done_id = &done_cmd.typed_positional[UInt64]("id", "note id")?
-    &cmd.subcommand(done_cmd)
-
-    defer var remove_cmd = Command.new("remove", "delete a note by ID")
-    let remove_id = &remove_cmd.typed_positional[UInt64]("id", "note id")?
-    &cmd.subcommand(remove_cmd)
-
-    defer var show_cmd = Command.new("show", "display single note details")
-    let show_id = &show_cmd.typed_positional[UInt64]("id", "note id")?
-    &cmd.subcommand(show_cmd)
-
-    // Registering a subcommand named `help` makes `notes help add` ask for
-    // the help of `add`.
-    let help_cmd = Command.new("help", "display this help message")
-    &cmd.subcommand(help_cmd)
-
-    .Ok(.{ command = cmd, json, table, format, priority, status, done_id, remove_id, show_id })
+// Convert parsed input to the domain action once. CSV tags and filter
+// shorthand have application semantics beyond token parsing.
+fn decoded_action(sink command: NotesCommand) -> Result[Action, cli.CliError] where carries() {
+    match command {
+        Add(args) => {
+            let { title, tags, priority } = args
+            let { value: title_text } = title
+            defer let owned_title = title_text
+            let { value: tags_text } = tags
+            defer let tag_input = tags_text
+            if owned_title.view().trim_ascii().length() == 0 {
+                return .Err(.InvalidValue("note title cannot be empty"))
+            }
+            let tags = match read tag_input {
+                Some(input) => parse_tags_in(mem.system(), input.view())?,
+                None => Vec.new(),
+            }
+            .Ok(.Add(.{ title = owned_title, priority = copy(priority.value), tags }))
+        },
+        List(args) => {
+            let { status, tag } = args
+            let filter: Option[Status] = match read status.value {
+                Some(Only(value)) => .Some(value),
+                _ => .None,
+            }
+            let { value: tag_text } = tag
+            .Ok(.List(.{ status = filter, tag = tag_text }))
+        },
+        Done(args) => .Ok(.Done(args.id.value)),
+        Remove(args) => .Ok(.Remove(args.id.value)),
+        Show(args) => .Ok(.Show(.{ id = args.id.value })),
+    }
 }
 
 pub struct CliParser {}
@@ -154,7 +232,7 @@ pub struct CliParser {}
 impl CliParser {
     pub fn usage() -> Result[String, cli.CliError] {
         defer let schema = build_cli()?
-        .Ok(schema.command.usage()?)
+        .Ok(schema.usage()?)
     }
 
     test "usage contains all command names" {
@@ -169,91 +247,39 @@ impl CliParser {
         .Ok(())
     }
 
-    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Ok: schema, args), carries(.Err: schema, args) {
-        defer let matches = schema.command.parse_args(args).map_err(cli_error)?
-
-        if matches.is_help() {
-            let help_text = schema.command.format_help(borrow matches)?
-            return .Ok(.{ action = .Help(help_text), format = .None, config_path = .None })
+    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Err: schema, args) {
+        let result = schema.parse_args(args).map_err(cli_error)?
+        let parsed = match result {
+            Parsed(options) => options,
+            Help(help) => return .Ok(.{ action = .Help(help), format = .None, config_path = .None }),
         }
+        let { json, table, format: requested, config, command } = parsed
+        let { value: native_config } = config
+        defer let config_path = native_config
+        let { value: selected } = command
+        defer let action = selected
 
-        // Determine global format with conflict checking
         var format: Option[OutputFormat] = .None
-        if matches.enabled(schema.json)? {
+        if json.value {
             format = .Some(.Json)
-        } else if matches.enabled(schema.table)? {
+        } else if table.value {
             format = .Some(.Table)
         }
-        match matches.optional_value(schema.format)? {
-            Some(parsed_fmt) => {
-                if format.is_some() && format.unwrap() != parsed_fmt {
-                    return .Err(cli.CliError.InvalidValue("conflicting output format options"))
+        match read requested.value {
+            Some(parsed_format) => {
+                if format.is_some() && format.unwrap() != parsed_format {
+                    return .Err(.InvalidValue("conflicting output format options"))
                 }
-                format = .Some(parsed_fmt)
+                format = .Some(parsed_format)
             },
             None => (),
         }
 
-        // Determine global config path
-        var config_path: Option[fs.Path] = .None
-        if matches.is_supplied("config") {
-            let path_str = matches.option("config").unwrap()
-            let parsed_p = fs.Path.from_str(path_str) else |_| {
-                return .Err(cli.CliError.InvalidValue("invalid config path"))
-            }
-            config_path = .Some(parsed_p)
+        let decoded = match action {
+            Some(command) => decoded_action(command)?,
+            None => Action.Help(schema.usage()?),
         }
-
-        let sub = match matches.subcommand() {
-            Some(s) => s,
-            None => {
-                let help_text = schema.command.usage()?
-                return .Ok(.{ action = .Help(help_text), format, config_path })
-            },
-        }
-
-        let action = if sub.name == "add" {
-            let title_str = sub.matches.required_positional("title")?
-            if title_str.trim_ascii().length() == 0 {
-                return .Err(cli.CliError.InvalidValue("note title cannot be empty"))
-            }
-            let prio = sub.matches.optional_value(schema.priority)?
-            let tags = match sub.matches.option("tags") {
-                Some(t_str) => parse_tags_in(mem.system(), t_str)?,
-                None => Vec.new(),
-            }
-            let title = title_str.to_owned() else |reason| {
-                tags.release()
-                return .Err(.Allocation(reason))
-            }
-            Action.Add(.{ title, priority = prio, tags })
-        } else if sub.name == "list" {
-            let status: Option[Status] = match sub.matches.optional_value(schema.status)? {
-                Some(Only(value)) => .Some(value),
-                _ => .None,
-            }
-            let tag: Option[String] = match sub.matches.option("tag") {
-                Some(t_str) => {
-                    let owned_t = t_str.to_owned()?
-                    .Some(owned_t)
-                },
-                None => .None,
-            }
-            Action.List(.{ status, tag })
-        } else if sub.name == "done" {
-            let id = sub.matches.value(schema.done_id)?
-            Action.Done(id)
-        } else if sub.name == "remove" {
-            let id = sub.matches.value(schema.remove_id)?
-            Action.Remove(id)
-        } else if sub.name == "show" {
-            let id = sub.matches.value(schema.show_id)?
-            Action.Show(.{ id })
-        } else {
-            return .Err(.UnknownCommand(copy(sub.name)))
-        }
-
-        .Ok(.{ action, format, config_path })
+        .Ok(.{ action = decoded, format, config_path })
     }
 }
 

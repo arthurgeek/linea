@@ -74,16 +74,10 @@ fn decode_notes(text: Str) -> Result[Vec[Note], StorageError] {
 }
 
 // In-memory note store with file-backed persistence.
+@derive(Release)
 pub struct NoteStore {
     notes: Vec[Note],
     path: fs.Path,
-}
-
-impl Release for NoteStore {
-    fn release(sink self: Self) {
-        let { notes, path: _ } = self
-        notes.release()
-    }
 }
 
 impl NoteStore {

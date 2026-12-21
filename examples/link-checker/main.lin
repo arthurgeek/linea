@@ -13,7 +13,8 @@
 // skipped. An `https` link is checked over TLS, its certificate against the
 // operating system's roots.
 import std.cli
-import std.env
+import std.cli.path
+import std.text
 import std.fmt
 import std.fs
 import std.http
@@ -142,7 +143,7 @@ test "link collection and redirect resolution report allocation refusal" {
 
 // Check every link in `urls` under `policy`, and call `report` with
 // each result as its check finishes. Answers how many checks failed.
-fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.SystemAllocator], sink policy: task.Policy, inout report: F) -> UInt64 {
+fn check_all[E, F: inout fn(checked: Checked) -> Result[(), E] where carries()](sink urls: mem.Vec[String, mem.SystemAllocator], sink policy: task.Policy, inout report: F) -> Result[UInt64, E] where carries() {
     // `lazy_map_with` starts a check only when a worker is free.
     // `order: .Completion` hands each result back as soon as its check
     // finishes, the fastest first, rather than in the order of the list;
@@ -156,13 +157,13 @@ fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.Syste
     )
     var failed: UInt64 = 0
     for checked in &checks {
-        if match read checked.outcome { Broken(_) => true, Unreachable(_) => true, Allocation => true, _ => false } {
+        defer let completed = checked
+        if match read completed.outcome { Broken(_) => true, Unreachable(_) => true, Allocation => true, _ => false } {
             failed += 1
         }
-        &report(checked)
-        checked.release()
+        &report(completed)?
     }
-    failed
+    .Ok(failed)
 }
 
 test "every link is reported once as fine moved or broken" {
@@ -184,10 +185,10 @@ fn check_recorded_site(policy: task.Policy, connections: UInt64) -> Result[(), t
             list.release()
             base.release()
             var lines = String.new()
-            var report = inout [inout lines] |checked: Checked| {
-                "{checked}\n".fmt(&lines).unwrap()
+            var report = inout [inout lines] |checked: Checked| -> Result[(), mem.Oom] where carries() {
+                "{checked}\n".fmt(&lines)
             }
-            let failed = check_all(urls, copy(policy), &report)
+            let failed = check_all(urls, copy(policy), &report).unwrap()
             "{failed} failed".fmt(&lines).unwrap()
             me.send(lines).close()
         },
@@ -232,57 +233,62 @@ fn old_guide[P: Allocator](inout _: (), request: http.Request[P], inout body: ht
     http.redirect(request, .MovedPermanently, "/guide")
 }
 
+@(copyable, derive(Release, text.Parse))
+type Jobs = UInt64 where it in 1..=18446744073709551615
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// a file listing one URL per line
+    file: path.RequiredPositional,
+    /// the most links fetched at once (automatic by default)
+    jobs: cli.OptionalOption[Jobs],
+}
+
 fn main() -> UInt8 {
-    defer var cmd = cli.Command.new("link-checker", "Report the broken and moved links a file lists")
-    &cmd.positional("file", "a file listing one URL per line")
-    &cmd.option("jobs", "--jobs", "the most links fetched at once (automatic by default)")
-    let args = env.args()
-    defer let matches = cmd.parse_args(args) else |error| {
-        return cmd.report(args, error)
+    defer let options = cli.read_arguments[Options](
+        "link-checker",
+        "Report the broken and moved links a file lists",
+    ) else |status| {
+        return status
     }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
-    }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
-    }
-    let file = matches.required_positional("file") else |error| {
-        io.eprintln("error: {error}")
-        return 64
-    }
-    let jobs: Option[UInt64] = matches.get_optional("jobs") else |error| {
-        io.eprintln("error: {error}")
-        return 64
-    }
-    if jobs == .Some(UInt64(0)) {
-        return cmd.report(args, .InvalidValue("--jobs must be positive"))
-    }
-    let path = fs.Path.from_str(file) else |error| {
-        io.eprintln("error: {error}")
-        return 64
-    }
+
     // A list of links longer than a mebibyte is refused rather than read.
-    let text = fs.read_text(path, max_bytes: 1048576) else |error| {
-        io.eprintln("error: {file}: {error}")
+    let text = fs.read_text(options.file.value.view(), max_bytes: 1048576) else |error| {
+        io.eprintln("error: {options.file.value}: {error}")
         return 1
     }
-    let urls = listed_in(mem.system(), text.view()) else |error| {
+    defer let urls = listed_in(mem.system(), text.view()) else |error| {
         text.release()
         return error.report("the URL list")
     }
     text.release()
-    let policy: task.Policy = match jobs {
-        Some(limit) => .Threads(limit),
+    let policy: task.Policy = match read options.jobs.value {
+        Some(Jobs(limit)) => .Threads(limit),
         None => .Automatic,
     }
     let at_once = policy.worker_limit()
-    io.println("checking {urls.length()} links, {at_once} at a time, each reported as its check finishes").unwrap()
-    var report = |checked: Checked| {
-        io.println("{checked}").unwrap()
+    if io.println("checking {urls.length()} links, {at_once} at a time, each reported as its check finishes").is_err() {
+        return 1
     }
-    let failed = check_all(urls, policy, &report)
+    var report = |checked: Checked| -> Result[(), io.IoError] where carries() {
+        io.println("{checked}")
+    }
+    let failed = check_all(urls, policy, &report) else |_| {
+        return 1
+    }
     if failed > 0 {
         return 1
     }
     0
+}
+
+test "a failed report abandons remaining link checks safely" {
+    let urls = listed_in(mem.system(), "not a URL\nanother invalid URL\n").unwrap()
+    var reported = UInt64(0)
+    var report = inout [inout reported] |_checked: Checked| -> Result[(), UInt8] where carries() {
+        reported += 1
+        .Err(1)
+    }
+    let refused = check_all(urls, .Sequential, &report)
+    testing.assert(refused.is_err() && reported == 1, "a failed report did not stop the worker pipeline")?
 }

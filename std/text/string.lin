@@ -9,6 +9,7 @@ use mem.Lender
 // A String owns valid UTF-8 text in storage from `A` and grows as text is
 // appended.
 @opaque
+@derive(Release)
 struct String[A: Allocator = mem.SystemAllocator] {
     bytes: Vec[UInt8, A],
 }
@@ -634,13 +635,6 @@ test "owned text as text is its view" {
     defer let text = "olá".to_owned().unwrap()
     testing.assert_eq(AsStr.as_str(text), "olá", "owned text changed when viewed as text")?
     .Ok(())
-}
-
-impl[A: Allocator] Release for String[A] {
-    fn release(sink self: Self) {
-        let String { bytes: bytes } = self
-        bytes.release()
-    }
 }
 
 fn release_failures[A: Allocator](sink failures: Vec[Utf8Failure[A], A]) {

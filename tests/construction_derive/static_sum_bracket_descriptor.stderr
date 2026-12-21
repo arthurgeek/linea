@@ -1,0 +1,10 @@
+error[T-Reflection]: use case metadata or construct the selected variant
+  --> tests/construction_derive/static_sum_bracket_descriptor.lin:17:34
+   |
+17 |             let _ = source.value[variant]()
+   |                                  ^^^^^^^ a static case descriptor is not a runtime value
+error[T-Reflection]: use case metadata or construct the selected variant
+  --> tests/construction_derive/static_sum_bracket_descriptor.lin:30:41
+   |
+30 |             let _ = source.value[Option[variant]]()
+   |                                         ^^^^^^^ a static case descriptor is not a runtime value

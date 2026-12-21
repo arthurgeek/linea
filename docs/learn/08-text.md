@@ -128,7 +128,7 @@ error[T-Mismatch]: expected `Str`, found `{interpolation Str}`
 7   |     if &line.append("weather in {city}").is_err() {
     |                     ^^^^^^^^^^^^^^^^^^^ expected `Str`, found `{interpolation Str}`
    ::: std/text/string.lin
-531 |     pub fn append(inout self: Self, text: Str) -> Result[(), Oom] where carries() {
+532 |     pub fn append(inout self: Self, text: Str) -> Result[(), Oom] where carries() {
     |                                     ---- expected because of this parameter
 ```
 
@@ -1103,12 +1103,36 @@ untrusted text out of those places. An HTTP handler answers a page with
 ([Networking](09-networking.md#handlers-return-responses)). The [welcome-back
 server](../../examples/welcome_back.lin) escapes a name taken from the address.
 
+For a quoted URL attribute that accepts a path on the document's trusted base
+origin, construct an `html.LocalPath`. It checks the leading slash and rejects
+network-relative paths, backslashes and ASCII spaces and control characters.
+Its Display implementation writes the checked path through HTML escaping:
+
+```linea
+import std.html
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    let path = html.LocalPath.parse("/search?q=a&name=\"b\"").unwrap()
+    io.println("<form action=\"{path}\">")?
+    let outside = html.LocalPath.parse("//example.test/").is_none()
+    io.println("Network-relative path refused: {outside}")?
+    .Ok(0)
+}
+```
+
+```
+<form action="/search?q=a&amp;name=&quot;b&quot;">
+Network-relative path refused: true
+```
+
 ## What you have seen
 
 | You want | Write |
 | --- | --- |
 | a view of text | `Str`; slice with `line.slice(from, to)` |
 | text you own and can grow | `String.new_in(allocator)`, then `&s.append(…)` |
+| a copy with CRLF and CR normalized to LF | `text.normalized_lf()`, or `normalized_lf_in(allocator)` |
 | to count Unicode scalars (code points) | `text.scalars().count()` |
 | a value inside text | `"{value}"`, or `"{value:?}"` for `Debug` |
 | an interpolation in a `String` | `Display.fmt("…{value}…", &string)` |

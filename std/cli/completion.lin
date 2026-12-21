@@ -162,6 +162,19 @@ fn complete_candidate[A: Allocator](inout answer: Completion[A], prefix: Str, na
     .Ok(())
 }
 
+fn complete_value[A: Allocator](inout answer: Completion[A], prefix: Str, choices: Option[mem.Slice[Str]]) -> Result[(), mem.Oom] where retains(answer: choices) {
+    match read choices {
+        Some(values) => {
+            answer.free_argument = false
+            for name in copy(values) {
+                complete_candidate(&answer, prefix, *name)?
+            }
+        },
+        None => answer.free_argument = true,
+    }
+    .Ok(())
+}
+
 // The parser retains the full tree of supplied matches, indexed by depth.
 fn supplied_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: Str) -> Bool {
     if depth == 0 {
@@ -174,64 +187,104 @@ fn supplied_at[A: Allocator](matches: borrow Matches[A], depth: UInt64, name: St
 }
 
 impl[A: Allocator] ParseState[A] {
+    // The already-entered arguments have settled, but flags before a value
+    // in the current short cluster are still part of its incomplete token.
+    fn short_prefix_has(self: Self, prefix: Str, depth: UInt64, name: Str) -> Bool {
+        var start = UInt64(0)
+        while start < prefix.length() {
+            let end = character_end(prefix, start)
+            let letter = prefix.slice(start, end).unwrap()
+            match self.short_flag(letter) {
+                Some(flag) => if flag.depth == depth && flag.def.name == name {
+                    return true
+                },
+                None => {},
+            }
+            start = end
+        }
+        false
+    }
+
     // Return the literal portion that precedes an attached option value.
     // Shells complete just the value, then restore this attachment when needed.
-    fn attachment(self: Self, matches: borrow Matches[A], prefix: Str) -> Option[Str] where carries(.Some: prefix) {
-        if prefix.starts_with("--") {
-            let (name, _) = prefix.split_once("=") else {
+    fn attachment(self: Self, command: Command[A], matches: borrow Matches[A], prefix: ArgumentToken) -> Option[(Str, ScopedOption)] where carries(.Some: self, prefix) {
+        if prefix.long_word() {
+            let length = prefix.bytes.length()
+            var split = length
+            for index in 0..length {
+                if prefix.bytes[index] == 61 {
+                    split = index
+                    break
+                }
+            }
+            if split == length {
+                return .None
+            }
+            let name = prefix.subspan(0, split).require_text() else |_| {
                 return .None
             }
             if self.long_flag(name).is_some() {
                 return .None
             }
-            let option = self.long_option(name) else {
-                return .None
-            }
-            if option.def.repeatable || !supplied_at(matches, option.depth, option.def.name) {
-                return prefix.slice(0, name.length() + 1)
+            let option = self.long_option(name)?
+            if (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) && !command.completion_excludes(matches, option.depth, option.def.name, .Option) && (prefix.text.is_some() || option.native_bytes) {
+                let attachment = prefix.subspan(0, split + 1).require_text().unwrap()
+                return .Some((attachment, option))
             }
             return .None
         }
-        if !self.option_word(prefix) {
+        let is_word = match read prefix.text {
+            Some(text) => self.option_word(text),
+            None => prefix.has_dash() && prefix.bytes.length() > 1,
+        }
+        if !is_word {
             return .None
         }
         var start = UInt64(1)
-        while start < prefix.length() {
-            let end = character_end(prefix, start)
-            let letter = prefix.slice(start, end).unwrap()
-            let rest = prefix.slice(end, prefix.length()).unwrap()
+        while start < prefix.bytes.length() {
+            let letter = token_character(prefix, start)?
+            let end = start + letter.length()
+            let equals = end < prefix.bytes.length() && prefix.bytes[end] == 61
             if self.short_flag(letter).is_some() {
-                if rest.starts_with("=") {
+                if equals {
                     return .None
                 }
                 start = end
                 continue
             }
-            let option = self.short_option(letter) else {
-                return .None
-            }
-            if rest.length() > 0 && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) {
-                let value_start = if rest.starts_with("=") {
+            let option = self.short_option(letter)?
+            let flags = prefix.subspan(1, start).require_text().unwrap()
+            if end < prefix.bytes.length() && (option.def.repeatable || !supplied_at(matches, option.depth, option.def.name)) && !command.cluster_conflicts(matches, self, flags, option) && (prefix.text.is_some() || option.native_bytes) {
+                let value_start = if equals {
                     end + 1
                 } else {
                     end
                 }
-                return prefix.slice(0, value_start)
+                return .Some((prefix.subspan(0, value_start).require_text().unwrap(), option))
             }
             return .None
         }
         .None
     }
 
-    fn complete_switches(self: Self, matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
+    fn complete_switches(self: Self, command: Command[A], matches: borrow Matches[A], prefix: Str, inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
         for read flag in self.flags {
+            if command.completion_excludes(matches, flag.depth, flag.def.name, .Flag) {
+                continue
+            }
             if long_spelling(flag.def.long) {
-                complete_candidate(&answer, prefix, flag.def.long)?
+                let scoped = self.long_flag(flag.def.long).unwrap()
+                if scoped.depth == flag.depth && scoped.def.name == flag.def.name {
+                    complete_candidate(&answer, prefix, flag.def.long)?
+                }
             }
             match read flag.def.short {
                 Some(short) => {
                     if short_spelling(short) {
-                        complete_candidate(&answer, prefix, short)?
+                        let scoped = self.short_flag(short.slice(1, short.length()).unwrap()).unwrap()
+                        if scoped.depth == flag.depth && scoped.def.name == flag.def.name {
+                            complete_candidate(&answer, prefix, short)?
+                        }
                     }
                 },
                 None => {},
@@ -244,7 +297,7 @@ impl[A: Allocator] ParseState[A] {
             if long_spelling(long) && self.long_flag(long).is_none() {
                 match self.long_option(long) {
                     Some(scoped) => {
-                        if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) {
+                        if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
                             complete_candidate(&answer, prefix, long)?
                         }
                     },
@@ -258,7 +311,7 @@ impl[A: Allocator] ParseState[A] {
                 if short_spelling(short) && self.short_flag(letter).is_none() {
                     match self.short_option(letter) {
                         Some(scoped) => {
-                            if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) {
+                            if scoped.depth == option.depth && scoped.def.name == option.def.name && (scoped.def.repeatable || !supplied_at(matches, scoped.depth, scoped.def.name)) && !command.completion_excludes(matches, scoped.depth, scoped.def.name, .Option) {
                                 complete_candidate(&answer, prefix, short)?
                             }
                         },
@@ -277,11 +330,80 @@ impl[A: Allocator] ParseState[A] {
     }
 }
 
+fn cluster_supplies[A: Allocator](matches: borrow Matches[A], state: ParseState[A], prefix: Str, candidate: ScopedOption, depth: UInt64, key: FieldKey) -> Bool {
+    if matches.supplied_key(key) {
+        return true
+    }
+    match key.kind {
+        Flag => state.short_prefix_has(prefix, depth, key.name),
+        Option => candidate.depth == depth && candidate.def.name == key.name,
+        Positional => false,
+    }
+}
+
 impl[A: Allocator] Command[A] {
+    // A short cluster can include flags and the attached option in the same
+    // token. They count as supplied for each declaring command's constraints.
+    fn cluster_conflicts(self: Self, matches: borrow Matches[A], state: ParseState[A], prefix: Str, candidate: ScopedOption, depth: UInt64 = 0) -> Bool {
+        for read constraint in self.constraints {
+            match constraint.relationship {
+                Exclusive => if cluster_supplies(matches, state, prefix, candidate, depth, self.field_key(constraint.first)) && cluster_supplies(matches, state, prefix, candidate, depth, self.field_key(constraint.second)) {
+                    return true
+                },
+                Together => (),
+            }
+        }
+        match matches.subcommand() {
+            Some(child) => match self.child_index(child.name) {
+                Some(index) => self.subcommands[index].cluster_conflicts(borrow child.matches, state, prefix, candidate, depth + 1),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    // Check a proposed field against its declaring command's exclusive
+    // relationships, using the same supplied-field semantics as parsing.
+    fn completion_excludes(self: Self, matches: borrow Matches[A], depth: UInt64, name: Str, kind: FieldKind) -> Bool {
+        if depth > 0 {
+            match matches.subcommand() {
+                Some(child) => match self.child_index(child.name) {
+                    Some(index) => return self.subcommands[index].completion_excludes(borrow child.matches, depth - 1, name, kind),
+                    None => {},
+                },
+                None => {},
+            }
+            return false
+        }
+        let key = FieldKey { identity = self.identity, name = copy(name), kind }
+        for read constraint in self.constraints {
+            if match read constraint.relationship { Exclusive => true, Together => false } {
+                let first = self.field_key(constraint.first)
+                let second = self.field_key(constraint.second)
+                if (first == key && matches.supplied_key(second)) || (second == key && matches.supplied_key(first)) {
+                    return true
+                }
+            }
+        }
+        false
+    }
+
+    fn completion_choices(self: Self, matches: borrow Matches[A], depth: UInt64, name: Str) -> Option[mem.Slice[Str]] where borrows(self), carries(.Some: self) {
+        if depth == 0 {
+            return self.field_choices(name, .Option)
+        }
+        match matches.subcommand() {
+            Some(child) => match self.child_index(child.name) {
+                Some(index) => self.subcommands[index].completion_choices(borrow child.matches, depth - 1, name),
+                None => .None,
+            },
+            None => .None,
+        }
+    }
+
     // Walk the parsed command path, then offer only candidates admitted at
-    // that command. Positional and option values have no declared choices
-    // in the current schema, and are identified as free arguments instead.
-    fn complete_command(self: Self, matches: borrow Matches[A], prefix: Str, state: ParseState[A], inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: self) {
+    // that command, including declared choices for its next positional.
+    fn complete_command(self: Self, matches: borrow Matches[A], prefix: ArgumentToken, state: ParseState[A], inout answer: Completion[A]) -> Result[(), mem.Oom] where retains(answer: borrow self) {
         match matches.subcommand() {
             Some(child) => match self.child_index(child.name) {
                 Some(index) => return self.subcommands[index].complete_command(borrow child.matches, prefix, state, &answer),
@@ -289,18 +411,31 @@ impl[A: Allocator] Command[A] {
             },
             None => {},
         }
-        if !state.ended {
-            for read child in self.subcommands {
-                if state.help_path || (!state.asks_for_help(child.name) && !state.option_word(child.name)) {
-                    complete_candidate(&answer, prefix, child.name)?
+        match read prefix.text {
+            Some(text) => if !state.ended {
+                for read child in self.subcommands {
+                    if state.help_path || (!state.asks_for_help(child.name) && !state.option_word(child.name)) {
+                        complete_candidate(&answer, text, child.name)?
+                    }
                 }
-            }
+            },
+            None => (),
         }
-        if !state.help_path && (state.ended || !state.option_word(prefix)) {
-            let supplied = matches.positionals.length()
+        let option_word = match read prefix.text {
+            Some(text) => state.option_word(text),
+            None => prefix.has_dash() && prefix.bytes.length() > 1,
+        }
+        if !state.help_path && (state.ended || !option_word) {
+            let supplied = matches.positional_count()
             for index in 0..self.positionals.length() {
                 if index >= supplied || self.positionals[index].variadic {
-                    answer.free_argument = true
+                    let name = copy(self.positionals[index].name)
+                    if !self.completion_excludes(matches, 0, name, .Positional) {
+                        match read prefix.text {
+                            Some(text) => complete_value(&answer, text, self.field_choices(name, .Positional))?,
+                            None => answer.free_argument = self.native_field(name, .Positional),
+                        }
+                    }
                     break
                 }
             }
@@ -310,7 +445,11 @@ impl[A: Allocator] Command[A] {
 
     // Complete the next argument after the tokens in cursor. No application
     // callback runs: the ordinary parser handles already-entered tokens.
-    pub fn complete(self: Self, inout cursor: ArgCursor, prefix: Str) -> Result[Completion[A], CliError] where carries(.Ok: self, cursor, prefix), carries(.Err: self, cursor) {
+    pub fn complete(self: Self, inout cursor: ArgCursor, prefix: Str) -> Result[Completion[A], CliError] where borrows(self), carries(.Ok: self, cursor, prefix), carries(.Err: self, cursor) {
+        self.complete_token(&cursor, ArgumentToken.from_bytes(0, prefix.as_bytes()))
+    }
+
+    fn complete_token(self: Self, inout cursor: ArgCursor, prefix: ArgumentToken) -> Result[Completion[A], CliError] where borrows(self), carries(.Ok: self, cursor, prefix), carries(.Err: self, cursor) {
         match read self.refusal {
             Some(reason) => return .Err(.Allocation(reason)),
             None => {},
@@ -326,19 +465,44 @@ impl[A: Allocator] Command[A] {
         }
         defer var answer: Completion[A] = .{ candidates = Vec.new_in(self.allocator), free_argument = false, attachment = .None }
         if state.stopped.is_some() {
-            answer.free_argument = state.missing_value && !cursor.has_next() && !state.names_switch(prefix)
+            let names_switch = match read prefix.text {
+                Some(text) => state.names_switch(text),
+                None => prefix.long_word() || (prefix.has_dash() && state.first_short(prefix)),
+            }
+            answer.free_argument = state.missing_value && !cursor.has_next() && !names_switch
+            if answer.free_argument {
+                match read state.completion_pending {
+                    Some(index) => {
+                        let option = copy(state.options[index])
+                        answer.free_argument = false
+                        if !self.completion_excludes(borrow matches, option.depth, option.def.name, .Option) {
+                            match read prefix.text {
+                                Some(text) => complete_value(&answer, text, self.completion_choices(borrow matches, option.depth, option.def.name))?,
+                                None => answer.free_argument = option.native_bytes,
+                            }
+                        }
+                    },
+                    None => {},
+                }
+            }
             return .Ok(answer)
         }
         if !state.ended && !state.help_path {
-            match state.attachment(borrow matches, prefix) {
-                Some(attachment) => {
-                    answer.free_argument = true
+            match state.attachment(self, borrow matches, prefix) {
+                Some((attachment, option)) => {
+                    match read prefix.text {
+                        Some(text) => complete_value(&answer, text.slice(attachment.length(), text.length()).unwrap(), self.completion_choices(borrow matches, option.depth, option.def.name))?,
+                        None => answer.free_argument = option.native_bytes,
+                    }
                     answer.attachment = .Some(attachment)
                     return .Ok(answer)
                 },
                 None => {},
             }
-            state.complete_switches(borrow matches, prefix, &answer)?
+            match read prefix.text {
+                Some(text) => state.complete_switches(self, borrow matches, text, &answer)?,
+                None => (),
+            }
         }
         self.complete_command(borrow matches, prefix, state, &answer)?
         .Ok(answer)
@@ -378,6 +542,14 @@ let fish_completion = [
     r#"        set -l value (string replace -- "$attachment" '' "$prefix" | string collect)"#,
     r#"        for item in (__fish_complete_path "$value")"#,
     r#"            printf '%s%s\n' "$attachment" "$item""#,
+    r#"        end"#,
+    r#"        return"#,
+    r#"    end"#,
+    r#"    if test "$result[1]" = attached_choices"#,
+    r#"        for candidate in $result[3..-1]"#,
+    r#"            if not string match -rq '[\x00-\x1f]' -- "$candidate""#,
+    r#"                printf '%s%s\n' "$result[2]" "$candidate""#,
+    r#"            end"#,
     r#"        end"#,
     r#"        return"#,
     r#"    end"#,
@@ -498,10 +670,11 @@ let bash_completion = [
     r#"    while IFS= read -r -d '' item; do"#,
     r#"        if [[ -z $mode ]]; then"#,
     r#"            mode=$item"#,
-    r#"        elif [[ $mode == attached && -z $attachment ]]; then"#,
+    r#"        elif [[ ( $mode == attached || $mode == attached_choices ) && -z $attachment ]]; then"#,
     r#"            attachment=$item"#,
-    r#"        elif [[ $item == "$retained"* ]]; then"#,
-    r#"            COMPREPLY+=("${item:${#retained}}")"#,
+    r#"        else"#,
+    r#"            if [[ $mode == attached_choices ]]; then item=$attachment$item; fi"#,
+    r#"            if [[ $item == "$retained"* ]]; then COMPREPLY+=("${item:${#retained}}"); fi"#,
     r#"        fi"#,
     r#"    done < <(command -- "${decoded[0]}" --complete "$cur" "${decoded[@]:1:cword-1}" 2>/dev/null)"#,
     r#"    if [[ $mode == attached || $mode == files ]]; then"#,
@@ -534,19 +707,21 @@ let zsh_completion = [
     r#"    while IFS= read -r -d $'\0' item; do"#,
     r#"        if [[ -z $mode ]]; then"#,
     r#"            mode=$item"#,
-    r#"        elif [[ $mode == attached && -z $attachment ]]; then"#,
+    r#"        elif [[ ( $mode == attached || $mode == attached_choices ) && -z $attachment ]]; then"#,
     r#"            attachment=$item"#,
     r#"        else"#,
     r#"            candidates+=("$item")"#,
     r#"        fi"#,
     r#"    done < <(command -- "${(Q)words[1]}" --complete "$prefix" "${(@)completed}" 2>/dev/null)"#,
-    r#"    if (( ${#candidates} )); then"#,
+    r#"    if [[ $mode == attached_choices && $PREFIX == "$attachment"* ]]; then"#,
+    r#"        compset -P "${(b)attachment}" && compadd -a candidates"#,
+    r#"    elif (( ${#candidates} )); then"#,
     r#"        compadd -a candidates"#,
     r#"    fi"#,
     r#"    if [[ $mode == files ]]; then"#,
     r#"        _files"#,
     r#"    elif [[ $mode == attached && $PREFIX == "$attachment"* ]]; then"#,
-    r#"        compset -P ${#attachment} && _files"#,
+    r#"        compset -P "${(b)attachment}" && _files"#,
     r#"    fi"#,
     r#"    return 0"#,
     r#"}"#,
@@ -630,9 +805,7 @@ impl[A: Allocator] Command[A] {
     // completion request consumes no application actions. Ordinary arguments
     // return None and keep their existing parsing, help and status behavior.
     pub fn completion_action(self: Self, args: env.Args) -> Option[UInt8] {
-        let action = args.at(1) else {
-            return .None
-        }
+        let action = args.at(1)?
         if self.completion_reserved() {
             return .None
         }
@@ -673,18 +846,27 @@ impl[A: Allocator] Command[A] {
             )
         }
         if action == "--complete" {
-            let prefix = args.at(2) else {
+            let bytes = args.bytes_at(2) else {
                 return .Some(usage_status)
             }
+            let prefix = ArgumentToken.from_bytes(2, bytes)
             var cursor = ArgCursor.new(args)
-            let _ = &cursor.next().unwrap()
-            let _ = &cursor.next().unwrap()
-            defer let answer = self.complete(&cursor, prefix) else |error| {
+            let _ = &cursor.next_raw()
+            let _ = &cursor.next_raw()
+            defer let answer = self.complete_token(&cursor, prefix) else |error| {
                 return .Some(match read error { Allocation(_) => 1, _ => usage_status })
+            }
+            if prefix.text.is_none() && !answer.free_argument {
+                return .Some(usage_status)
             }
             match read answer.attachment {
                 Some(attachment) => {
-                    if io.print("attached\0{attachment}\0").is_err() {
+                    let mode = if answer.free_argument {
+                        "attached"
+                    } else {
+                        "attached_choices"
+                    }
+                    if io.print("{mode}\0{attachment}\0").is_err() {
                         return .Some(1)
                     }
                 },
@@ -792,6 +974,43 @@ test "completion does not resurrect a shadowed nonrepeatable option" {
     var cursor = ArgCursor.from_slice(input.as_slice())
     defer let result = root.complete(&cursor, "--m").unwrap()
     testing.assert(result.candidates.length() == 0, "shadowed ancestor escaped option cardinality")?
+}
+
+test "completion honors typed constraints and supplied values across commands" {
+    defer var root = Command.new("tool")
+    let cpu = &root.typed_flag("cpu", "--cpu", short: .Some("-c"), global: true).unwrap()
+    let gpu = &root.typed_flag("gpu", "--gpu", global: true).unwrap()
+    let count = &root.typed_option[UInt64]("count", "--count", short: .Some("-n"), global: true).unwrap()
+    &root.mutually_exclusive(cpu.key(), gpu.key()).unwrap()
+    &root.mutually_exclusive(cpu.key(), count.key()).unwrap()
+    var child = Command.new("run")
+    let first = &child.typed_positional[UInt64]("first", required: false).unwrap()
+    let second = &child.typed_positional[UInt64]("second", required: false).unwrap()
+    &child.together(first.key(), second.key()).unwrap()
+    &root.subcommand(child)
+    let partial = ["--cpu", "run", "1"]
+    var cursor = ArgCursor.from_slice(partial.as_slice())
+    defer let result = root.complete(&cursor, "").unwrap()
+    testing.assert(result.free_argument && !completion_has(result, "--gpu") && !completion_has(result, "--count") && !completion_has(result, "-n"), "an exclusive field was offered or a required partner was hidden")?
+    var attached = ArgCursor.from_slice(partial.as_slice())
+    defer let blocked = root.complete(&attached, "--count=2").unwrap()
+    testing.assert(!blocked.free_argument && blocked.candidates.length() == 0 && blocked.attachment.is_none(), "a conflicting attached option offered a value")?
+    let child_only = ["run"]
+    var cluster_cursor = ArgCursor.from_slice(child_only.as_slice())
+    defer let blocked_cluster = root.complete(&cluster_cursor, "-cn2").unwrap()
+    testing.assert(!blocked_cluster.free_argument && blocked_cluster.attachment.is_none(), "exclusive fields in one short cluster offered a value")?
+    let pending = ["--cpu", "run", "--count"]
+    var pending_cursor = ArgCursor.from_slice(pending.as_slice())
+    defer let refused = root.complete(&pending_cursor, "").unwrap()
+    testing.assert(!refused.free_argument && refused.candidates.length() == 0, "a conflicting pending option offered a value")?
+    let conflict = ["--cpu", "run", "--gpu"]
+    var conflict_cursor = ArgCursor.from_slice(conflict.as_slice())
+    defer let invalid = root.complete(&conflict_cursor, "").unwrap()
+    testing.assert(!invalid.free_argument && invalid.candidates.length() == 0, "conflicting supplied options admitted completions")?
+    let malformed = ["--count=bad", "run"]
+    var malformed_cursor = ArgCursor.from_slice(malformed.as_slice())
+    defer let bad = root.complete(&malformed_cursor, "").unwrap()
+    testing.assert(!bad.free_argument && bad.candidates.length() == 0, "a malformed supplied typed option admitted completions")?
 }
 
 test "unknown option suggestions are scoped unique and keep the error contract" {
@@ -906,4 +1125,25 @@ test "completion allocation refusals settle the parser and candidate storage" {
         command.release()
         testing.assert(failed && log.all_disposed(), "completion refusal leaked or succeeded")?
     }
+}
+
+test "native byte completion accepts an undecodable prefix only in native fields" {
+    defer var command = Command.new("native")
+    let _ = &command.bytes_option("file", "--file", short: .Some("-f")).unwrap()
+    let _ = &command.bytes_positional("directory", required: false).unwrap()
+    let absent: [Str; 0] = []
+    let raw = [UInt8(255)]
+    var positional = ArgCursor.from_slice(absent.as_slice())
+    defer let answer = command.complete_token(&positional, ArgumentToken.from_bytes(0, raw.as_slice())).unwrap()
+    testing.assert(answer.free_argument && answer.candidates.length() == 0, "native positional did not offer file fallback")?
+    let attached = [UInt8(45), 102, 255]
+    var cursor = ArgCursor.from_slice(absent.as_slice())
+    defer let attached_answer = command.complete_token(&cursor, ArgumentToken.from_bytes(0, attached.as_slice())).unwrap()
+    testing.assert(attached_answer.free_argument && attached_answer.attachment == .Some("-f"), "native short option lost its attachment")?
+    defer var text = Command.new("text")
+    &text.positional("word")
+    var text_cursor = ArgCursor.from_slice(absent.as_slice())
+    defer let rejected = text.complete_token(&text_cursor, ArgumentToken.from_bytes(0, raw.as_slice())).unwrap()
+    testing.assert(!rejected.free_argument, "ordinary text positional accepted native prefix")?
+    .Ok(())
 }

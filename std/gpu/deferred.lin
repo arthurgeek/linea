@@ -51,6 +51,7 @@ struct JoinedBranches[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left
 
 // Store the node indirectly so joining a tree moves a descriptor of fixed
 // size instead of the inline representation of the entire tree.
+@derive(Release)
 struct JoinedRoot[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] {
     node: mem.Vec[JoinedBranches[B, A, C, Left, Right], A],
 }
@@ -62,13 +63,6 @@ impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B]
         right_root.release()
         left_stages.release()
         left_root.release()
-    }
-}
-
-impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] Release for JoinedRoot[B, A, C, Left, Right] {
-    fn release(sink self: Self) {
-        let JoinedRoot { node } = self
-        node.release()
     }
 }
 

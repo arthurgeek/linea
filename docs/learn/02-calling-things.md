@@ -1095,7 +1095,9 @@ its four address bytes.
 
 ### Describing a record before its values exist
 
-A library can supply its own structural template. A type-only component loop
+A library can supply its own structural template. A trait can have one unrestricted
+recipe or separate recipes explicitly selecting struct, enum or newtype targets.
+A type-only component loop
 can read a struct's field names, ordinals and types before a value of that
 struct has been constructed. In this example, each field type contributes
 a code to the record's schema.
@@ -1161,6 +1163,27 @@ second. The descriptor also provides `component.name` and
 `component.ordinal`. The spelling `reflect.product.components.reversed`
 walks the same fields in reverse order. There is no field value to borrow or
 move in this form.
+
+A type-only enum loop can likewise describe each declared case. For a
+payload-free enum, the template may construct the case using its descriptor.
+
+<!-- guide: excerpt tests/construction_derive/static_sum_value.lin -->
+```linea
+template impl Lookup where reflect.target: enum {
+    fn from_name(name: Str) -> Option[Self] {
+        for variant in reflect.sum.cases {
+            if name == variant.lower_name {
+                return .Some(variant.value)
+            }
+        }
+        .None
+    }
+```
+
+The declared name, its ASCII lowercase form and ordinal remain metadata
+through expansion. For cases with components, another type-only loop over
+`reflect.components` within the case describes their written types, and
+`reflect.construct(variant, recipe, finalization)` constructs that variant.
 
 ### When to write it by hand
 

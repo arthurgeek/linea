@@ -430,7 +430,10 @@ what a client sends, and the client that talks to it. `serve` listens, accepts
 one client at a time, echoes it and closes its connection. Each step that can
 fail has one `let ... else` that reports the failure and leaves, and each
 resource is closed in exactly one place: the listener in `serve`, and the
-connection in `accept_clients`, after `echo` has borrowed it.
+connection in `accept_clients`, after `echo` has borrowed it. This chapter
+writes the command schema using the imperative builder to demonstrate
+its variadic positional API. The shipped example's derived command record
+uses the same parser through `cli.VariadicTextPositional`.
 
 <!-- guide: check the program is a server and a client started from the command line -->
 ```linea
@@ -665,6 +668,10 @@ error: missing required argument 'message'
 usage: tcp_echo send <port> <message>...
 
 send messages to an echo server
+
+arguments:
+  <port>             server port to connect to
+  <message>...       messages to send
 ```
 
 An option `tcp_echo` does not declare, written before `send`, is refused before
@@ -2952,7 +2959,9 @@ Both run the same handler; what differs is who owns the process.
 
 The [party RSVP](../../examples/party_rsvp.lin) example is a complete CGI
 program: an HTML form, a reply checked and confirmed as JSON, and a date read
-with `env.variable`. [A guest book](12-a-guest-book.md) builds a complete web
+with `env.variable`. It checks and escapes its form action using
+[`html.LocalPath`](08-text.md#escaping-text-for-html) before writing the server's
+`SCRIPT_NAME` into the page. [A guest book](12-a-guest-book.md) builds a complete web
 application that runs both ways and stores its entries in SQLite.
 
 ## Calling a service with `http.Client`

@@ -189,7 +189,7 @@ let serving = [sink logger = copy(logger)] |app: task.Client[App]| -> where carr
 
 <!-- guide: excerpt examples/http-json-echo/main.lin -->
 ```linea
-let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+let finished = http.listen_and_serve_with(net.Address.loopback(options.port.value), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
     logger.error("serving stopped", log.field("error", error))
     return 1
 }
@@ -330,6 +330,161 @@ explicitly or neither. A default supplies the value without marking a field
 explicitly present. Custom types, including refined types, may implement
 `text.Parse` to apply their validation in typed declarations.
 
+### Derived argument records
+
+For a fixed arguments record, derive `cli.Arguments` using the field
+descriptors. The derive registers the declared fields and decodes them
+through the same typed command parser. Names used in registration and
+decoding come from the record, so the application does not repeat them.
+The process-boundary helper handles errors, help and shell completion
+requests and returns the status to use when the program should stop.
+
+<!-- guide: check requires command-line arguments -->
+```linea
+import std.cli
+import std.io
+
+struct CountInfo {}
+
+impl cli.ArgumentInfo for CountInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(
+            short: .Some("-n"),
+        )
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// number of greetings
+    count: cli.RequiredOption[UInt64, CountInfo],
+    name: cli.RequiredTextPositional[cli.NoArgumentInfo],
+}
+
+fn main() -> UInt8 {
+    defer let options = cli.read_arguments[Options](
+        "greet", "Print a greeting.",
+    ) else |status| {
+        return status
+    }
+    for _ in UInt64(0)..options.count.value {
+        let _ = io.println("Hello, {options.name.value.view()}!") else |_| {
+            return 1
+        }
+    }
+    0
+}
+```
+
+A field’s consecutive `///` documentation comments supply its description
+unless the metadata provider sets a nonempty description explicitly. The
+same convention describes a subcommand declared by an enum case.
+
+The record owns text fields, and its derived `Release` settles them.
+`RequiredOption[T]` validates a value through `text.Parse`;
+`OptionalOption[T]` distinguishes omission from an invalid value.
+`DefaultOption[T, D]` takes a type implementing
+`cli.ArgumentDefault[T]` and preserves whether the option was supplied.
+The required, optional and defaulted text option descriptors own a
+`String`; a failed copy reports allocation refusal. When argument values
+are native byte strings, `bytes_option` and `bytes_positional` declare a
+`Field[mem.Slice[UInt8]]`, read with `bytes_value` or `optional_bytes`.
+`ArgCursor.from_byte_slices` retains native bytes from a supplied slice as
+process arguments do. The optional `invalid_byte` validator reports the
+first invalid byte's offset. The `std.cli.path` module's required and
+optional path descriptors use that schema and own an `fs.OwnedPath`.
+A path prefix can be completed through the command even when its bytes are
+not UTF-8. A field's
+`ArgumentInfo` can supply help, short and long spellings and global scope.
+A positional metadata provider can also set `positional_name` to preserve
+a public spelling such as `PORT` while its record field is named `port`.
+Named relationships refer to the record field (`port` here); help and
+argument diagnostics retain `PORT`.
+Use `NoArgumentInfo` for the generated spelling and ordinary defaults.
+A derived schema reserves `--complete` and `--generate-completions` for
+its automatic completion entry points.
+
+To parse a supplied argument slice without printing or exiting, open
+`cli.ArgumentSchema[Options]` and call `parse(&cursor)`; it returns
+`.Parsed(options)` or `.Help(text)` inside the result. The imperative
+typed command remains available for dynamic schemas and field relationships.
+
+### Repeated arguments
+
+A typed schema can declare `typed_repeated_option[T]` or
+`typed_variadic_positional[T]`. A `RepeatedField[T]` handle retrieves its
+values in order with `matches.values(field)`; the scalar `Field[T]` API
+cannot read a repeated handle. The parser validates every occurrence.
+
+In a derived record, `RepeatedOption[T]` and `RepeatedChoiceOption[T]`
+own an optional collection of parsed values. `VariadicPositional[T]` and
+`VariadicChoicePositional[T]` require at least one final value.
+`RepeatedTextOption` and `VariadicTextPositional` own UTF-8 strings. Use the
+`RequiredValues` or `OptionalValues` cardinality provider to choose the other
+minimum. Values are never borrowed from the temporary argument matches.
+
+An application with established diagnostics may pass `report_error` to
+`read_arguments` or `ArgumentSchema.parse_process`. The function receives
+the original `CliError` and `ArgumentFailurePhase` (`.Schema` or
+`.Arguments`) and returns the application's exit status. Help and completion
+still use the same standard entry points, and `parse` remains non-terminating.
+
+### Choices and nested commands
+
+A payload-free enum can derive `text.Parse` to read its canonical variant
+names and `text.Choice` (also exported as `cli.Choice`) to enumerate them.
+A choice option or positional lists its canonical spellings in help and
+completions. A custom parser may accept additional spellings that map to one
+of the offered values.
+
+<!-- guide: excerpt tests/construction_derive/choices_derived_schema.lin -->
+```linea
+@derive(Release, Equatable, Display, text.Parse, cli.Choice)
+enum Device {
+    Cpu,
+    Metal,
+    Vulkan,
+}
+```
+
+For an optional pair of binary inputs, the refinement and the pair
+descriptor express the complete contract. Neither a missing partner nor a
+value outside the refinement produces an argument record.
+
+<!-- guide: excerpt tests/construction_derive/commands_derived_schema.lin -->
+```linea
+@derive(Release, cli.Arguments)
+struct Query {
+    bits: cli.OptionalPositionalPair[Bit, Bit, Pair],
+}
+```
+
+The `Pair` metadata type implements `cli.PairInfo` and gives both
+positionals their names and descriptions. A field's `ArgumentDetails` can
+also name another field through `exclusive_with` or `together_with`; the
+schema checks that the names refer to its own fields before parsing.
+
+An enum deriving `cli.Commands` describes the supported child commands.
+Each case is empty or carries one arguments record, and these records may
+themselves contain a command group.
+
+<!-- guide: excerpt tests/construction_derive/commands_derived_schema.lin -->
+```linea
+@derive(Release, cli.Commands)
+enum Action {
+    Query(Query),
+    Manage(Manage),
+    Version,
+}
+```
+
+Use `cli.Subcommands[Action]` as a field of an arguments record to select a
+required child, or `cli.OptionalSubcommands[Action]` when omission is valid.
+A `CommandInfo` metadata type can describe child commands by their canonical
+name. `cli.read_commands[Action]` is the process-boundary helper for an
+application whose root is itself a command enum. Automatic help, validation
+and completion use the same parser at every depth.
+
 ### Reporting a mistake and answering `--help`
 
 A command-line program's `main` answers three things the same way every time:
@@ -393,6 +548,9 @@ usage: split <cents> [options]
 
 Split a bill between friends
 
+arguments:
+  <cents>            the bill in cents
+
 options:
   --people <value>    how many share the bill (default: 2)
 ```
@@ -409,6 +567,9 @@ usage: split <cents> [options]
 
 Split a bill between friends
 
+arguments:
+  <cents>            the bill in cents
+
 options:
   --people <value>    how many share the bill (default: 2)
 $ linea run split.lin -- ninety
@@ -417,12 +578,18 @@ usage: split <cents> [options]
 
 Split a bill between friends
 
+arguments:
+  <cents>            the bill in cents
+
 options:
   --people <value>    how many share the bill (default: 2)
 $ linea run split.lin -- --help
 usage: split <cents> [options]
 
 Split a bill between friends
+
+arguments:
+  <cents>            the bill in cents
 
 options:
   --people <value>    how many share the bill (default: 2)

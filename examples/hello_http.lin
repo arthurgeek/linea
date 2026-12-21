@@ -103,20 +103,17 @@ test "json endpoint preserves content type and syntax refusals" {
     testing.assert_eq(refused_syntax.status(), http.Status.BadRequest, "the syntax refusal changed")
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// TCP port to listen on
+    port: cli.RequiredPositional[UInt16],
+}
+
 fn main() -> UInt8 {
-    let args = env.args()
-    defer var command = cli.Command.new("hello_http", "Serve a health check and a JSON echo endpoint.")
-    &command.positional("port", "TCP port to listen on")
-    defer let matches = command.parse_args(args) else |error| {
-        return command.report(args, error)
+    defer let options = cli.read_arguments[Options]("hello_http", "Serve a health check and a JSON echo endpoint.") else |status| {
+        return status
     }
-    if matches.is_help() {
-        return command.print_help(borrow matches)
-    }
-    let port = matches.get_positional[UInt16]("port") else |error| {
-        return command.report(args, error)
-    }
-    serve(port)
+    serve(options.port.value)
 }
 
 // A serving task's router. Registering a route can be refused, so the

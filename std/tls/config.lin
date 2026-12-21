@@ -256,10 +256,7 @@ test "a configuration file error displays its cause" {
 
 // Read the PEM text at `path`.
 fn read_pem(path: fs.Path) -> Result[String[mem.SystemAllocator], ConfigFileError] {
-    match fs.read_text(path, max_pem_bytes) {
-        Ok(text) => .Ok(text),
-        Err(error) => .Err(.Read(error)),
-    }
+    fs.read_text(path, max_pem_bytes).map_err(.Read)
 }
 
 // Read the PEM text at `path`, or none.

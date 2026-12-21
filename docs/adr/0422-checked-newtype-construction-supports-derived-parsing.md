@@ -2,6 +2,9 @@
 
 Status: Accepted — 2026-12-20. Extends
 [0142](0142-construction-derives-expand-to-ordinary-source.md).
+Extended by [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md).
+
+Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md).
 
 ## Context
 

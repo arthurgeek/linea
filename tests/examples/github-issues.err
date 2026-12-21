@@ -3,6 +3,11 @@ usage: github-issues <repo> [options]
 
 List a GitHub repository's open issues
 
+arguments:
+  <repo>             the repository, as owner/name
+
 options:
-  --api <value>       the API's address (default https://api.github.com)
-  --pages <value>     the most pages of 100 issues to fetch (default 10)
+  --api <value>                     the API's address (default: https://api.github.com)
+  --pages <value>                   the most pages of 100 issues to fetch (default: 10)
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

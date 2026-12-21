@@ -2,6 +2,8 @@
 
 Status: Accepted — 2026-12-20.
 
+Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md).
+
 ## Context
 
 A command's long and short spellings, subcommands, positional counts and
@@ -15,10 +17,14 @@ switches and locally shadowed spellings.
 ## Decision
 
 `Command.complete` reads completed arguments through the existing parser in a
-lenient completion mode, omitting only the final required-field checks.
+lenient completion mode, omitting the final required-field and together
+constraints so an incomplete command can acquire its remaining arguments.
+Supplied typed values and exclusive relationships are still checked.
 It offers prefix-matching spellings from the active command, its global
 ancestors and its child commands. A nonrepeatable option already supplied
-through either spelling is not offered. A previous `--` ends switch and
+through either spelling is not offered. Fields excluded by an already supplied
+field, including fields supplied earlier in an incomplete short cluster, are
+not offered. A previous `--` ends switch and
 subcommand completion. A pending option value and an available positional
 slot identify a free argument. An invalid completed argument supplies no
 candidates. Schema definitions do not currently describe value choices or

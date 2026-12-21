@@ -1859,6 +1859,22 @@ pub const Ast = struct {
         return self.tokens.items(.span)[t.index()].slice(self.partOf(t).source);
     }
 
+    /// Consecutive documentation comment tokens immediately before a name.
+    /// Whitespace has no effect on association, so formatting cannot change
+    /// the metadata a derive observes. A non-documentation token ends it.
+    pub fn documentationBefore(self: *const Ast, name: TokenId) TokenRange {
+        if (name == .none) return .empty;
+        const part = self.partOf(name);
+        var start = name.index();
+        while (start > part.token_start) {
+            const previous = TokenId.at(start - 1);
+            if (self.tokenTag(previous) != .comment or
+                literal_text.documentationLine(self.tokenSpan(previous).slice(part.source)) == null) break;
+            start -= 1;
+        }
+        return .{ .start = TokenId.at(start), .end = name };
+    }
+
     /// The file a token came from.
     ///
     /// Searched rather than walked, and the difference is the whole

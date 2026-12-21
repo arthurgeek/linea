@@ -59,11 +59,11 @@ let highest = readings.as_slice().copied().max().unwrap()
 
 When the walk may be empty, `unwrap_or` names the answer for that case. The
 grocery receipt measures its widest name this way, so a receipt with no
-purchases has a name column zero characters wide:
+purchases has a name column zero Unicode scalars wide:
 
 <!-- guide: excerpt examples/grocery_receipt.lin -->
 ```linea
-let widest = copy(purchases).map(|sink purchase| purchase.name.length()).max().unwrap_or(0)
+let widest = copy(purchases).map(|sink purchase| purchase.name.scalars().count()).max().unwrap_or(0)
 ```
 
 From [`temperature_extremes.lin`](../../examples/temperature_extremes.lin) and
@@ -403,15 +403,26 @@ the map and an existing tally releases the incoming name.
 fn record[A: Allocator, K: Allocator](inout tallies: collections.Map[String[K], Tally, A], sink check: Check[K]) -> Result[(), mem.Oom] where retains(tallies: check) {
     let Check { service, ok, ms } = check
     defer service.release()
-    let failed = if ok { UInt64(0) } else { UInt64(1) }
-    if &tallies.update(service.view(), [sink failed, sink ms] |sink current| {
-        Tally {
-            first_seen = current.first_seen,
-            checks = current.checks + 1,
-            failed = current.failed + failed,
-            slowest_ms = if current.slowest_ms > ms { current.slowest_ms } else { ms },
-        }
-    }) {
+    let failed = if ok {
+        UInt64(0)
+    } else {
+        UInt64(1)
+    }
+    if &tallies.update(
+        service.view(),
+        [sink failed, sink ms] |sink current| {
+            Tally {
+                first_seen = current.first_seen,
+                checks = current.checks + 1,
+                failed = current.failed + failed,
+                slowest_ms = if current.slowest_ms > ms {
+                    current.slowest_ms
+                } else {
+                    ms
+                },
+            }
+        },
+    ) {
         return .Ok(())
     }
     let incoming = Tally { first_seen = tallies.length(), checks = 1, failed, slowest_ms = ms }

@@ -157,7 +157,7 @@ pub fn lower(
     const library: LibraryDecls = .{
         .raw = typing.raw_accesses,
         .float_math = typing.float_math,
-        .report = generatedCall(program, "report"),
+        .entry_reporters = instantiate_mod.EntryReporters.init(program),
         .selected = generatedCall(program, "selected"),
         .no_such_test = generatedCall(program, "no_such_test"),
         .formatting = FormattingDecls.init(ast, resolution),
@@ -1055,7 +1055,7 @@ pub const checked_access_width: u64 = 8;
 const LibraryDecls = struct {
     raw: RawAccesses,
     float_math: @import("../sema/intrinsics.zig").FloatMath,
-    report: DeclId = DeclId.none,
+    entry_reporters: instantiate_mod.EntryReporters = .{},
     /// What a test binary's generated entry point reaches: whether a name was
     /// selected, what its answer becomes, and what an unusable command line
     /// says. Found by module and name exactly as `report` is, because they are
@@ -2624,7 +2624,11 @@ const Lowerer = struct {
     /// into an ordinary destination; neither destination type nor RHS syntax
     /// is evidence that the source request disappeared.
     fn requestLoopForElement(self: *Lowerer, expression: ExprId) !void {
-        if (self.loops.items.len == 0 or !self.hasRepresentationFacts()) return;
+        // Discovery records the source projection and the operands written
+        // there, never the implementation's spliced address-expression IDs.
+        // Reading an actual slot operand restores its source scope, so its
+        // own qualified indexed operations still request the enclosing loop.
+        if (self.loops.items.len == 0 or !self.hasRepresentationFacts() or self.splices.insidePath()) return;
         if (try self.requestedLaneElement(expression) != null)
             self.loops.items[self.loops.items.len - 1].requested = true;
     }
@@ -4418,7 +4422,8 @@ const Lowerer = struct {
         self.block = arms.leaves;
         const held = self.types().variantFieldType(carrier, bad, 0);
         const carried = try self.carriedAt(carrier, value, bad, 0, held, span);
-        const answered = try self.callLibrary(self.library.report, &.{held}, &.{carried}, .u8, span);
+        const reporter = self.library.entry_reporters.select(view.capabilityOf(held));
+        const answered = try self.callLibrary(reporter, &.{held}, &.{carried}, .u8, span);
         _ = try self.b.setTerminator(self.block, .{
             .tag = .ret,
             .ty = .unit,
@@ -6361,7 +6366,7 @@ const Lowerer = struct {
         // no implementation lookup or path runs after control stops.
         if (self.calls.projectionOf(self.typing, id)) |found| {
             const address = try self.projectedAddress(id, found, span);
-            if (self.loops.items.len != 0 and address != .none and
+            if (self.loops.items.len != 0 and !self.splices.insidePath() and address != .none and
                 self.b.insts.items(.tag)[address.index()] == .storage_addr and
                 self.representationMode(self.ast.withoutGroups(b.lhs)))
             {

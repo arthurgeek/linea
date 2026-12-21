@@ -1,10 +1,20 @@
 import std.cli
 import std.env
+import std.text
+
+@derive(Release, Equatable, text.Parse, cli.Choice)
+enum Mode {
+    Cpu,
+    Metal,
+    Vulkan,
+}
 
 fn main() -> UInt8 {
     defer var command = cli.Command.new("probe")
     &command.flag("quiet", "--quiet", short: .Some("-q"), global: true)
     &command.option("device", "--device", short: .Some("-d"), global: true)
+    let mode = &command.typed_option[Mode]("mode", "--mode", short: .Some("-m"), global: true).unwrap()
+    &command.choices(mode).unwrap()
     var child = cli.Command.new("two words")
     &child.flag("only", "--only")
     &child.positional("value", required: false)

@@ -15,3 +15,12 @@ set -l short (complete -C 'probe -qdme')
 test "$short" = -qdmedia-file; or exit 1
 set -l duplicate (complete -C 'probe --device=cpu --device me')
 test (count $duplicate) -eq 0; or exit 1
+
+set -l choice (complete -C 'probe --mode=me')
+test "$choice" = --mode=metal; or exit 1
+set -l short_choice (complete -C 'probe -qmvu')
+test "$short_choice" = -qmvulkan; or exit 1
+set -l pending_choice (complete -C 'probe "two words" --mode m')
+test "$pending_choice" = metal; or exit 1
+set -l unknown_choice (complete -C 'probe --mode=no')
+test (count $unknown_choice) -eq 0; or exit 1

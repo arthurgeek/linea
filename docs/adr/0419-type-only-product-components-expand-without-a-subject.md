@@ -5,6 +5,10 @@ Status: Accepted — 2026-12-20
 Extends [0113](0113-structural-derivation-is-library-defined-source.md) and
 [0142](0142-construction-derives-expand-to-ordinary-source.md).
 
+Extended by [0423](0423-derived-argument-records-share-typed-command-schema.md),
+[0425](0425-type-only-sum-cases-expand-without-a-subject.md) and
+[0430](0430-structural-reflection-exposes-documentation-text.md).
+
 ## Context
 
 A library defining a command schema must register the fields of an arguments

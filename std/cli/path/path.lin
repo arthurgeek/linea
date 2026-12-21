@@ -1,0 +1,149 @@
+import std.cli
+import std.fs
+import std.mem
+import std.testing
+
+fn invalid_path_byte(bytes: mem.Slice[UInt8]) -> Option[UInt64] where carries() {
+    match fs.Path.from_bytes(bytes) {
+        Err(Nul(offset)) => .Some(offset),
+        _ => .None,
+    }
+}
+
+fn owned_path(bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[mem.SystemAllocator], cli.CliError] where carries(.Err: name) {
+    let path = fs.Path.from_bytes(bytes) else |error| {
+        return match error {
+            Nul(offset) => .Err(.InvalidNativeValue(copy(name), offset)),
+            InvalidFinalComponent => .Err(.InvalidValue("invalid final path component")),
+        }
+    }
+    .Ok(path.to_owned()?)
+}
+
+@derive(Release)
+pub struct RequiredPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: fs.OwnedPath[mem.SystemAllocator],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredPositional[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, _long: Str) -> Result[(), cli.CliError] where retains(command: name, _long), carries() {
+        let info = I.details()
+        info.positional()?
+        let spelling = info.positional_spelling(name)
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), invalid_byte: .Some(invalid_path_byte))?
+        info.positional_relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        let spelling = I.details().positional_spelling(name)
+        .Ok(.{ value = owned_path(matches.required_byte_positional(spelling)?, spelling)? })
+    }
+}
+
+@derive(Release)
+pub struct OptionalPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: Option[fs.OwnedPath[mem.SystemAllocator]],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalPositional[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, _long: Str) -> Result[(), cli.CliError] where retains(command: name, _long), carries() {
+        let info = I.details()
+        info.positional()?
+        let spelling = info.positional_spelling(name)
+        let _ = &command.bytes_positional(spelling, about: copy(info.about), required: false, invalid_byte: .Some(invalid_path_byte))?
+        info.positional_relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        let spelling = I.details().positional_spelling(name)
+        match matches.byte_positional(spelling) {
+            Some(bytes) => .Ok(.{ value = .Some(owned_path(bytes, spelling)?) }),
+            None => .Ok(.{ value = .None }),
+        }
+    }
+}
+
+@derive(Release)
+pub struct RequiredOption[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: fs.OwnedPath[mem.SystemAllocator],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredOption[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
+        let info = I.details()
+        info.option()?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), required: true, global: info.global, invalid_byte: .Some(invalid_path_byte))?
+        info.relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = owned_path(matches.required_byte_option(name)?, name)? })
+    }
+}
+
+@derive(Release)
+pub struct OptionalOption[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
+    value: Option[fs.OwnedPath[mem.SystemAllocator]],
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalOption[I] {
+    fn register(inout command: cli.ArgumentCommand, name: Str, long: Str) -> Result[(), cli.CliError] where retains(command: name, long), carries() {
+        let info = I.details()
+        info.option()?
+        let _ = &command.bytes_option(copy(name), copy(info.long).unwrap_or(copy(long)), about: copy(info.about), short: copy(info.short), global: info.global, invalid_byte: .Some(invalid_path_byte))?
+        info.relationships(&command, name)?
+        .Ok(())
+    }
+
+    fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        match matches.byte_option(name) {
+            Some(bytes) => .Ok(.{ value = .Some(owned_path(bytes, name)?) }),
+            None => .Ok(.{ value = .None }),
+        }
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct NativeOptions {
+    path: RequiredPositional,
+}
+
+test "declarative native path owns bytes independently of its cursor" {
+    defer let schema: cli.ArgumentSchema[NativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    var bytes: Vec[UInt8] = Vec.new()
+    &bytes.append_slice([UInt8(255), 97].as_slice()).unwrap()
+    let input = [bytes.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    defer let parsed = schema.parse(&cursor).unwrap()
+    bytes.release()
+    match read parsed {
+        Parsed(options) => testing.assert_eq(options.path.value.view().as_bytes(), [UInt8(255), 97].as_slice(), "native path owner borrowed the cursor")?,
+        Help(_) => return testing.assert(false, "path argument unexpectedly became help"),
+    }
+    .Ok(())
+}
+
+test "declarative native path rejects a synthetic NUL with its byte offset" {
+    defer let schema: cli.ArgumentSchema[NativeOptions] = cli.ArgumentSchema.new("native").unwrap()
+    let bytes = [UInt8(97), 0, 98]
+    let input = [bytes.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    testing.assert(
+        match schema.parse(&cursor) {
+            Err(InvalidNativeValue(name, offset)) => name == "path" && offset == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "native path decoder lost invalid byte diagnostic",
+    )?
+    .Ok(())
+}

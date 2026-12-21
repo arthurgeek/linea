@@ -1,6 +1,6 @@
 // Read service settings from JSON, validate them, and print them back as JSON.
-import std.env
-import std.fs
+import std.cli
+import std.cli.path
 import std.io
 import std.json
 import std.mem
@@ -36,25 +36,28 @@ fn validate[A: Allocator](settings: Settings[A]) -> Result[(), Str] {
 // With no argument the program decodes this sample.
 let sample = r#"{"name":"catalog","ports":[8080,8081]}"#
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// JSON settings file. Omit to use the sample.
+    file: path.OptionalPositional,
+}
+
 fn main() -> UInt8 {
-    let args = env.args()
-    if args.count() > 2 {
-        io.eprintln("usage: json_settings [path]")
-        return 1
-    }
-    // The annotated type tells `json.decode` and `json.decode_file` which
-    // struct to build.
-    let loaded: Result[Settings, json.DecodeFileError] = if args.count() == 1 {
-        json.decode(sample).map_err(.Decode)
-    } else {
-        let path = fs.Path.from_arg(args, 1) else {
-            io.eprintln("usage: json_settings [path]")
-            return 1
+    defer let options = cli.read_arguments[Options]("json_settings", "Read, validate and print service settings as JSON, or use a sample.") else |status| {
+        return if status == cli.usage_status {
+            1
+        } else {
+            status
         }
-        // `decode_file` reads the file no further than the parser accepts,
-        // decodes it and releases the text. Its error says whether reading or
-        // decoding failed.
-        json.decode_file(path)
+    }
+    let loaded: Result[Settings, json.DecodeFileError] = match read options.file.value {
+        None => json.decode(sample).map_err(.Decode),
+        Some(file) => {
+            // `decode_file` reads the file no further than the parser accepts,
+            // decodes it and releases the text. Its error says whether reading or
+            // decoding failed.
+            json.decode_file(file.view())
+        },
     }
     defer let settings = loaded else |error| {
         // `{error}` borrows the error while the line is written, so the

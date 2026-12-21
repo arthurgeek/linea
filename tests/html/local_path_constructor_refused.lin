@@ -1,0 +1,6 @@
+import std.html
+
+fn main() -> UInt8 {
+    let _ = html.LocalPath("//example.test/")
+    0
+}

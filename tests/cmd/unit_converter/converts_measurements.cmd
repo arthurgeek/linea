@@ -32,6 +32,11 @@ exits with 0.
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
 
 A value the parse refuses is reported with the help of its command, and the
 program exits with 64.
@@ -41,12 +46,22 @@ program exits with 64.
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units length 5 km
   error: missing required argument 'to'
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
 
 A value the parse accepts but the conversion cannot use is reported the same
@@ -58,24 +73,44 @@ conversion; after `--` every word is a value, so `--` changes nothing here.
   usage: unit_converter length <value> <from> <to>
   
   convert mm, cm, m, km, in, ft or mi
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units temperature -300 C K
   error: no temperature is below absolute zero
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units temperature -- -300 C K
   error: no temperature is below absolute zero
   usage: unit_converter temperature <value> <from> <to>
   
   convert C, F or K
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
   $ ./units weight 3 kg ft
   error: weight units are g, kg, oz and lb
   usage: unit_converter weight <value> <from> <to>
   
   convert g, kg, oz or lb
+  
+  arguments:
+    <value>            the amount to convert
+    <from>             the unit the amount is in
+    <to>               the unit to convert to
   [64]
 
 The opt-in adapters share the command schema and partial parser. An explicit

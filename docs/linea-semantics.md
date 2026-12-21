@@ -370,9 +370,13 @@ binary emits none of its code.
 The second signature lets a failure leave the program. An `Ok` payload becomes
 the exit status, exactly as a bare `UInt8` result does. An `Err` is rendered to
 standard error, and the process exits non-zero. The success carries `UInt8`;
-the failure implements `Display`. [S-Entry] checks the signature's shape; the
+the failure implements `Display`. A linear failure also implements `Release`: the
+entry point releases it after rendering it. [S-Entry] checks the signature's shape; the
 type checker checks the payload types and reports a missing failure
-implementation as [T-Bound].
+implementation as [T-Bound]. The root's Result-returning entry point is
+not callable from source and cannot be taken as a function value ([S-Entry]):
+its runtime ABI adapts the result to a process status. A bare UInt8 entry and
+a function named main in an imported module use their ordinary callable ABI.
 
 The restrictions apply to the whole signature. The success value must be
 `UInt8`, the emitted entry point's exit-status representation. The entry point
@@ -493,7 +497,8 @@ result type. Assertions still propagate with `?`, and explicit deferred cleanup
 runs on both success and failure. Returning `Err(testing.skip(reason))` in the
 canonical `testing.Failure` result reports a skipped prerequisite, separately
 from passes and failures; `linea test --deny-skips` rejects selected skips. A
-custom Display error retains failure semantics. A written return annotation keeps its
+custom Display error retains failure semantics. A linear test failure also
+implements `Release` and is released after rendering. A written return annotation keeps its
 ordinary meaning. A function that is not a test and writes no result returns
 `()` ([S-UnitResult]).
 
@@ -3615,16 +3620,17 @@ Trait identity is declaration identity. Two modules may each declare `Measure`;
 implementing one does not implement the other. Bound checking and call dispatch
 use the declaration resolved at the reference's lexical site.
 
-**[T-Template]** `template impl Trait { ... }` declares the sole structural
-template for `Trait`. Every trait position accepts `trait_ref`, whose final
+**[T-Template]** `template impl Trait { ... }` declares a structural template
+for `Trait`. Every trait position accepts `trait_ref`, whose final
 name resolves through any preceding imported module path. A template is not
 itself an implementation. A template must belong to the trait's module, declare
 one parameter per trait parameter, and apply those parameters to the trait
 exactly once in declaration order. Parameter names may differ; their bounds must
 match the trait declaration under positional substitution. A zero-argument trait
 needs no template parameters. Specialized arguments and ordinary trailing
-constraints are not admitted. A second template or a declaration outside this
-form is rejected here.
+constraints are not admitted. A trait may declare one unrestricted template, or
+one template for each explicit `reflect.target` shape. An unrestricted template overlaps every shape; a second
+template for the same shape or a declaration outside this form is rejected here.
 
 An admitted template is either empty for a marker trait or supplies exactly one
 function for every function signature the trait declares, matched by name, and
@@ -3944,17 +3950,42 @@ value. Its descriptor has no `of` operation. The descriptor's
 type positions without arguments, as in a construction recipe. There is no
 active case metadata in a type-only product loop.
 
-Both loop forms use an ordinary `for` with one binder name, never a tuple
-pattern or a lending convention. Component loops cannot nest. The binder is
-a descriptor, not a runtime value. Expansion writes one ordinary block per
-field, in forward or reversed order; an empty product writes an empty block.
+A type-only sum loop iterates over `reflect.sum.cases` or
+`reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,
+outside any reflected case, component loop or construction recipe. Its
+descriptor's `name`, `ordinal`, `components_named` and `component_count`
+have the same meaning and types as observed case metadata, and
+`lower_name` is its ASCII lowercase name as a `Str`. Within a static
+case, a component loop over `reflect.components` or its reversed form
+provides type-only component metadata, with no `of` operation or subject.
+The static case descriptor can select its own case as the first argument
+to `reflect.construct`; the usual recipe and finalization rules apply.
+The descriptor's `value` constructs the selected case without a recipe
+and requires every declared case of the target enum to have no components.
+A static case descriptor has no runtime representation and cannot escape
+its lexical traversal. Reflection loops cannot receive a break or continue;
+an ordinary loop inside their bodies can receive its own control transfers.
+
+All reflection loops use an ordinary `for` with one binder name, never a tuple
+pattern or a lending convention. Only a static case may contain a type-only
+component loop. The binder is a descriptor with no runtime representation.
+Expansion writes one ordinary block per case or component, in forward or
+reversed order; an empty product or sum writes an empty block.
+When a member call's brackets use a descriptor, the type projection and value
+metadata are substituted before the ordinary generated call is checked.
 
 Inside an active case, `reflect.case.name`, `reflect.case.ordinal`,
 `reflect.case.components_named` and `reflect.case.component_count` are
 respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
 `component.name` and `component.ordinal` are a `Str` and `UInt64`. Struct
 component names are field names; positional enum and newtype components use
-the decimal spelling of their ordinal.
+the decimal spelling of their ordinal. A component descriptor also exposes
+`component.documentation` as a `Str`. A static enum case descriptor exposes
+`variant.documentation` as a `Str`. These denote the text of the consecutive
+`///` comment tokens immediately preceding the name, stripped of their marker
+and one optional separating space, joined with a newline. Whitespace between
+tokens does not change that association. Any other token interrupts it.
+An undocumented name or positional component yields the empty string.
 
 An interpolated literal whose every value is a descriptor written without a
 format spec is the plain `Str` literal it spells: each value is written as
@@ -4012,8 +4043,9 @@ remains ordinary.
 
 `reflect.construct(selector, |component| { ...; local }, { ... })` constructs a
 target from declaration-ordered component recipes. The selector is
-`reflect.product` for a struct or the active `reflect.case` for a struct or enum
-variant. Both exclude newtypes, including active newtype cases. A template
+`reflect.product` for a struct, the active `reflect.case` for a struct or enum
+variant, or the lexical descriptor of the enclosing static sum case.
+These selectors exclude newtypes, including active newtype cases. A template
 declaring `reflect.target: type` may select `reflect.checked_newtype` outside
 reflected cases and loops. This selector prepares the newtype's single base
 component and answers the prelude's `Option[Self]` through its ordinary
@@ -4042,7 +4074,7 @@ component distinct locals. The finalization
 block runs once after all recipes succeed and before the constructor consumes
 each yielded local exactly once. It must fall through with unit under ordinary
 [T-Mismatch] checking and cannot refer to recipe locals. Empty products skip the
-recipe and still run finalization. Structs use contextual literals; an active
+recipe and still run finalization. Structs use contextual literals; a selected
 enum case uses its exact ordinary variant constructor and payload order.
 Checked newtype construction also runs finalization before the constructor;
 a refinement refusal answers `None`.

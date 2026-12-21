@@ -1,6 +1,6 @@
 // Read severity-prefixed log records from stdin and emit selected records.
+import std.cli
 import std.io
-import std.env
 import std.testing
 
 // The first space separates a strict decimal severity from the message.
@@ -47,23 +47,39 @@ enum LogFailure {
     Output,
 }
 
+struct SeverityName {}
+
+impl cli.ArgumentInfo for SeverityName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("minimum-severity"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Unsigned decimal severity threshold.
+    minimum: cli.RequiredPositional[UInt64, SeverityName],
+}
+
+fn argument_error(phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
+    if phase == .Schema {
+        io.eprintln("could not allocate the command schema")
+        return 1
+    }
+    match read error {
+        NotText(_) => io.eprintln("minimum severity must be UTF-8"),
+        InvalidArgumentValue(_, _) => io.eprintln("minimum severity must be an unsigned decimal integer"),
+        Allocation(_) => io.eprintln("could not allocate the command arguments"),
+        _ => io.eprintln("usage: log_filter <minimum-severity>"),
+    }
+    1
+}
+
 fn main() -> UInt8 {
-    let args = env.args()
-    // Count the executable name plus the required severity argument.
-    if args.count() != 2 {
-        io.eprintln("usage: log_filter <minimum-severity>")
-        return 1
+    defer let options = cli.read_arguments[Options]("log_filter", "Emit log records whose numeric severity reaches the threshold.", report_error: .Some(argument_error)) else |status| {
+        return status
     }
-    // Each setup step reports its own problem and ends the program with
-    // status 1.
-    let given = args.at(1) else {
-        io.eprintln("minimum severity must be UTF-8")
-        return 1
-    }
-    let minimum = given.parse[UInt64]() else |_| {
-        io.eprintln("minimum severity must be an unsigned decimal integer")
-        return 1
-    }
+    let minimum = options.minimum.value
     var input = io.BufferedReader.open(capacity: stream_capacity, reader: io.stdin()) else |_| {
         io.eprintln("could not allocate the input buffer")
         return 1

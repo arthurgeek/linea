@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2197 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2218 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -27,6 +27,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.completion distinguishes missing option values end of options and help paths
   ok    cli.completion does not resurrect a shadowed nonrepeatable option
   ok    cli.completion follows nested parser scope aliases and supplied option cardinality
+  ok    cli.completion honors typed constraints and supplied values across commands
   ok    cli.completion scripts quote registration names and share one parser protocol
   ok    cli.custom_usage overrides usage output
   ok    cli.expect_end verifies all tokens consumed
@@ -48,6 +49,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.help_for_arguments shows the command whose value was refused when names repeat
   ok    cli.is_help reports help request
   ok    cli.is_supplied distinguishes user options from defaults
+  ok    cli.native byte completion accepts an undecodable prefix only in native fields
+  ok    cli.native byte fields preserve separated and attached arguments
+  ok    cli.native byte input never bypasses text field validation
+  ok    cli.native byte option omission is distinct from empty input
+  ok    cli.native byte options keep their declaring command and constraint identity
   ok    cli.new creates cursor from args
   ok    cli.new creates system command
   ok    cli.new_in creates a custom allocator command
@@ -73,6 +79,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.parse takes a negative number as a value unless a short switch spells it
   ok    cli.parse takes an attached long option value
   ok    cli.parse_args parses process arguments
+  ok    cli.path.declarative native path owns bytes independently of its cursor
+  ok    cli.path.declarative native path rejects a synthetic NUL with its byte offset
   ok    cli.peek inspects token without advancing
   ok    cli.positional registers positional arguments
   ok    cli.positional retrieves positional arguments
@@ -95,6 +103,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.typed CLI rejects foreign handles even when names and schema coincide
   ok    cli.typed CLI settles every allocation failure in declarations defaults parsing and help
   ok    cli.typed CLI shows inherited global constraints in subcommand help
+  ok    cli.typed repeated values settle every allocation refusal and preserve argument order
   ok    cli.unknown option suggestions are scoped unique and keep the error contract
   ok    cli.usage aligns columns by characters
   ok    cli.usage formats aligned help documentation
@@ -351,6 +360,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.an entry's path joins the root to the names below it
   ok    fs.an entry's permissions give its owner what created it took
   ok    fs.an entry's size counts a file's bytes
+  ok    fs.an owned path preserves undecodable bytes after its source is released
   ok    fs.as_bytes returns the bytes the path was made from
   ok    fs.atomic cleanup retains primary close remove and parent errors
   ok    fs.atomic parent close failure preserves publication and skips removal
@@ -454,6 +464,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    html.escape writes into any writer and appends
   ok    html.escaped text reads in an interpolation
   ok    html.every special character in a row is replaced
+  ok    html.local paths refuse active schemes and origin changes before attribute escaping
   ok    html.special characters are written as entities
   ok    html.special characters beside multi byte text keep the text whole
   ok    html.text that is already escaped is escaped again
@@ -532,7 +543,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.a header is spelled from its variable
   ok    http.a header_value is found by its folded name
   ok    http.a held body follows the head
-  ok    http.a hexadecimal digit is its lowercase ASCII byte
   ok    http.a json body is encoded and described
   ok    http.a json body within the default limits decodes in the default arena
   ok    http.a json response holds its encoded value
@@ -1688,6 +1698,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    process.output captures both streams and the status
   ok    process.output too long kills and reaps the child
   ok    process.raising the open file limit twice answers the same limit
+  ok    process.setting and removing a malformed environment name refuse before spawn
   ok    process.standard error is read apart from standard output
   ok    process.standard output is there only when it was piped
   ok    process.streams have the runtime's codes
@@ -2025,6 +2036,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.hex decoding reads two digits a byte in either case
   ok    text.hex decoding refuses an odd count or a letter past f
   ok    text.hex decoding reports a full allocator
+  ok    text.hex digit bytes match text digits and refuse every larger value
   ok    text.hex encoding writes two digits a byte
   ok    text.hex_encoded bytes read in an interpolation
   ok    text.initial copy refusal releases the empty owner
@@ -2043,6 +2055,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.join_in builds the text in an arena
   ok    text.length counts encoded bytes
   ok    text.length counts the encoded bytes of owned text
+  ok    text.line ending normalization preserves UTF-8 and every logical break
   ok    text.lines have no empty final line
   ok    text.lines split at newlines and drop the terminator
   ok    text.new owned text is empty system text
@@ -2210,4 +2223,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2163 passed, 0 failed
+  non-GPU: 2184 passed, 0 failed

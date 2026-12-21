@@ -226,9 +226,7 @@ impl CpuPromote[UInt64] for Float64 {
 impl CpuPromote[Int32] for Float64 {
     fn cpu_promote(self: Self) -> Option[Int32] where carries() {
         let wide: Option[Int64] = self.cpu_promote()
-        let value = wide else {
-            return .None
-        }
+        let value = wide?
         value.cpu_promote()
     }
 }
@@ -236,9 +234,7 @@ impl CpuPromote[Int32] for Float64 {
 impl CpuPromote[UInt32] for Float64 {
     fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
         let wide: Option[UInt64] = self.cpu_promote()
-        let value = wide else {
-            return .None
-        }
+        let value = wide?
         value.cpu_promote()
     }
 }
@@ -332,9 +328,7 @@ impl CpuPromote[UInt32] for UInt64 {
 impl CpuPromote[UInt32] for Int64 {
     fn cpu_promote(self: Self) -> Option[UInt32] where carries() {
         let wide: Option[UInt64] = self.cpu_promote()
-        let value = wide else {
-            return .None
-        }
+        let value = wide?
         value.cpu_promote()
     }
 }
@@ -342,18 +336,14 @@ impl CpuPromote[UInt32] for Int64 {
 impl CpuPromote[Int32] for UInt64 {
     fn cpu_promote(self: Self) -> Option[Int32] where carries() {
         let wide: Option[Int64] = self.cpu_promote()
-        let value = wide else {
-            return .None
-        }
+        let value = wide?
         value.cpu_promote()
     }
 }
 
 fn exact_float32_from_widening(sink wide: Option[Float64]) -> Option[Float32] where carries() {
     // Any integer exactly representable by Float32 is also exact in Float64.
-    let value = wide else {
-        return .None
-    }
+    let value = wide?
     value.cpu_promote()
 }
 
@@ -438,15 +428,9 @@ pub enum CpuPromotionError {
 }
 
 @opaque
+@derive(Release)
 struct Cpu[A: Allocator = mem.SystemAllocator, T: CpuArithmetic + Owned = Float32] {
     values: mem.Vec[T, A],
-}
-
-impl[A: Allocator, T: CpuArithmetic + Owned] Release for Cpu[A, T] {
-    fn release(sink self: Self) {
-        let Cpu { values } = self
-        values.release()
-    }
 }
 
 impl[A: Allocator, T: CpuArithmetic + Owned] Cpu[A, T] {

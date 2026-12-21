@@ -3,7 +3,8 @@
 // the program builds a small sample project in a temporary directory, reports
 // on it and removes it again.
 import std.collections
-import std.env
+import std.cli
+import std.cli.path
 import std.fmt
 import std.fs
 import std.io
@@ -253,18 +254,23 @@ fn report_on(root: fs.Path, shown: fs.Path) -> UInt8 {
     0
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Directory to measure. Omit to use the sample project.
+    directory: path.OptionalPositional,
+}
+
 fn main() -> UInt8 {
-    let args = env.args()
-    if args.count() > 2 {
-        io.eprintln("usage: disk_usage [directory]")
-        return 1
-    }
-    if args.count() == 2 {
-        let root = fs.Path.from_arg(args, 1) else {
-            io.eprintln("usage: disk_usage [directory]")
-            return 1
+    defer let options = cli.read_arguments[Options]("disk_usage", "Report storage used by a directory, or a sample project.") else |status| {
+        return if status == cli.usage_status {
+            1
+        } else {
+            status
         }
-        return report_on(root, shown: root)
+    }
+    match read options.directory.value {
+        Some(directory) => return report_on(directory.view(), shown: directory.view()),
+        None => (),
     }
     // A fresh name keeps two runs of the program from meeting in /tmp.
     defer let sample = fmt.render_owned("/tmp/disk-usage-{uuid.Uuid.v4()}").unwrap()

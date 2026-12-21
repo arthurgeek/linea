@@ -1,0 +1,21 @@
+trait SameShape {}
+
+template impl SameShape where reflect.target: struct {}
+
+template impl SameShape where reflect.target: struct {}
+
+trait WildFirst {}
+
+template impl WildFirst {}
+
+template impl WildFirst where reflect.target: type {}
+
+trait WildLast {}
+
+template impl WildLast where reflect.target: type {}
+
+template impl WildLast {}
+
+fn main() -> UInt8 {
+    0
+}

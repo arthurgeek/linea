@@ -1,0 +1,24 @@
+trait Count {
+    fn count()
+}
+
+template impl Count where reflect.target: enum {
+    fn count() {
+        for _ in UInt64(0)..1 {
+            for _variant in reflect.sum.cases {
+                break
+            }
+        }
+        for _variant in reflect.sum.cases {
+            for _ in UInt64(0)..1 {
+                for _component in reflect.components {
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn main() -> UInt8 {
+    0
+}

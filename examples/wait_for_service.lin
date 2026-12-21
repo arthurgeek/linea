@@ -77,51 +77,86 @@ test "a service that never listens is given up on before the deadline" {
     testing.assert_eq(took, time.Duration.from_milliseconds(750), "the wait took other than its four pauses")?
 }
 
-fn wait_command() -> cli.Command {
-    var command = cli.Command.new("wait_for_service", "Wait for a local service to accept connections (default wait: 30 seconds).")
-    &command.positional("PORT", "port to connect to")
-    &command.positional("SECONDS", "maximum wait (default 30)", required: false)
-    command
+struct PortName {}
+
+impl cli.ArgumentInfo for PortName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("PORT"))
+    }
+}
+
+struct SecondsName {}
+
+impl cli.ArgumentInfo for SecondsName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("SECONDS"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// port to connect to
+    port: cli.RequiredPositional[UInt16, PortName],
+    /// maximum wait (default 30)
+    seconds: cli.OptionalPositional[UInt64, SecondsName],
+}
+
+fn wait_command() -> Result[cli.ArgumentSchema[Options], cli.CliError] where carries() {
+    cli.ArgumentSchema.new("wait_for_service", "Wait for a local service to accept connections (default wait: 30 seconds).")
 }
 
 test "the wait is 30 seconds unless given" {
-    defer let command = wait_command()
+    defer let command = wait_command().unwrap()
     let default_args = ["5432"]
     var default_cursor = cli.ArgCursor.from_slice(default_args.as_slice())
     defer let defaults = command.parse(&default_cursor).unwrap()
-    testing.assert_eq(defaults.get_optional_positional[UInt64]("SECONDS").unwrap().unwrap_or(30), UInt64(30), "default wait changed")?
+    match read defaults {
+        Parsed(options) => testing.assert_eq(copy(options.seconds.value).unwrap_or(30), UInt64(30), "default wait changed")?,
+        Help(_) => return testing.assert(false, "unexpected help"),
+    }
     let explicit_args = ["5432", "5"]
     var explicit_cursor = cli.ArgCursor.from_slice(explicit_args.as_slice())
     defer let explicit = command.parse(&explicit_cursor).unwrap()
-    testing.assert_eq(explicit.get_optional_positional[UInt64]("SECONDS").unwrap(), .Some(UInt64(5)), "given wait was not read")?
+    match read explicit {
+        Parsed(options) => testing.assert_eq(options.seconds.value, .Some(UInt64(5)), "given wait was not read")?,
+        Help(_) => return testing.assert(false, "unexpected help"),
+    }
     let invalid_args = ["5432", "soon"]
     var invalid_cursor = cli.ArgCursor.from_slice(invalid_args.as_slice())
-    defer let invalid = command.parse(&invalid_cursor).unwrap()
-    testing.assert(invalid.get_optional_positional[UInt64]("SECONDS").is_err(), "a wait that is not a number was read")
+    testing.assert(
+        match command.parse(&invalid_cursor) {
+            Err(InvalidArgumentValue(name, value)) => name == "SECONDS" && value == "soon",
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(value) => {
+                value.release()
+                false
+            },
+        },
+        "a wait that is not a number was read",
+    )
 }
 
 fn main() -> UInt8 {
-    defer let command = wait_command()
+    defer let command = wait_command() else |error| {
+        io.eprintln("error: {error}")
+        return 1
+    }
     let args = env.args()
-    defer let matches = command.parse_args(args) else |error| {
-        return command.report(args, error)
+    defer let options = command.parse_process(args) else |status| {
+        return status
     }
-    if matches.is_help() {
-        return command.print_help(borrow matches)
-    }
-    let port = matches.get_positional[UInt16]("PORT") else |error| {
-        return command.report(args, error)
-    }
-    let offered = matches.get_optional_positional[UInt64]("SECONDS") else |error| {
-        return command.report(args, error)
-    }
+    let port = options.port.value
+    let offered = copy(options.seconds.value)
     let seconds = offered.unwrap_or(30)
     if seconds > UInt64.max / 1000000000 {
-        return command.usage_error(args, "SECONDS exceeds the representable duration.")
+        return command.report(args, .InvalidValue("SECONDS exceeds the representable duration."))
     }
     let deadline = time.Deadline.after(time.Duration.from_seconds(seconds))
     if deadline.remaining().is_none() {
-        return command.usage_error(args, "SECONDS exceeds the monotonic deadline range.")
+        return command.report(args, .InvalidValue("SECONDS exceeds the monotonic deadline range."))
     }
     let address = net.Address.loopback(port)
     match wait_for(address, deadline) {

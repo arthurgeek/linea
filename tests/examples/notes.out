@@ -11,10 +11,15 @@ commands:
   help           display this help message
 
 options:
-  --json              shortcut for --format json
-  --table             shortcut for --format table
-  --format <value>    output format: table or json
-  --config <value>    path to configuration file (default: notes.cfg)
+  --json                            shortcut for --format json
+  --table                           shortcut for --format table
+  --format <value>                  output format: table or json
+  --config <value>                  path to configuration file (default: notes.cfg)
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+choices:
+  --format: table, json
 
 constraints:
   --json and --table cannot be supplied together

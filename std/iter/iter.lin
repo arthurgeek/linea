@@ -1558,6 +1558,7 @@ fn is_nineteen(item: UInt8) -> Bool {
 // Map applies `transform` to each item of `iterator` when the item is
 // requested.
 @opaque
+@derive(Release where I: Iterator + Release, F: inout fn(sink item: I.Item) -> U + Discardable)
 struct Map[I, phantom U, F] {
     iterator: I,
     transform: F,
@@ -1566,6 +1567,7 @@ struct Map[I, phantom U, F] {
 // FilterMap applies `transform` to each item of `iterator` and yields only the
 // values it returns as Some.
 @opaque
+@derive(Release where I: Iterator + Release, F: inout fn(sink item: I.Item) -> Option[U] + Discardable)
 struct FilterMap[I, phantom U, F] {
     iterator: I,
     transform: F,
@@ -1573,6 +1575,7 @@ struct FilterMap[I, phantom U, F] {
 
 // Filter yields only the items of `iterator` that `predicate` accepts.
 @opaque
+@derive(Release where I: Iterator + Release, F: inout fn(read item: I.Item) -> Bool + Discardable)
 struct Filter[I, F] {
     iterator: I,
     predicate: F,
@@ -1582,6 +1585,7 @@ struct Filter[I, F] {
 // zero. The position is checked arithmetic, so counting past the greatest
 // UInt64 traps like any other overflowing addition.
 @opaque
+@derive(Release where I: Iterator + Release)
 struct Enumerate[I] {
     iterator: I,
     position: UInt64,
@@ -1722,6 +1726,7 @@ struct Chain[A, B] {
 
 // Take yields at most `remaining` more items of `iterator`.
 @opaque
+@derive(Release where I: Iterator + Release)
 struct Take[I] {
     iterator: I,
     remaining: UInt64,
@@ -1729,6 +1734,7 @@ struct Take[I] {
 
 // Skip disposes of `remaining` more items of `iterator` before it yields any.
 @opaque
+@derive(Release where I: Iterator + Release)
 struct Skip[I] {
     iterator: I,
     remaining: UInt64,
@@ -1818,17 +1824,6 @@ impl[
                 return .Err(failure)
             },
         }
-    }
-}
-
-impl[
-    I: Iterator + Release,
-    U,
-    F: inout fn(sink item: I.Item) -> U + Discardable,
-] Release for Map[I, U, F] {
-    fn release(sink self: Self) {
-        let Map { iterator, transform: _ } = self
-        iterator.release()
     }
 }
 
@@ -1980,17 +1975,6 @@ impl[
     }
 }
 
-impl[
-    I: Iterator + Release,
-    U,
-    F: inout fn(sink item: I.Item) -> Option[U] + Discardable,
-] Release for FilterMap[I, U, F] {
-    fn release(sink self: Self) {
-        let FilterMap { iterator, transform: _ } = self
-        iterator.release()
-    }
-}
-
 test "a filter_map releases its inner iterator" {
     let counter = TicketCounter { at = 0, stop = 3 }
     let selected = counter.filter_map(|sink item| .Some(UInt64(item)))
@@ -2093,16 +2077,6 @@ test "a filter sequence preserves selected order" {
     }
     testing.assert_eq(encoded, 135, "the filter sequence lost or reordered selected items")?
     .Ok(())
-}
-
-impl[
-    I: Iterator + Release,
-    F: inout fn(read item: I.Item) -> Bool + Discardable,
-] Release for Filter[I, F] {
-    fn release(sink self: Self) {
-        let Filter { iterator, predicate: _ } = self
-        iterator.release()
-    }
 }
 
 test "a filter releases its inner iterator" {
@@ -2327,13 +2301,6 @@ impl[I: Iterator] Enumerate[I] {
     }
 }
 
-impl[I: Iterator + Release] Release for Enumerate[I] {
-    fn release(sink self: Self) {
-        let Enumerate { iterator, position: _ } = self
-        iterator.release()
-    }
-}
-
 test "releasing an enumerate releases its iterator once" {
     let log = mem.ReleaseLog.open(1)
     var numbered = (LoggedCursor { tag = log.tag(44), visited = false }).enumerate()
@@ -2425,13 +2392,6 @@ impl[I: Iterator] Take[I] {
     }
 }
 
-impl[I: Iterator + Release] Release for Take[I] {
-    fn release(sink self: Self) {
-        let Take { iterator, remaining: _ } = self
-        iterator.release()
-    }
-}
-
 test "releasing a take releases its iterator once" {
     let log = mem.ReleaseLog.open(1)
     var taken = (LoggedCursor { tag = log.tag(77), visited = false }).take(1)
@@ -2473,13 +2433,6 @@ impl[I: Iterator] Skip[I] {
         let _ = &skipped.next()
         let source = skipped.into_inner()
         testing.assert_eq(source.asked, UInt8(4), "skip asked its source more than its count plus one")?
-    }
-}
-
-impl[I: Iterator + Release] Release for Skip[I] {
-    fn release(sink self: Self) {
-        let Skip { iterator, remaining: _ } = self
-        iterator.release()
     }
 }
 
@@ -2560,6 +2513,7 @@ test "a double ended map yields from both ends until they meet" {
 
 // Copied yields a copy of the value each item of `iterator` views.
 @opaque
+@derive(Release where I: Iterator + Release)
 struct Copied[I] {
     iterator: I,
 }
@@ -2602,13 +2556,6 @@ impl[I] Copied[I] {
     }
 }
 
-impl[I: Iterator + Release] Release for Copied[I] {
-    fn release(sink self: Self) {
-        let Copied { iterator } = self
-        iterator.release()
-    }
-}
-
 test "releasing a copied releases its iterator once" {
     let log = mem.ReleaseLog.open(1)
     let copies = Copied[LoggedCursor] { iterator = LoggedCursor { tag = log.tag(37), visited = false } }
@@ -2620,6 +2567,7 @@ test "releasing a copied releases its iterator once" {
 
 // Rev yields the items of `iterator` from its far end.
 @opaque
+@derive(Release where I: Iterator + Release)
 struct Rev[I] {
     iterator: I,
 }
@@ -2655,13 +2603,6 @@ impl[I] Rev[I] {
         let _ = &reversed.next()
         var source = reversed.into_inner()
         testing.assert_eq(&source.next_back(), Option.Some(UInt8(2)), "rev recovered its source without its progress")?
-    }
-}
-
-impl[I: Iterator + Release] Release for Rev[I] {
-    fn release(sink self: Self) {
-        let Rev { iterator } = self
-        iterator.release()
     }
 }
 

@@ -8,7 +8,6 @@
 //
 // answers `{"lines":2,"words":3,"bytes":14}`.
 import std.cli
-import std.env
 import std.http
 import std.io
 import std.json
@@ -103,20 +102,17 @@ test "counting needs a post" {
     testing.assert_eq(response.header("Allow"), Option.Some("POST"), "the allowed method changed")?
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// TCP port to listen on
+    port: cli.RequiredPositional[UInt16],
+}
+
 fn main() -> UInt8 {
-    let args = env.args()
-    defer var command = cli.Command.new("word_count_server", "Count the lines, words and bytes of posted text.")
-    &command.positional("port", "TCP port to listen on")
-    defer let matches = command.parse_args(args) else |error| {
-        return command.report(args, error)
+    defer let options = cli.read_arguments[Options]("word_count_server", "Count the lines, words and bytes of posted text.") else |status| {
+        return status
     }
-    if matches.is_help() {
-        return command.print_help(borrow matches)
-    }
-    let port = matches.get_positional[UInt16]("port") else |error| {
-        return command.report(args, error)
-    }
-    serve(port)
+    serve(options.port.value)
 }
 
 // A serving task's router, or the reason a route was refused. The router it

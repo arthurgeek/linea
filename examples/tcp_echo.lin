@@ -15,59 +15,49 @@ use mem.Lender
 use net.Accepted
 use net.Acceptor
 
-// Build the command schema. A refused allocation is kept on the command and
-// reported when it parses or writes its usage.
-fn build_cli() -> cli.Command {
-    var cmd = cli.Command.new("tcp_echo", "Echo text over TCP")
-    var serve_cmd = cli.Command.new("serve", "listen for and echo connections")
-    &serve_cmd.positional("port", "port to listen on", required: true)
-    &serve_cmd.positional("clients", "number of clients to serve", required: false)
-    &cmd.subcommand(serve_cmd)
+@derive(Release, cli.Arguments)
+struct ServeArguments {
+    /// port to listen on
+    port: cli.RequiredPositional[UInt16],
+    /// number of clients to serve
+    clients: cli.OptionalPositional[UInt64],
+}
 
-    var send_cmd = cli.Command.new("send", "send messages to an echo server")
-    &send_cmd.positional("port", "server port to connect to", required: true)
-    &send_cmd.positional("message", "messages to send", required: true, variadic: true)
-    &cmd.subcommand(send_cmd)
-    cmd
+@derive(Release, cli.Arguments)
+struct SendArguments {
+    /// server port to connect to
+    port: cli.RequiredPositional[UInt16],
+    /// messages to send
+    message: cli.VariadicTextPositional,
+}
+
+@derive(Release, cli.Commands)
+enum Command {
+    /// listen for and echo connections
+    Serve(ServeArguments),
+    /// send messages to an echo server
+    Send(SendArguments),
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    command: cli.OptionalSubcommands[Command],
 }
 
 fn main() -> UInt8 {
-    defer var cmd = build_cli()
     let args = env.args()
-    // `cmd.report` writes the error and the help of the command it is about
-    // to standard error, and answers 64, the exit status for a program called
-    // wrongly. `cmd.print_help` answers `--help` with the help the schema
-    // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse_args(args) else |error| {
-        return cmd.report(args, error)
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("tcp_echo", "Echo text over TCP") else |error| {
+        io.eprintln("error: {error}")
+        return 1
     }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
+    defer let options = schema.parse_process(args) else |status| {
+        return status
     }
-    let sub = matches.subcommand() else {
-        return cmd.usage_error(args, "no command given")
+    match read options.command.value {
+        Some(Serve(options)) => serve(options.port.value, options.clients.value),
+        Some(Send(options)) => send(options.port.value, options.message.values),
+        None => schema.report(args, .InvalidValue("no command given")),
     }
-    if sub.name == "serve" {
-        let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(args, error)
-        }
-        // `clients` is optional: without it the server serves for ever.
-        let clients = sub.matches.get_optional_positional[UInt64]("clients") else |error| {
-            return cmd.report(args, error)
-        }
-        return serve(port, clients)
-    }
-    if sub.name == "send" {
-        let port: UInt16 = sub.matches.get_positional("port") else |error| {
-            return cmd.report(args, error)
-        }
-        defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(args, .Allocation(reason))
-        }
-        return send(port, messages)
-    }
-    // `parse` refuses a command the schema does not declare.
-    cmd.report(args, .UnknownCommand(copy(sub.name)))
 }
 
 fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
@@ -137,7 +127,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
     io.eprintln("echoed {received.length()} bytes to {client}")
 }
 
-fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
+fn send(port: UInt16, messages: Vec[String]) -> UInt8 {
     var connection = net.connect(net.Address.loopback(port)) else |error| {
         io.eprintln("cannot connect to port {port}: {error}")
         return 1
@@ -158,10 +148,10 @@ fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 
 // Send the messages, one per line, and print what the server sends back. Report
 // the first step that fails and answer whether every step worked.
-fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
+fn exchange(inout connection: net.Connection, messages: Vec[String]) -> Bool {
     defer var text = String.new()
     for read message in messages {
-        let _ = io.line(message, &text) else |_| {
+        let _ = io.line(message.view(), &text) else |_| {
             io.eprintln("a message is too long to send")
             return false
         }
@@ -210,7 +200,6 @@ test "a client that sends nothing gets nothing back" {
     defer let echoed = echo_text("")
     testing.assert_eq(echoed.view(), "", "an empty message was answered")?
 }
-
 
 test "an omitted limit accepts until the first error and settles the connection" {
     let listener = net.listen(net.Address.loopback(0)).unwrap()

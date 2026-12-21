@@ -5,6 +5,7 @@ const Ast = @import("../syntax/ast.zig").Ast;
 const node = @import("../syntax/node.zig");
 const ids = @import("ids.zig");
 const expanded = @import("../syntax/expanded_program.zig");
+const literal_text = @import("../support/text.zig");
 
 const BindingId = ids.BindingId;
 const DeclId = node.DeclId;
@@ -27,12 +28,47 @@ pub const ReflectedCasePlan = struct {
     body: ExprId,
 };
 
+/// Reflected traversal spellings, before lexical validation.
+pub const ComponentTraversal = struct {
+    reversed: bool,
+    kind: Kind,
+
+    pub const Kind = enum { components, product, sum_cases };
+};
+
+pub fn selectedField(ast: *const Ast, id: ExprId, name: []const u8) ?ExprId {
+    if (id == .none or ast.exprTag(id) != .field) return null;
+    if (!std.mem.eql(u8, ast.tokenText(ast.exprMain(id)), name)) return null;
+    return ast.unaryOperand(id);
+}
+
+pub fn componentTraversal(ast: *const Ast, id: ExprId) ?ComponentTraversal {
+    const reversed = selectedField(ast, id, "reversed");
+    const traversal = reversed orelse id;
+    if (selectedField(ast, traversal, "components")) |root| {
+        if (ast.exprTag(root) == .reflection_root) return .{ .reversed = reversed != null, .kind = .components };
+        const product = selectedField(ast, root, "product") orelse return null;
+        if (ast.exprTag(product) != .reflection_root) return null;
+        return .{ .reversed = reversed != null, .kind = .product };
+    }
+    const cases = selectedField(ast, traversal, "cases") orelse return null;
+    const sum = selectedField(ast, cases, "sum") orelse return null;
+    if (ast.exprTag(sum) != .reflection_root) return null;
+    return .{ .reversed = reversed != null, .kind = .sum_cases };
+}
+
 pub const ComponentLoopPlan = struct {
     loop: ExprId,
     binder: BindingId,
     body: ExprId,
     reversed: bool,
-    product: bool = false,
+    kind: Kind = .active_components,
+
+    pub const Kind = enum { active_components, product_components, static_cases, static_components };
+
+    pub fn typeOnly(self: ComponentLoopPlan) bool {
+        return self.kind == .product_components or self.kind == .static_components;
+    }
 };
 
 pub const ComponentPlacePlan = struct {
@@ -55,10 +91,13 @@ pub const MetadataPlan = struct {
 
     pub const Kind = enum {
         case_name,
+        case_lower_name,
+        case_documentation,
         case_ordinal,
         components_named,
         component_count,
         component_name,
+        component_documentation,
         component_ordinal,
     };
 };
@@ -136,7 +175,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             return switch (kind) {
                 .components_named => .boolean,
                 .case_ordinal, .component_count, .component_ordinal => .integer,
-                .case_name, .component_name => null,
+                .case_name, .case_lower_name, .case_documentation, .component_name, .component_documentation => null,
             };
         },
         else => return null,
@@ -230,12 +269,14 @@ pub const ConstructionSelector = enum {
     product,
     case,
     checked_newtype,
+    empty_case,
 
     pub fn admits(self: ConstructionSelector, target: node.Decl.Tag) bool {
         return switch (self) {
             .product => target == .struct_,
             .case => target == .struct_ or target == .enum_,
             .checked_newtype => target == .newtype,
+            .empty_case => target == .enum_,
         };
     }
 };
@@ -820,22 +861,32 @@ const Renderer = struct {
     }
 
     fn renderLoop(self: *Renderer, plan: ComponentLoopPlan, state: RenderState) RenderError!void {
-        const case: CaseOrdinal = if (plan.product) blk: {
-            if (self.ast.declTag(self.target) != .struct_) return error.UnsupportedReflectionTarget;
-            break :blk @enumFromInt(0);
-        } else state.case orelse return error.ComponentPlaceOutsideLoop;
+        const static_cases = plan.kind == .static_cases;
+        const case: ?CaseOrdinal = switch (plan.kind) {
+            .static_cases => blk: {
+                if (self.ast.declTag(self.target) != .enum_ or state.case != null) return error.UnsupportedReflectionTarget;
+                break :blk null;
+            },
+            .product_components => blk: {
+                if (self.ast.declTag(self.target) != .struct_) return error.UnsupportedReflectionTarget;
+                break :blk @enumFromInt(0);
+            },
+            .active_components, .static_components => state.case orelse return error.ComponentPlaceOutsideLoop,
+        };
         std.debug.assert(state.component == null);
         const body = self.ast.exprSpan(plan.body);
-        const count = try self.componentCount(case);
+        const count = if (static_cases) try self.caseCount() else try self.componentCount(case.?);
         const loop_origin = try self.beginOrigin(plan.body, state);
         try self.append("{\n");
         for (0..count) |step| {
-            const component_index = if (plan.reversed) count - 1 - step else step;
-            const component: ComponentOrdinal = @enumFromInt(component_index);
-            const component_state: RenderState = .{ .case = case, .component = component };
-            const component_origin = try self.beginOrigin(plan.body, component_state);
-            try self.renderRange(body.start, body.end, component_state);
-            try self.endOrigin(component_origin);
+            const index = if (plan.reversed) count - 1 - step else step;
+            const child_state: RenderState = if (static_cases)
+                .{ .case = @enumFromInt(index) }
+            else
+                .{ .case = case, .component = @enumFromInt(index) };
+            const child_origin = try self.beginOrigin(plan.body, child_state);
+            try self.renderRange(body.start, body.end, child_state);
+            try self.endOrigin(child_origin);
             try self.append("\n");
         }
         try self.append("}");
@@ -866,8 +917,20 @@ const Renderer = struct {
     }
 
     fn renderConstruction(self: *Renderer, plan: ConstructionPlan, state: RenderState) RenderError!void {
-        const case: CaseOrdinal = if (plan.selector == .case) state.case orelse return error.UnsupportedReflectionTarget else @enumFromInt(0);
+        const case: CaseOrdinal = switch (plan.selector) {
+            .case, .empty_case => state.case orelse return error.UnsupportedReflectionTarget,
+            else => @enumFromInt(0),
+        };
         if (!plan.selector.admits(self.ast.declTag(self.target))) return error.UnsupportedReflectionTarget;
+        if (plan.selector == .empty_case) {
+            if (try self.componentCount(case) != 0) return error.UnsupportedReflectionTarget;
+            const origin = try self.beginOrigin(plan.call, .{ .case = case });
+            try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+            try self.append(".");
+            try self.append(self.caseName(case));
+            try self.endOrigin(origin);
+            return;
+        }
         const checked_newtype = plan.selector == .checked_newtype;
         const refined = checked_newtype and self.ast.newtypeRefinement(self.target) != null;
         const origin = try self.beginOrigin(plan.call, .{ .case = case });
@@ -950,7 +1013,7 @@ const Renderer = struct {
     fn renderMetadata(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const origin = try self.beginOrigin(plan.expression, state);
         switch (plan.kind) {
-            .case_name, .component_name => {
+            .case_name, .case_lower_name, .case_documentation, .component_name, .component_documentation => {
                 try self.append("\"");
                 try self.appendMetadataText(plan.kind, state);
                 try self.append("\"");
@@ -967,12 +1030,17 @@ const Renderer = struct {
 
     /// The value a descriptor stands for in this case and component, written
     /// as `Display` writes it: a name as its text, a number in decimal, and a
-    /// `Bool` as `true` or `false`. Every name is an identifier or a decimal
-    /// ordinal, so the text needs no escape inside a string literal.
+    /// `Bool` as `true` or `false`. Documentation is escaped as literal
+    /// syntax, including braces when the descriptor was interpolated.
     fn appendMetadataText(self: *Renderer, kind: MetadataPlan.Kind, state: RenderState) RenderError!void {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
             .case_name => try self.append(self.caseName(case)),
+            .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
+            .case_documentation => {
+                if (self.ast.declTag(self.target) != .enum_) return error.UnsupportedReflectionTarget;
+                try self.appendDocumentation(self.ast.declVariants(self.target)[ordinalIndex(case)].name);
+            },
             .case_ordinal => try self.appendOrdinal(ordinalIndex(case)),
             .components_named => try self.append(if (self.componentsNamed()) "true" else "false"),
             .component_count => try self.appendOrdinal(try self.componentCount(case)),
@@ -984,8 +1052,41 @@ const Renderer = struct {
                     try self.appendOrdinal(ordinalIndex(component));
                 }
             },
+            .component_documentation => {
+                const component = state.component orelse return error.ComponentPlaceOutsideLoop;
+                if (self.componentsNamed())
+                    try self.appendDocumentation(self.fieldsOfCase(case)[ordinalIndex(component)].name);
+            },
             .component_ordinal => try self.appendOrdinal(ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop)),
         }
+    }
+
+    fn appendDocumentation(self: *Renderer, name: token.TokenId) RenderError!void {
+        if (name == .none) return;
+        const comments = self.ast.documentationBefore(name);
+        const part = self.ast.partOf(name);
+        for (comments.start.index()..comments.end.index()) |ordinal| {
+            if (ordinal != comments.start.index()) try self.append("\\n");
+            const comment = self.ast.tokenSpan(token.TokenId.at(@intCast(ordinal))).slice(part.source);
+            // The token range contains only admitted documentation comments.
+            try self.appendLiteralText(literal_text.documentationLine(comment).?);
+        }
+    }
+
+    fn appendLiteralText(self: *Renderer, text: []const u8) RenderError!void {
+        const hex = "0123456789abcdef";
+        for (text) |byte| switch (byte) {
+            '\n' => try self.append("\\n"),
+            '\r' => try self.append("\\r"),
+            '\t' => try self.append("\\t"),
+            0 => try self.append("\\0"),
+            '\\' => try self.append("\\\\"),
+            '"' => try self.append(&.{ '\\', '"' }),
+            '{' => try self.append("{{"),
+            '}' => try self.append("}}"),
+            1...8, 11, 12, 14...31, 127 => try self.append(&.{ '\\', 'u', '{', hex[byte >> 4], hex[byte & 15], '}' }),
+            else => try self.append(&.{byte}),
+        };
     }
 
     /// Writes an interpolated literal of descriptors as one plain literal.
@@ -1067,7 +1168,7 @@ const Renderer = struct {
                 .case_ordinal => ordinalIndex(case),
                 .component_count => try self.componentCount(case),
                 .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                .case_name, .component_name => unreachable,
+                .case_name, .case_lower_name, .case_documentation, .component_name, .component_documentation => unreachable,
             },
             else => unreachable,
         }

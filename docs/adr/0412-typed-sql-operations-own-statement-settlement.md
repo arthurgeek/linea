@@ -1,6 +1,7 @@
 # 412. Typed SQL operations own statement settlement
 
-Status: Accepted, 2026-12-20.
+Status: Accepted, 2026-12-20. Extended by
+[0426](0426-typed-sql-rows-preserve-storage-classes.md).
 
 ## Context
 

@@ -1,0 +1,7 @@
+error[T-Derive]: `Options` cannot derive `Arguments` because component type `UInt64` does not implement `ArgumentField`
+ --> tests/construction_derive/arguments_require_field_descriptor.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ implement `ArgumentField` for `UInt64`, or write this implementation by hand
+5 |     count: UInt64,
+  |     ----- this component has type `UInt64`

@@ -64,6 +64,23 @@ template impl Encode where
     }
 }
 
+// A nominal or refined value has exactly the wire representation of its base.
+template impl Encode where
+    reflect.target: type,
+    reflect.components: Encode,
+{
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    Encoder.value(&encoder, &writer, component.of(self))?
+                }
+            },
+        }
+        .Ok(())
+    }
+}
+
 // EncodeRecord and EncodeEmpty derive Encode, with and without fields.
 @derive(Encode)
 struct EncodeRecord {

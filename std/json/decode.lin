@@ -65,6 +65,43 @@ template impl[A: Allocator] Decode[A] where
     }
 }
 
+// A nominal or refined scalar uses its underlying codec. Missing members
+// delegate to that codec too, while construction always checks the refinement.
+template impl[A: Allocator] Decode[A] where
+    reflect.target: type,
+    reflect.components: Decode[A],
+{
+    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        let checked: Option[Self] = reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let base: component.Type = Decode.decode(value, allocator)?
+                base
+            },
+            {},
+        )
+        match checked {
+            Some(result) => .Ok(result),
+            None => .Err(DecodeError.failure_in(allocator, .OutOfRange)),
+        }
+    }
+
+    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
+        let checked: Option[Self] = reflect.construct(
+            reflect.checked_newtype,
+            |component| {
+                let base: component.Type = Decode.missing(allocator)?
+                base
+            },
+            {},
+        )
+        match checked {
+            Some(result) => .Ok(result),
+            None => .Err(DecodeError.failure_in(allocator, .OutOfRange)),
+        }
+    }
+}
+
 // A presence marker reads no payload. An explicit null is still a present
 // JSON member; malformed JSON is refused by the ordinary parser first.
 @(copyable, derive(Release, Equatable, Debug))
@@ -147,26 +184,13 @@ test "derived records own text and apply optional field policy" {
 // Checked scalar domain values can use the ordinary refinement constructor
 // after decoding their numeric representation. Defaulted supplies the
 // domain's declared default without taking a separate decoding path.
-@(copyable, derive(Release, Equatable, Debug))
+@(copyable, derive(Release, Equatable, Debug, Encode))
+@derive[A: Allocator](Decode[A])
 type RetryLimit = UInt8 where it in 1..=10
 
 impl Default for RetryLimit {
     fn default() -> Self {
         RetryLimit(3)
-    }
-}
-
-impl[A: Allocator] Decode[A] for RetryLimit {
-    fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
-        let number: UInt8 = UInt8.decode(value, allocator)?
-        let checked = RetryLimit?(number) else {
-            return .Err(DecodeError.failure_in(allocator, .OutOfRange))
-        }
-        .Ok(checked)
-    }
-
-    fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
-        .Err(DecodeError.failure_in(allocator, .MissingField))
     }
 }
 

@@ -2,6 +2,11 @@
 
 Status: Accepted, 2026-12-20.
 
+Extended by [0423](0423-derived-argument-records-share-typed-command-schema.md) and
+[0431](0431-typed-repeated-fields-preserve-command-schema.md).
+
+Extended by [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md).
+
 ## Context
 
 The command library records a schema independently of the type an application

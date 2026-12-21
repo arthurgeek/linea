@@ -8414,6 +8414,9 @@ test "slow: checked library resumes a program that derives, with the diagnostics
         "@derive(Equatable)\nstruct Holder { inner: Missing }\nfn main() -> UInt8 { 0 }",
         // A trait from a library module the prelude does not reach.
         "import std.json\n@derive(json.Encode)\nstruct Reply { count: UInt8 }\nfn main() -> UInt8 { let _reply: Reply = .{ count = 3 }; 0 }",
+        // The same library trait has distinct recipes for these declaration kinds.
+        "import std.json\n@derive(json.Encode)\ntype Count = UInt8\n@derive(json.Encode)\nstruct Reply { count: Count }\nfn main() -> UInt8 { let count = Count(3); let reply: Reply = .{ count = count }; defer var output = String.new(); json.encode(&output, reply).unwrap(); 0 }",
+        "import std.json\n@derive(json.Encode)\nenum Reply { Empty }\nfn main() -> UInt8 { let _reply: Reply = .Empty; 0 }",
         // A generic type, whose implementation applies where its parameter's
         // components meet the template's bounds.
         "@derive(Equatable, Debug)\nstruct Pair[T] { left: T, right: T }\nfn main() -> UInt8 { let a: Pair[UInt8] = .{ left = 1, right = 2 }; let b: Pair[UInt8] = .{ left = 1, right = 2 }; if a == b { 0 } else { 1 } }",

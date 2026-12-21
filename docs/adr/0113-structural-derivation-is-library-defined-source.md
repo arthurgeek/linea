@@ -4,6 +4,8 @@ Status: Accepted - 2026-09-05; erasure of `reflect.wrap` before checking superse
 
 Partially superseded by [0142](0142-construction-derives-expand-to-ordinary-source.md):
 parameterized templates admit explicit construction with ordinary source cleanup.
+The one-template clause is superseded by
+[0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md).
 
 Extends ADR 0035, ADR 0045, ADR 0049 and ADR 0093.
 

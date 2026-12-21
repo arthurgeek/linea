@@ -421,22 +421,10 @@ test "whole input rejects unreported destination overflow" {
 // `read_text` and `read_text_in` release the bytes of either failure, so the error owns nothing
 // beyond what the reader's own error owns.
 @copyable
-@derive(Debug, Release)
+@derive(Debug, Release, From[ReadAllError[E]], From[text.Utf8Error])
 pub enum ReadTextError[E] {
     Read(ReadAllError[E]),
     Encoding(text.Utf8Error),
-}
-
-impl[E] From[ReadAllError[E]] for ReadTextError[E] {
-    fn from(sink source: ReadAllError[E]) -> ReadTextError[E] {
-        .Read(source)
-    }
-}
-
-impl[E] From[text.Utf8Error] for ReadTextError[E] {
-    fn from(sink source: text.Utf8Error) -> ReadTextError[E] {
-        .Encoding(source)
-    }
 }
 
 impl[E] ReadTextError[E] {

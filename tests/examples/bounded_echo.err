@@ -1,8 +1,13 @@
 error: no command given
-usage: bounded_echo <command>
+usage: bounded_echo <command> [options]
 
 Bounded echo server and client
 
 commands:
   serve                run the bounded echo server
   send <message>...    send lines to an echo server
+  help                 display this help message
+
+options:
+  -h, --help                        show help
+  --generate-completions <shell>    generate shell completions (fish, bash, zsh)

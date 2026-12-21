@@ -8,7 +8,8 @@
 // unchanged. Decoding into a struct refuses a member the struct does not
 // declare, so it suits input of a known shape; a `json.Value` keeps every
 // member, so it suits editing a document.
-import std.env
+import std.cli
+import std.cli.path
 import std.fs
 import std.io
 import std.json
@@ -29,7 +30,6 @@ import std.testing
     From[io.IoError],
 )
 enum InventoryError {
-    Usage,
     File(json.ParseFileError),
     Json(json.ParseError),
     Products,
@@ -139,21 +139,11 @@ test "summaries replace the previous owned value" {
     testing.assert_eq(count, 5, "summary replacement changed the total")?
 }
 
-fn load_inventory() -> Result[json.Value, InventoryError] {
-    let args = env.args()
-    if args.count() == 1 {
-        return .Ok(json.parse(sample)?)
+fn load_inventory(file: Option[fs.Path]) -> Result[json.Value, InventoryError] {
+    match read file {
+        Some(path) => .Ok(json.read_file(path)?),
+        None => .Ok(json.parse(sample)?),
     }
-    if args.count() != 2 {
-        return .Err(.Usage)
-    }
-    let path = fs.Path.from_arg(args, 1) else {
-        return .Err(.Usage)
-    }
-    // `read_file` reads the file no further than the parser accepts, parses
-    // it and releases the text. Its error says whether reading or parsing
-    // failed.
-    .Ok(json.read_file(path)?)
 }
 
 @copyable
@@ -189,8 +179,8 @@ test "inventory output propagates failure without consuming the inventory" {
     testing.assert_eq(inventory_total(document).unwrap(), 5, "failed output changed the inventory")?
 }
 
-fn summarize() -> Result[(), InventoryError] {
-    defer var document = load_inventory()?
+fn summarize(file: Option[fs.Path]) -> Result[(), InventoryError] {
+    defer var document = load_inventory(file)?
     attach_summary(mem.system(), &document)?
     var output = io.stdout()
     // `json.write_line` writes the whole document on one line, the members
@@ -200,14 +190,28 @@ fn summarize() -> Result[(), InventoryError] {
     .Ok(())
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Inventory document. Omit to use the sample.
+    file: path.OptionalPositional,
+}
+
 fn main() -> UInt8 {
-    match summarize() {
+    defer let options = cli.read_arguments[Options]("json_inventory", "Summarize an inventory JSON document, or use a sample.") else |status| {
+        return if status == cli.usage_status {
+            1
+        } else {
+            status
+        }
+    }
+    let file: Option[fs.Path] = match read options.file.value {
+        Some(value) => .Some(value.view()),
+        None => .None,
+    }
+    match summarize(file) {
         Ok(_) => 0,
         Err(error) => {
-            match read error {
-                Usage => io.eprintln("usage: json_inventory [path]"),
-                _ => io.eprintln("inventory failed: {error:?}"),
-            }
+            io.eprintln("inventory failed: {error:?}")
             1
         },
     }

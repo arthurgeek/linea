@@ -358,8 +358,8 @@ impl Uuid {
                 written[at] = hyphen
                 at += 1
             }
-            written[at] = digit(bytes[i] / 16)
-            written[at + 1] = digit(bytes[i] % 16)
+            written[at] = text.hex_digit_byte(bytes[i] / 16).unwrap()
+            written[at + 1] = text.hex_digit_byte(bytes[i] % 16).unwrap()
             at += 2
         }
         written
@@ -370,11 +370,6 @@ impl Uuid {
         let written = id.ascii()
         testing.assert_eq(Str.from_bytes(written.as_slice()), .Ok("0190b3e2-7c1a-7d4e-9f21-3a5c8e0b6d17"), "the written form changed")?
     }
-}
-
-// The lowercase hexadecimal digit for `value`, which is below 16.
-fn digit(value: UInt8) -> UInt8 {
-    text.hex_digit(value).unwrap().byte(0).unwrap()
 }
 
 impl Display for Uuid {

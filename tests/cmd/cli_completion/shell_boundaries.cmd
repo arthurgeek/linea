@@ -8,6 +8,17 @@ all adapters. Exercise each installed shell without changing its configuration.
   $ ./probe --complete '-qdme' | tr '\000' '\n'
   attached
   -qd
+  $ ./probe --complete '--mode=me' | tr '\000' '\n'
+  attached_choices
+  --mode=
+  metal
+  $ ./probe --complete '-qmvu' | tr '\000' '\n'
+  attached_choices
+  -qm
+  vulkan
+  $ ./probe --complete 'm' 'two words' --mode | tr '\000' '\n'
+  none
+  metal
   $ ./probe --complete 'me' --device=cpu --device | tr '\000' '\n'
   none
   $ ./probe --complete '--on' 'two words' "$(printf 'a\nb')" | tr '\000' '\n'

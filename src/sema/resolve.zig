@@ -605,6 +605,18 @@ pub const UnwrappedSource = struct {
 };
 
 /// Which binding each name reference names.
+const StructuralTemplateKey = struct {
+    trait: DeclId,
+    shape: ?node.TemplateRequirement.TargetShape = null,
+
+    fn forTemplate(ast: *const Ast, trait: DeclId, template: DeclId) StructuralTemplateKey {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .target) return .{ .trait = trait, .shape = requirement.target_shape };
+        }
+        return .{ .trait = trait };
+    }
+};
+
 pub const Resolution = struct {
     /// Qualified variant selections, in declaration order. Generic
     /// substitution preserves these ordinals. Storage follows selections,
@@ -958,8 +970,8 @@ pub const Resolution = struct {
     /// expansion met them. Each generated no implementation, and the type
     /// checker types the arguments it wrote.
     unwrapped_sources: []const UnwrappedSource = &.{},
-    /// The one structural template each resolved trait declares.
-    templates: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
+    /// The structural templates each resolved trait declares, keyed by target shape.
+    templates: std.AutoHashMapUnmanaged(StructuralTemplateKey, DeclId) = .empty,
 
     /// Erased source closures whose labels may escape the recorded lexical uses.
     unpaired_template_closures: std.AutoHashMapUnmanaged(ClosureId, void) = .empty,
@@ -6357,6 +6369,7 @@ const ReflectionContext = struct {
     recipe_floor: ?usize = null,
     active_subjects: std.ArrayList(BindingId) = .empty,
     active_case_depth: u32 = 0,
+    static_case: ?BindingId = null,
     active_loop: ?ComponentLoopPlan = null,
     runtime_loop_depth: u32 = 0,
     component_receiver: bool = false,
@@ -6592,7 +6605,7 @@ const Resolver = struct {
     /// holds against a parameter; `.none` elsewhere.
     lending_mark: ExprId = .none,
     /// Resolved once before derive requests are admitted.
-    templates: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
+    templates: std.AutoHashMapUnmanaged(StructuralTemplateKey, DeclId) = .empty,
     unpaired_template_closures: std.AutoHashMapUnmanaged(ClosureId, void) = .empty,
     /// Set only while a source template member is planned. Every reached
     /// binding is classified at the lookup that already settled its identity,
@@ -6857,7 +6870,10 @@ const Resolver = struct {
         var brackets = res.bracket_readings.iterator();
         while (brackets.next()) |row| try self.bracket_readings.put(gpa, relocation.id(ExprId, row.key_ptr.*), row.value_ptr.*);
         var templates = res.templates.iterator();
-        while (templates.next()) |row| try self.templates.put(gpa, relocation.id(DeclId, row.key_ptr.*), relocation.id(DeclId, row.value_ptr.*));
+        while (templates.next()) |row| {
+            const key: StructuralTemplateKey = .{ .trait = relocation.id(DeclId, row.key_ptr.trait), .shape = row.key_ptr.shape };
+            try self.templates.put(gpa, key, relocation.id(DeclId, row.value_ptr.*));
+        }
         var unpaired = res.unpaired_template_closures.keyIterator();
         while (unpaired.next()) |closure| try self.unpaired_template_closures.put(gpa, closure.*, {});
         var repeated = res.repeated_impls.keyIterator();
@@ -9914,12 +9930,17 @@ const Resolver = struct {
         return DeclId.none;
     }
 
+    fn hasTemplate(self: *const Resolver, trait: DeclId) bool {
+        if (self.templates.contains(.{ .trait = trait })) return true;
+        for (std.meta.tags(node.TemplateRequirement.TargetShape)) |shape| {
+            if (self.templates.contains(.{ .trait = trait, .shape = shape })) return true;
+        }
+        return false;
+    }
+
     /// Checks the templates and derive requests declared from `first` on.
-    ///
-    /// The library's templates are the traits' first, whichever order the
-    /// program's declarations sit in: a program's second template for a
-    /// trait the library templates is the one refused, and the library's
-    /// own derives keep theirs.
+    /// Library templates are registered first; an overlapping application
+    /// template cannot replace them, regardless of declaration order.
     fn checkDeriveTemplates(self: *Resolver, first: usize) !void {
         for ([_]bool{ true, false }) |library| for (first..self.ast.declCount()) |i| {
             const d = DeclId.at(@intCast(i));
@@ -9928,18 +9949,22 @@ const Resolver = struct {
             const trait = self.declReachedBy(self.ast.declTrait(d));
             if (trait == DeclId.none) continue;
 
-            const gop = try self.templates.getOrPut(self.gpa, trait);
-            if (gop.found_existing) {
+            const key = StructuralTemplateKey.forTemplate(self.ast, trait, d);
+            const overlaps = if (key.shape == null)
+                self.hasTemplate(trait)
+            else
+                self.templates.contains(.{ .trait = trait }) or self.templates.contains(key);
+            if (overlaps) {
                 try self.sink.addError(
                     .t_template,
                     self.ast.fileOfDecl(d),
                     self.ast.tokenSpan(self.ast.declTrait(d)),
-                    "a trait declares one structural template",
-                    "another template already targets this trait",
+                    "structural templates for a trait must have disjoint target shapes",
+                    "another template overlaps this target shape",
                 );
                 continue;
             }
-            gop.value_ptr.* = d;
+            try self.templates.put(self.gpa, key, d);
         };
 
         for (first..self.ast.declCount()) |i| {
@@ -9948,7 +9973,7 @@ const Resolver = struct {
             if (request.len() == 0) continue;
             for (self.ast.derive_traits[request.start..request.end]) |entry| {
                 const trait = self.declReachedBy(entry.ref.name);
-                if (trait == DeclId.none or self.templates.contains(trait)) continue;
+                if (trait == DeclId.none or self.hasTemplate(trait)) continue;
                 try self.sink.addError(
                     .t_derive,
                     self.ast.fileOf(entry.ref.name),
@@ -10143,7 +10168,7 @@ const Resolver = struct {
 
     const TemplatePlans = struct {
         items: std.ArrayList(TemplatePlan) = .empty,
-        by_trait: std.AutoHashMapUnmanaged(DeclId, u32) = .empty,
+        by_trait: std.AutoHashMapUnmanaged(StructuralTemplateKey, u32) = .empty,
 
         fn deinit(self: *TemplatePlans, gpa: std.mem.Allocator) void {
             for (self.items.items) |plan| {
@@ -10157,9 +10182,28 @@ const Resolver = struct {
             self.by_trait.deinit(gpa);
         }
 
-        fn get(self: *const TemplatePlans, trait: DeclId) ?*const TemplatePlan {
-            const at = self.by_trait.get(trait) orelse return null;
-            return &self.items.items[at];
+        const Selection = union(enum) {
+            plan: *const TemplatePlan,
+            unsupported_shape,
+            absent,
+        };
+
+        fn select(self: *const TemplatePlans, trait: DeclId, target: node.Decl.Tag) Selection {
+            if (self.by_trait.get(.{ .trait = trait })) |at| return .{ .plan = &self.items.items[at] };
+            var other: ?*const TemplatePlan = null;
+            var multiple = false;
+            var valid = false;
+            for (std.meta.tags(node.TemplateRequirement.TargetShape)) |shape| {
+                const at = self.by_trait.get(.{ .trait = trait, .shape = shape }) orelse continue;
+                const plan = &self.items.items[at];
+                if (shape.declaration() == target) return .{ .plan = plan };
+                multiple = multiple or other != null;
+                valid = valid or plan.valid;
+                other = plan;
+            }
+            // Retain the existing shape diagnostic for a single recipe.
+            if (!multiple) return if (other) |plan| .{ .plan = plan } else .absent;
+            return if (valid) .unsupported_shape else .absent;
         }
     };
 
@@ -10278,19 +10322,18 @@ const Resolver = struct {
         };
     }
 
-    fn planTemplateRequirements(self: *Resolver, template: DeclId) !?node.TemplateRequirement.TargetShape {
+    fn validateTemplateRequirements(self: *Resolver, template: DeclId) !void {
         const previous_generic = self.generic;
         defer self.generic = previous_generic;
         self.generic = template;
 
-        var target_shape: ?node.TemplateRequirement.TargetShape = null;
+        var seen_target = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
             if (requirement.kind == .target) {
-                if (target_shape != null) {
+                if (seen_target) {
                     try self.sink.addError(.t_template, self.program.ast.fileOf(requirement.selector), self.program.ast.tokenSpan(requirement.selector), "state one target shape", "a template declares its target shape once");
-                } else {
-                    target_shape = requirement.target_shape;
                 }
+                seen_target = true;
             }
             var invalid_shape = false;
             for (self.program.ast.boundsIn(requirement.bounds)) |bound| {
@@ -10338,7 +10381,6 @@ const Resolver = struct {
                 );
             }
         }
-        return target_shape;
     }
 
     fn templateRequirementTypeIsSupported(self: *Resolver, ref: node.TypeRef) bool {
@@ -10449,7 +10491,9 @@ const Resolver = struct {
             const template = DeclId.at(@intCast(i));
             if (self.program.ast.declTag(template) != .template_impl) continue;
             const trait = self.declReachedBy(self.program.ast.declTrait(template));
-            if (trait == .none or self.templates.get(trait) != template) continue;
+            if (trait == .none) continue;
+            const key = StructuralTemplateKey.forTemplate(self.ast, trait, template);
+            if (self.templates.get(key) != template) continue;
 
             const module = self.program.moduleOf(template);
             if (entered_module == null or entered_module.? != module) {
@@ -10457,14 +10501,16 @@ const Resolver = struct {
                 entered_module = module;
             }
             const requirement_errors = self.sink.error_count;
-            const target_shape = try self.planTemplateRequirements(template);
+            try self.validateTemplateRequirements(template);
+            const target_shape = key.shape;
             const requirements_valid = self.sink.error_count == requirement_errors;
             const module_scope = self.visible.items.len;
             const members = index.ownedBy(self.program.ast.declName(template));
             const signatures = index.ownedBy(self.program.ast.declName(trait));
             const template_parameters = self.program.ast.declTypeParams(template);
             const template_arguments = self.program.ast.typeArgs(self.program.ast.declTraitArgs(template));
-            var valid = self.program.moduleOf(trait) == module and
+            const same_module = self.program.moduleOf(trait) == module;
+            var valid = same_module and
                 self.program.ast.declTypeParams(trait).len == template_parameters.len and
                 self.program.ast.declWherePredicates(template).len == 0 and
                 template_arguments.len == template_parameters.len;
@@ -10475,7 +10521,7 @@ const Resolver = struct {
                 }
             }
             if (!valid) {
-                try self.refuseUnsupportedTemplate(template, "a template applies every parameter once in declaration order to its trait, with no trailing constraints");
+                try self.refuseUnsupportedTemplate(template, if (same_module) "a template applies every parameter once in declaration order to its trait, with no trailing constraints" else "the structural template belongs to the module declaring its trait");
             }
 
             var signatures_by_name: std.AutoHashMapUnmanaged(StringId, DeclId) = .empty;
@@ -10720,7 +10766,7 @@ const Resolver = struct {
             members_handed_off = true;
             references_handed_off = true;
             reflection_handed_off = true;
-            try out.by_trait.put(self.gpa, trait, at);
+            try out.by_trait.put(self.gpa, key, at);
         }
         return out;
     }
@@ -11500,7 +11546,7 @@ const Resolver = struct {
                 if (trait == .none) continue;
                 const at: u32 = @intCast(template_plans.items.items.len);
                 try template_plans.items.append(self.gpa, plan);
-                try template_plans.by_trait.put(self.gpa, trait, at);
+                try template_plans.by_trait.put(self.gpa, StructuralTemplateKey.forTemplate(self.ast, trait, plan.template), at);
             }
         }
         defer template_plans.items.items.len = own_plans;
@@ -11641,7 +11687,20 @@ const Resolver = struct {
                 }
                 // A trait with no valid template is refused where templates
                 // are planned, so its written arguments add no second error.
-                const template_plan = template_plans.get(trait) orelse continue;
+                const template_plan = switch (template_plans.select(trait, target_tag)) {
+                    .plan => |plan| plan,
+                    .unsupported_shape => {
+                        const shape: []const u8 = switch (target_tag) {
+                            .struct_ => "struct",
+                            .enum_ => "enum",
+                            .newtype => "type",
+                            else => "declaration",
+                        };
+                        try self.sink.addErrorFmt(.t_derive, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "derive this trait for a declaration kind supported by its templates", "this trait has no structural template for {s} `{s}` target", .{ article.before(shape), shape });
+                        continue;
+                    },
+                    .absent => continue,
+                };
                 if (!template_plan.valid) continue;
                 if (entry.ref.args.len() != self.program.ast.declTypeParams(trait).len) {
                     try self.refuseUnsupportedDeriveEntry(entry.ref.name, "supply exactly the type arguments the trait declares");
@@ -11681,6 +11740,15 @@ const Resolver = struct {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
                                 shape_matches = false;
                                 break;
+                            }
+                            if (construction.selector == .empty_case) {
+                                for (self.program.ast.declVariants(target)) |variant| {
+                                    if (self.program.ast.variantFields(variant).len == 0) continue;
+                                    try self.sink.addErrorFmt(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "use `reflect.construct(variant, ...)` for payload-bearing cases", "a static case value requires a payload-free enum; `{s}` has a payload", .{self.program.ast.tokenText(variant.name)});
+                                    shape_matches = false;
+                                    break;
+                                }
+                                if (!shape_matches) break;
                             }
                         }
                     }
@@ -11803,7 +11871,15 @@ const Resolver = struct {
                 var copied_ranges: std.ArrayList(token.TokenRange) = .empty;
                 defer copied_ranges.deinit(self.gpa);
                 if (!application) try self.attachedHeaderCopies(target, &copied_ranges);
-                try copied_ranges.append(self.gpa, entry.tokens);
+                // The implementation head names the trait through its
+                // declaring module, not the qualifier on the derive request.
+                // Only the written suffix (including qualified arguments)
+                // is copied. Importing the request's re-exporting module
+                // would otherwise leave an unused generated import.
+                try copied_ranges.append(self.gpa, .{
+                    .start = TokenId.at(entry.ref.name.index() + 1),
+                    .end = entry.tokens.end,
+                });
                 if (clause_body.len() != 0) try copied_ranges.append(self.gpa, clause_body);
                 const binders_body = self.deriveBindersBody(clause);
                 if (binders_body.len() != 0) try copied_ranges.append(self.gpa, binders_body);
@@ -14838,9 +14914,7 @@ const Resolver = struct {
     }
 
     fn fieldOver(self: *const Resolver, id: ExprId, name: []const u8) ?ExprId {
-        if (id == .none or self.ast.exprTag(id) != .field) return null;
-        if (!std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(id)), name)) return null;
-        return self.ast.unaryOperand(id);
+        return reflection.selectedField(self.ast, id, name);
     }
 
     fn isReflectedCase(self: *const Resolver, id: ExprId) bool {
@@ -14853,6 +14927,18 @@ const Resolver = struct {
         return self.ast.exprTag(root) == .reflection_root;
     }
 
+    fn staticCaseReceiver(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const binder = context.static_case orelse return false;
+        if (self.ast.exprTag(id) != .name_ref or !self.isStaticCaseName(self.ast.exprMain(id))) return false;
+        const previous = context.component_receiver;
+        context.component_receiver = true;
+        defer context.component_receiver = previous;
+        try self.expr(id);
+        return self.targets.items[id.index()] == binder;
+    }
+
     fn reflectionMetadata(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const context = validation.reflection;
@@ -14860,9 +14946,24 @@ const Resolver = struct {
 
         if (self.ast.exprTag(id) == .field) {
             const receiver = self.ast.unaryOperand(id);
-            if (self.isReflectedCase(receiver)) {
+            const static_case = try self.staticCaseReceiver(receiver);
+            if (static_case and std.mem.eql(u8, name, "value")) {
+                try context.constructions.append(self.gpa, .{
+                    .call = id,
+                    .recipe = .none,
+                    .finalization = .none,
+                    .result = .none,
+                    .selector = .empty_case,
+                });
+                return true;
+            }
+            if (static_case or self.isReflectedCase(receiver)) {
                 const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "name"))
                     .case_name
+                else if (static_case and std.mem.eql(u8, name, "lower_name"))
+                    .case_lower_name
+                else if (static_case and std.mem.eql(u8, name, "documentation"))
+                    .case_documentation
                 else if (std.mem.eql(u8, name, "ordinal"))
                     .case_ordinal
                 else if (std.mem.eql(u8, name, "components_named"))
@@ -14871,7 +14972,7 @@ const Resolver = struct {
                     .component_count
                 else
                     return false;
-                if (context.active_case_depth == 0) {
+                if (!static_case and context.active_case_depth == 0) {
                     try self.reportReflection(id, "use case metadata inside an active `reflect.case`", "this case metadata has no active case");
                     return true;
                 }
@@ -14884,6 +14985,8 @@ const Resolver = struct {
             if (self.ast.tokenName(self.ast.exprMain(receiver)) != self.bindings.items[active_loop.binder.index()].name) return false;
             const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "name"))
                 .component_name
+            else if (std.mem.eql(u8, name, "documentation"))
+                .component_documentation
             else if (std.mem.eql(u8, name, "ordinal"))
                 .component_ordinal
             else
@@ -14929,19 +15032,46 @@ const Resolver = struct {
         try context.decisions.append(self.gpa, .{ .conditional = id, .metadata_start = metadata_start, .metadata_end = metadata_end });
     }
 
-    fn reflectionComponentType(self: *Resolver, ref: node.TypeRef) std.mem.Allocator.Error!bool {
+    // Identifies a selected component descriptor by its lexical binding. The
+    // spelling of a shadowing ordinary value does not grant reflection.
+    fn isReflectedComponentName(self: *const Resolver, name: TokenId) bool {
         const validation = self.template_validation orelse return false;
-        const context = validation.reflection;
-        if (ref.kind != .selection) return false;
-        const descriptor = context.active_loop orelse return false;
-        if (context.recipe_floor == null and !descriptor.product) return false;
+        const descriptor = validation.reflection.active_loop orelse return false;
+        if (name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == descriptor.binder;
+    }
+
+    fn isStaticCaseName(self: *const Resolver, name: TokenId) bool {
+        const validation = self.template_validation orelse return false;
+        const binder = validation.reflection.static_case orelse return false;
+        if (name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == binder;
+    }
+
+    fn isReflectedComponent(self: *const Resolver, ref: node.TypeRef) bool {
+        return ref.kind == .named and self.isReflectedComponentName(ref.name);
+    }
+
+    fn reflectedComponentBase(self: *const Resolver, ref: node.TypeRef) ?node.TypeRef {
+        if (ref.kind != .selection) return null;
         const base = self.ast.withoutTypeGroups(self.ast.selectionBase(ref));
-        if (base.kind != .named or base.name == .none) return false;
-        const local = self.local_of.get(self.ast.tokenName(base.name)) orelse return false;
-        if (self.visible.items[local] != descriptor.binder) return false;
+        return if (self.isReflectedComponent(base)) base else null;
+    }
+
+    fn reflectionComponentType(self: *Resolver, ref: node.TypeRef) std.mem.Allocator.Error!bool {
+        const base = self.reflectedComponentBase(ref) orelse return false;
+        const context = self.template_validation.?.reflection;
+        const descriptor = context.active_loop.?;
+        if (context.recipe_floor == null and !descriptor.typeOnly()) return false;
         if (base.args.len() != 0 or ref.name == .none or !std.mem.eql(u8, self.ast.tokenText(ref.name), "Type") or ref.args.len() != 0) {
             context.valid = false;
-            try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", if (descriptor.product) "this is not a product component type" else "this is not a construction component type");
+            try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", switch (descriptor.kind) {
+                .product_components => "this is not a product component type",
+                .static_components => "this is not a static case component type",
+                else => "this is not a construction component type",
+            });
             return true;
         }
         self.bindings.items[descriptor.binder.index()].used = true;
@@ -14979,7 +15109,7 @@ const Resolver = struct {
         const context = validation.?.reflection;
         const selector: ?reflection.ConstructionSelector = if (self.isReflectionField(call.args[0], "product"))
             .product
-        else if (self.isReflectedCase(call.args[0]) and context.active_case_depth != 0)
+        else if ((self.isReflectedCase(call.args[0]) and context.active_case_depth != 0) or try self.staticCaseReceiver(call.args[0]))
             .case
         else if (self.isReflectionField(call.args[0], "checked_newtype"))
             .checked_newtype
@@ -14993,15 +15123,9 @@ const Resolver = struct {
             try self.reportReflection(call.args[0], "select `reflect.product`, the active `reflect.case` or `reflect.checked_newtype`", "this expression does not select a construction target");
             return true;
         }
-        if (selector.? == .checked_newtype) {
-            var newtype_target = false;
-            for (self.ast.templateRequirements(context.template)) |requirement| {
-                if (requirement.kind == .target and requirement.target_shape == .newtype) newtype_target = true;
-            }
-            if (!newtype_target or context.active_case_depth != 0) {
-                try self.reportReflection(call.args[0], "state `reflect.target: type` and construct outside a reflected case", "checked construction selects a newtype's single base");
-                return true;
-            }
+        if (selector.? == .checked_newtype and (context.target_shape != .newtype or context.active_case_depth != 0)) {
+            try self.reportReflection(call.args[0], "state `reflect.target: type` and construct outside a reflected case", "checked construction selects a newtype's single base");
+            return true;
         }
         if (self.ast.exprTag(call.args[1]) != .lambda or self.ast.exprTag(call.args[2]) != .block) {
             try self.reportReflection(id, "supply a descriptor recipe and a finalization block", "construction requires `|component| { ...; local }` followed by a block");
@@ -15117,6 +15241,7 @@ const Resolver = struct {
         const validation = self.template_validation;
         if (validation == null or
             validation.?.reflection.active_case_depth != 0 or
+            validation.?.reflection.static_case != null or
             validation.?.reflection.active_loop != null or
             call.args.len != 1)
         {
@@ -15139,6 +15264,7 @@ const Resolver = struct {
         const validation = self.template_validation;
         if (validation == null or
             validation.?.reflection.active_case_depth != 0 or
+            validation.?.reflection.static_case != null or
             validation.?.reflection.active_loop != null or
             call.args.len != 1)
         {
@@ -15172,16 +15298,6 @@ const Resolver = struct {
         };
     }
 
-    const ComponentTraversal = struct { reversed: bool, product: bool };
-
-    fn reflectedComponents(self: *const Resolver, id: ExprId) ?ComponentTraversal {
-        const reversed = self.fieldOver(id, "reversed");
-        const root = self.fieldOver(reversed orelse id, "components") orelse return null;
-        if (self.ast.exprTag(root) == .reflection_root) return .{ .reversed = reversed != null, .product = false };
-        if (self.isReflectionField(root, "product")) return .{ .reversed = reversed != null, .product = true };
-        return null;
-    }
-
     /// Resolves a component descriptor call when the receiver is the active
     /// reflected loop binder.
     fn componentPlace(self: *Resolver, id: ExprId) !bool {
@@ -15203,8 +15319,9 @@ const Resolver = struct {
             try self.reportReflection(id, "use recipe metadata `name`, `ordinal` or written `Type`", "a construction descriptor has no observed subject");
             return true;
         }
-        if (active_loop.product) {
-            try self.reportReflection(id, "use product metadata `name`, `ordinal` or written `Type`", "a product descriptor has no observed subject");
+        if (active_loop.typeOnly()) {
+            const product = active_loop.kind == .product_components;
+            try self.reportReflection(id, if (product) "use product metadata `name`, `ordinal` or written `Type`" else "use static case component metadata `name`, `ordinal` or written `Type`", if (product) "a product descriptor has no observed subject" else "a static case component has no observed subject");
             return true;
         }
 
@@ -15233,7 +15350,7 @@ const Resolver = struct {
 
     fn ordinaryLoopBody(self: *Resolver, body: ExprId) !void {
         if (self.template_validation) |validation| {
-            if (validation.reflection.active_loop != null) {
+            if (validation.reflection.active_loop != null or validation.reflection.static_case != null) {
                 validation.reflection.runtime_loop_depth += 1;
                 defer validation.reflection.runtime_loop_depth -= 1;
                 return self.expr(body);
@@ -15244,7 +15361,7 @@ const Resolver = struct {
 
     fn transferTargetsReflectedLoop(self: *const Resolver) bool {
         const validation = self.template_validation orelse return false;
-        return validation.reflection.active_loop != null and validation.reflection.runtime_loop_depth == 0;
+        return (validation.reflection.active_loop != null or validation.reflection.static_case != null) and validation.reflection.runtime_loop_depth == 0;
     }
 
     /// Records what a reference reached, and what reaching it means for the
@@ -15292,7 +15409,16 @@ const Resolver = struct {
         if (self.template_validation) |validation| {
             if (validation.reflection.active_loop) |active_loop| {
                 if (b == active_loop.binder and !validation.reflection.component_receiver) {
-                    try self.reportReflection(id, if (active_loop.product) "use product metadata `name`, `ordinal` or written `Type`" else "use the descriptor as `component.of(subject)`", "a component descriptor is not a runtime value");
+                    try self.reportReflection(id, switch (active_loop.kind) {
+                        .product_components => "use product metadata `name`, `ordinal` or written `Type`",
+                        .static_components => "use static case component metadata `name`, `ordinal` or written `Type`",
+                        else => "use the descriptor as `component.of(subject)`",
+                    }, "a component descriptor is not a runtime value");
+                }
+            }
+            if (validation.reflection.static_case) |binder| {
+                if (b == binder and !validation.reflection.component_receiver) {
+                    try self.reportReflection(id, "use case metadata or construct the selected variant", "a static case descriptor is not a runtime value");
                 }
             }
         }
@@ -16601,7 +16727,7 @@ const Resolver = struct {
             // place.
             .for_, .for_read, .for_inout => {
                 const f = self.ast.call(id);
-                const reflected = self.reflectedComponents(f.callee);
+                const reflected = reflection.componentTraversal(self.ast, f.callee);
 
                 // A walk lending its places writably writes through what it
                 // walks, so the value after `in` is marked the way `&p` marks
@@ -16634,42 +16760,72 @@ const Resolver = struct {
                     if (self.ast.walkBinderIsTuple(f.args[0])) {
                         try self.reportReflection(
                             f.args[0],
-                            "a reflected component loop binds one name",
-                            "a component is not a tuple to take apart",
+                            if (traversal.kind == .sum_cases) "a reflected case loop binds one name" else "a reflected component loop binds one name",
+                            if (traversal.kind == .sum_cases) "a case descriptor is not a tuple to take apart" else "a component is not a tuple to take apart",
                         );
                         try self.expr(f.args[1]);
                         return;
                     }
                     const validation = self.template_validation;
-                    const valid_context = validation != null and
-                        (if (traversal.product) validation.?.reflection.active_case_depth == 0 else validation.?.reflection.active_case_depth != 0) and
-                        validation.?.reflection.active_loop == null and
-                        self.ast.exprTag(id) == .for_;
+                    const valid_context = if (validation) |checked| valid: {
+                        const context = checked.reflection;
+                        if (context.active_loop != null or self.ast.exprTag(id) != .for_) break :valid false;
+                        break :valid switch (traversal.kind) {
+                            .product, .sum_cases => context.active_case_depth == 0 and context.static_case == null,
+                            .components => context.active_case_depth != 0 or context.static_case != null,
+                        };
+                    } else false;
                     if (!valid_context) {
                         try self.reportReflection(
                             f.callee,
-                            if (traversal.product) "walk product components outside reflected cases and component loops" else "walk components once inside an active `reflect.case`",
-                            if (traversal.product) "this product traversal has no valid lexical template context" else "this reflected component loop has no valid lexical case",
+                            switch (traversal.kind) {
+                                .product => "walk product components outside reflected cases and component loops",
+                                .sum_cases => "walk sum cases outside reflected cases and component loops",
+                                .components => "walk components once inside an active `reflect.case`",
+                            },
+                            switch (traversal.kind) {
+                                .product => "this product traversal has no valid lexical template context",
+                                .sum_cases => "this sum traversal has no valid lexical template context",
+                                .components => "this reflected component loop has no valid lexical case",
+                            },
                         );
                         try self.expr(f.args[1]);
                         return;
                     }
 
                     const context = validation.?.reflection;
-                    if (traversal.product and context.target_shape != .struct_) {
+                    if (traversal.kind == .product and context.target_shape != .struct_) {
                         try self.reportReflection(f.callee, "state `reflect.target: struct` in the template", "product traversal requires a struct target");
+                    }
+                    if (traversal.kind == .sum_cases and context.target_shape != .enum_) {
+                        try self.reportReflection(f.callee, "state `reflect.target: enum` in the template", "sum traversal requires an enum target");
                     }
                     const plan: ComponentLoopPlan = .{
                         .loop = id,
                         .binder = self.targets.items[f.args[0].index()],
                         .body = f.args[1],
                         .reversed = traversal.reversed,
-                        .product = traversal.product,
+                        .kind = switch (traversal.kind) {
+                            .product => .product_components,
+                            .sum_cases => .static_cases,
+                            .components => if (context.static_case != null) .static_components else .active_components,
+                        },
                     };
                     try context.loops.append(self.gpa, plan);
-                    const previous = context.active_loop;
-                    context.active_loop = plan;
-                    defer context.active_loop = previous;
+                    const previous_loop = context.active_loop;
+                    const previous_case = context.static_case;
+                    const previous_runtime_depth = context.runtime_loop_depth;
+                    context.runtime_loop_depth = 0;
+                    if (plan.kind == .static_cases) {
+                        context.static_case = plan.binder;
+                    } else {
+                        context.active_loop = plan;
+                    }
+                    defer {
+                        context.active_loop = previous_loop;
+                        context.static_case = previous_case;
+                        context.runtime_loop_depth = previous_runtime_depth;
+                    }
                     try self.expr(f.args[1]);
                 } else {
                     try self.ordinaryLoopBody(f.args[1]);
@@ -16753,6 +16909,7 @@ const Resolver = struct {
                         const subject_binding = self.targets.items[m.callee.index()];
                         if (validation == null or
                             validation.?.reflection.active_case_depth != 0 or
+                            validation.?.reflection.static_case != null or
                             validation.?.reflection.active_loop != null or
                             subject_binding == .none)
                         {
@@ -16865,6 +17022,83 @@ const Resolver = struct {
         if (self.ast.exprTag(id) != .name_ref) try self.noteTemplateClosureValue(id);
     }
 
+    const ReflectedBracketEvidence = enum { value, type_ };
+
+    // Length arguments retain their expression syntax. The descriptor may
+    // occur directly or under an ordinary index or another value operation.
+    // Scope-introducing expressions are not constant length expressions.
+    fn reflectedLengthExpression(self: *const Resolver, id: ExprId) bool {
+        if (id == .none) return false;
+        return switch (self.ast.exprTag(id)) {
+            .name_ref => self.isReflectedComponentName(self.ast.exprMain(id)) or self.isStaticCaseName(self.ast.exprMain(id)),
+            .field, .grouped, .bit_not, .negate, .not, .borrow, .dereference, .copy_, .panic, .try_, .from_end => self.reflectedLengthExpression(self.ast.unaryOperand(id)),
+            .index, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => blk: {
+                const binary = self.ast.binary(id);
+                break :blk self.reflectedLengthExpression(binary.lhs) or self.reflectedLengthExpression(binary.rhs);
+            },
+            .call => blk: {
+                const call = self.ast.call(id);
+                if (self.reflectedLengthExpression(call.callee)) break :blk true;
+                for (call.args) |argument| {
+                    if (self.reflectedLengthExpression(argument)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn reflectedTypeEvidence(self: *const Resolver, ref: node.TypeRef) ?ReflectedBracketEvidence {
+        var value = self.isReflectedComponent(ref) or (ref.kind == .named and self.isStaticCaseName(ref.name)) or self.reflectedLengthExpression(ref.length);
+        if (ref.kind == .selection) {
+            if (self.reflectedComponentBase(ref) != null) {
+                return if (ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Type")) .type_ else .value;
+            }
+            if (self.reflectedTypeEvidence(self.ast.selectionBase(ref))) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        if (ref.kind == .callable) {
+            const callable = self.ast.callableType(ref);
+            for (self.ast.params[callable.params.start..callable.params.end]) |param| {
+                if (self.reflectedTypeEvidence(param.written)) |evidence| {
+                    if (evidence == .type_) return evidence;
+                    value = true;
+                }
+            }
+            if (self.reflectedTypeEvidence(callable.result)) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        for (self.ast.typeArgs(ref.args)) |argument| {
+            if (self.reflectedTypeEvidence(argument)) |evidence| {
+                if (evidence == .type_) return evidence;
+                value = true;
+            }
+        }
+        return if (value) .value else null;
+    }
+
+    /// A descriptor's `Type` is known to be a type even before the generated
+    /// member call's receiver is checked. Its other selections are value
+    /// metadata. Resolve the reflected spelling once: speculative reflection
+    /// would mutate the template plan while reporting into a quiet sink.
+    /// Ordinary generated source still checks the selected member and decides
+    /// whether the resulting bracket is valid for that receiver.
+    fn reflectedBracketReading(self: *const Resolver, types: []const node.TypeRef) ?Resolution.BracketReading {
+        if (self.template_validation == null) return null;
+        var value = false;
+        for (types) |ref| {
+            if (self.reflectedTypeEvidence(ref)) |evidence| {
+                if (evidence == .type_) return .type_arguments;
+                value = true;
+            }
+        }
+        return if (value) .index else null;
+    }
+
     /// Resolves what a bracket holds, once its head is resolved.
     ///
     /// A head naming a function takes the brackets as its type arguments, and
@@ -16884,6 +17118,11 @@ const Resolver = struct {
         const held: Resolution.BracketReading = if (selects_from_a_value and !called)
             .index
         else if (selects_from_a_value) blk: {
+            if (self.reflectedBracketReading(types)) |reading| {
+                // A comma-separated type list has no index expression to read.
+                if (reading == .index and self.ast.exprTag(b.rhs) == .err) break :blk .type_arguments;
+                break :blk reading;
+            }
             const index_reports = try self.quietly(.index, b.rhs, types);
             // One expression read as the index and as the one length argument
             // resolves once, and reports the same either way.

@@ -61,6 +61,11 @@ If you know Rust, you already know most of this chapter: `Option`, `Result`,
 
 ## `?`: pass the failure up
 
+When a failure reaches a Result-returning `main` or an ordinary test, the
+generated reporting code renders it with `Display`. If the error owns a
+linear resource, it must implement `Release`, and the reporting code releases
+it after rendering. An ordinary caller receiving an error still owns it.
+
 Most of the time, when a step fails, the function should fail too. `?` says
 exactly that. After an `Option`, it returns `.None` from the function if the
 value is missing, and otherwise hands you what was inside:
@@ -1559,6 +1564,49 @@ UTF-8 still opens the file; `args.at(i)` would answer `.None` for it, as if
 the argument were missing. An argument ends at its first NUL byte, the one
 byte a path cannot hold, so every argument is a path.
 
+When a path must outlive the storage from which it was read, `path.to_owned()`
+copies its validated bytes into an `fs.OwnedPath`. Use `path.to_owned_in(allocator)`
+to select another allocator. Neither operation depends on UTF-8. Release the
+owner when finished, and use its borrowed `view()` with the same filesystem
+operations that accept an `fs.Path`. A view cannot outlive its owner.
+
+For a command with a structured argument schema, the `std.cli.path` module
+supplies required and optional path options and positionals. Its descriptors
+own the validated native bytes. The command generates help and reports
+invalid arguments before the application opens a file.
+
+<!-- guide: check requires a file argument -->
+```linea
+import std.cli
+import std.cli.path
+import std.fs
+import std.io
+
+@derive(Release, cli.Arguments)
+struct Options {
+    file: path.RequiredPositional,
+}
+
+fn main() -> UInt8 {
+    defer let options = cli.read_arguments[Options]("show", "Print a text file.") else |status| {
+        return status
+    }
+    defer let text = fs.read_text(options.file.value.view(), max_bytes: 4096) else |error| {
+        io.eprintln("{error}")
+        return 1
+    }
+    let _ = io.print(text.view()) else |_| {
+        return 1
+    }
+    0
+}
+```
+
+The path's bytes are preserved, whether or not the name is UTF-8. Supply a
+file name that begins with a dash after `--`. See the
+[arguments guide](patterns.md#derived-argument-records) for other typed
+fields and their generated help.
+
 ### Loading JSON from a file
 
 `json.read_file(path)` reads a file, parses it into a `json.Value` document and
@@ -1667,9 +1715,34 @@ attachment present: true
 
 Every decoded member still follows its own type's policy. `json.Defaulted`
 passes a supplied `null` through to its inner decoder, which may reject it.
-Records whose policy is `.Reject` refuse additional members. A newtype's
-handwritten codec can use its ordinary fallible constructor to check a
-refinement after decoding the underlying value.
+Records whose policy is `.Reject` refuse additional members. A nominal or
+refined newtype can derive its JSON codecs when its base provides those codecs.
+The newtype uses the base representation and decoding errors. A decoded value
+outside a refinement returns `OutOfRange`.
+
+```linea
+import std.io
+import std.json
+
+@(copyable, derive(Release, json.Encode))
+@derive[A: Allocator](json.Decode[A])
+type Percent = UInt8 where it in 0..=100
+
+fn main() -> Result[UInt8, io.IoError] {
+    let value: Percent = json.decode("73").unwrap()
+    defer var output = String.new()
+    json.encode(&output, value).unwrap()
+    io.println(output.view())?
+    defer let refused: Result[Percent, json.DecodeError] = json.decode("101")
+    io.println("Out of range input refused: {refused.is_err()}")?
+    .Ok(0)
+}
+```
+
+```
+73
+Out of range input refused: true
+```
 
 ## What you have seen
 

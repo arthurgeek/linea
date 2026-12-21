@@ -721,7 +721,7 @@ fn typecheckInternal(
             .location_decl = preludeDecl(ast, resolution, "Location"),
             .result_decl = preludeDecl(ast, resolution, "Result"),
             .benchmark_measurement = program.libraryDeclIn("bench", "Measurement"),
-            .benchmark_error_release = program.libraryDeclIn("release", "Release"),
+            .failure_release = program.libraryDeclIn("release", "Release"),
             .display_decl = formatting.display.trait,
             .formatting = formatting,
             .equatable_decl = equatableDecl(ast, resolution),
@@ -6790,7 +6790,7 @@ const Checker = struct {
     location_decl: ?node.DeclId = null,
     result_decl: ?node.DeclId = null,
     benchmark_measurement: ?DeclId = null,
-    benchmark_error_release: ?DeclId = null,
+    failure_release: ?DeclId = null,
     /// The trait a failure leaving the entry point must implement, so that it
     /// can be rendered on the way out. Named by the prelude, as `Result` is.
     display_decl: ?node.DeclId = null,
@@ -33293,11 +33293,31 @@ const Checker = struct {
             );
         }
 
-        try self.checkFailureRenders(
-            d,
-            at,
-            held.variantFieldType(answers, carrier.failure, 0),
-            "a failure leaving the program is rendered, so it implements `Display`",
+        const failure = held.variantFieldType(answers, carrier.failure, 0);
+        try self.checkFailureRenders(d, at, failure, "a failure leaving the program is rendered, so it implements `Display`");
+        try self.checkFailureSettles(d, at, failure, "a program's linear error must implement `Release`", "the entry point releases this error after reporting it");
+
+        // The executable entry adapts the declared Result to a process status.
+        // Calling that body with the declared Result ABI would read a payload
+        // the callee did not return. Bare UInt8 entries and imported functions
+        // named main still use their ordinary callable ABI.
+        for (self.calls.items) |call| {
+            if (call.target == .declared and call.target.declared == d)
+                try self.refuseResultEntryUse(call.at);
+        }
+        for (self.function_values.items) |value| {
+            if (value.target == .declared and value.target.declared == d)
+                try self.refuseResultEntryUse(value.at);
+        }
+    }
+
+    fn refuseResultEntryUse(self: *Checker, at: ExprId) std.mem.Allocator.Error!void {
+        try self.sink.addError(
+            .s_entry,
+            self.ast.fileOfExpr(at),
+            self.ast.exprSpan(at),
+            "a Result-returning executable `main` is only called by the runtime",
+            "move the callable work into a separate function",
         );
     }
 
@@ -33331,6 +33351,20 @@ const Checker = struct {
         );
     }
 
+    fn checkFailureSettles(
+        self: *Checker,
+        d: DeclId,
+        at: TokenId,
+        failure: TypeId,
+        lead: []const u8,
+        help: []const u8,
+    ) std.mem.Allocator.Error!void {
+        if (failure == .poison or (try self.builder.capabilityOf(failure)) != .linear) return;
+        const release = self.failure_release orelse return;
+        if (!try implementsAnyOf(self.gpa, &self.impl_index, self.implementations, &self.builder, release, failure))
+            try self.sink.addError(.t_bound, self.ast.fileOfDecl(d), self.ast.tokenSpan(at), lead, help);
+    }
+
     fn checkBenchmarkAnswer(self: *Checker, d: DeclId) !void {
         const at = self.ast.declName(d);
         const measurement = self.benchmark_measurement orelse
@@ -33345,11 +33379,7 @@ const Checker = struct {
         }
         const failure = self.view().variantFieldType(answer, carrier.?.failure, 0);
         try self.checkFailureRenders(d, at, failure, "a benchmark's error must implement `Display`");
-        if (failure != .poison and (try self.builder.capabilityOf(failure)) == .linear) {
-            const release = self.benchmark_error_release orelse return;
-            if (!try implementsAnyOf(self.gpa, &self.impl_index, self.implementations, &self.builder, release, failure))
-                try self.sink.addError(.t_bound, self.ast.fileOfDecl(d), self.ast.tokenSpan(at), "a benchmark's linear error must implement `Release`", "the runner releases this error after reporting it");
-        }
+        try self.checkFailureSettles(d, at, failure, "a benchmark's linear error must implement `Release`", "the runner releases this error after reporting it");
     }
 
     /// What a test answers.
@@ -33435,12 +33465,9 @@ const Checker = struct {
                 );
             }
 
-            try self.checkFailureRenders(
-                d,
-                at,
-                held.variantFieldType(answers, carrier.failure, 0),
-                "a test's failure is rendered when it fails, so it implements `Display`",
-            );
+            const failure = held.variantFieldType(answers, carrier.failure, 0);
+            try self.checkFailureRenders(d, at, failure, "a test's failure is rendered when it fails, so it implements `Display`");
+            try self.checkFailureSettles(d, at, failure, "a test's linear error must implement `Release`", "the runner releases this error after reporting it");
         }
     }
 

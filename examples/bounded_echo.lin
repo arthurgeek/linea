@@ -35,58 +35,49 @@ struct ServeOptions {
     connections: Option[UInt64],
 }
 
-// Build the command schema. A refused allocation is kept on the command and
-// reported when it parses or writes its usage.
-fn build_cli() -> cli.Command {
-    var cmd = cli.Command.new("bounded_echo", "Bounded echo server and client")
-    var serve_cmd = cli.Command.new("serve", "run the bounded echo server")
-    &serve_cmd.option("port", "--port", "port to listen on", required: true)
-    &serve_cmd.option("connections", "--connections", "maximum connections to accept")
-    &cmd.subcommand(serve_cmd)
+@derive(Release, cli.Arguments)
+struct ServeArguments {
+    /// port to listen on
+    port: cli.RequiredOption[UInt16],
+    /// maximum connections to accept
+    connections: cli.OptionalOption[UInt64],
+}
 
-    var send_cmd = cli.Command.new("send", "send lines to an echo server")
-    &send_cmd.option("port", "--port", "server port to connect to", required: true)
-    &send_cmd.positional("message", "messages to send", required: true, variadic: true)
-    &cmd.subcommand(send_cmd)
-    cmd
+@derive(Release, cli.Arguments)
+struct SendArguments {
+    /// server port to connect to
+    port: cli.RequiredOption[UInt16],
+    /// messages to send
+    message: cli.VariadicTextPositional,
+}
+
+@derive(Release, cli.Commands)
+enum Command {
+    /// run the bounded echo server
+    Serve(ServeArguments),
+    /// send lines to an echo server
+    Send(SendArguments),
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    command: cli.OptionalSubcommands[Command],
 }
 
 fn main() -> UInt8 {
-    defer var cmd = build_cli()
     let args = env.args()
-    // `cmd.report` writes the error and the help of the command it is about
-    // to standard error, and answers 64, the exit status for a program called
-    // wrongly. `cmd.print_help` answers `--help` with the help the schema
-    // declares, and `cmd.usage_error` reports a mistake `parse` accepts.
-    defer let matches = cmd.parse_args(args) else |error| {
-        return cmd.report(args, error)
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("bounded_echo", "Bounded echo server and client") else |error| {
+        io.eprintln("error: {error}")
+        return 1
     }
-    if matches.is_help() {
-        return cmd.print_help(borrow matches)
+    defer let options = schema.parse_process(args) else |status| {
+        return status
     }
-    let sub = matches.subcommand() else {
-        return cmd.usage_error(args, "no command given")
+    match read options.command.value {
+        Some(Serve(options)) => run_serve(.{ port = options.port.value, connections = copy(options.connections.value) }),
+        Some(Send(options)) => run_send(options.port.value, options.message.values),
+        None => schema.report(args, .InvalidValue("no command given")),
     }
-    if sub.name == "serve" {
-        let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(args, error)
-        }
-        let connections: Option[UInt64] = sub.matches.get_optional("connections") else |error| {
-            return cmd.report(args, error)
-        }
-        return run_serve(.{ port, connections })
-    }
-    if sub.name == "send" {
-        let port: UInt16 = sub.matches.get("port") else |error| {
-            return cmd.report(args, error)
-        }
-        defer let messages = sub.matches.positionals_all("message") else |reason| {
-            return cmd.report(args, .Allocation(reason))
-        }
-        return run_send(port, messages)
-    }
-    // `parse` refuses a command the schema does not declare.
-    cmd.report(args, .UnknownCommand(copy(sub.name)))
 }
 
 fn run_serve(options: ServeOptions) -> UInt8 {
@@ -180,7 +171,7 @@ fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: l
     match conn.close() { _ => () }
 }
 
-fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
+fn run_send(port: UInt16, messages: Vec[String]) -> UInt8 {
     let target = net.Address.loopback(port)
     // One deadline covers the whole exchange: the connect, sending the lines
     // and reading them back share ten seconds, however that time divides
@@ -224,9 +215,9 @@ fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 
 // Send each message as a line. Report the first message that cannot be sent
 // and answer whether every one was.
-fn send_messages(messages: Vec[Str], inout connection: net.Connection) -> Bool {
+fn send_messages(messages: Vec[String], inout connection: net.Connection) -> Bool {
     for read message in messages {
-        let _ = io.line(message, &connection) else |error| {
+        let _ = io.line(message.view(), &connection) else |error| {
             io.eprintln("bounded_echo: cannot send a message: {error}")
             return false
         }

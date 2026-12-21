@@ -22,9 +22,12 @@ import std.uuid
 // `Options` holds what the command line asked for: the port to listen on,
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
+@derive(Release, cli.Arguments)
 struct Options {
-    port: UInt16,
-    requests: Option[UInt64],
+    /// port to listen on
+    port: cli.RequiredOption[UInt16],
+    /// number of requests to serve
+    requests: cli.OptionalOption[UInt64],
 }
 
 // `Message` is the JSON object POST /echo expects, such as
@@ -436,7 +439,7 @@ fn routed() -> Result[http.Router[Ctx], http.RouteError] {
 }
 
 fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
+    defer let options = cli.read_arguments[Options]("http-json-echo", "HTTP JSON echo server") else |status| {
         return status
     }
     // Request fibers and the task owning App share this loop. Its clients
@@ -451,7 +454,7 @@ fn main() -> UInt8 {
     // `..http.Limits.default()` takes every limit not written here from the
     // standard limits. `copy` takes the limit out of `options` and leaves
     // `options` whole.
-    let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
+    let limits = http.Limits { connections = copy(options.requests.value), ..http.Limits.default() }
     // Each serving task builds its own handler with this closure, given a
     // client of the task that owns the `App`. `http.with_state` lends the
     // task's `Ctx` to the router on every request; `http.logged` wraps it, logs
@@ -477,36 +480,13 @@ fn main() -> UInt8 {
     // task while serving, joins every serving task and closes the listener
     // when it stops. It returns the `App`, so `main` reads what the routes
     // changed and releases it.
-    let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(options.port.value), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
     logger.info("stopped", log.field("echoed", finished.echoed))
     finished.release()
     0
-}
-
-// Read `--port PORT` and an optional `--requests N`, in either order, or
-// return the exit status to stop with: a request for help is answered, and a
-// mistake is printed with the help.
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("http-json-echo", "HTTP JSON echo server")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
-
-    defer let matches = cmd.parse_args(args) else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    if matches.is_help() {
-        return .Err(cmd.print_help(borrow matches))
-    }
-    let port: UInt16 = matches.get("port") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    .Ok(.{ port, requests })
 }
 
 // Each test builds its requests in an `http.TestExchange`, the arena the

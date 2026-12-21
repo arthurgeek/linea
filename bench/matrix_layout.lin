@@ -1,6 +1,7 @@
 // Compare strict scalar contraction orders over row and column storage.
 // Construction and transposition precede the timed resident computations.
 import std.bench
+import std.cli
 import std.env
 import std.io
 import std.mem
@@ -444,26 +445,56 @@ fn shape[let rows: UInt64, let inner: UInt64, let columns: UInt64](left: [[Float
     )
 }
 
+struct SeedName {}
+
+impl cli.ArgumentInfo for SeedName {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(positional_name: .Some("SEED"))
+    }
+}
+
+struct VerifyOnlyFlag {}
+
+impl cli.ArgumentInfo for VerifyOnlyFlag {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(long: .Some("--verify-only"))
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Unsigned seed shared by the compared implementations.
+    seed: cli.RequiredPositional[UInt64, SeedName],
+    /// Run exact-component checks and exit before timing.
+    verify_only: cli.Switch[VerifyOnlyFlag],
+}
+
 fn usage() -> UInt8 {
     io.eprintln("usage: matrix_layout SEED [--verify-only]")
-    64
+    cli.usage_status
+}
+
+fn argument_error(phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
+    if phase == .Schema || match read error { Allocation(_) => true, _ => false } {
+        io.eprintln("error: {error}")
+        return 1
+    }
+    usage()
 }
 
 fn main() -> Result[UInt8, io.IoError] {
+    defer let options = cli.read_arguments[Options]("matrix_layout", "Compare strict scalar matrix layouts with identical seeded inputs.", report_error: .Some(argument_error)) else |status| {
+        return .Ok(status)
+    }
+    let seed = options.seed.value
+    let verify_only = options.verify_only.value
+    // The benchmark protocol fixes the flag after its seed and allows it once.
     let arguments = env.args()
-    let spelling = arguments.at(1) else {
-        return .Ok(usage())
-    }
-    let seed: UInt64 = match spelling.parse[UInt64]() {
-        Ok(value) => value,
-        Err(_) => return .Ok(usage()),
-    }
-    let verify_only = arguments.at(2).unwrap_or("") == "--verify-only"
     if arguments.count() != (if verify_only {
         UInt64(3)
     } else {
         UInt64(2)
-    }) {
+    }) || (verify_only && arguments.at(2) != .Some("--verify-only")) {
         return .Ok(usage())
     }
     io.println("schema,matrix_layout,2")?
@@ -475,27 +506,27 @@ fn main() -> Result[UInt8, io.IoError] {
     if !verify_only {
         io.println("workload,round,repetitions,row_ns,column_ns,checksum")?
     }
-    let status_3 = shape(fixture[3, 4](seed), fixture[4, 5](seed % 23 + 7), "3x4x5", 1000000, verify_only)?
+    let status_3 = shape(fixture[3, 4](seed), fixture[4, 5](seed % 23 + 7), "3x4x5", repetitions: 1000000, verify_only: verify_only)?
     if status_3 != 0 {
         return .Ok(status_3)
     }
-    let status_4 = shape(fixture[4, 4](seed), fixture[4, 4](seed % 23 + 7), "4x4x4", 1000000, verify_only)?
+    let status_4 = shape(fixture[4, 4](seed), fixture[4, 4](seed % 23 + 7), "4x4x4", repetitions: 1000000, verify_only: verify_only)?
     if status_4 != 0 {
         return .Ok(status_4)
     }
-    let status_8 = shape(fixture[8, 8](seed), fixture[8, 8](seed % 23 + 7), "8x8x8", 100000, verify_only)?
+    let status_8 = shape(fixture[8, 8](seed), fixture[8, 8](seed % 23 + 7), "8x8x8", repetitions: 100000, verify_only: verify_only)?
     if status_8 != 0 {
         return .Ok(status_8)
     }
-    let status_16 = shape(fixture[16, 16](seed), fixture[16, 16](seed % 23 + 7), "16x16x16", 10000, verify_only)?
+    let status_16 = shape(fixture[16, 16](seed), fixture[16, 16](seed % 23 + 7), "16x16x16", repetitions: 10000, verify_only: verify_only)?
     if status_16 != 0 {
         return .Ok(status_16)
     }
-    let status_32 = shape(fixture[32, 64](seed), fixture[64, 16](seed % 23 + 7), "32x64x16", 2000, verify_only)?
+    let status_32 = shape(fixture[32, 64](seed), fixture[64, 16](seed % 23 + 7), "32x64x16", repetitions: 2000, verify_only: verify_only)?
     if status_32 != 0 {
         return .Ok(status_32)
     }
-    let status_128 = shape(fixture[128, 128](seed), fixture[128, 128](seed % 23 + 7), "128x128x128", 200, verify_only)?
+    let status_128 = shape(fixture[128, 128](seed), fixture[128, 128](seed % 23 + 7), "128x128x128", repetitions: 200, verify_only: verify_only)?
     if status_128 != 0 {
         return .Ok(status_128)
     }

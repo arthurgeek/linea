@@ -1,0 +1,42 @@
+struct Source {}
+
+impl Source {
+    fn value[T: Default](self: Self) -> T where carries() {
+        let _ = borrow self
+        T.default()
+    }
+}
+
+trait Invalid {
+    fn invalid(source: Source) -> UInt8
+}
+
+template impl Invalid where reflect.target: struct {
+    fn invalid(source: Source) -> UInt8 {
+        for component in reflect.product.components {
+            let _ = source.value[component]()
+        }
+        0
+    }
+}
+
+trait NestedInvalid {
+    fn nested(source: Source) -> UInt8
+}
+
+template impl NestedInvalid where reflect.target: struct {
+    fn nested(source: Source) -> UInt8 {
+        for component in reflect.product.components {
+            let _ = source.value[Option[component]]()
+        }
+        0
+    }
+}
+
+@derive(Invalid, NestedInvalid)
+struct Record { field: UInt8 }
+
+fn main() -> UInt8 {
+    let _record: Record = .{ field = 0 }
+    0
+}

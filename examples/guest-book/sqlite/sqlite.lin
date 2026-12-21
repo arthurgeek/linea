@@ -4,7 +4,6 @@
 // `Database` and `Statement` and the value error `Error`.
 //
 // What this library does not do:
-// - no floating-point, blob or NULL binding, and no reads of those columns;
 // - no named parameters, and no column names;
 // - no `reset`, so a compiled statement is run once and finished;
 // - no busy handler beyond `wait_when_busy`;
@@ -74,6 +73,8 @@ test "the linked sqlite allows a connection per thread" {
 // borrowed from it earlier ends before the call.
 extern fn sqlite3_busy_timeout(database: DatabaseHandle, milliseconds: Int32) -> Int32
 
+extern fn sqlite_shim_guard_transaction(database: DatabaseHandle, enabled: Int32) -> Int32
+
 extern fn sqlite3_exec(database: DatabaseHandle, sql: ffi.CText, callback: UInt64, context: UInt64, message: UInt64) -> Int32
 
 extern fn sqlite3_changes64(read database: DatabaseHandle) -> Int64
@@ -85,6 +86,12 @@ extern fn sqlite3_changes64(read database: DatabaseHandle) -> Int64
 extern fn sqlite_shim_prepare(read database: DatabaseHandle, sql: ffi.Bytes, length: Int32, inout statement: UInt64, inout unused: Int32) -> Int32
 
 extern fn sqlite_shim_bind_text(statement: StatementHandle, index: Int32, text: ffi.Bytes, length: Int32) -> Int32
+
+extern fn sqlite_shim_bind_blob(statement: StatementHandle, index: Int32, bytes: ffi.Bytes, length: Int32) -> Int32
+
+extern fn sqlite3_bind_null(statement: StatementHandle, index: Int32) -> Int32
+
+extern fn sqlite3_bind_double(statement: StatementHandle, index: Int32, value: Float64) -> Int32
 
 extern fn sqlite3_bind_parameter_count(read statement: StatementHandle) -> Int32
 
@@ -110,6 +117,10 @@ extern fn sqlite3_data_count(read statement: StatementHandle) -> Int32
 
 extern fn sqlite3_column_int64(read statement: StatementHandle, column: Int32) -> Int64
 
+extern fn sqlite3_column_double(read statement: StatementHandle, column: Int32) -> Float64
+
+extern fn sqlite_shim_column_blob(read statement: StatementHandle, column: Int32) -> ffi.CText where borrows(statement)
+
 extern fn sqlite3_finalize(sink statement: StatementHandle) -> Int32
 
 let ok: Int32 = 0
@@ -130,6 +141,15 @@ let out_of_memory: Int32 = 7
 // `SQLITE_NULL`.
 let null_type: Int32 = 5
 
+@(copyable, derive(Equatable, Debug, Display, Release))
+pub enum ColumnKind {
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Null,
+}
+
 // SQLite takes byte lengths and parameter or column indices as signed 32-bit
 // integers.
 let max_int32_length: UInt64 = 2147483647
@@ -143,6 +163,10 @@ let max_int32_index: UInt32 = 2147483647
 pub enum Error {
     Refused(Int32, String[mem.SystemAllocator]),
     NullColumn(UInt32),
+    ColumnType(UInt32, ColumnKind, ColumnKind),
+    ColumnCount(UInt64, UInt64),
+    UnknownColumnType(Int32),
+    NaNParameter(UInt32),
     NotUtf8(UInt32),
     InteriorNul(UInt64),
     TooLong,
@@ -168,6 +192,10 @@ impl Display for Error {
                 }
             },
             NullColumn(column) => "column {column} is NULL".fmt(&w),
+            ColumnType(column, expected, actual) => "column {column} expects {expected}, got {actual}".fmt(&w),
+            ColumnCount(expected, actual) => "record expects {expected} columns, got {actual}".fmt(&w),
+            UnknownColumnType(code) => "unknown SQLite column type {code}".fmt(&w),
+            NaNParameter(parameter) => "parameter {parameter} is NaN, which SQLite would convert to NULL".fmt(&w),
             NotUtf8(column) => "column {column} is not UTF-8 text".fmt(&w),
             InteriorNul(offset) => "the text holds a NUL byte at {offset}".fmt(&w),
             TooLong => "the text exceeds SQLite's 32-bit limit".fmt(&w),
@@ -194,18 +222,37 @@ fn said(text: ffi.CText) -> String[mem.SystemAllocator] {
     }
 }
 
-// A value bound separately from SQL text. The statement copies text when bound.
+impl From[mem.Oom] for Error {
+    fn from(sink source: mem.Oom) -> Error {
+        let _ = source
+        .OutOfMemory
+    }
+}
+
+impl From[Error] for Error {
+    fn from(sink source: Error) -> Error {
+        source
+    }
+}
+
+// Values bound separately from SQL text. SQLite copies text and blob bytes.
 @copyable
 pub enum Parameter {
     Text(Str),
     Integer(Int64),
+    Real(Float64),
+    Blob(mem.Slice[UInt8]),
+    Null,
 }
 
 // The operation and cleanup results are retained independently.
 @derive(Release, Debug)
 pub enum TransactionError[E: Release] {
     Begin(Error),
+    GuardStart(Error, Option[Error]),
     Body(E, Option[Error]),
+    BodyAndGuardEnd(E, Error, Option[Error]),
+    GuardEnd(Error, Option[Error]),
     Commit(Error, Option[Error]),
 }
 
@@ -418,13 +465,28 @@ impl Database {
     }
 
     // This owns one transaction over the exclusive connection loan. The
-    // callback must not issue its own transaction-control SQL. Rollback
-    // failures are preserved alongside the original operation failure.
+    // connection's authorizer refuses transaction-control SQL in the callback.
+    // Guard and rollback failures are preserved alongside the operation failure.
     pub fn transaction[T: Owned + Release, E: Owned + Release, F: inout fn(inout database: Self) -> Result[T, E] where carries()](inout self: Self, inout body: F) -> Result[T, TransactionError[E]] where carries() {
         let _ = &self.execute("BEGIN") else |error| {
             return .Err(.Begin(error))
         }
-        let value = &body(&self) else |error| {
+        let _ = &self.set_transaction_guard(enabled: true) else |error| {
+            let rollback = &self.rollback_failure()
+            return .Err(.GuardStart(error, rollback))
+        }
+        let outcome = &body(&self)
+        let _ = &self.set_transaction_guard(enabled: false) else |error| {
+            let rollback = &self.rollback_failure()
+            return match outcome {
+                Ok(value) => {
+                    value.release()
+                    .Err(.GuardEnd(error, rollback))
+                },
+                Err(body_error) => .Err(.BodyAndGuardEnd(body_error, error, rollback)),
+            }
+        }
+        let value = outcome else |error| {
             let rollback = &self.rollback_failure()
             return .Err(.Body(error, rollback))
         }
@@ -434,6 +496,21 @@ impl Database {
             return .Err(.Commit(error, rollback))
         }
         .Ok(value)
+    }
+
+    fn set_transaction_guard(inout self: Self, enabled: Bool) -> Result[(), Error] {
+        let code = sqlite_shim_guard_transaction(
+            self.handle,
+            if enabled {
+                1
+            } else {
+                0
+            },
+        )
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
     }
 
     fn rollback_failure(inout self: Self) -> Option[Error] {
@@ -476,6 +553,43 @@ impl Database {
         testing.assert_eq(count.integer(0).unwrap(), Int64(1), "failed transaction published a row")
     }
 
+    test "transaction prevents callback settlement and restores manual transactions" {
+        defer var database = Database.open_in_memory("transaction_guard").unwrap()
+        &database.execute("CREATE TABLE t (n INTEGER)").unwrap()
+        for command in ["COMMIT", "ROLLBACK", "SAVEPOINT early"] {
+            var attempt = [command] |inout connection: Database| -> Result[(), Error] where carries() {
+                &connection.execute("INSERT INTO t VALUES (4)")?
+                &connection.execute(command)
+            }
+            let refused = &database.transaction(&attempt)
+            let settled = match refused {
+                Err(Body(error, rollback)) => {
+                    let denied = match read error { Refused(code, _) => code == 23, _ => false }
+                    error.release()
+                    let clean = rollback.is_none()
+                    rollback.release()
+                    denied && clean
+                },
+                Err(error) => {
+                    error.release()
+                    false
+                },
+                Ok(_) => false,
+            }
+            testing.assert(settled, "callback transaction control was not denied and rolled back")?
+        }
+        // The guard is removed before both successful commit and rollback.
+        var success = |inout connection: Database| -> Result[(), Error] where carries() {
+            &connection.execute("INSERT INTO t VALUES (1)")
+        }
+        &database.transaction(&success).unwrap()
+        &database.execute("BEGIN; INSERT INTO t VALUES (2); COMMIT; SAVEPOINT manual; INSERT INTO t VALUES (3); RELEASE manual").unwrap()
+        defer var count = database.prepare("SELECT COUNT(*), SUM(n) FROM t").unwrap()
+        testing.assert(&count.step().unwrap(), "missing result row")?
+        testing.assert_eq(count.get[Int64](0).unwrap(), Int64(3), "a refused callback published a row")?
+        testing.assert_eq(count.get[Int64](1).unwrap(), Int64(6), "guard did not restore manual transactions")?
+    }
+
     /// Prepare and execute exactly one statement with every parameter bound.
     pub fn execute_bound[let count: UInt64](inout self: Self, sql: Str, parameters: [Parameter; count]) -> Result[(), Error] {
         defer var statement = self.prepare(sql)?
@@ -500,6 +614,22 @@ impl Database {
             &rows.push(row).settled()?
         }
         .Ok(rows)
+    }
+
+    /// Decode each result row into a record in field declaration order.
+    pub fn query_rows[T: Owned + DecodeRow, let count: UInt64](self: Self, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, mem.SystemAllocator], Error] where carries() {
+        self.query_rows_in(mem.system(), sql, parameters)
+    }
+
+    pub fn query_rows_in[A: Allocator, T: Owned + DecodeRow, let count: UInt64](self: Self, allocator: A, sql: Str, parameters: [Parameter; count]) -> Result[Vec[T, A], Error] where carries(.Ok: allocator) {
+        self.query_in(
+            allocator,
+            sql,
+            parameters,
+            |row| -> Result[T, Error] where carries() {
+                T.decode_row(row)
+            },
+        )
     }
 
     test "bound execution checks arity before running and binds mixed values" {
@@ -636,6 +766,20 @@ impl Statement {
         self.database.refused(code)
     }
 
+    fn parameter_index(parameter: UInt32) -> Result[Int32, Error] {
+        if parameter == 0 || parameter > max_int32_index {
+            return .Err(.InvalidParameter(parameter))
+        }
+        .Ok(Int32(parameter))
+    }
+
+    fn binding_result(self: Self, code: Int32) -> Result[(), Error] {
+        if code != ok {
+            return .Err(self.refused(code))
+        }
+        .Ok(())
+    }
+
     /// Bind exactly the statement's parameter count in positional order.
     pub fn bind[let count: UInt64](inout self: Self, parameters: [Parameter; count]) -> Result[(), Error] {
         let expected = UInt64(sqlite3_bind_parameter_count(self.handle))
@@ -646,6 +790,9 @@ impl Statement {
             match read parameters[index] {
                 Text(text) => &self.bind_text(UInt32(index + 1), text)?,
                 Integer(value) => &self.bind_integer(UInt32(index + 1), value)?,
+                Real(value) => &self.bind_real(UInt32(index + 1), value)?,
+                Blob(bytes) => &self.bind_blob(UInt32(index + 1), bytes)?,
+                Null => &self.bind_null(UInt32(index + 1))?,
             }
         }
         .Ok(())
@@ -654,17 +801,12 @@ impl Statement {
     // Bind `text` to the 1-based `?` or `?N` parameter at `parameter`. SQLite
     // copies the bytes before returning, including any NUL byte inside `text`.
     pub fn bind_text(inout self: Self, parameter: UInt32, text: Str) -> Result[(), Error] {
-        if parameter == 0 || parameter > max_int32_index {
-            return .Err(.InvalidParameter(parameter))
-        }
+        let index = Statement.parameter_index(parameter)?
         if text.length() > max_int32_length {
             return .Err(.TooLong)
         }
-        let code = sqlite_shim_bind_text(self.handle, Int32(parameter), ffi.bytes(text), Int32(text.length()))
-        if code != ok {
-            return .Err(self.refused(code))
-        }
-        .Ok(())
+        let code = sqlite_shim_bind_text(self.handle, index, ffi.bytes(text), Int32(text.length()))
+        self.binding_result(code)
     }
 
     test "bind_text preserves a nul byte inside the string" {
@@ -683,14 +825,36 @@ impl Statement {
 
     // Bind `value` to the 1-based parameter at `parameter`.
     pub fn bind_integer(inout self: Self, parameter: UInt32, value: Int64) -> Result[(), Error] {
-        if parameter == 0 || parameter > max_int32_index {
-            return .Err(.InvalidParameter(parameter))
+        let index = Statement.parameter_index(parameter)?
+        let code = sqlite3_bind_int64(self.handle, index, value)
+        self.binding_result(code)
+    }
+
+    /// Bind SQL NULL explicitly.
+    pub fn bind_null(inout self: Self, parameter: UInt32) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        let code = sqlite3_bind_null(self.handle, index)
+        self.binding_result(code)
+    }
+
+    /// Bind a real without silently converting NaN to SQL NULL.
+    pub fn bind_real(inout self: Self, parameter: UInt32, value: Float64) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        if value.is_nan() {
+            return .Err(.NaNParameter(parameter))
         }
-        let code = sqlite3_bind_int64(self.handle, Int32(parameter), value)
-        if code != ok {
-            return .Err(self.refused(code))
+        let code = sqlite3_bind_double(self.handle, index, value)
+        self.binding_result(code)
+    }
+
+    /// Bind binary data by length, including empty and embedded-NUL blobs.
+    pub fn bind_blob(inout self: Self, parameter: UInt32, bytes: mem.Slice[UInt8]) -> Result[(), Error] {
+        let index = Statement.parameter_index(parameter)?
+        if bytes.length() > max_int32_length {
+            return .Err(.TooLong)
         }
-        .Ok(())
+        let code = sqlite_shim_bind_blob(self.handle, index, ffi.bytes_of(bytes), Int32(bytes.length()))
+        self.binding_result(code)
     }
 
     test "binding parameter zero is refused" {
@@ -812,6 +976,74 @@ impl Statement {
             return .Err(.InvalidColumn(column))
         }
         .Ok(Int32(column))
+    }
+
+    /// The stored type of a current column, before any coercive read.
+    pub fn column_kind(self: Self, column: UInt32) -> Result[ColumnKind, Error] {
+        let index = self.current_column(column)?
+        let kind = sqlite3_column_type(self.handle, index)
+        match kind {
+            1 => .Ok(.Integer),
+            2 => .Ok(.Real),
+            3 => .Ok(.Text),
+            4 => .Ok(.Blob),
+            5 => .Ok(.Null),
+            _ => .Err(.UnknownColumnType(kind)),
+        }
+    }
+
+    fn require_kind(self: Self, column: UInt32, expected: ColumnKind) -> Result[(), Error] {
+        let actual = self.column_kind(column)?
+        if actual == .Null {
+            return .Err(.NullColumn(column))
+        }
+        if actual != expected {
+            return .Err(.ColumnType(column, expected, actual))
+        }
+        .Ok(())
+    }
+
+    /// Refuse a row whose width does not match the record's declared fields.
+    pub fn require_column_count(self: Self, expected: UInt64) -> Result[(), Error] {
+        let current = sqlite3_data_count(self.handle)
+        if current <= 0 {
+            return .Err(.NoRow)
+        }
+        let actual = UInt64(current)
+        if actual != expected {
+            return .Err(.ColumnCount(expected, actual))
+        }
+        .Ok(())
+    }
+
+    /// Decode a column through its exact storage class, without SQLite casts.
+    pub fn get[T: DecodeColumn](self: Self, column: UInt32) -> Result[T, Error] where carries() {
+        T.decode_column(self, column)
+    }
+
+    /// Copy a binary column into the caller's allocator.
+    pub fn blob_in[A: Allocator](self: Self, allocator: A, column: UInt32) -> Result[Vec[UInt8, A], Error] where carries(.Ok: allocator) {
+        self.require_kind(column, .Blob)?
+        let index = self.current_column(column)?
+        let start = sqlite_shim_column_blob(self.handle, index)
+        let length = UInt64(sqlite3_column_bytes(self.handle, index))
+        if start.is_null() && sqlite3_errcode(self.database.handle) == out_of_memory {
+            return .Err(.OutOfMemory)
+        }
+        match start.copy_bytes_in(allocator, length: length) {
+            Ok(bytes) => .Ok(bytes),
+            Err(error) => {
+                error.release()
+                .Err(.OutOfMemory)
+            },
+        }
+    }
+
+    /// Read a real column without coercing another storage class.
+    pub fn real(self: Self, column: UInt32) -> Result[Float64, Error] {
+        self.require_kind(column, .Real)?
+        let index = self.current_column(column)?
+        .Ok(sqlite3_column_double(self.handle, index))
     }
 
     // Copy the text at 0-based `column` of the current row into `allocator`,
@@ -1052,4 +1284,99 @@ fn no_row_text(sink answer: Result[String[mem.SystemAllocator], Error]) -> Bool 
             refused
         },
     }
+}
+
+// Decode an exact storage class into an owned value. Option preserves SQL NULL.
+pub trait DecodeColumn: Release {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries()
+}
+
+impl DecodeColumn for Int64 {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.require_kind(column, .Integer)?
+        row.integer(column)
+    }
+}
+
+impl DecodeColumn for Float64 {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.real(column)
+    }
+}
+
+impl DecodeColumn for String[mem.SystemAllocator] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.require_kind(column, .Text)?
+        row.text(column)
+    }
+}
+
+impl DecodeColumn for Vec[UInt8, mem.SystemAllocator] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        row.blob_in(mem.system(), column)
+    }
+}
+
+impl[T: DecodeColumn] DecodeColumn for Option[T] {
+    fn decode_column(row: Statement, column: UInt32) -> Result[Self, Error] where carries() {
+        if row.column_kind(column)? == .Null {
+            return .Ok(.None)
+        }
+        .Ok(.Some(T.decode_column(row, column)?))
+    }
+}
+
+pub trait DecodeRow: Release {
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries()
+}
+
+// Fields consume columns in declaration order. The final width check owns
+// settlement of any already decoded fields if the record does not fit.
+template impl DecodeRow where reflect.target: struct, reflect.components: DecodeColumn {
+    fn decode_row(row: Statement) -> Result[Self, Error] where carries() {
+        var columns: UInt64 = 0
+        let decoded: Self = reflect.construct(
+            reflect.product,
+            |component| {
+                defer let field: component.Type = DecodeColumn.decode_column(row, UInt32(component.ordinal))?
+                columns += 1
+                field
+            },
+            {
+                row.require_column_count(columns)?
+            },
+        )
+        .Ok(decoded)
+    }
+}
+
+@derive(Release, DecodeRow)
+struct TypedRow {
+    name: String,
+    number: Int64,
+    real: Option[Float64],
+    bytes: Vec[UInt8],
+}
+
+test "typed bound rows preserve every SQLite storage class and reject coercion" {
+    defer var database = Database.open_in_memory("typed_bound_rows").unwrap()
+    &database.execute("CREATE TABLE t (name, number, real, bytes)").unwrap()
+    let bytes: [UInt8; 3] = [0, 255, 0]
+    let empty: [UInt8; 0] = []
+    defer let nan = &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Bad"), .Integer(0), .Real(Float64(0.0) / 0.0), .Blob(empty.as_slice())])
+    testing.assert(match read nan { Err(NaNParameter(index)) => index == 3, _ => false }, "NaN silently became NULL")?
+    &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Ada"), .Integer(-7), .Real(0.5), .Blob(bytes.as_slice())]).unwrap()
+    &database.execute_bound("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [Parameter.Text("Grace"), .Integer(8), .Null, .Blob(empty.as_slice())]).unwrap()
+    defer let rows: Vec[TypedRow] = database.query_rows("SELECT name, number, real, bytes FROM t ORDER BY number", []).unwrap()
+    testing.assert_eq(rows.length(), UInt64(2), "row count")?
+    testing.assert_eq(rows[0].name.view(), "Ada", "text was changed")?
+    testing.assert_eq(rows[0].number, Int64(-7), "integer was changed")?
+    testing.assert_eq(rows[0].real, Option.Some(Float64(0.5)), "real was changed")?
+    testing.assert_eq(rows[0].bytes.as_slice(), bytes.as_slice(), "blob bytes were changed")?
+    testing.assert(rows[1].real.is_none(), "NULL did not remain absent")?
+    testing.assert_eq(rows[1].bytes.length(), UInt64(0), "empty blob was converted to NULL")?
+    defer let wrong: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, 'bad', real, bytes FROM t", [])
+    testing.assert(match read wrong { Err(ColumnType(column, expected, actual)) => column == 1 && expected == .Integer && actual == .Text, _ => false }, "typed reader silently cast text to integer")?
+    defer let wide: Result[Vec[TypedRow], Error] = database.query_rows("SELECT name, number, real, bytes, 0 FROM t", [])
+    testing.assert(match read wide { Err(ColumnCount(expected, actual)) => expected == 4 && actual == 5, _ => false }, "extra column was ignored")?
 }

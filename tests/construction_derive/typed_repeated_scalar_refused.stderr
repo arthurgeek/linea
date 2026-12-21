@@ -1,0 +1,8 @@
+error[T-Mismatch]: expected `cli.Field[T]`, found `cli.RepeatedField[UInt64]`
+ --> tests/construction_derive/typed_repeated_scalar_refused.lin:9:27
+  |
+9 |     let _ = matches.value(repeated)
+  |                           ^^^^^^^^ expected `cli.Field[T]`, found `cli.RepeatedField[UInt64]`
+ ::: std/cli/cli.lin
+L |     pub fn value[T: Parse](self: Self, field: Field[T]) -> Result[T, CliError] where carries(.Err: self, field) {
+  |                                        ----- expected because of this parameter

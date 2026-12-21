@@ -1,0 +1,19 @@
+import std.cli
+import std.text
+
+@derive(Release, Equatable, text.Parse, text.Choice)
+enum Device {
+    Metal,
+    Cpu,
+}
+
+fn main() -> UInt8 {
+    defer var cmd = cli.Command.new("probe")
+    let field = &cmd.typed_option[Device]("device", "--device").unwrap()
+    &cmd.choices(field).unwrap()
+    let args = ["--device", "metal"]
+    var cursor = cli.ArgCursor.from_slice(args.as_slice())
+    defer let matched = cmd.parse(&cursor).unwrap()
+    let _ = matched.is_help()
+    0
+}

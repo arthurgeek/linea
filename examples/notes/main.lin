@@ -8,11 +8,16 @@ fn main() -> UInt8 {
         let _ = io.eprintln("error: {error}")
         return 1
     }
+    match schema.completion_action(args) {
+        Some(status) => return status,
+        None => (),
+    }
     let invocation = CliParser.parse(schema, args) else |error| {
-        return schema.command.report(args, error)
+        return schema.report(args, error)
     }
 
     let { action, format: format_flag, config_path } = invocation
+    defer config_path.release()
 
     if match read action { Help(_) => true, _ => false } {
         defer action.release()
@@ -28,7 +33,11 @@ fn main() -> UInt8 {
     }
 
     // Load configuration
-    defer let config = Config.load_or_default(config_path) else |err| {
+    let config_view: Option[fs.Path] = match read config_path {
+        Some(path) => .Some(path.view()),
+        None => .None,
+    }
+    defer let config = Config.load_or_default(config_view) else |err| {
         action.release()
         let _ = io.eprintln("error: {err}")
         return 1
@@ -155,6 +164,14 @@ fn print_rendered[E: Debug + Release](sink rendered: Result[String, E], newline:
         let _ = io.eprintln("error: failed to render notes: {error:?}")
         return 1
     }
-    let printed = if newline { io.println(text.view()) } else { io.print(text.view()) }
-    if printed.is_err() { 1 } else { 0 }
+    let printed = if newline {
+        io.println(text.view())
+    } else {
+        io.print(text.view())
+    }
+    if printed.is_err() {
+        1
+    } else {
+        0
+    }
 }

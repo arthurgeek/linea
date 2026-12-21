@@ -50,6 +50,46 @@ template impl Parse where
     }
 }
 
+// Payload-free enum choices expose stable canonical text without reflection at runtime.
+pub trait Choice {
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] where carries()
+}
+
+template impl Choice where
+    reflect.target: enum,
+{
+    fn choice_at(index: UInt64) -> Option[(Str, Self)] {
+        for variant in reflect.sum.cases {
+            if index == variant.ordinal {
+                return .Some((variant.lower_name, variant.value))
+            }
+        }
+        .None
+    }
+}
+
+template impl Parse where
+    reflect.target: enum,
+{
+    fn parse(text: Str) -> Result[Self, ParseError] {
+        var selected: Option[UInt64] = .None
+        for variant in reflect.sum.cases {
+            if text.equals_ascii_folded(variant.lower_name) {
+                if selected.is_some() {
+                    return .Err(.Syntax(0))
+                }
+                selected = .Some(variant.ordinal)
+            }
+        }
+        for variant in reflect.sum.cases {
+            if selected == .Some(variant.ordinal) {
+                return .Ok(variant.value)
+            }
+        }
+        .Err(.Syntax(0))
+    }
+}
+
 // A Decimal is the magnitude of a parsed integer and whether it was negative.
 struct Decimal {
     magnitude: UInt64,

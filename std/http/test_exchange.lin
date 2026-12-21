@@ -14,6 +14,7 @@ import std.testing
 // responses a handler builds for them, live in the arena, so they are read
 // before the exchange is released, and a test releases it with `defer`.
 @opaque
+@derive(Release)
 struct TestExchange[P: Allocator = mem.SystemAllocator] {
     arena: mem.Arena[P],
     limits: Limits,
@@ -144,18 +145,12 @@ impl[P: Allocator] TestExchange[P] {
     }
 }
 
-impl[P: Allocator] Release for TestExchange[P] {
-    fn release(sink self: Self) {
-        let TestExchange { arena, limits: _ } = self
-        arena.release()
-    }
-}
-
 // A `TestRequest` is a request a client sent, built by `TestExchange.request`:
 // the request a handler reads and the body it reads from, both in the
 // exchange's arena. It is released with `defer` like the body `serve`
 // releases once the response has been written.
 @(opaque, linear)
+@derive(Release)
 struct TestRequest[P: Allocator = mem.SystemAllocator] {
     message: Message[P],
     body: RequestBody[P],
@@ -251,13 +246,6 @@ impl[P: Allocator] TestRequest[P] {
         let response = &sent.send(&router).unwrap()
         testing.assert_ok_eq(response.text(), "hello", "the handler read another body")?
         .Ok(())
-    }
-}
-
-impl[P: Allocator] Release for TestRequest[P] {
-    fn release(sink self: Self) {
-        let TestRequest { message: _, body, limits: _ } = self
-        body.release()
     }
 }
 

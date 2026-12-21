@@ -2097,7 +2097,7 @@ fn send_chunk(inout link: Link, count: UInt64, bytes: mem.Slice[UInt8]) -> Resul
     }
     rest = count
     for at in 0..digits {
-        line[digits - 1 - at] = hex_digit_byte(UInt8(rest % 16))
+        line[digits - 1 - at] = strings.hex_digit_byte(UInt8(rest % 16)).unwrap()
         rest = rest / 16
     }
     line[digits] = 13
@@ -2109,21 +2109,6 @@ fn send_chunk(inout link: Link, count: UInt64, bytes: mem.Slice[UInt8]) -> Resul
             Err(error) => return .Err(.Io(error)),
         }
     }
-    .Ok(())
-}
-
-// The ASCII byte of a hexadecimal digit, lowercase.
-fn hex_digit_byte(value: UInt8) -> UInt8 {
-    if value < 10 {
-        48 + value
-    } else {
-        87 + value
-    }
-}
-
-test "a hexadecimal digit is its lowercase ASCII byte" {
-    testing.assert_eq(hex_digit_byte(0), UInt8(48), "zero changed")?
-    testing.assert_eq(hex_digit_byte(15), UInt8(102), "f changed")?
     .Ok(())
 }
 

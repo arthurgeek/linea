@@ -114,12 +114,13 @@ true of a different implementation.
 | [0144](0144-context-selects-single-payload-enum-constructor-values.md) | Context selects single-payload enum constructor values | Accepted; extends 0128 and 0132 |
 | [0069](0069-a-view-is-a-value-rooted-at-a-place.md) | A view is a value rooted at a place | Superseded by 0123 |
 | [0070](0070-explicit-failure-is-acknowledged.md) | Explicit failure is acknowledged | Accepted |
-| [0071](0071-a-failure-may-leave-through-the-entry-point.md) | A failure may leave through the entry point | Accepted; extends 0024 |
+| [0071](0071-a-failure-may-leave-through-the-entry-point.md) | A failure may leave through the entry point | Accepted; extends 0024; refined by 0432 |
+| [0432](0432-generated-failure-reporting-settles-owned-errors.md) | Generated failure reporting settles owned errors | Accepted; refines 0071 |
 | [0072](0072-a-declaration-only-generated-code-calls-is-named-by-its-module.md) | A declaration only generated code calls is named by its module | Accepted; refines 0060, refined by 0106 |
 | [0073](0073-a-scope-exit-names-a-stretch-of-the-live-stack.md) | A scope exit names a stretch of the live stack | Accepted; refines 0066 |
 | [0074](0074-a-module-is-emitted-as-several-compilation-units.md) | A module is emitted as several compilation units | Superseded by 0094 |
 | [0075](0075-a-program-root-is-a-directory-holding-a-manifest.md) | A program root is a directory holding a manifest | Accepted; command-line-file clause superseded by 0171; extended by 0227 and 0280 |
-| [0421](0421-cli-completions-reuse-command-parsing.md) | Shell completion reuses command parsing | Accepted |
+| [0421](0421-cli-completions-reuse-command-parsing.md) | Shell completion reuses command parsing | Accepted; extended by 0428 |
 | [0061](0061-an-array-is-a-value-of-a-fixed-size-type.md) | An array is a value of a fixed-size type | Accepted; extended by 0083, 0137, 0149, 0166, 0172, 0198, 0207, 0307 and 0311 |
 | [0311](0311-numeric-arrays-apply-scalar-arithmetic-elementwise.md) | Numeric arrays apply scalar arithmetic elementwise | Accepted; extends 0020 and 0061 |
 | [0314](0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md) | Fixed matrices have nominal arithmetic and ordered products | Accepted |
@@ -209,7 +210,7 @@ true of a different implementation.
 | [0109](0109-text-io-and-formatting-have-separate-modules.md) | Text, I/O and formatting have separate modules | Accepted |
 | [0110](0110-a-trait-reference-may-be-qualified.md) | A trait reference may be qualified | Accepted; supersedes ADR 0080's bare trait-slot clause |
 | [0112](0112-comparable-carries-equality-compatible-order.md) | Comparable carries an equality-compatible order | Accepted; extends 0082 |
-| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274 |
+| [0113](0113-structural-derivation-is-library-defined-source.md) | Structural derivation is library-defined source | Accepted; extends 0035, 0045, 0049 and 0093; extended by 0138, 0145, 0209, 0258 and 0419; partially superseded by 0142 and 0274; one-template clause superseded by 0424 |
 | [0258](0258-a-template-decides-what-its-descriptors-settle.md) | A template decides what its descriptors settle | Accepted; extends 0113 |
 | [0261](0261-an-owning-task-holds-nothing-that-waits.md) | An owning task holds nothing that waits | Accepted; supersedes the owning-task clause of 0250 §9 and the `Owned` job clause of 0253 §4; extends 0250 §5 |
 | [0145](0145-closed-attributes-attach-ordinary-derive-requests.md) | Closed attributes attach ordinary derive requests | Accepted; extends 0056 and 0113; extended by 0209 and 0303; generic constraint clause superseded by 0165; standalone-derive clauses superseded by 0303 |
@@ -267,9 +268,12 @@ true of a different implementation.
 | [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
-| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419 and 0422; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303 |
-| [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142 |
-| [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142 |
+| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422 and 0425; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
+| [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
+| [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
+| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422 |
+| [0425](0425-type-only-sum-cases-expand-without-a-subject.md) | Type-only sum cases expand without a subject | Accepted; extends 0142 and 0419; extended by 0428 and 0430 |
+| [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
 | [0146](0146-payload-free-variants-are-constant-expressions.md) | Payload-free variants are constant expressions | Accepted; extends 0020, 0059 and 0127; refines 0033 and 0077 |
 | [0157](0157-a-newtype-built-from-a-constant-is-a-constant-expression.md) | A newtype built from a constant is a constant expression | Accepted; extends 0020, 0127 and 0140 |
@@ -323,7 +327,10 @@ ones most likely to be superseded as the compiler grows.
 
 | # | Decision | Status |
 | --- | --- | --- |
-| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted |
+| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted; extended by 0426 |
+| [0426](0426-typed-sql-rows-preserve-storage-classes.md) | Typed SQL rows preserve their storage classes | Accepted; extends 0412 |
+| [0427](0427-local-html-paths-and-line-ending-normalization.md) | Local HTML paths and line ending normalization carry explicit contracts | Accepted |
+| [0429](0429-owned-native-paths-preserve-validated-bytes.md) | Owned native paths preserve validated bytes | Accepted; extends 0414, 0423 and 0428 |
 | [0413](0413-validated-gregorian-dates-own-calendar-arithmetic.md) | Validated Gregorian dates own calendar arithmetic | Accepted |
 | [0002](0002-project-structure.md) | Compiler lives under `src/`, one directory per pass | Accepted |
 | [0004](0004-soa-token-representation.md) | Tokens are stored SoA as `{ tag, span }` | Accepted |
@@ -423,7 +430,11 @@ ones most likely to be superseded as the compiler grows.
 | [0204](0204-mir-verification-re-derives-storage-safety.md) | MIR verification re-derives the storage safety ownership promised | Accepted; extends 0049 and 0050; extended by 0246 |
 | [0257](0257-the-driver-keeps-the-checked-standard-library-on-disk.md) | The driver keeps the checked standard library on disk | Accepted |
 | [0296](0296-a-command-answers-main-for-a-mistake-and-for-help.md) | A command answers `main` for a mistake and for help | Accepted |
-| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted |
+| [0414](0414-typed-command-fields-share-one-parser.md) | Typed command fields share one parser | Accepted; extended by 0423, 0428, 0429 and 0431 |
+| [0423](0423-derived-argument-records-share-typed-command-schema.md) | Derived argument records share the typed command schema | Accepted; extends 0414 and 0419; extended by 0428, 0429 and 0431 |
+| [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
+| [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
+| [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431 |
 
 ## Open questions
 

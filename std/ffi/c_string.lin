@@ -7,6 +7,7 @@ use mem.Lender
 // Text copied into storage of its own with a NUL after it, which is what a C
 // function taking a `const char *` reads. `text()` lends it to C.
 @opaque
+@derive(Release)
 struct CString[A: Allocator = mem.SystemAllocator] {
     bytes: mem.Buffer[A],
 }
@@ -77,12 +78,5 @@ impl[A: Allocator] CString[A] {
         defer let copied = held.text().to_owned().unwrap()
         testing.assert_eq(copied.view(), "Grace", "the lent text read back differently")?
         .Ok(())
-    }
-}
-
-impl[A: Allocator] Release for CString[A] {
-    fn release(sink self: Self) {
-        let CString { bytes: bytes } = self
-        bytes.release()
     }
 }

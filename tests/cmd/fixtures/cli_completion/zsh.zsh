@@ -35,7 +35,7 @@ received=()
 attached=
 files=
 _linea_complete
-test "$attached" = 9 && test "$files" = yes
+test "$attached" = --device= && test "$files" = yes
 words=(probe --device=cpu --device me)
 CURRENT=4
 PREFIX=me
@@ -43,3 +43,25 @@ received=()
 files=
 _linea_complete
 test "${#received[@]}" = 0 && test -z "$files"
+
+words=(probe --mode=me)
+CURRENT=2
+PREFIX=--mode=me
+received=()
+attached=
+files=
+_linea_complete
+test "$attached" = --mode= && test "${received[*]}" = metal && test -z "$files"
+words=(probe -qmvu)
+CURRENT=2
+PREFIX=-qmvu
+received=()
+attached=
+_linea_complete
+test "$attached" = -qm && test "${received[*]}" = vulkan
+words=(probe '"two words"' --mode m)
+CURRENT=4
+PREFIX=m
+received=()
+_linea_complete
+test "${received[*]}" = metal

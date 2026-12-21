@@ -90,10 +90,10 @@ error[M-Dependency]: the manifest of `sqlite` grants it `extern`, and this entry
   |                     ^^^^^^^^ write `"extern": true` in this entry to trust the signatures it declares
 ```
 
-Two small helpers in `examples/guest-book/sqlite/shim.c` bridge C idioms that
+Small helpers in `examples/guest-book/sqlite/shim.c` bridge C idioms that
 do not cross an `extern fn` signature directly: `SQLITE_TRANSIENT` is `(void
 (*)(void *))-1`, a sentinel function pointer that asks SQLite to copy bound
-text before returning; and `sqlite3_prepare_v2` reports uncompiled trailing SQL
+text and blobs before returning; and `sqlite3_prepare_v2` reports uncompiled trailing SQL
 through a `const char **` tail pointer, which the shim turns into a byte count.
 
 Inside `examples/guest-book/sqlite/sqlite.lin`, the C pointers `sqlite3 *` and
@@ -198,7 +198,10 @@ write `defer var statement` and let the statement finish on every return path.
 The SQLite wrapper also offers `execute_bound` to check the exact parameter
 count and execute a statement, and `query` to bind parameters, decode each
 owned row, and release all partially decoded rows if a later step fails.
-The application supplies its domain decoder:
+For ordinary records, `@derive(sqlite.DecodeRow)` and `query_rows` check the
+stored types and record width. A nullable field uses `Option[T]`. The
+application supplies its own domain decoder here, which also checks the
+supported range of a timestamp:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
@@ -207,9 +210,9 @@ The application supplies its domain decoder:
 // three move into the returned `Entry`. Out-of-range timestamps return
 // `BookError.InvalidTimestamp` rather than fabricating a current time.
 fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
-    defer let name = select.text(0)?
-    defer let message = select.text(1)?
-    let seconds = select.integer(2)?
+    defer let name = select.get[String](0)?
+    defer let message = select.get[String](1)?
+    let seconds = select.get[Int64](2)?
     let signed = time.Timestamp.from_unix(seconds, 0) else {
         return .Err(.InvalidTimestamp(seconds))
     }
@@ -217,7 +220,13 @@ fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
 }
 ```
 
-and in `Book.newest`:
+The wrapper's `transaction` operation also owns commit and rollback around a
+callback. While a callback has the connection loan, its authorizer refuses
+transaction-control and savepoint SQL. The authorizer is removed before
+settlement, so manual transaction operations outside the wrapper remain
+available. A single signature is already one atomic INSERT.
+
+The query uses that decoder in `Book.newest`:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
@@ -247,6 +256,10 @@ error value outlives the statement and connection:
 pub enum Error {
     Refused(Int32, String[mem.SystemAllocator]),
     NullColumn(UInt32),
+    ColumnType(UInt32, ColumnKind, ColumnKind),
+    ColumnCount(UInt64, UInt64),
+    UnknownColumnType(Int32),
+    NaNParameter(UInt32),
     NotUtf8(UInt32),
     InteriorNul(UInt64),
     TooLong,
@@ -307,7 +320,7 @@ CREATE TABLE IF NOT EXISTS entries (
 In `examples/guest-book/page/page.lin`, the HTML templates `templates/page.html`
 and `templates/entry.html` are embedded the same way. Placeholders are written
 `{{name}}` with double braces so the CSS rules in `page.html` keep their single
-braces. Each field passed to `fill` is tagged as `Text`, `Timestamp`, or `Entries`,
+braces. Each field passed to `fill` is tagged as `Text`, `Path`, `Timestamp`, or `Entries`,
 and `Page` implements `Display` so `http.html(request, Page { ... })` streams
 the entire page and all entries in a single pass:
 
@@ -316,6 +329,7 @@ the entire page and all entries in a single pass:
 // What replaces a `{{field}}` placeholder in a template:
 // - `Text` is text a visitor wrote, a cookie, or a SQLite column; `fill` writes
 //   it through `html.escape`, so `<`, `>`, `&`, `"` and `'` become entities.
+// - `Path` is a checked local URL written safely into a quoted attribute.
 // - `Timestamp` is a UTC timestamp, formatted directly as RFC 3339.
 // - `Entries` is the slice of guest-book signatures; `fill` expands each row
 //   through `entry_template` directly into the writer, with every column
@@ -323,6 +337,7 @@ the entire page and all entries in a single pass:
 @(copyable, derive(Debug))
 enum Value {
     Text(Str),
+    Path(html.LocalPath),
     Timestamp(time.Timestamp),
     Entries(Slice[Entry]),
 }
@@ -355,6 +370,7 @@ fn fill[W: Writer](inout w: W, template: Str, fields: [Field; 3]) -> Result[(), 
                 found = true
                 match read field.value {
                     Text(text) => html.escape(&w, text)?,
+                    Path(path) => path.fmt(&w)?,
                     Timestamp(stamp) => stamp.fmt(&w)?,
                     Entries(entries) => for read entry in entries {
                         fill(
@@ -391,7 +407,7 @@ itself:
 // `Display` without building an intermediate `entries` string.
 @(copyable, derive(Debug))
 pub struct Page {
-    action: Str,
+    action: html.LocalPath,
     name: Str,
     entries: Slice[Entry],
 }
@@ -402,7 +418,7 @@ impl Display for Page {
             &w,
             page_template,
             [
-                Field { name = "action", value = .Text(copy(self.action)) },
+                Field { name = "action", value = .Path(copy(self.action)) },
                 Field { name = "name", value = .Text(copy(self.name)) },
                 Field { name = "entries", value = .Entries(copy(self.entries)) },
             ],
@@ -411,9 +427,10 @@ impl Display for Page {
 }
 ```
 
-Every visitor string — the name, the message, the timestamp read from SQLite,
-and the remembered `name` cookie — reaches `fill` as `Text`, so `html.escape`
-escapes it.
+The name, message and remembered `name` cookie reach `fill` as `Text`, with
+`html.escape` applying the quoted attribute and text rules. Timestamps use the
+UTC formatter. The action has the checked `html.LocalPath` type for a quoted
+URL attribute.
 
 ## One system-thread database owner
 
@@ -752,7 +769,7 @@ message comes from a `<textarea>`, so its line breaks and tabs are kept, and
 the page shows them with `white-space: pre-wrap`. Bidirectional controls such
 as U+202E, which would make a name display reversed, are refused in both. A
 browser sends each line break as CRLF but its `maxlength` counts it once, so
-`with_lf_line_breaks` turns every CRLF and lone CR into LF before the message
+`Str.normalized_lf_in` turns every CRLF and lone CR into LF before the message
 is counted and stored:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
@@ -760,7 +777,7 @@ is counted and stored:
 // Whether `text` holds a character that does not belong in a signature. A
 // name is one line, so it holds no control character. A message comes from a
 // `<textarea>`, whose tabs and line breaks are kept: `\t` and `\n` are allowed
-// there, after `with_lf_line_breaks` has turned every CR into LF. Refused in
+// there, after line ending normalization has turned every CR into LF. Refused in
 // both are the C0 controls below U+0020, DEL (U+007F), the C1 controls U+0080
 // to U+009F, the line and paragraph separators U+2028 and U+2029, the
 // bidirectional controls U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069,
@@ -781,30 +798,6 @@ fn holds_disallowed_character(text: Str, keeps_line_breaks: Bool) -> Bool {
     false
 }
 
-// A browser sends each line break in a `<textarea>` as CRLF, and the form's
-// `maxlength` counts it as one character. `with_lf_line_breaks` writes every
-// CRLF, and every lone CR, as LF, so a message is counted and stored with one
-// character per line break.
-fn with_lf_line_breaks[A: Allocator](allocator: A, text: Str) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
-    defer var written = String.new_in(allocator)
-    var start: UInt64 = 0
-    var at: UInt64 = 0
-    while at < text.length() {
-        if text.byte(at).unwrap() == 13 {
-            &written.append(text.slice(start, at).unwrap())?
-            &written.append("\n")?
-            at += 1
-            if at < text.length() && text.byte(at).unwrap() == 10 {
-                at += 1
-            }
-            start = at
-        } else {
-            at += 1
-        }
-    }
-    &written.append(text.slice(start, text.length()).unwrap())?
-    .Ok(written)
-}
 ```
 
 `sign` itself reads:
@@ -816,7 +809,7 @@ fn sign(inout ctx: Ctx, form: http.Form[Signature], request: http.Request) -> Re
         return .Err(http.error(request, .Forbidden, "a signature is accepted only from this guest book's own page"))
     }
     let name = form.value.name.trim_ascii()
-    let message_text = with_lf_line_breaks(request.allocator(), form.value.message.trim_ascii())?
+    let message_text = form.value.message.trim_ascii().normalized_lf_in(request.allocator())?
     let message = message_text.view()
     if name.length() == 0 || message.length() == 0 {
         return .Err(http.error(request, .UnprocessableContent, "a signature needs a name and a message"))
@@ -897,23 +890,17 @@ fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteErro
 
 
 The serving factory carries its captured client's dependency into every handler.
-`listen_and_serve` joins the workers before `Store` is released:
+`listen_and_serve` joins the workers before `Store` is released. The argument
+record derives `cli.Arguments` with one required UInt16 port, supplying generated
+help and usage through the standard argument parser:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
 fn main() -> UInt8 {
-    let port_arg = env.args().at(1) else {
-        io.eprintln("usage: guest-book PORT")
-        return 64
+    defer let options = cli.read_arguments[Options]("guest-book", "Serve a guest book stored in SQLite.") else |status| {
+        return status
     }
-    if env.args().count() > 2 {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
-    let port = port_arg.parse[UInt16]() else |_| {
-        io.eprintln("usage: guest-book PORT")
-        return 64
-    }
+    let port = options.port.value
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
     // Client sockets and readiness registrations need two descriptors each.

@@ -1,7 +1,8 @@
 // Set one key in a key=value configuration file and save the file atomically.
 // Parsed entries borrow slices of the input text, while the rendered file owns
 // its bytes and so stays valid after the input is released.
-import std.env
+import std.cli
+import std.cli.path
 import std.fs
 import std.io
 import std.mem
@@ -238,8 +239,41 @@ enum ConfigFailure {
     Save(fs.FsFailure),
 }
 
+@derive(Release, cli.Arguments)
+struct Options {
+    /// Read configuration from stdin; requires a value.
+    stdin: cli.Switch,
+    /// Configuration file to publish.
+    path: path.RequiredPositional,
+    /// Setting to replace.
+    key: cli.RequiredTextPositional,
+    /// Replacement value, or prompt if omitted.
+    value: cli.OptionalTextPositional,
+}
+
+fn argument_error(_phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
+    report(match read error {
+        NotText(_) => .ArgumentEncoding,
+        Allocation(_) => .Arguments,
+        _ => .Usage,
+    })
+    1
+}
+
 fn main() -> UInt8 {
-    match edit_configuration() {
+    defer let options = cli.read_arguments[Options]("config_editor", "Rewrite normalized key=value lines atomically.", report_error: .Some(argument_error)) else |status| {
+        return status
+    }
+    let batch = options.stdin.value
+    let replacement: Option[Str] = match read options.value.value {
+        Some(value) => .Some(value.view()),
+        None => .None,
+    }
+    if batch && replacement.is_none() {
+        report(.Usage)
+        return 1
+    }
+    match edit_configuration(options.path.value.view(), options.key.value.view(), replacement: replacement, batch: batch) {
         Ok(_) => 0,
         Err(failure) => {
             report(failure)
@@ -275,25 +309,7 @@ fn report(sink failure: ConfigFailure) {
     }
 }
 
-fn edit_configuration() -> Result[(), ConfigFailure] {
-    let args = env.args()
-    let batch = args.at(1) == .Some("--stdin")
-    // Skip the executable name and, in batch mode, the --stdin flag.
-    let first: UInt64 = if batch {
-        2
-    } else {
-        1
-    }
-    // Require path and key; a third argument supplies the value and is mandatory in batch mode.
-    if args.count() < first + 2 || args.count() > first + 3 || (batch && args.count() != first + 3) {
-        return .Err(.Usage)
-    }
-    let path = fs.Path.from_arg(args, first) else {
-        return .Err(.Arguments)
-    }
-    let key = args.at(first + 1) else {
-        return .Err(.ArgumentEncoding)
-    }
+fn edit_configuration(path: fs.Path, key: Str, replacement: Option[Str], batch: Bool) -> Result[(), ConfigFailure] {
     if key.length() == 0 || key.trim_ascii() != key || key.starts_with("#") || key.find("=").is_some() || key.find("\n").is_some() || key.find("\r").is_some() {
         return .Err(.Key)
     }
@@ -308,26 +324,26 @@ fn edit_configuration() -> Result[(), ConfigFailure] {
         fs.read_text(path, max_bytes: max_config_bytes)?
     }
     defer let entries = parse(input.view())?
-    defer let value = if args.count() == first + 3 {
-        let given = args.at(first + 2) else {
-            return .Err(.ArgumentEncoding)
-        }
-        if given.length() > max_value_bytes {
-            return .Err(.ValueLimit)
-        }
-        // `map_err` replaces the allocation failure with this step's own
-        // variant, which `?` returns.
-        given.to_owned().map_err(|sink _| ConfigFailure.ValueAllocation)?
-    } else {
-        var reader = io.BufferedReader.open(capacity: input_capacity, reader: io.stdin()) else |_| {
-            return .Err(.PromptBuffer)
-        }
-        let answer = io.prompt(&reader, message: "new value: ", max_bytes: max_value_bytes)
-        let _ = reader.abandon()
-        let answered = answer? else {
-            return .Err(.NoValue)
-        }
-        answered
+    defer let value = match read replacement {
+        Some(given) => {
+            if given.length() > max_value_bytes {
+                return .Err(.ValueLimit)
+            }
+            // `map_err` replaces the allocation failure with this step's own
+            // variant, which `?` returns.
+            given.to_owned().map_err(|sink _| ConfigFailure.ValueAllocation)?
+        },
+        None => {
+            var reader = io.BufferedReader.open(capacity: input_capacity, reader: io.stdin()) else |_| {
+                return .Err(.PromptBuffer)
+            }
+            let answer = io.prompt(&reader, message: "new value: ", max_bytes: max_value_bytes)
+            let _ = reader.abandon()
+            let answered = answer? else {
+                return .Err(.NoValue)
+            }
+            answered
+        },
     }
     let chosen = value.view()
     if chosen.trim_ascii() != chosen || chosen.find("\n").is_some() || chosen.find("\r").is_some() {

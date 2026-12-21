@@ -15,34 +15,53 @@ import std.env
 import std.http
 import std.io
 
-// `Options` holds what the command line asked for.
-@derive(Release)
+struct DefaultApi {}
+
+impl cli.ArgumentDefault[Str] for DefaultApi {
+    fn argument_default() -> Str where carries() {
+        "https://api.github.com"
+    }
+}
+
+struct DefaultPages {}
+
+impl cli.ArgumentDefault[UInt64] for DefaultPages {
+    fn argument_default() -> UInt64 where carries() {
+        10
+    }
+}
+
+@derive(Release, cli.Arguments)
 struct Options {
-    repo: String,
-    api: String,
-    pages: UInt64,
+    /// the repository, as owner/name
+    repo: cli.RequiredTextPositional,
+    /// the API's address
+    api: cli.DefaultTextOption[DefaultApi],
+    /// the most pages of 100 issues to fetch
+    pages: cli.DefaultOption[UInt64, DefaultPages],
 }
 
 fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
+    defer let options = cli.read_arguments[Options]("github-issues", "List a GitHub repository's open issues") else |status| {
         return status
     }
+    let api = options.api.value.view().trim_ascii()
+    let repo = options.repo.value.view()
     // A client keeps the connection to the API open between pages, so every
     // page after the first is fetched without connecting again.
     var client = http.Client.new()
     let token = env.variable("GITHUB_TOKEN")
     // Over plain `http` the token crosses the network unencrypted, where
     // anyone between here and the server can read it.
-    if token.is_some() && options.api.view().starts_with("http://") {
-        io.eprintln("warning: GITHUB_TOKEN is sent unencrypted to {options.api.view()}")
+    if token.is_some() && api.starts_with("http://") {
+        io.eprintln("warning: GITHUB_TOKEN is sent unencrypted to {api}")
     }
-    let fetched = fetch_open_issues(&client, options.api.view(), options.repo.view(), token, options.pages)
+    let fetched = fetch_open_issues(&client, api, repo, token, options.pages.value)
     client.release()
-    let report = match fetched {
+    defer let report = match fetched {
         Ok(report) => report,
         Err(error) => {
             io.eprintln("error: {error}")
-            options.release()
             return 1
         },
     }
@@ -52,45 +71,20 @@ fn main() -> UInt8 {
         } else {
             "issue"
         }
-        io.println("#{issue.number} {issue.title.view()} ({kind} by {issue.author.view()})").unwrap()
+        if io.println("#{issue.number} {issue.title.view()} ({kind} by {issue.author.view()})").is_err() {
+            return 1
+        }
     }
-    io.println("{report.issues.length()} open in {options.repo.view()}, {report.pages} pages").unwrap()
+    if io.println("{report.issues.length()} open in {repo}, {report.pages} pages").is_err() {
+        return 1
+    }
     match read report.remaining {
-        Some(remaining) => io.println("{remaining} requests left in this rate-limit window").unwrap(),
+        Some(remaining) => {
+            if io.println("{remaining} requests left in this rate-limit window").is_err() {
+                return 1
+            }
+        },
         None => {},
     }
-    report.release()
-    options.release()
     0
-}
-
-// Read the repository, the API's address and the page limit from the
-// command line, or answer the exit status for a usage mistake or `--help`.
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("github-issues", "List a GitHub repository's open issues")
-    &cmd.positional("repo", "the repository, as owner/name")
-    &cmd.option("api", "--api", "the API's address (default https://api.github.com)")
-    &cmd.option("pages", "--pages", "the most pages of 100 issues to fetch (default 10)")
-    defer let matches = cmd.parse_args(args) else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    if matches.is_help() {
-        return .Err(cmd.print_help(borrow matches))
-    }
-    let repo = matches.required_positional("repo") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    let pages: Option[UInt64] = matches.get_optional("pages") else |error| {
-        return .Err(cmd.report(args, error))
-    }
-    let api = matches.option("api").unwrap_or("https://api.github.com")
-    defer let owned_repo = repo.to_owned() else |_| {
-        io.eprintln("github-issues: cannot allocate repository")
-        return .Err(1)
-    }
-    let owned_api = api.trim_ascii().to_owned() else |_| {
-        io.eprintln("github-issues: cannot allocate API address")
-        return .Err(1)
-    }
-    .Ok(.{ repo = owned_repo, api = owned_api, pages = pages.unwrap_or(10) })
 }

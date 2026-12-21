@@ -4,6 +4,8 @@ import std.json
 import std.mem
 import std.testing
 
+use mem.Lender
+
 // `Matching` encodes the notes that pass a status and a tag filter as one
 // JSON array. Each note writes itself with the `json.Encode` it derives.
 struct Matching {
@@ -74,12 +76,7 @@ impl TableFormatter {
                 if title_len > max_title_len {
                     max_title_len = title_len
                 }
-                var temp_id = note.id
-                var digits: UInt64 = 1
-                while temp_id >= 10 {
-                    digits += 1
-                    temp_id = temp_id / 10
-                }
+                let digits = fmt.decimal_digits(note.id)
                 if digits > max_id_digits {
                     max_id_digits = digits
                 }
@@ -150,6 +147,11 @@ impl TableFormatter {
         let expected = "18446744073709551615  [open]  normal    café              "
         testing.assert(rendered.view().find(expected).is_some(), "wide ID or scalar title padding changed")?
         testing.assert(rendered.view().find("é                ").is_some(), "combining scalar padding changed")?
+        defer let counting = testing.TestAllocator.open(mem.system()).unwrap()
+        defer var recorder = testing.Recorder.of_in(counting.handle(), 512).unwrap()
+        TableFormatter.write_table(&recorder, notes.as_slice()).unwrap()
+        testing.assert(recorder.holds(rendered.view()), "preallocated writer changed the table")?
+        testing.assert_eq(counting.attempts(), UInt64(1), "table rendering grew its preallocated output")?
         var refusing = TableTestWriter { remaining = 2 }
         testing.assert_eq(TableFormatter.write_table(&refusing, notes.as_slice()), .Err(UInt8(73)), "the table lost its writer error")?
         .Ok(())
@@ -182,7 +184,6 @@ impl TableFormatter {
         .Ok(())
     }
 }
-
 
 // A writer that accepts a prefix and refuses the next write.
 struct TableTestWriter {

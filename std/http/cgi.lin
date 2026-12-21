@@ -631,16 +631,10 @@ fn observe_unanswered[H: Observer](inout handler: H, status: Status, sink wrote:
 }
 
 // A test reads a CGI answer as text.
+@derive(Release)
 struct CgiAnswer {
     outcome: Result[(), CgiError],
     written: String,
-}
-
-impl Release for CgiAnswer {
-    fn release(sink self: Self) {
-        let CgiAnswer { outcome: _, written } = self
-        written.release()
-    }
 }
 
 // `Recording` keeps the text a test's answer recorded.

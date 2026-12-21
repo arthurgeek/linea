@@ -22,6 +22,7 @@ const Tag = @import("../lexer/token.zig").Tag;
 const FileId = @import("../support/source.zig").FileId;
 const Span = @import("../support/span.zig").Span;
 const resolve = @import("../sema/resolve.zig");
+const reflection = @import("../sema/reflection.zig");
 const Resolution = resolve.Resolution;
 const BindingId = resolve.BindingId;
 const ScopeId = resolve.ScopeId;
@@ -299,7 +300,7 @@ pub fn atOffset(
         return afterADot(gpa, program, res, typing, cursors, file, offset, encoding, sel, from, snippets);
     }
 
-    if (try recipeTypeSelectionAt(gpa, program, res, cursors, file, offset)) {
+    if (try componentTypeSelectionAt(gpa, program, res, cursors, file, offset)) {
         var offered: std.ArrayList(Item) = .empty;
         errdefer {
             for (offered.items) |item| gpa.free(item.label);
@@ -831,14 +832,6 @@ fn reflectionSelectionNamed(ast: *const Ast, id: ExprId, name: []const u8) bool 
     return ast.exprTag(ast.withoutGroups(ast.unaryOperand(id))) == .reflection_root;
 }
 
-fn reflectedSequence(ast: *const Ast, id: ExprId) bool {
-    const sequence = ast.withoutGroups(id);
-    if (reflectionSelectionNamed(ast, sequence, "components")) return true;
-    if (ast.exprTag(sequence) != .field or
-        !std.mem.eql(u8, ast.tokenText(ast.exprMain(sequence)), "reversed")) return false;
-    return reflectionSelectionNamed(ast, ast.withoutGroups(ast.unaryOperand(sequence)), "components");
-}
-
 fn spanContains(span: Span, offset: u32) bool {
     return offset >= span.start and offset <= span.end;
 }
@@ -847,7 +840,10 @@ const ReflectionCompletionContext = struct {
     in_template: bool = false,
     target_shape: ?node.TemplateRequirement.TargetShape = null,
     active_case: bool = false,
+    static_case: bool = false,
+    static_case_binder: bool = false,
     component_binder: bool = false,
+    product_binder: bool = false,
     recipe_binder: bool = false,
     in_components: bool = false,
 };
@@ -883,11 +879,18 @@ fn reflectionCompletionContext(
             },
             .for_, .for_read, .for_inout => {
                 const loop = ast.call(expression);
-                if (!reflectedSequence(ast, loop.callee) or
-                    !spanContains(ast.exprSpan(loop.args[1]), offset)) continue;
-                answer.in_components = true;
-                if (receiver_binding != .none and res.targetOf(loop.args[0]) == receiver_binding) {
-                    answer.component_binder = true;
+                const traversal = reflection.componentTraversal(ast, loop.callee) orelse continue;
+                if (!spanContains(ast.exprSpan(loop.args[1]), offset)) continue;
+                const is_receiver = receiver_binding != .none and res.targetOf(loop.args[0]) == receiver_binding;
+                if (traversal.kind == .sum_cases) {
+                    answer.static_case = true;
+                    if (is_receiver) answer.static_case_binder = true;
+                } else {
+                    answer.in_components = true;
+                    if (is_receiver) {
+                        answer.component_binder = true;
+                        answer.product_binder = traversal.kind == .product;
+                    }
                 }
             },
             .call => {
@@ -935,16 +938,45 @@ fn appendReflectionSelections(
         if (!context.in_template) return true;
         if (!context.in_components) {
             try appendReflectionItem(gpa, offered, "construct", .Function);
-            if (context.target_shape == null or context.target_shape.? == .struct_) try appendReflectionItem(gpa, offered, "product", .Field);
-            if (context.target_shape == .newtype and !context.active_case) try appendReflectionItem(gpa, offered, "checked_newtype", .Field);
+            if (!context.static_case and (context.target_shape == null or context.target_shape.? == .struct_)) try appendReflectionItem(gpa, offered, "product", .Field);
+            if (context.target_shape == .newtype and !context.active_case and !context.static_case) try appendReflectionItem(gpa, offered, "checked_newtype", .Field);
+            if (context.target_shape == .enum_ and !context.active_case and !context.static_case) try appendReflectionItem(gpa, offered, "sum", .Field);
         }
         if (context.active_case) {
             try appendReflectionItem(gpa, offered, "same_case", .Field);
             try appendReflectionItem(gpa, offered, "other_case", .Field);
             try appendReflectionItem(gpa, offered, "components", .Field);
+        } else if (context.static_case) {
+            if (!context.in_components) try appendReflectionItem(gpa, offered, "components", .Field);
         } else {
             try appendReflectionItem(gpa, offered, "case", .Field);
             try appendReflectionItem(gpa, offered, "ordinal_of", .Function);
+        }
+        return true;
+    }
+
+    if (reflectionSelectionNamed(ast, root, "sum")) {
+        if (context.in_template and context.target_shape == .enum_ and !context.active_case and !context.static_case and !context.in_components) {
+            try appendReflectionItem(gpa, offered, "cases", .Field);
+        }
+        return true;
+    }
+
+    if (reflectionSelectionNamed(ast, root, "product")) {
+        if (context.in_template and context.target_shape == .struct_ and !context.active_case and !context.static_case and !context.in_components) {
+            try appendReflectionItem(gpa, offered, "components", .Field);
+        }
+        return true;
+    }
+
+    if (reflection.componentTraversal(ast, root)) |traversal| {
+        const valid_case = switch (traversal.kind) {
+            .product => context.target_shape == .struct_ and !context.active_case and !context.static_case,
+            .sum_cases => context.target_shape == .enum_ and !context.active_case and !context.static_case,
+            .components => context.active_case or context.static_case,
+        };
+        if (!traversal.reversed and context.in_template and !context.in_components and valid_case) {
+            try appendReflectionItem(gpa, offered, "reversed", .Field);
         }
         return true;
     }
@@ -959,10 +991,24 @@ fn appendReflectionSelections(
         return true;
     }
 
-    if (context.in_template and (context.recipe_binder or (context.active_case and context.component_binder))) {
+    if (context.in_template and context.static_case_binder and context.target_shape == .enum_ and !context.active_case) {
         try appendReflectionItem(gpa, offered, "name", .Field);
+        try appendReflectionItem(gpa, offered, "lower_name", .Field);
+        try appendReflectionItem(gpa, offered, "documentation", .Field);
         try appendReflectionItem(gpa, offered, "ordinal", .Field);
-        if (context.component_binder) try appendReflectionItem(gpa, offered, "of", .Method);
+        try appendReflectionItem(gpa, offered, "components_named", .Field);
+        try appendReflectionItem(gpa, offered, "component_count", .Field);
+        try appendReflectionItem(gpa, offered, "value", .Field);
+        return true;
+    }
+    const product_binder = context.product_binder and context.target_shape == .struct_ and !context.active_case;
+    const observed_binder = context.component_binder and !context.product_binder and context.active_case;
+    const static_binder = context.component_binder and !context.product_binder and context.static_case and !context.active_case;
+    if (context.in_template and (context.recipe_binder or product_binder or observed_binder or static_binder)) {
+        try appendReflectionItem(gpa, offered, "name", .Field);
+        try appendReflectionItem(gpa, offered, "documentation", .Field);
+        try appendReflectionItem(gpa, offered, "ordinal", .Field);
+        if (observed_binder) try appendReflectionItem(gpa, offered, "of", .Method);
         return true;
     }
     return false;
@@ -1247,9 +1293,9 @@ fn writtenDotAt(ast: *const Ast, file: FileId, offset: u32) ?TokenId {
     return if (ast.tokenTag(prior) == .dot) prior else null;
 }
 
-/// Recipes erase their component types before checking. Read the parsed local
-/// annotation and the resolver's lexical binding, including recovery scopes.
-fn recipeTypeSelectionAt(
+/// Recipes and product loops erase their component types before checking.
+/// Read the parsed local annotation and lexical binding, including recovery.
+fn componentTypeSelectionAt(
     gpa: std.mem.Allocator,
     program: *const program_mod.Program,
     res: *const Resolution,
@@ -1283,7 +1329,9 @@ fn recipeTypeSelectionAt(
         }
     }
     const context = reflectionCompletionContext(program, res, cursors, file, offset, binding);
-    return context.in_template and context.recipe_binder;
+    return context.in_template and (context.recipe_binder or
+        (context.product_binder and context.target_shape == .struct_ and !context.active_case) or
+        (context.component_binder and !context.product_binder and context.static_case and !context.active_case));
 }
 
 fn selectionBaseAt(ast: *const Ast, written: node.TypeRef, dot: TokenId) ?node.TypeRef {
@@ -2540,6 +2588,46 @@ test "construction completion distinguishes recipes from observed components" {
     try testing.expect(holds(fields, "name"));
     try testing.expect(holds(fields, "ordinal"));
     try testing.expect(!holds(fields, "of"));
+}
+
+test "product traversal completion distinguishes type-only metadata from observed values" {
+    const gpa = testing.allocator;
+    const source =
+        \\trait Count { fn count() -> UInt64 }
+        \\template impl Count where reflect.target: struct, reflect.components: Default {
+        \\    fn count() -> UInt64 {
+        \\        var total = UInt64(0)
+        \\        for component in reflect.product.components.reversed {
+        \\            let value: component.Type = Default.default()
+        \\            let _ = value
+        \\            total += component.ordinal
+        \\        }
+        \\        total
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    const product = std.mem.indexOf(u8, source, "reflect.product.components").? + "reflect.product.".len;
+    const products = try offeredAt(gpa, source, product);
+    defer releaseAll(gpa, products);
+    try testing.expect(holds(products, "components"));
+
+    const reversed = std.mem.indexOf(u8, source, "reflect.product.components.reversed").? + "reflect.product.components.".len;
+    const directions = try offeredAt(gpa, source, reversed);
+    defer releaseAll(gpa, directions);
+    try testing.expect(holds(directions, "reversed"));
+
+    const metadata = std.mem.indexOf(u8, source, "component.ordinal").? + "component.".len;
+    const labels = try offeredAt(gpa, source, metadata);
+    defer releaseAll(gpa, labels);
+    try testing.expect(holds(labels, "name"));
+    try testing.expect(holds(labels, "ordinal"));
+    try testing.expect(!holds(labels, "of"));
+
+    const annotation = std.mem.indexOf(u8, source, "component.Type").? + "component.".len;
+    const type_labels = try offeredAt(gpa, source, annotation);
+    defer releaseAll(gpa, type_labels);
+    try testing.expect(holds(type_labels, "Type"));
 }
 
 test "checked newtype completion offers the checked selector and recipe metadata" {
@@ -4437,4 +4525,59 @@ test "a half-typed name completes no module items a local shadows in an expressi
     const before = try offeredAt(gpa, text, std.mem.indexOf(u8, text, "before = te").? + "before = te".len);
     defer releaseAll(gpa, before);
     try testing.expect(holds(before, "text.ParseError"));
+}
+
+test "sum traversal completion exposes static case and component metadata" {
+    const gpa = testing.allocator;
+    const source =
+        \\trait Count { fn count() -> UInt64 }
+        \\template impl Count where reflect.target: enum, reflect.components: Default {
+        \\    fn count() -> UInt64 {
+        \\        var total = UInt64(0)
+        \\        for variant in reflect.sum.cases.reversed {
+        \\            total += variant.ordinal
+        \\            for component in reflect.components {
+        \\                let value: component.Type = Default.default()
+        \\                let _ = value
+        \\                total += component.ordinal
+        \\            }
+        \\        }
+        \\        total
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    const sum = std.mem.indexOf(u8, source, "reflect.sum.cases").? + "reflect.sum.".len;
+    const sum_items = try offeredAt(gpa, source, sum);
+    defer releaseAll(gpa, sum_items);
+    try testing.expect(holds(sum_items, "cases"));
+
+    const directions = std.mem.indexOf(u8, source, "reflect.sum.cases.reversed").? + "reflect.sum.cases.".len;
+    const direction_items = try offeredAt(gpa, source, directions);
+    defer releaseAll(gpa, direction_items);
+    try testing.expect(holds(direction_items, "reversed"));
+
+    const variant = std.mem.indexOf(u8, source, "variant.ordinal").? + "variant.".len;
+    const variants = try offeredAt(gpa, source, variant);
+    defer releaseAll(gpa, variants);
+    try testing.expect(holds(variants, "name"));
+    try testing.expect(holds(variants, "lower_name"));
+    try testing.expect(holds(variants, "documentation"));
+    try testing.expect(holds(variants, "ordinal"));
+    try testing.expect(holds(variants, "value"));
+    try testing.expect(holds(variants, "component_count"));
+    try testing.expect(!holds(variants, "of"));
+
+    const component = std.mem.indexOf(u8, source, "component.ordinal").? + "component.".len;
+    const components = try offeredAt(gpa, source, component);
+    defer releaseAll(gpa, components);
+    try testing.expect(holds(components, "name"));
+    try testing.expect(holds(components, "documentation"));
+    try testing.expect(holds(components, "ordinal"));
+    try testing.expect(!holds(components, "of"));
+
+    const annotation = std.mem.indexOf(u8, source, "component.Type").? + "component.".len;
+    const type_items = try offeredAt(gpa, source, annotation);
+    defer releaseAll(gpa, type_items);
+    try testing.expect(holds(type_items, "Type"));
 }

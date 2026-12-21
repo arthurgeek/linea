@@ -1,0 +1,17 @@
+@linear
+struct Unsettled {}
+
+impl Display for Unsettled {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
+        "unsettled".fmt(&w)
+    }
+}
+
+test "a linear failure" -> Result[(), Unsettled] {
+    .Err(.{})
+}
+
+fn main() -> UInt8 {
+    0
+}

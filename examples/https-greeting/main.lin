@@ -5,8 +5,7 @@
 // issued by `test_ca.pem`, a root no system trusts, so a client is told to
 // trust it: `curl --cacert test_ca.pem https://localhost:PORT/hello/ada`.
 import std.cli
-import std.env
-import std.fs
+import std.cli.path
 import std.http
 import std.io
 import std.log
@@ -78,26 +77,24 @@ test "a greeting is served over TLS" {
 }
 
 fn main() -> UInt8 {
-    let options = parse_options(env.args()) else |status| {
+    defer let options = cli.read_arguments[Options]("https-greeting", "Greetings over HTTPS") else |status| {
         return status
     }
     let logger = log.to_stderr(minimum: .Info)
     // `open_files` reads the PEM certificate chain and private key. A file
     // that cannot be read, or PEM text that is not a certificate and its
     // key, is reported here, before anything listens.
-    let config = tls.ServerConfig.open_files(fs.Path.from_str(options.certificate.view()).unwrap(), fs.Path.from_str(options.key.view()).unwrap()) else |error| {
+    let config = tls.ServerConfig.open_files(options.certificate.value.view(), options.key.value.view()) else |error| {
         io.eprintln("https-greeting: the certificate cannot be used: {error}")
-        options.release()
         return 1
     }
-    let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
+    let limits = http.Limits { connections = copy(options.requests.value), ..http.Limits.default() }
     let serving = [sink logger = copy(logger)] || {
         routed().map([sink logger = copy(logger)] |sink router: http.Router[()]| http.logged(copy(logger), router))
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(options.port.value), serving, limits: limits, tls: .Some(borrow config))
     config.close()
-    options.release()
     let _ = served else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
@@ -105,52 +102,15 @@ fn main() -> UInt8 {
     0
 }
 
-// The port, how many requests to serve before stopping, and the paths of
-// the PEM certificate chain and its private key.
-@derive(Release)
+// The port, how many requests to serve before stopping, and native paths.
+@derive(Release, cli.Arguments)
 struct Options {
-    port: UInt16,
-    requests: Option[UInt64],
-    certificate: String,
-    key: String,
-}
-
-fn parse_options(args: env.Args) -> Result[Options, UInt8] {
-    defer var cmd = cli.Command.new("https-greeting", "Greetings over HTTPS")
-    &cmd.option("port", "--port", "port to listen on", required: true)
-    &cmd.option("requests", "--requests", "number of requests to serve")
-    &cmd.option("certificate", "--certificate", "PEM certificate chain", required: true)
-    &cmd.option("key", "--key", "PEM private key", required: true)
-    defer let matches = cmd.parse_args(args) else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    if matches.is_help() {
-        return .Err(cmd.print_help(borrow matches))
-    }
-    let port: UInt16 = matches.get("port") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let requests: Option[UInt64] = matches.get_optional("requests") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let certificate = matches.required_option("certificate") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    let key = matches.required_option("key") else |error| {
-        io.eprintln("error: {error}")
-        return .Err(64)
-    }
-    defer let owned_certificate = certificate.to_owned() else |_| {
-        io.eprintln("https-greeting: cannot allocate certificate path")
-        return .Err(1)
-    }
-    let owned_key = key.to_owned() else |_| {
-        io.eprintln("https-greeting: cannot allocate key path")
-        return .Err(1)
-    }
-    .Ok(.{ port, requests, certificate = owned_certificate, key = owned_key })
+    /// port to listen on
+    port: cli.RequiredOption[UInt16],
+    /// number of requests to serve
+    requests: cli.OptionalOption[UInt64],
+    /// PEM certificate chain
+    certificate: path.RequiredOption,
+    /// PEM private key
+    key: path.RequiredOption,
 }

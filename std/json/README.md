@@ -278,10 +278,12 @@ uses `T.decode` when it is present. A present `null` follows T's usual decode
 policy. Read the wrapper's `value` field or consume it with `into_value()`;
 encoding a defaulted value uses T's ordinary JSON representation.
 
-Newtypes and enums require handwritten codecs that choose their JSON
-representation. A refined newtype can decode its underlying integer and
-apply the ordinary fallible constructor, propagating the base decode's error
-or reporting `OutOfRange` on a failed refinement. Field renaming uses the
+A newtype may derive Encode and Decode when its base implements the corresponding
+codec. The derived codec uses the base's JSON representation and missing-member
+policy. Decoding checks the ordinary nominal constructor's refinement, returning
+`OutOfRange` when the decoded base value fails that check. Base errors are
+preserved. Enums require handwritten codecs to choose their wire representation.
+Field renaming uses the
 explicit member name given to `ObjectDecoder.field`, `required` or `optional`;
 derived codecs use declared field names. See the complete
 [settings program](../../examples/json_settings.lin).
