@@ -94,6 +94,28 @@ impl ArgCursor {
         .{ source = .ByteSlices(copy(slice)), index = 0 }
     }
 
+    // A refused generated decode borrows its diagnostic text from temporary
+    // matches. Find the same text in the original argument source so the
+    // non-terminating caller can retain the diagnostic after matches retire.
+    fn rebind_text(self: Self, needle: Str) -> Option[Str] where carries(.Some: self) {
+        if needle.length() == 0 {
+            return .Some("")
+        }
+        for index in UInt64(0)..self.index {
+            let raw = self.raw_token(index) else {
+                continue
+            }
+            let text = copy(raw.text) else {
+                continue
+            }
+            match text.find(needle) {
+                Some(start) => return text.slice(start, start + needle.length()),
+                None => (),
+            }
+        }
+        .None
+    }
+
     fn count(self: Self) -> UInt64 {
         match read self.source {
             Process(args) => args.count(),
@@ -308,6 +330,19 @@ struct TypedDef[A: Allocator] {
     range: Option[TypedRange[A]],
 }
 
+fn native_failure[A: Allocator](definition: TypedDef[A], matches: Matches[A]) -> Option[CliError] where carries(.Some: definition) {
+    match read definition.invalid_byte {
+        Some(validate) => match matches.native_value(definition.key.name, definition.key.kind) {
+            Some(bytes) => match validate(bytes) {
+                Some(offset) => .Some(.InvalidNativeValue(copy(definition.key.name), offset)),
+                None => .None,
+            },
+            None => .None,
+        },
+        None => .None,
+    }
+}
+
 @(copyable, derive(Release, Equatable))
 enum Relationship {
     Exclusive,
@@ -494,6 +529,8 @@ struct NativeMatch {
 pub struct Matches[A: Allocator = mem.SystemAllocator] {
     identity: UInt64,
     argument_fields: Option[UInt64],
+    deferred_values: Bool,
+    deferred_ancestor: Bool,
     typed_defaults: Vec[TypedDefault[A], A],
     native: Vec[NativeMatch, A],
     help_requested: Bool,
@@ -509,6 +546,8 @@ fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A]
     .{
         identity = 0,
         argument_fields = .None,
+        deferred_values = false,
+        deferred_ancestor = false,
         typed_defaults = Vec.new_in(allocator),
         native = Vec.new_in(allocator),
         help_requested,
@@ -779,6 +818,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -851,6 +892,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -884,6 +927,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -924,6 +969,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -956,6 +1003,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -988,6 +1037,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1025,6 +1076,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1077,6 +1130,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1111,6 +1166,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1153,6 +1210,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1185,6 +1244,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1221,6 +1282,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1267,6 +1330,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1338,6 +1403,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1367,6 +1434,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1395,6 +1464,8 @@ impl[A: Allocator] Matches[A] {
         let sub_matches: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1409,6 +1480,8 @@ impl[A: Allocator] Matches[A] {
         defer let m: Matches = .{
             identity = 0,
             argument_fields = .None,
+            deferred_values = false,
+            deferred_ancestor = false,
             typed_defaults = Vec.new(),
             native = Vec.new(),
             help_requested = false,
@@ -1512,6 +1585,20 @@ pub enum CliError {
     Allocation(@from mem.Oom),
 }
 
+@(copyable, derive(Release))
+enum ReportingScope {
+    Replay,
+    Exact(UInt64),
+    Deepest,
+}
+
+fn reporting_scope(receipt: Option[UInt64]) -> ReportingScope where carries() {
+    match read receipt {
+        Some(depth) => .Exact(depth),
+        None => .Replay,
+    }
+}
+
 impl fmt.Display for CliError {
     fn fmt[W: io.Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         match read self {
@@ -1608,7 +1695,6 @@ struct ParseState[A: Allocator] {
     help_path: Bool,
     lenient: Bool,
     completing: Bool,
-    defer_inline: Bool,
     diagnostic_replay: Bool,
     missing_value: Bool,
     completion_value_allowed: Bool,
@@ -1628,7 +1714,6 @@ fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where
         help_path = false,
         lenient,
         completing = false,
-        defer_inline = false,
         diagnostic_replay = false,
         missing_value = false,
         completion_value_allowed = true,
@@ -2125,6 +2210,9 @@ fn append_option_rows[A: Allocator](inout out: String[A], flags: mem.Slice[Flag]
 pub struct Command[A: Allocator = mem.SystemAllocator] {
     identity: UInt64,
     argument_fields: Option[UInt64],
+    argument_type: Option[mem.TypeIdentity],
+    scoped_commands: Bool,
+    priority_commands: Bool,
     required_subcommand: Bool,
     typed: Vec[TypedDef[A], A],
     aliases: Vec[FixedOptionAlias[A], A],
@@ -2163,6 +2251,9 @@ impl[A: Allocator] Command[A] {
         .{
             identity = 0,
             argument_fields = .None,
+            argument_type = .None,
+            scoped_commands = false,
+            priority_commands = false,
             required_subcommand = false,
             typed = Vec.new_in(allocator),
             aliases = Vec.new_in(allocator),
@@ -2398,7 +2489,7 @@ impl[A: Allocator] Command[A] {
         }
     }
 
-    fn defer_field_key[T](inout self: Self, key: FieldKey, repeated: Bool) -> Result[(), CliError] where carries() {
+    fn defer_field_key[T](inout self: Self, key: FieldKey, repeated: Bool, native: Bool = false) -> Result[(), CliError] where carries() {
         let slot = self.field_slot(key) else {
             return .Err(.InvalidValue("inline decoder field belongs to another command"))
         }
@@ -2410,7 +2501,7 @@ impl[A: Allocator] Command[A] {
             Positional => self.positionals[slot.index].variadic,
             Flag => return .Err(.InvalidValue("inline decoder requires a parsed field")),
         }
-        if self.typed[definition].type_witness != mem.type_identity[T]() || self.typed[definition].native_bytes || varied != repeated {
+        if self.typed[definition].type_witness != mem.type_identity[T]() || self.typed[definition].native_bytes != native || varied != repeated {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type or cardinality"))
         }
         self.typed[definition].inline_deferred = true
@@ -2830,14 +2921,8 @@ impl[A: Allocator] Command[A] {
                 continue
             }
             if definition.native_bytes {
-                match read definition.invalid_byte {
-                    Some(validate) => match matches.native_value(definition.key.name, definition.key.kind) {
-                        Some(bytes) => match validate(bytes) {
-                            Some(offset) => return .Err(.InvalidNativeValue(copy(definition.key.name), offset)),
-                            None => (),
-                        },
-                        None => (),
-                    },
+                match native_failure(definition, matches) {
+                    Some(error) => return .Err(error),
                     None => (),
                 }
                 continue
@@ -3388,7 +3473,7 @@ impl[A: Allocator] Command[A] {
 
     // Match the arguments left in `cursor` against this command, the one at
     // `depth`, and return its matches.
-    fn descend(self: Self, depth: UInt64, inout state: ParseState[A], inout cursor: ArgCursor) -> Result[Matches[A], CliError] where retains(state: self, cursor), carries(.Ok: self, cursor, state), carries(.Err: self, cursor, state) {
+    fn descend(self: Self, depth: UInt64, inout state: ParseState[A], inout cursor: ArgCursor, defer_scope: Bool = false) -> Result[Matches[A], CliError] where retains(state: self, cursor), carries(.Ok: self, cursor, state), carries(.Err: self, cursor, state) {
         let _ = self.validate_typed_schema() else |error| {
             &state.refuse(depth, error)?
             return .Ok(empty_matches(self.allocator, false))
@@ -3490,8 +3575,8 @@ impl[A: Allocator] Command[A] {
                     &state.refuse(depth, error)?
                     break
                 }
-                let child = self.subcommands[index].descend(depth + 1, &state, &cursor)?
-                return self.settle(depth, filled, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state)
+                let child = self.subcommands[index].descend(depth + 1, &state, &cursor, defer_scope: defer_scope && self.can_defer_child())?
+                return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
             }
             if !state.ended {
                 if arg == "--" {
@@ -3533,8 +3618,8 @@ impl[A: Allocator] Command[A] {
                 }
                 match self.child_index(arg) {
                     Some(index) => {
-                        let child = self.subcommands[index].descend(depth + 1, &state, &cursor)?
-                        return self.settle(depth, filled, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state)
+                        let child = self.subcommands[index].descend(depth + 1, &state, &cursor, defer_scope: defer_scope && self.can_defer_child())?
+                        return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
                     },
                     None => {},
                 }
@@ -3547,7 +3632,32 @@ impl[A: Allocator] Command[A] {
                 },
             }
         }
-        self.settle(depth, filled, help_here, .None, &state)
+        self.settle(depth, help_here, .None, &state, defer_scope: defer_scope)
+    }
+
+    fn required_header_failure(self: Self, matches: Matches[A]) -> Option[CliError] where carries(.Some: self) {
+        if self.required_subcommand && matches.subcommand_name().is_none() {
+            return .Some(.MissingArgument("command"))
+        }
+        for read definition in self.positionals {
+            if definition.required && matches.positional(definition.name).is_none() && matches.native_value(definition.name, .Positional).is_none() {
+                return .Some(.MissingArgument(copy(definition.name)))
+            }
+        }
+        .None
+    }
+
+    fn required_failure(self: Self, matches: Matches[A]) -> Option[CliError] where carries(.Some: self) {
+        match self.required_header_failure(matches) {
+            Some(error) => return .Some(error),
+            None => (),
+        }
+        for read definition in self.options {
+            if definition.required && !matches.is_supplied(definition.name) {
+                return .Some(.MissingOption(copy(definition.long)))
+            }
+        }
+        .None
     }
 
     // Build the matches of this command, at `depth`, from what the arguments
@@ -3555,29 +3665,28 @@ impl[A: Allocator] Command[A] {
     // subcommand. Check that it received its required positionals and options
     // unless help was requested or a lenient parse stopped, and record every
     // option it was not given: its default, or no value.
-    fn settle(self: Self, depth: UInt64, filled: UInt64, help_here: Bool, sink child: Option[SubcommandMatch[A]], inout state: ParseState[A]) -> Result[Matches[A], CliError] where carries(.Ok: self, state, child), carries(.Err: self, state, child) {
+    fn settle(self: Self, depth: UInt64, help_here: Bool, sink child: Option[SubcommandMatch[A]], inout state: ParseState[A], defer_scope: Bool) -> Result[Matches[A], CliError] where carries(.Ok: self, state, child), carries(.Err: self, state, child) {
         // Every deeper command has settled, so this command's matches are the
         // last ones recorded.
         defer var matches = &state.found.pop().unwrap()
         matches.identity = self.identity
         matches.argument_fields = copy(self.argument_fields)
         matches.help_requested = help_here
+        let stage_ancestor = defer_scope && self.priority_commands && self.can_defer_child() && child.is_some() && state.checks_requirements()
+        matches.deferred_ancestor = stage_ancestor
         match child {
             Some(sub) => &matches.subcommands.push(sub).settled()?,
-            None => {},
+            None => (),
         }
-        if self.required_subcommand && matches.subcommand_name().is_none() && state.checks_requirements() {
-            &state.refuse(depth, .MissingArgument("command"))?
-        }
-        for index in filled..self.positionals.length() {
-            let def = copy(self.positionals[index])
-            if def.required && state.checks_requirements() && matches.positional(def.name).is_none() && matches.native_value(def.name, .Positional).is_none() {
-                &state.refuse(depth, .MissingArgument(copy(def.name)))?
+        if !stage_ancestor && state.checks_requirements() {
+            match self.required_header_failure(matches) {
+                Some(error) => &state.refuse(depth, error)?,
+                None => (),
             }
         }
         for read o in self.options {
             if !matches.is_supplied(o.name) {
-                if o.required && state.checks_requirements() {
+                if !stage_ancestor && o.required && state.checks_requirements() {
                     &state.refuse(depth, .MissingOption(copy(o.long)))?
                 }
                 if self.native_field(o.name, .Option) {
@@ -3596,10 +3705,14 @@ impl[A: Allocator] Command[A] {
                 }
             }
         }
-        if !state.diagnostic_replay && (state.checks_requirements() || (state.completing && !state.help)) {
-            let _ = self.validate_typed_matches(matches, complete: state.completing, defer_inline: state.defer_inline) else |error| {
+        if stage_ancestor {
+            matches.deferred_values = true
+        } else if !state.diagnostic_replay && (state.checks_requirements() || (state.completing && !state.help)) {
+            let defer_values = defer_scope && self.can_defer_values() && (self.can_defer_inline() || self.can_defer_child()) && matches.subcommand_name().is_none()
+            let _ = self.validate_typed_matches(matches, complete: state.completing, defer_inline: defer_values) else |error| {
                 &state.refuse(depth, error)?
             }
+            matches.deferred_values = defer_values && state.stopped.is_none()
         }
         .Ok(matches)
     }
@@ -3633,19 +3746,103 @@ impl[A: Allocator] Command[A] {
         self.descend(0, &state, &cursor)
     }
 
-    // Keep the eager path for native values, nested commands and legacy
-    // descriptors. A leaf of inline values can defer value checking while
-    // preserving structural, cardinality and relationship validation.
-    fn can_defer_inline(self: Self) -> Bool {
-        if self.subcommands.length() != 0 {
-            return false
-        }
+    // Defer only registered fields with a typed decoding proof. Arbitrary
+    // dynamic/custom descriptors keep their eager validation.
+    fn can_defer_values(self: Self) -> Bool {
         for read definition in self.typed {
             if definition.key.kind != .Flag && !definition.inline_deferred {
                 return false
             }
         }
         true
+    }
+
+    fn can_defer_inline(self: Self) -> Bool {
+        self.subcommands.length() == 0 && self.can_defer_values()
+    }
+
+    // A diagnostic label is schema text, even when its matching record has
+    // already retired. Only return the exact requested spelling.
+    fn rebind_label(self: Self, label: Str) -> Option[Str] where carries(.Some: self) {
+        for read field in self.options {
+            if field.long == label {
+                return .Some(copy(field.long))
+            }
+            if field.name == label {
+                return .Some(copy(field.name))
+            }
+        }
+        for read field in self.positionals {
+            if field.name == label {
+                return .Some(copy(field.name))
+            }
+        }
+        for read field in self.flags {
+            if field.long == label {
+                return .Some(copy(field.long))
+            }
+            if field.name == label {
+                return .Some(copy(field.name))
+            }
+        }
+        if label == "command" {
+            return .Some("command")
+        }
+        .None
+    }
+
+    fn rebind_decoded_error(self: Self, matches: Matches[A], cursor: ArgCursor, error: CliError, depth: UInt64) -> CliError where carries(self, cursor) {
+        if depth > 0 {
+            let sub = matches.subcommand() else {
+                return .InvalidValue("argument decoder refused a checked schema")
+            }
+            let index = self.child_index(sub.name) else {
+                return .InvalidValue("argument decoder refused a checked schema")
+            }
+            return self.subcommands[index].rebind_decoded_error(sub.matches, cursor, error, depth - 1)
+        }
+        match read error {
+            Allocation(reason) => .Allocation(reason),
+            InvalidOptionValue(flag, value) => match (self.rebind_label(flag), cursor.rebind_text(value)) {
+                (Some(name), Some(given)) => .InvalidOptionValue(name, given),
+                _ => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            InvalidArgumentValue(argument, value) => match (self.rebind_label(argument), cursor.rebind_text(value)) {
+                (Some(name), Some(given)) => .InvalidArgumentValue(name, given),
+                _ => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            InvalidNativeValue(argument, offset) => match self.rebind_label(argument) {
+                Some(name) => .InvalidNativeValue(name, offset),
+                None => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            MissingOption(flag) => match self.rebind_label(flag) {
+                Some(name) => .MissingOption(name),
+                None => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            MissingArgument(argument) => match self.rebind_label(argument) {
+                Some(name) => .MissingArgument(name),
+                None => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            ConflictingFields(a, b) => match (self.rebind_label(a), self.rebind_label(b)) {
+                (Some(first), Some(second)) => .ConflictingFields(first, second),
+                _ => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            RequiredTogether(a, b) => match (self.rebind_label(a), self.rebind_label(b)) {
+                (Some(first), Some(second)) => .RequiredTogether(first, second),
+                _ => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            RequiredWith(a, b) => match (self.rebind_label(a), self.rebind_label(b)) {
+                (Some(first), Some(second)) => .RequiredWith(first, second),
+                _ => .InvalidValue("argument decoder refused a checked schema"),
+            },
+            _ => .InvalidValue("argument decoder refused a checked schema"),
+        }
+    }
+
+    // The generated recipe must settle the selected child before any other
+    // ancestor field. Every typed ancestor slot must have a proven decoder.
+    fn can_defer_child(self: Self) -> Bool {
+        self.scoped_commands && self.priority_commands && self.can_defer_values()
     }
 
     // Private process-record path. The corresponding ArgumentMatches
@@ -3661,8 +3858,7 @@ impl[A: Allocator] Command[A] {
             None => (),
         }
         defer var state = parse_state(self.allocator, false)
-        state.defer_inline = self.can_defer_inline()
-        let matches = self.descend(0, &state, &cursor) else |error| {
+        let matches = self.descend(0, &state, &cursor, defer_scope: true) else |error| {
             receipt = copy(state.stopped)
             return .Err(error)
         }
@@ -4110,7 +4306,7 @@ impl[A: Allocator] Command[A] {
     // names the one whose value was refused. A global option is listed by
     // every command below the one declaring it, so without a value it names
     // the deepest command reached.
-    fn describing_depth(self: Self, matches: borrow Matches[A], depth: UInt64, option: Option[Str], positional: Option[Str], value: Option[Str]) -> Option[UInt64] {
+    fn describing_depth(self: Self, matches: borrow Matches[A], depth: UInt64, option: Option[Str], positional: Option[Str], value: Option[Str]) -> Option[ReportingScope] {
         match matches.subcommand() {
             Some(sub) => match self.child_index(sub.name) {
                 Some(index) => match self.subcommands[index].describing_depth(borrow sub.matches, depth + 1, option, positional, value) {
@@ -4127,14 +4323,14 @@ impl[A: Allocator] Command[A] {
                     match read value {
                         Some(given) => for read record in matches.options {
                             if record.flag == long && record.supplied && record.value == Option.Some(copy(given)) {
-                                return .Some(depth)
+                                return .Some(.Exact(depth))
                             }
                         },
                         None => {
                             if o.global {
-                                return .Some(UInt64.max)
+                                return .Some(.Deepest)
                             }
-                            return .Some(depth)
+                            return .Some(.Exact(depth))
                         },
                     }
                 }
@@ -4147,10 +4343,10 @@ impl[A: Allocator] Command[A] {
                     match read value {
                         Some(given) => for read record in matches.positionals {
                             if record.name == name && record.value == given {
-                                return .Some(depth)
+                                return .Some(.Exact(depth))
                             }
                         },
-                        None => return .Some(depth),
+                        None => return .Some(.Exact(depth)),
                     }
                 }
             },
@@ -4171,45 +4367,47 @@ impl[A: Allocator] Command[A] {
         .Ok(help)
     }
 
-    fn diagnostic_for_arguments(self: Self, inout cursor: ArgCursor, error: CliError, suggest: Bool = false, receipt: Option[UInt64] = .None) -> Result[ArgumentDiagnostic[A], mem.Oom] where carries(.Ok: self.allocator) {
+    fn diagnostic_for_arguments(self: Self, inout cursor: ArgCursor, error: CliError, suggest: Bool = false, scope: ReportingScope = .Replay) -> Result[ArgumentDiagnostic[A], mem.Oom] where carries(.Ok: self.allocator) {
         match read self.refusal {
             Some(reason) => return .Err(reason),
             None => {},
         }
         defer var state = parse_state(self.allocator, true)
-        state.diagnostic_replay = receipt.is_some()
+        state.diagnostic_replay = match read scope {
+            Replay => false,
+            _ => true,
+        }
         defer let matches = self.descend(0, &state, &cursor) else |refused| {
             return match read refused {
                 Allocation(reason) => .Err(reason),
                 _ => panic("a lenient parse returned an error other than a refused allocation"),
             }
         }
-        let stopped = if receipt.is_some() {
-            copy(receipt)
-        } else {
-            copy(state.stopped)
-        }
-        let levels = match stopped {
-            Some(depth) => depth,
-            None => {
-                // The readers of `Matches` name an option or positional in
-                // these errors. An error the parse returned set `stopped`.
-                let option: Option[Str] = match read error {
-                    MissingOption(flag) => .Some(copy(flag)),
-                    InvalidOptionValue(flag, _) => .Some(copy(flag)),
-                    _ => .None,
-                }
-                let positional: Option[Str] = match read error {
-                    MissingArgument(name) => .Some(copy(name)),
-                    InvalidArgumentValue(name, _) => .Some(copy(name)),
-                    _ => .None,
-                }
-                let value: Option[Str] = match read error {
-                    InvalidOptionValue(_, given) => .Some(copy(given)),
-                    InvalidArgumentValue(_, given) => .Some(copy(given)),
-                    _ => .None,
-                }
-                self.describing_depth(borrow matches, 0, option, positional, value).unwrap_or(UInt64.max)
+        let target: ReportingScope = match read scope {
+            Exact(depth) => .Exact(depth),
+            Deepest => .Deepest,
+            Replay => match read state.stopped {
+                Some(depth) => .Exact(depth),
+                None => {
+                    // The readers of `Matches` name an option or positional in
+                    // these errors. An error the parse returned set `stopped`.
+                    let option: Option[Str] = match read error {
+                        MissingOption(flag) => .Some(copy(flag)),
+                        InvalidOptionValue(flag, _) => .Some(copy(flag)),
+                        _ => .None,
+                    }
+                    let positional: Option[Str] = match read error {
+                        MissingArgument(name) => .Some(copy(name)),
+                        InvalidArgumentValue(name, _) => .Some(copy(name)),
+                        _ => .None,
+                    }
+                    let value: Option[Str] = match read error {
+                        InvalidOptionValue(_, given) => .Some(copy(given)),
+                        InvalidArgumentValue(_, given) => .Some(copy(given)),
+                        _ => .None,
+                    }
+                    self.describing_depth(borrow matches, 0, option, positional, value).unwrap_or(.Deepest)
+                },
             },
         }
         defer let suggestion: Option[String[A]] = match read error {
@@ -4223,7 +4421,10 @@ impl[A: Allocator] Command[A] {
             },
             _ => .None,
         }
-        let help = self.help_at(borrow matches, levels)?
+        let help = match target {
+            Exact(depth) => self.help_at(borrow matches, depth)?,
+            _ => self.format_help(borrow matches)?,
+        }
         .Ok(.{ help, suggestion })
     }
 
@@ -4502,17 +4703,17 @@ impl[A: Allocator] Command[A] {
     // arguments the refused parse read; the help is built in the command's
     // allocator and released before `report` returns.
     pub fn report(self: Self, args: env.Args, error: CliError) -> UInt8 {
-        self.report_with_receipt(args, error, .None)
+        self.report_in_scope(args, error, .Replay)
     }
 
-    fn report_with_receipt(self: Self, args: env.Args, error: CliError, receipt: Option[UInt64]) -> UInt8 {
+    fn report_in_scope(self: Self, args: env.Args, error: CliError, scope: ReportingScope) -> UInt8 {
         io.eprintln("error: {error}")
         match read error {
             Allocation(_) => return 1,
             _ => {},
         }
         var cursor = ArgCursor.new(args)
-        let diagnostic = self.diagnostic_for_arguments(&cursor, error, suggest: true, receipt: receipt) else |reason| {
+        let diagnostic = self.diagnostic_for_arguments(&cursor, error, suggest: true, scope: scope) else |reason| {
             let refused: CliError = .Allocation(reason)
             io.eprintln("error: {refused}")
             return 1
@@ -4523,24 +4724,6 @@ impl[A: Allocator] Command[A] {
             None => {},
         }
         io.eprint(diagnostic.help.view())
-        usage_status
-    }
-
-    // A deferred decoder has already obtained the matched leaf command.
-    // Its typed error has no unknown-switch suggestion. Reuse that match
-    // to print help without invoking application Parse implementations again.
-    fn report_decoded_leaf(self: Self, matches: borrow Matches[A], error: CliError) -> UInt8 {
-        io.eprintln("error: {error}")
-        match read error {
-            Allocation(_) => return 1,
-            _ => (),
-        }
-        defer let help = self.format_help(matches) else |reason| {
-            let refused: CliError = .Allocation(reason)
-            io.eprintln("error: {refused}")
-            return 1
-        }
-        io.eprint(help.view())
         usage_status
     }
 

@@ -1,0 +1,10 @@
+error[T-Reflection]: write literal identifier names without escapes
+  --> tests/construction_derive/construct_annotation_order_invalid.lin:20:31
+   |
+20 |             first_annotation: ("order", "invalid member"),
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ construction order selectors are compile-time names
+error[T-Bound]: `Zero` requires `Self` to implement it, and `One` does not
+  --> tests/construction_derive/construct_annotation_order_invalid.lin:29:22
+   |
+29 |     let value: One = Zero.zero()
+   |                      ^^^^^^^^^^^ implement it for that type, or reach the operation on one that does

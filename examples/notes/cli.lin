@@ -184,7 +184,8 @@ struct NotesArguments {
     format: cli.OptionalChoiceOption[OutputFormat, FormatInfo],
     /// path to configuration file (default: notes.cfg)
     config: path.OptionalOption[ConfigInfo],
-    command: cli.OptionalSubcommands[NotesCommand],
+    @cli.subcommand
+    command: Option[NotesCommand],
 }
 
 alias NotesCli = cli.ArgumentSchema[NotesArguments]
@@ -247,8 +248,8 @@ impl CliParser {
         .Ok(())
     }
 
-    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.CliError] where carries(.Err: schema, args) {
-        let result = schema.parse_args(args).map_err(cli_error)?
+    pub fn parse(schema: NotesCli, args: env.Args) -> Result[CliInvocation, cli.ArgumentRefusal] where carries(.Err: schema, args) {
+        let result = schema.parse_args_detailed(args).map_err(|sink refusal| refusal.map_reason(cli_error))?
         let parsed = match result {
             Parsed(options) => options,
             Help(help) => return .Ok(.{ action = .Help(help), format = .None, config_path = .None }),
@@ -256,8 +257,7 @@ impl CliParser {
         let { json, table, format: requested, config, command } = parsed
         let { value: native_config } = config
         defer let config_path = native_config
-        let { value: selected } = command
-        defer let action = selected
+        defer let action = command
 
         var format: Option[OutputFormat] = .None
         if json.value {
@@ -268,7 +268,7 @@ impl CliParser {
         match read requested.value {
             Some(parsed_format) => {
                 if format.is_some() && format.unwrap() != parsed_format {
-                    return .Err(.InvalidValue("conflicting output format options"))
+                    return .Err(cli.ArgumentRefusal.after_decode(.InvalidValue("conflicting output format options")))
                 }
                 format = .Some(parsed_format)
             },

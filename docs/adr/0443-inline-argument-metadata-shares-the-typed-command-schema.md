@@ -6,7 +6,8 @@ Extends [0414](0414-typed-command-fields-share-one-parser.md),
 [0423](0423-derived-argument-records-share-typed-command-schema.md),
 [0430](0430-structural-reflection-exposes-documentation-text.md) and
 [0434](0434-named-relationships-keep-structural-field-identities.md).
-Extended by [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md).
+Extended by [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md)
+and [0450](0450-reflected-construction-can-prioritize-annotated-fields.md).
 
 ## Context
 
@@ -72,32 +73,33 @@ original parser, match identities, and completion protocol. Materializing
 the consuming Arguments derive removes its site metadata so an equivalent
 ordinary implementation is left.
 
-The process invocation path can defer initial value parsing for a leaf
-command whose typed value-bearing fields all use inline or built-in derived
-descriptor decoding. A specialized `ArgumentDecode` dispatch reuses the
-existing public `ArgumentField` registration and eager decode contracts.
-Only generated descriptor registration marks its known typed slots for
-deferred decoding. The ordinary handwritten generic operation remains eager.
+Generated argument records defer value checking when every typed slot has a
+matching decoder. This applies to process invocation and non-terminating
+argument parsing. A specialized `ArgumentDecode` dispatch preserves the
+ordinary handwritten `ArgumentField` registration and eager decode contracts.
+The field decoder proves the registered type witness, cardinality, constraint
+kind and its place in declaration order, then parses and validates the value
+before committing the field. Repeated fields settle their owned values in
+supply order. Paired inputs settle both parts before committing either.
+Finalization refuses uncommitted fields regardless of descriptor count.
+The private process-local `mem.TypeIdentity` witness holds neither an address
+nor an erased value.
 
-The decoder checks the registered field's type witness, cardinality,
-constraint kind and place in declaration order before parsing. It validates
-each parsed value against its registered choice or range before committing
-the field. Repeated fields settle each parsed value into the owned collection
-in supply order. An optional positional pair commits both fields after
-both values settle. Errors leave fields uncommitted and release provisional
-values. Finalization refuses a record with any uncommitted typed declaration,
-even if a handwritten decoder reports the expected field count. The compiler
-lowers the private storage identity from the settled type, so types with
-identical storage remain distinct. Opaque `mem.TypeIdentity` values are
-process-local and never hold an address or an erased value.
+A bare `@cli.subcommand` field declares a command enum or an optional enum
+using the existing Commands schema. Existing wrapper descriptors remain
+available. The generated product construction prioritizes the annotated
+child field, preserving every other field's declaration order. A selected
+child settles its scoped schema before ancestor checks continue, retaining
+first-error precedence for child values, ancestor requirements, typed values
+and relationships. Every deferred ancestor slot has a proven decoder; native
+byte descriptors run their registered validator before their owned decode.
+Ordinary dynamic Command parsing and custom unmarked schemas remain eager.
 
-A strict process parse records failure depth. Diagnostic replay uses that
-receipt to reconstruct structural help and suggestions without reexecuting
-custom value parsers. A deferred leaf decode failure uses its matched command
-directly. The public Command parser, completion, non-terminating ArgumentSchema
-parse, nested commands and schemas with unmarked typed fields retain eager
-checks. A failed relationship also retains eager checks, preserving typed
-error precedence. A wider one-pass decoder must preserve their checked value
-and diagnostic contracts. Plain defaulted fields hold their typed values;
-callers
-that need explicit-supply state can use a DefaultOption descriptor.
+Detailed non-terminating parsing retains a typed `ArgumentRefusal` with the
+exact failure scope. Its reason borrows only the original schema and argument
+source. A caller can map that reason while retaining the receipt and use
+`report_detailed` to obtain structural help without reexecuting custom Parse
+implementations. The bare CliError API remains available. A strict process
+parse uses the same failure depth receipt; native byte input remains exact.
+Plain defaulted fields hold their typed values; callers that need
+explicit-supply state can use a DefaultOption descriptor.

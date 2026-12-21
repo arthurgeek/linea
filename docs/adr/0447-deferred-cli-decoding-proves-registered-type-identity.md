@@ -25,7 +25,7 @@ share it even when their layouts coincide. These witnesses are never persisted
 or used across executables. The existing type pool provides canonical identity;
 no separate cache or identity registry is introduced.
 
-For an admitted leaf process invocation, typed fields registered for deferred
+For an admitted generated argument record, typed fields registered for deferred
 decoding use one parser call to construct the final value. Before that call the
 decoder proves the registered field's identity, type, cardinality, constraint
 kind and declaration order. It validates the parsed value and commits only after
@@ -39,16 +39,38 @@ cannot substitute for this proof.
 Generated registration of standard descriptors marks the registered slots.
 Generated decoding specializes the existing field descriptor interface. Public
 handwritten generic registration and decoding keep their original contract.
-The public dynamic Command parser remains eager, including completion. Schemas
-with unmarked typed fields, nested commands and nonterminating argument parsing
-continue eager checking. An invalid structural relationship retains eager typed
-validation to preserve failure precedence. The remaining derived paths need
-an equivalent validation receipt before they may defer.
+The public dynamic Command parser remains eager, including completion and
+schemas with unmarked typed fields. A declared native descriptor can defer
+its registered byte validator through the same type and cardinality proof.
+Its owned decoding then preserves the filesystem path construction contract.
 
-A strict process parse records the depth of a refusal. A subsequent diagnostic
-reconstructs the structural match using the existing parser without invoking
-custom typed validation again, using that receipt to select help and existing
-suggestions. Deferred leaf decode errors already have the matched command.
+A selected generated subcommand carries its registered record type identity
+and a scoped child settlement receipt. An annotated subcommand is constructed
+first through ADR 0450; a descriptor already first in its record needs no
+reordering. Ancestor requirements and typed validation are deferred only when
+all typed slots have a proven decoder and the selected child is known to be
+settled first. A refused relationship retains eager validation of that
+ancestor's typed fields, preserving first-error precedence. The ancestor
+receipt commits only after required checks and relationship admission, and
+record finalization proves the selected child and deferred slots are settled.
+Schemas without that proof remain eager.
+
+A strict parse records failure depth. Nested typed decoder errors are rebound
+to the original borrowed raw matches or schema label before their temporary
+scope retires. Non-terminating parsing rebinds the refused text to an equal
+borrowed UTF-8 slice of the original consumed argument source and the exact
+label to its declaring schema. This preserves the original error lifetime and
+does not invoke Parse or allocate diagnostic message storage. Arbitrary eager
+handwritten decoder errors retain their existing fallback.
+
+The detailed `ArgumentRefusal` API carries the typed reason and explicit
+reporting scope (exact depth, deepest reached, or historical replay),
+allowing applications to map the reason without losing contextual help.
+A diagnostic reconstructs structural matches without rerunning custom typed
+validation, selects help from the receipt and retains the existing suggestion
+logic. A domain error raised after successful decoding may explicitly select
+the deepest reached command. Bare Command reporting keeps its historical
+contract where no receipt is available.
 
 ## Alternatives
 

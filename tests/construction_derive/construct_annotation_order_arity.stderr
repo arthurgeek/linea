@@ -1,0 +1,10 @@
+error[T-Reflection]: construct a product with a descriptor recipe and finalization block
+  --> tests/construction_derive/construct_annotation_order_arity.lin:13:9
+   |
+13 |         reflect.construct(
+   |         ^^^^^^^^^^^^^^^^^^ `reflect.construct` takes three arguments inside a template member and an optional named `first_annotation` selector
+error[T-Bound]: `Zero` requires `Self` to implement it, and `One` does not
+  --> tests/construction_derive/construct_annotation_order_arity.lin:30:22
+   |
+30 |     let value: One = Zero.zero()
+   |                      ^^^^^^^^^^^ implement it for that type, or reach the operation on one that does

@@ -15485,8 +15485,8 @@ const Resolver = struct {
         const call = self.ast.call(id);
         if (!self.isReflectionField(call.callee, "construct")) return false;
         const validation = self.template_validation;
-        if (validation == null or call.args.len != 3) {
-            try self.reportReflection(id, "construct a product with a descriptor recipe and finalization block", "`reflect.construct` takes three arguments inside a template member");
+        if (validation == null or (call.args.len != 3 and call.args.len != 4)) {
+            try self.reportReflection(id, "construct a product with a descriptor recipe and finalization block", "`reflect.construct` takes three arguments inside a template member and an optional named `first_annotation` selector");
             return true;
         }
         const context = validation.?.reflection;
@@ -15505,6 +15505,31 @@ const Resolver = struct {
         if (selector == null) {
             try self.reportReflection(call.args[0], "select `reflect.product`, the active `reflect.case` or `reflect.checked_newtype`", "this expression does not select a construction target");
             return true;
+        }
+        var first_annotation: ?reflection.AnnotationSelector = null;
+        if (call.args.len == 4) {
+            const order = call.args[3];
+            const names = self.ast.callNames(id);
+            if (selector.? != .product or context.target_shape != .struct_ or
+                names.len != 4 or names[0] != .none or names[1] != .none or names[2] != .none or names[3] == .none or
+                self.ast.callMarked(id) or !std.mem.eql(u8, self.ast.tokenText(names[3]), "first_annotation") or
+                self.ast.exprTag(order) != .tuple_literal)
+            {
+                try self.reportReflection(order, "write `first_annotation: (\"namespace\", \"member\")` for a structural product", "a construction order selector names one field annotation");
+                return true;
+            }
+            const parts = self.ast.call(order).args;
+            if (parts.len != 2) {
+                try self.reportReflection(order, "supply the annotation namespace and member", "a construction order selector takes two identifier strings");
+                return true;
+            }
+            const namespace = self.annotationSelectorToken(parts[0], false);
+            const member_name = self.annotationSelectorToken(parts[1], true);
+            if (namespace == null or member_name == null) {
+                try self.reportReflection(order, "write literal identifier names without escapes", "construction order selectors are compile-time names");
+                return true;
+            }
+            first_annotation = .{ .namespace = namespace.?, .annotation = member_name.? };
         }
         if (selector.? == .checked_newtype and (context.target_shape != .newtype or context.active_case_depth != 0)) {
             try self.reportReflection(call.args[0], "state `reflect.target: type` and construct outside a reflected case", "checked construction selects a newtype's single base");
@@ -15612,7 +15637,7 @@ const Resolver = struct {
             } else if (!self.recipeRenamesBinding(rename.binding)) continue;
             try self.recordRecipeLocal(context, rename);
         }
-        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .selector = selector.? });
+        try context.constructions.append(self.gpa, .{ .call = id, .recipe = lambda.body, .finalization = call.args[2], .result = result_binding, .selector = selector.?, .first_annotation = first_annotation });
         try self.expr(call.args[2]);
         return true;
     }

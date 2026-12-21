@@ -1,0 +1,20 @@
+error[T-Bound]: `F` requires `InlineCommand`, and `UInt64` does not implement it
+ --> tests/construction_derive/inline_cli_subcommand_wrong_type.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `InlineCommand`; wrap it in a type this program declares that implements `InlineCommand`
+6 |     command: UInt64,
+  |     ------- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |             if component.has_annotation("cli", "subcommand") {
+  |             -------------------------------------------------- generated from this template code for `Options.command`
+error[T-Bound]: `F` requires `InlineCommand`, and `UInt64` does not implement it
+ --> tests/construction_derive/inline_cli_subcommand_wrong_type.lin:3:22
+  |
+3 | @derive(Release, cli.Arguments)
+  |                      ^^^^^^^^^ the library declares both `UInt64` and `InlineCommand`; wrap it in a type this program declares that implements `InlineCommand`
+6 |     command: UInt64,
+  |     ------- the code was generated for this field
+ ::: std/cli/arguments.lin
+L |                 defer let field: component.Type = if component.has_annotation("cli", "subcommand") {
+  |                                                   -------------------------------------------------- generated from this template code for `Options.command`

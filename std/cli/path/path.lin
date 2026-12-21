@@ -41,6 +41,16 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredPositional[I] {
     }
 }
 
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for RequiredPositional[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: I.details().positional_spelling(name), positional: true)
+    }
+}
+
 @derive(Release)
 pub struct OptionalPositional[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
     value: Option[fs.OwnedPath[mem.SystemAllocator]],
@@ -65,6 +75,16 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalPositional[I] {
     }
 }
 
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for OptionalPositional[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: I.details().positional_spelling(name), positional: true)
+    }
+}
+
 @derive(Release)
 pub struct RequiredOption[phantom I: cli.ArgumentInfo = cli.NoArgumentInfo] {
     value: fs.OwnedPath[mem.SystemAllocator],
@@ -81,6 +101,16 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for RequiredOption[I] {
 
     fn decode(matches: cli.ArgumentRawMatches, name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = owned_path(matches.required_byte_option(name)?, name)? })
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for RequiredOption[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: name, positional: false)
     }
 }
 
@@ -103,6 +133,16 @@ impl[I: cli.ArgumentInfo] cli.ArgumentField for OptionalOption[I] {
             Some(bytes) => .Ok(.{ value = .Some(owned_path(bytes, name)?) }),
             None => .Ok(.{ value = .None }),
         }
+    }
+}
+
+impl[I: cli.ArgumentInfo] cli.ArgumentDecode for OptionalOption[I] {
+    fn mark_registered(inout command: cli.ArgumentCommand, first: UInt64) -> Result[(), cli.CliError] where carries() {
+        cli.mark_native_registered(&command, first)
+    }
+
+    fn decode_in[R](inout matches: cli.ArgumentMatches[R], name: Str) -> Result[Self, cli.CliError] where carries(.Err: matches, name) {
+        &matches.decode_native_field[Self](name, registered: name, positional: false)
     }
 }
 

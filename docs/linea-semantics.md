@@ -4056,7 +4056,10 @@ expansion and are checked as ordinary generated expressions. The descriptor
 has no runtime representation. Struct-level CLI metadata and field CLI
 metadata require the canonical `std.cli.Arguments` derive. It checks literal
 schema spellings and statically decidable range contradictions, then emits
-ordinary typed registration and decoding calls. A field's documentation
+ordinary typed registration and decoding calls. A bare `@cli.subcommand`
+selects a command enum or optional command enum as the record's one child
+group. It cannot combine option or positional metadata. An optional command
+may default to None. A field's documentation
 may precede its site annotations. These rules extend ADR 0443.
 
 An interpolated literal whose every value is a descriptor written without a
@@ -4126,6 +4129,14 @@ target constructs the nominal value and wraps it in `Option.Some`, using the
 prelude declaration even where a module shadows `Option`. The ordinary
 constructor checks apply, including type argument inference and visibility.
 An invalid selector or construction shape is [T-Reflection].
+
+A template explicitly selecting a struct product may supply a fourth named
+argument, `first_annotation: ("namespace", "member")`, with literal identifier
+spellings. The empty member name selects shorthand metadata. The expansion
+materializes fields carrying that annotation first, preserving declaration order
+within both the selected and remaining groups. Each field's original ordinal,
+local binding identity and final constructor position are preserved. An invalid
+selector is [T-Reflection]. This extends [ADR 0450](adr/0450-reflected-construction-can-prioritize-annotated-fields.md).
 
 The recipe has exactly one unannotated descriptor and a block body. It has no
 explicit captures, passing/callable convention, return annotation or contract.

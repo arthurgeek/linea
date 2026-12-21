@@ -13,7 +13,7 @@ fn main() -> UInt8 {
         None => (),
     }
     let invocation = CliParser.parse(schema, args) else |error| {
-        return schema.report(args, error)
+        return schema.report_detailed(args, error)
     }
 
     let { action, format: format_flag, config_path } = invocation

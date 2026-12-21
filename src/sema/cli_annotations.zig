@@ -15,6 +15,8 @@ const TokenId = token.TokenId;
 const Kind = enum { option, positional };
 const FieldOptions = struct {
     kind: ?Kind = null,
+    subcommand: bool = false,
+    other_metadata: bool = false,
     long: ExprId = .none,
     short: ExprId = .none,
     aliases: ExprId = .none,
@@ -118,9 +120,15 @@ const Validator = struct {
             if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
             seen = true;
             const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
+            if (std.mem.eql(u8, member, "subcommand")) {
+                options.subcommand = true;
+                if (annotation.arguments.len() != 0) try self.at(annotation.name, "a subcommand annotation has no values", "declare the command enum or Option of it as the field type");
+                continue;
+            }
+            options.other_metadata = true;
             if (std.mem.eql(u8, member, "choice")) options.choice = true;
             if (std.mem.eql(u8, member, "option")) try self.selectKind(&options, .option, annotation.namespace) else if (std.mem.eql(u8, member, "positional")) try self.selectKind(&options, .positional, annotation.namespace) else if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "choice"))
-                try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, about or choice");
+                try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, about or choice");
             for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
                 if (argument.value == .none) {
                     self.valid = false;
@@ -377,9 +385,18 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
     for (ast.declFields(target)) |field| {
         if (field.name != .none) try validator.fields.put(validator.scratch, ast.tokenText(field.name), {});
     }
+    var subcommand_seen = false;
     for (ast.declFields(target), shapes) |field, shape| {
         const options = try validator.readField(field) orelse continue;
         if (field.name == .none) continue;
+        if (options.subcommand) {
+            if (subcommand_seen) try validator.at(field.name, "a CLI record declares more than one subcommand group", "choose one command field");
+            subcommand_seen = true;
+            if (options.other_metadata) try validator.at(field.name, "subcommands cannot combine option or positional metadata", "put options and positionals on the command case's argument record");
+            if (field.default_value != .none and !(Validator.optionalShape(shape) and validator.noneDefault(field.default_value)))
+                try validator.atValue(field.default_value, "a subcommand field has no typed default", "use Option to allow omission");
+            continue;
+        }
         try validator.validateRange(field, options);
         try validator.validateRelationships(field, options);
         if (Validator.optionalShape(shape) and field.default_value != .none and !validator.noneDefault(field.default_value))

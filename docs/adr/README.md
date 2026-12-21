@@ -269,7 +269,7 @@ true of a different implementation.
 | [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
-| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422 and 0425; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
+| [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
 | [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
 | [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
 | [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422 |
@@ -438,8 +438,9 @@ ones most likely to be superseded as the compiler grows.
 | [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
 | [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
-| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447 and 0450 |
 | [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255 |
+| [0450](0450-reflected-construction-can-prioritize-annotated-fields.md) | Reflected construction can prioritize annotated fields | Accepted; extends 0142 and 0443 |
 
 ## Open questions
 

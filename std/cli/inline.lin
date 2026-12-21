@@ -216,9 +216,17 @@ impl[T: ArgumentValue + RangeValue + Choice] InlineCheck[T] for RangeChoiceCheck
 }
 
 impl[T] ArgumentMatches[T] {
-    fn admit_inline(self: Self) -> Result[(), CliError] where carries() {
+    fn admit_command(self: Self) -> Result[(), CliError] where carries() {
         if self.decoded >= self.expected {
             return .Err(.InvalidValue("argument decoder read too many fields"))
+        }
+        .Ok(())
+    }
+
+    fn admit_inline(self: Self) -> Result[(), CliError] where carries() {
+        self.admit_command()?
+        if self.matches.deferred_ancestor && !self.ancestor_checked {
+            return .Err(.InvalidValue("decode the selected child before its ancestor fields"))
         }
         .Ok(())
     }

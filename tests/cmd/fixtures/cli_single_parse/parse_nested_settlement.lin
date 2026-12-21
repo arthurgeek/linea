@@ -1,0 +1,101 @@
+import std.cli
+import std.cli.path
+import std.env
+import std.io
+import std.text
+
+@linear
+struct Held {
+    text: String,
+}
+
+impl text.Parse for Held {
+    fn parse(text: Str) -> Result[Self, text.ParseError] where carries() {
+        io.println("parse {text}").unwrap()
+        if text.starts_with("!") {
+            return .Err(.Syntax(0))
+        }
+        .Ok(.{ text = text.to_owned().unwrap() })
+    }
+}
+
+impl Release for Held {
+    fn release(sink self: Self) {
+        let Held { text } = self
+        defer let storage = text
+        io.println("release {storage.view()}").unwrap()
+    }
+}
+
+struct ConfigInfo {}
+
+impl cli.ArgumentInfo for ConfigInfo {
+    fn details() -> cli.ArgumentDetails where carries() {
+        cli.ArgumentDetails.new(global: true)
+    }
+}
+
+@derive(Release, cli.Arguments)
+struct LeafArgs {
+    @cli(option: "--shared")
+    leaf: Held,
+}
+
+@derive(Release, cli.Commands)
+enum Child {
+    Finish(LeafArgs),
+    Empty,
+}
+
+@derive(Release, cli.Arguments)
+struct BranchArgs {
+    @cli(option: "--shared", global: true)
+    branch: Held,
+    @cli.subcommand
+    child: Child,
+}
+
+@derive(Release, cli.Commands)
+enum Command {
+    Branch(BranchArgs),
+    Empty,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli(option: "--shared", global: true)
+    root: Held,
+    config: path.OptionalOption[ConfigInfo],
+    @cli(option: "--notify", requires: backup)
+    notify: Option[Held],
+    @cli(option: "--backup")
+    backup: Option[Held],
+    @cli.subcommand
+    command: Command,
+}
+
+fn mapped_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
+    match read error {
+        InvalidOptionValue(_, _) => .InvalidValue("invalid supplied option"),
+        _ => error,
+    }
+}
+
+fn main() -> UInt8 {
+    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("nested").unwrap()
+    let args = env.args()
+    let result = schema.parse_args_detailed(args) else |refusal| {
+        io.println("reason {refusal.error()}").unwrap()
+        return schema.report_detailed(args, refusal.map_reason(mapped_error))
+    }
+    defer let options = match result {
+        Parsed(options) => options,
+        Help(help) => {
+            defer help.release()
+            io.print(help.view()).unwrap()
+            return 0
+        },
+    }
+    io.println("run {options.root.text.view()}").unwrap()
+    0
+}

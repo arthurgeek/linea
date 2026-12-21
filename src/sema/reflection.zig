@@ -405,6 +405,7 @@ pub const ConstructionPlan = struct {
     finalization: ExprId,
     result: BindingId,
     selector: ConstructionSelector,
+    first_annotation: ?AnnotationSelector = null,
 };
 
 pub const ComponentTypePlan = struct { tokens: token.TokenRange, selection_base: bool = false };
@@ -1069,14 +1070,24 @@ const Renderer = struct {
             self.ast.tokenSpan(token.TokenId.at(closing - 1)).start
         else
             tail_end;
-        for (0..count) |index| {
-            const component: ComponentOrdinal = @enumFromInt(index);
-            const component_state: RenderState = .{ .case = case, .component = component };
-            const component_origin = try self.beginOrigin(plan.recipe, component_state);
-            try self.renderRange(start, end, component_state);
-            try self.renderRange(tail_end, trailing_end, component_state);
-            try self.append("\n");
-            try self.endOrigin(component_origin);
+        // Explicitly prioritized components materialize before their peers,
+        // preserving declaration order within each partition. The final
+        // constructor below always uses the original declaration ordinals.
+        const passes: usize = if (plan.first_annotation != null) 2 else 1;
+        for (0..passes) |pass| {
+            for (0..count) |index| {
+                if (plan.first_annotation) |selector| {
+                    const prioritized = findAnnotation(self.ast, self.fieldsOfCase(case)[index].annotations, selector) != null;
+                    if (prioritized != (pass == 0)) continue;
+                }
+                const component: ComponentOrdinal = @enumFromInt(index);
+                const component_state: RenderState = .{ .case = case, .component = component };
+                const component_origin = try self.beginOrigin(plan.recipe, component_state);
+                try self.renderRange(start, end, component_state);
+                try self.renderRange(tail_end, trailing_end, component_state);
+                try self.append("\n");
+                try self.endOrigin(component_origin);
+            }
         }
         try self.append("let _: () = ");
         const finalization = self.ast.exprSpan(plan.finalization);

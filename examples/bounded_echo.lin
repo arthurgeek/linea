@@ -61,7 +61,8 @@ enum Command {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    command: cli.OptionalSubcommands[Command],
+    @cli.subcommand
+    command: Option[Command],
 }
 
 fn main() -> UInt8 {
@@ -73,10 +74,10 @@ fn main() -> UInt8 {
     defer let options = schema.parse_process(args) else |status| {
         return status
     }
-    match read options.command.value {
+    match read options.command {
         Some(Serve(options)) => run_serve(.{ port = options.port.value, connections = copy(options.connections.value) }),
         Some(Send(options)) => run_send(options.port.value, options.message.values),
-        None => schema.report(args, .InvalidValue("no command given")),
+        None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
 }
 

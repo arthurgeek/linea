@@ -517,12 +517,21 @@ enum Action {
 }
 ```
 
-Use `cli.Subcommands[Action]` as a field of an arguments record to select a
-required child, or `cli.OptionalSubcommands[Action]` when omission is valid.
-A `CommandInfo` metadata type can describe child commands by their canonical
-name. `cli.read_commands[Action]` is the process-boundary helper for an
-application whose root is itself a command enum. Automatic help, validation
-and completion use the same parser at every depth.
+Use `@cli.subcommand` on a field of type `Action` to select a required child,
+or on `Option[Action]` when omission is valid. The existing
+`cli.Subcommands[Action]` and `cli.OptionalSubcommands[Action]` descriptors
+also support a `CommandInfo` metadata type for custom command descriptions.
+`cli.read_commands[Action]` is the process-boundary helper for an application
+whose root is itself a command enum. Automatic help, validation and completion
+use the same parser at every depth.
+
+For non-terminating parsing with later diagnostics, use
+`ArgumentSchema.parse_detailed(&cursor)` or `parse_args_detailed(env.args())`.
+The `ArgumentRefusal` retains the original typed error and its matched
+command depth. `error()` reads the reason, `map_reason` changes it while
+preserving the depth, and `report_detailed` prints the contextual help without
+reparsing typed values. `ArgumentRefusal.after_decode(error)` reports an
+application error against the deepest command reached.
 
 ### Reporting a mistake and answering `--help`
 
