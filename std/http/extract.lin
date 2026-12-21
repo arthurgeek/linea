@@ -361,8 +361,8 @@ fn form_posted(content_type: Str, body: Str) -> String {
     &router.route_raw("POST /signup", signup_of).unwrap()
     defer let exchange = TestExchange.open()
     defer var sent = exchange.request("POST", "/signup", body, content_type).unwrap()
-    var nothing = ()
-    let described = match &sent.send_to(&router, &nothing) {
+
+    let described = match &sent.send(&router) {
         Ok(response) => {
             let answer = response.text().unwrap()
             fmt.render_owned("200 {answer}").unwrap()
@@ -514,8 +514,8 @@ fn posted(content_type: Str, body: Str, arena_bytes: UInt64 = 65536) -> String {
     defer let exchange = TestExchange.open(limits: Limits { request_arena_bytes = arena_bytes, ..Limits.default() })
     defer var sent = exchange.request("POST", "/notes", body).unwrap()
     &sent.add_header("Content-Type", content_type).unwrap()
-    var nothing = ()
-    let described = match &sent.send_to(&router, &nothing) {
+
+    let described = match &sent.send(&router) {
         Ok(response) => {
             let answer = response.text().unwrap()
             fmt.render_owned("200 {answer}").unwrap()

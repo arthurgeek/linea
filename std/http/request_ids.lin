@@ -254,10 +254,10 @@ impl[P: Allocator, T] Handler[T, P] for Echoing {
 test "a malformed id the client sent is replaced" {
     defer let exchange = TestExchange.open()
     defer var identifying = with_request_ids(Echoing { served = 0 })
-    var nothing = ()
+
     defer var sent = exchange.request("GET", "/a").unwrap()
     &sent.add_header("X-Request-Id", "1 status=200").unwrap()
-    let answered: Result[Response, Error] = &sent.send_to(&identifying, &nothing)
+    let answered: Result[Response, Error] = &sent.send(&identifying)
     let response = answered.unwrap()
     let id = uuid.Uuid.parse(response.header("X-Request-Id").unwrap())
     testing.assert(id.is_ok(), "the malformed id was not replaced by a UUID")?
@@ -287,12 +287,12 @@ test "a generated id takes nothing from the request allocator" {
 test "buffers in an arena last for any number of requests" {
     defer let kept = mem.Arena.open(mem.system(), size: 4096)
     defer var identifying = with_request_ids_in(kept.handle(), Echoing { served = 0 })
-    var nothing = ()
+
     var failed: UInt64 = 0
     for _ in 0..1000 {
         defer let exchange = TestExchange.open()
         defer var sent = exchange.request("GET", "/a").unwrap()
-        let answered: Result[Response, Error] = &sent.send_to(&identifying, &nothing)
+        let answered: Result[Response, Error] = &sent.send(&identifying)
         if answered.is_err() {
             failed += 1
         }
@@ -447,9 +447,9 @@ impl[P: Allocator, T] Handler[T, P] for SelfIdentifying {
 test "a handlers own id is replaced" {
     defer let exchange = TestExchange.open()
     defer var own = with_request_ids(SelfIdentifying { served = 0 })
-    var nothing = ()
+
     defer var sent = exchange.request("GET", "/").unwrap()
-    let answered: Result[Response, Error] = &sent.send_to(&own, &nothing)
+    let answered: Result[Response, Error] = &sent.send(&own)
     testing.assert(uuid.Uuid.parse(answered.unwrap().header("X-Request-Id").unwrap()).is_ok(), "the handler's id was kept")?
 }
 
@@ -508,9 +508,9 @@ test "a refused buffer answers 500 before the handler" -> Result[(), testing.Fai
         |allocator| -> Result[(), mem.Oom] {
             defer let exchange = TestExchange.open()
             var identifying = with_request_ids_in(allocator, Echoing { served = 0 })
-            var nothing = ()
+
             defer var sent = exchange.request("GET", "/").unwrap()
-            let answered: Result[Response, Error] = &sent.send_to(&identifying, &nothing)
+            let answered: Result[Response, Error] = &sent.send(&identifying)
             let identified = match read answered {
                 Ok(response) => uuid.Uuid.parse(response.header("X-Request-Id").unwrap_or("")).is_ok(),
                 Err(error) => error.status() == Status.InternalServerError,
@@ -535,15 +535,15 @@ test "a refused buffer answers 500 before the handler" -> Result[(), testing.Fai
 test "each request gets a time ordered uuid" {
     defer let exchange = TestExchange.open()
     defer var identifying = with_request_ids(Echoing { served = 0 })
-    var nothing = ()
+
     defer var sent1 = exchange.request("GET", "/a").unwrap()
-    let first: Result[Response, Error] = &sent1.send_to(&identifying, &nothing)
+    let first: Result[Response, Error] = &sent1.send(&identifying)
     let first_response = first.unwrap()
     let first_id = uuid.Uuid.parse(first_response.header("X-Request-Id").unwrap()).unwrap()
     testing.assert_eq(first_id.version(), UInt8(7), "the id is not a version 7 UUID")?
     testing.assert_ok_eq(first_response.text(), first_response.header("X-Request-Id").unwrap(), "the handler saw another id")?
     defer var sent2 = exchange.request("GET", "/b").unwrap()
-    let second: Result[Response, Error] = &sent2.send_to(&identifying, &nothing)
+    let second: Result[Response, Error] = &sent2.send(&identifying)
     let second_id = uuid.Uuid.parse(second.unwrap().header("X-Request-Id").unwrap()).unwrap()
     testing.assert(first_id != second_id, "two requests got the same id")?
 }
@@ -551,10 +551,10 @@ test "each request gets a time ordered uuid" {
 test "a well-formed id the client sent is kept" {
     defer let exchange = TestExchange.open()
     defer var identifying = with_request_ids(Echoing { served = 0 })
-    var nothing = ()
+
     defer var sent = exchange.request("GET", "/a").unwrap()
     &sent.add_header("X-Request-Id", "trace-41.ab@edge").unwrap()
-    let answered: Result[Response, Error] = &sent.send_to(&identifying, &nothing)
+    let answered: Result[Response, Error] = &sent.send(&identifying)
     let response = answered.unwrap()
     testing.assert_eq(response.header("X-Request-Id"), Option.Some("trace-41.ab@edge"), "the client's id was not kept")?
     testing.assert_ok_eq(response.text(), "trace-41.ab@edge", "the handler did not see the client's id")?

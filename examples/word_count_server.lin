@@ -7,6 +7,7 @@
 //     printf 'one two\nthree\n' | curl --data-binary @- http://127.0.0.1:8080/count
 //
 // answers `{"lines":2,"words":3,"bytes":14}`.
+import std.cli
 import std.env
 import std.http
 import std.io
@@ -22,7 +23,7 @@ fn service_limits() -> http.Limits {
 
 // The counts of one text. `@derive(json.Encode)` writes the encoder, so
 // `http.json` answers with an object holding the three fields.
-@(copyable, derive(json.Encode, Equatable, Debug))
+@(copyable, derive(json.Encode, Equatable, Debug, Release))
 struct Counts {
     lines: UInt64,
     words: UInt64,
@@ -58,29 +59,15 @@ test "words are runs between blanks" {
     testing.assert_eq(counted(""), Counts { lines = 0, words = 0, bytes = 0 }, "an empty text had counts")?
 }
 
-// Read the posted text and answer its counts. `body.text` reads the whole
-// body into the request's arena, and `?` answers 400 for one that is not
-// UTF-8. The server has already refused a body past the limit.
-fn count(inout _: (), request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body) {
-    let text = &body.text(request)?
-    http.json(request, counted(text))
-}
-
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route_raw("POST /count", count)
-}
-
 // Each test opens an `http.TestExchange`, the arena the server answers one
 // request from, under the service's limits, and builds the request in it as
-// a client sends it. `send_to` hands it to the router as the server does, and
+// a client sends it. `send` hands it to the router as the server does, and
 // the response is read before the exchange is released.
 test "a posted text is counted" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open(limits: service_limits())
     defer var sent = exchange.request("POST", "/count", body: "one two\nthree\n", content_type: "text/plain").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_eq(response.header("Content-Type"), Option.Some("application/json"), "the counts were not JSON")?
     testing.assert_ok_eq(response.text(), r#"{"lines":2,"words":3,"bytes":14}"#, "the counts changed")?
 }
@@ -108,47 +95,36 @@ test "a text past the body limit is refused" {
 // The router answers a path registered under another method with 405 and an
 // `Allow` header naming the methods it takes.
 test "counting needs a post" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open(limits: service_limits())
     defer var sent = exchange.request("GET", "/count").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_eq(response.status(), http.Status.MethodNotAllowed, "the status changed")?
     testing.assert_eq(response.header("Allow"), Option.Some("POST"), "the allowed method changed")?
 }
 
 fn main() -> UInt8 {
-    match port_argument() {
-        Some(port) => serve(port),
-        None => {
-            io.eprintln("usage: word_count_server PORT")
-            64
-        },
+    let args = env.args()
+    defer var command = cli.Command.new("word_count_server", "Count the lines, words and bytes of posted text.")
+    &command.positional("port", "TCP port to listen on")
+    defer let matches = command.parse_args(args) else |error| {
+        return command.report(args, error)
     }
-}
-
-// Read the first command-line argument as a port number. `?` returns `None`
-// when there is no argument, and `parse` fails on text that is not a port.
-fn port_argument() -> Option[UInt16] {
-    let text = env.args().at(1)?
-    match text.parse[UInt16]() {
-        Ok(port) => .Some(port),
-        Err(_) => .None,
+    if matches.is_help() {
+        return command.print_help(borrow matches)
     }
+    let port = matches.get_positional[UInt16]("port") else |error| {
+        return command.report(args, error)
+    }
+    serve(port)
 }
 
 // A serving task's router, or the reason a route was refused. The router it
 // could not finish is released before the reason is returned.
 fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    var router: http.Router[()] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+    defer var router: http.Router[()] = http.Router.new()
+    &router.route("POST /count", http.text_to_json(counted))?
+    .Ok(router)
 }
 
 fn serve(port: UInt16) -> UInt8 {

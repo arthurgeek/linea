@@ -964,7 +964,9 @@ answers one request on each.
 Most services start from this: a few functions that each answer one kind of
 request, a table that says which request goes to which function, and a `main`
 that starts the server. Save it as `hello_http.lin`
-([the example](../../examples/hello_http.lin) also carries its tests):
+([the example](../../examples/hello_http.lin) carries its tests and uses the
+body transformation adapter and generated CLI help; the version here shows
+explicit extraction and response construction before introducing adapters):
 
 <!-- guide: check the server runs until it is stopped and the output is a curl session -->
 ```linea
@@ -1774,6 +1776,16 @@ are its extractors, named in the handler's signature as axum names them.
 | `http.Json[T]` | a JSON body into a `T` that derives `json.Decode[A]`, decoded into the request's arena | 415 when it is not sent as JSON, 400 when it is not JSON, 422 when it is not a `T` |
 | `http.Form[T]` | a form body, `name=Ada&age=30`, into a struct that derives `http.Params` | 415 when it is not sent as a form, 400 when a value does not parse |
 | a type of your own | whatever its `http.Extract` implementation reads | whatever its implementation answers |
+
+For a handler that only transforms a body into a JSON reply, the route can
+register `http.text_to_json(transform)` or `http.json_to_json(transform)`.
+The transform takes either text or a typed decoded document and returns a
+`json.Encode` value. The adapters preserve the request's body limits,
+settle the values they extract and encode, and report the existing body and
+JSON refusals before the transform runs. See
+[Word Count Server](../../examples/word_count_server.lin) and
+[Hello HTTP](../../examples/hello_http.lin). In tests, `&sent.send(&router)`
+sends to a stateless router; use `send_to` when the test lends application state.
 
 `http.Path`, `http.Query`, `http.Json` and `http.Form` wrap the value they
 read, so a handler writes `query.value.days`. A type that implements

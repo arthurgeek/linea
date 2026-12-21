@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2166 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2168 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -444,6 +444,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    html.special characters beside multi byte text keep the text whole
   ok    html.text that is already escaped is escaped again
   ok    html.text without special characters is written unchanged
+  ok    http.a JSON endpoint serializes a borrowed reply while its input lives
   ok    http.a bare lf ends a line
   ok    http.a body cut short after the answer is observed as unread
   ok    http.a body holds exactly its length
@@ -730,6 +731,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.an upsert reason answers with its cause
   ok    http.any text is written percent encoded
   ok    http.arena arithmetic stops at the largest integer
+  ok    http.body adapters serialize independent typed results
   ok    http.bodyless statuses are recognised
   ok    http.bodyless statuses emit no content type and no body
   ok    http.buffers in an arena last for any number of requests
@@ -2171,4 +2173,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2132 passed, 0 failed
+  non-GPU: 2134 passed, 0 failed

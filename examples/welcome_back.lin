@@ -52,8 +52,7 @@ test "a first visit sets the cookie" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_eq(response.header("Content-Type"), Option.Some("text/html; charset=utf-8"), "the content type changed")?
     testing.assert_eq(response.header("Set-Cookie"), Option.Some("visits=1; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"), "the cookie changed")?
     testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1.</p>", "the page changed")?
@@ -65,8 +64,7 @@ test "a returning visitor is counted" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "theme=dark; visits=2").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 3.</p>", "the count did not advance")?
     testing.assert_eq(response.header("Set-Cookie"), Option.Some("visits=3; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"), "the cookie did not advance")?
 }
@@ -77,8 +75,7 @@ test "a cookie that is not a count starts over" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=lots").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1.</p>", "a bad cookie was counted")?
 }
 
@@ -88,8 +85,7 @@ test "the count stops at its limit" {
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=4294967295").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_ok_eq(response.text(), "<h1>Hello, ada!</h1><p>Visit 1000.</p>", "the count passed its limit")?
 }
 
@@ -98,8 +94,7 @@ test "a name with markup is shown as text" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E").unwrap()
-    var nothing = ()
-    let response = &sent.send_to(&router, &nothing).unwrap()
+    let response = &sent.send(&router).unwrap()
     testing.assert_ok_eq(response.text(), "<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>", "the name was not escaped")?
 }
 

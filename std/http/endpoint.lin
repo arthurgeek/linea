@@ -25,6 +25,74 @@ pub trait Endpoint[S, P: Allocator] {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body)
 }
 
+// Adapt an ordinary function into a text-body, JSON-response endpoint.
+// The request body is bounded and validated by RequestBody.text. The result
+// is serialized before the borrowed input or the result is released.
+@(opaque, derive(Release))
+struct TextToJson[T] {
+    transform: fn(input: Str) -> T where carries(input),
+}
+
+pub fn text_to_json[T: json_format.Encode + Release](sink transform: fn(input: Str) -> T where carries(input)) -> TextToJson[T] {
+    .{ transform }
+}
+
+impl[S, P: Allocator, T: json_format.Encode + Release] Endpoint[S, P] for TextToJson[T] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let input = &body.text(request)?
+        defer let answer = (self.transform)(input)
+        json(request, answer)
+    }
+}
+
+// A JSON body transformation names its own input and output types. Ordinary
+// independent results and results borrowing the decoded input have distinct
+// callable contracts; both are serialized while the input remains live.
+pub trait JsonTransform {
+    type Input
+    type Output
+
+    fn transform(self: Self, input: Self.Input) -> Self.Output where carries(input), borrows(input)
+}
+
+impl[I, T] JsonTransform for fn(input: I) -> T where carries() {
+    type Input = I
+    type Output = T
+
+    fn transform(self: Self, input: I) -> T where carries(input), borrows(input) {
+        self(input)
+    }
+}
+
+impl[I, T] JsonTransform for fn(input: I) -> T where carries(input), borrows(input) {
+    type Input = I
+    type Output = T
+
+    fn transform(self: Self, input: I) -> T where carries(input), borrows(input) {
+        self(input)
+    }
+}
+
+@(opaque, derive(Release))
+struct JsonToJson[F] {
+    transform: F,
+}
+
+pub fn json_to_json[F: JsonTransform + Release](sink transform: F) -> JsonToJson[F] {
+    .{ transform }
+}
+
+impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for JsonToJson[F] where F.Input: json_format.Decode[mem.Handle[P]] + Release, F.Output: json_format.Encode + Release {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let request = &body.materialize(request)?
+        defer let input = request.extract[Json[F.Input]]()?
+        defer let answer = self.transform.transform(input)
+        json(request, answer)
+    }
+}
+
 // A stateless function with 0 extractors.
 impl[S, P: Allocator] Endpoint[S, P] for fn(request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
@@ -692,8 +760,8 @@ test "the library extractors and a type that reads itself are arguments" {
     defer let exchange = TestExchange.open()
     defer var sent = exchange.request("POST", "/orders/7?page=2", body: r#"{"quantity":3}"#).unwrap()
     &sent.add_header("Content-Type", "application/json").unwrap()
-    var nothing = ()
-    let described = match &sent.send_to(&router, &nothing) {
+
+    let described = match &sent.send(&router) {
         Ok(response) => response.text().unwrap() == "order 7 page 2 of 3",
         Err(_) => false,
     }
@@ -717,4 +785,54 @@ test "an endpoint receives the same body through a stated router" {
     testing.assert_ok_eq(response.text(), "streamed", "the endpoint did not receive the body")?
     testing.assert_eq(sent.body.remaining_bytes(), UInt64(0), "the endpoint read a separate body")?
     .Ok(())
+}
+
+@(copyable, derive(json_format.Decode[mem.Handle], json_format.Encode, Release))
+struct AdapterValue {
+    amount: UInt64,
+}
+
+fn text_adapter(input: Str) -> AdapterValue {
+    .{ amount = input.length() }
+}
+
+fn json_adapter(input: AdapterValue) -> AdapterValue {
+    .{ amount = input.amount + 1 }
+}
+
+test "body adapters serialize independent typed results" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /text", text_to_json(text_adapter)).unwrap()
+    &router.route("POST /json", json_to_json(json_adapter)).unwrap()
+    defer let exchange = TestExchange.open()
+    defer var request = exchange.request("POST", "/text", body: "hello").unwrap()
+    let response = &request.send(&router).unwrap()
+    testing.assert_eq(response.status(), Status.Ok, "status")?
+    testing.assert_ok_eq(response.text(), r#"{"amount":5}"#, "text transform changed")?
+    defer var json_request = exchange.request("POST", "/json", body: r#"{"amount":9}"#, content_type: "application/json").unwrap()
+    let json_response = &json_request.send(&router).unwrap()
+    testing.assert_ok_eq(json_response.text(), r#"{"amount":10}"#, "JSON transform changed")
+}
+
+@derive(Release, json_format.Decode[mem.Handle])
+struct AdapterMessage {
+    text: String[mem.Handle],
+}
+
+@derive(json_format.Encode, Release)
+struct AdapterReply {
+    echo: Str,
+}
+
+fn adapter_borrowed_reply(input: AdapterMessage) -> AdapterReply where carries(input), borrows(input) {
+    .{ echo = input.text.view() }
+}
+
+test "a JSON endpoint serializes a borrowed reply while its input lives" {
+    defer var router: Router[()] = Router.new()
+    &router.route("POST /echo", json_to_json(adapter_borrowed_reply)).unwrap()
+    defer let exchange = TestExchange.open()
+    defer var request = exchange.request("POST", "/echo", body: r#"{"text":"hello"}"#, content_type: "application/json").unwrap()
+    let response = &request.send(&router).unwrap()
+    testing.assert_ok_eq(response.text(), r#"{"echo":"hello"}"#, "borrowed reply changed")
 }
