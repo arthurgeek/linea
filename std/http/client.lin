@@ -1441,20 +1441,25 @@ impl[A: Allocator] Client[A] {
     }
 
     test "unrepresentable HTTP timeouts preserve a loopback connection" {
-        defer let said = asked_while_serving(
-            1,
-            |port| ask_twice(port, ClientLimits { idle_timeout_ms = UInt64.max, ..ClientLimits.default() }),
-            server_idle_ms: UInt64.max,
-            first_byte_ms: UInt64.max,
-        )
-        testing.assert_eq(said.view(), "hello hello idle=1 outstanding=0", "an unrepresentable timeout expired a connection")?
-        defer let indefinite = asked_while_serving(
-            1,
-            |port| ask_twice(port, ClientLimits { idle_timeout_ms = 0, ..ClientLimits.default() }),
-            server_idle_ms: 0,
-            first_byte_ms: 0,
-        )
-        testing.assert_eq(indefinite.view(), said.view(), "zero and unrepresentable timeouts differed")
+        for read policy in [task.Policy.Sequential, .Threads(1)] {
+            defer let said = asked_while_serving(
+                1,
+                |port| ask_twice(port, ClientLimits { idle_timeout_ms = UInt64.max, ..ClientLimits.default() }),
+                server_idle_ms: UInt64.max,
+                first_byte_ms: UInt64.max,
+                policy: policy,
+            )
+            testing.assert_eq(said.view(), "hello hello idle=1 outstanding=0", "an unrepresentable timeout expired a connection")?
+            defer let indefinite = asked_while_serving(
+                1,
+                |port| ask_twice(port, ClientLimits { idle_timeout_ms = 0, ..ClientLimits.default() }),
+                server_idle_ms: 0,
+                first_byte_ms: 0,
+                policy: policy,
+            )
+            testing.assert_eq(indefinite.view(), said.view(), "zero and unrepresentable timeouts differed")?
+        }
+        .Ok(())
     }
 
     test "a redirect is followed to its location" {
@@ -2301,7 +2306,7 @@ struct PostedNote {
 // time, until `connections` connections have been served, while `ask` runs
 // on another task against that port, and answer what `ask` answered. A
 // connection idle for `server_idle_ms` is closed by the server.
-fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, server_idle_ms: UInt64 = 2000, first_byte_ms: UInt64 = 500) -> String {
+fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, server_idle_ms: UInt64 = 2000, first_byte_ms: UInt64 = 500, policy: task.Policy = .Sequential) -> String {
     let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
@@ -2310,7 +2315,7 @@ fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, ser
         },
     ).unwrap().start()
     let limits = Limits { connections = .Some(connections), idle_timeout_ms = server_idle_ms, first_byte_timeout_ms = first_byte_ms, ..Limits.default() }
-    match serve(listener, client_test_router, limits: limits, policy: .Sequential) { _ => {} }
+    match serve(listener, client_test_router, limits: limits, policy: policy) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
     answer
