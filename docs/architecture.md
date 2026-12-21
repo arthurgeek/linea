@@ -1918,6 +1918,10 @@ once per compilation. The checker retains those `DeclId`s in
 `Typing.raw_accesses` and validates typed storage signatures independently of
 the foreign ABI. Instantiation discovery and MIR lowering read that record;
 they neither rescan library names nor maintain a second identity cache.
+The private storage type-identity selector uses the same checked intrinsic
+identity table and lowers its substituted concrete TypeId to a process-local
+integer constant. It neither materializes a value of that type nor reveals
+an address.
 
 After bodies are checked, `settleExternSymbols` groups every `extern`
 declaration, retained library ones included, by the symbol it names. A later

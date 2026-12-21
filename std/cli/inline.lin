@@ -11,9 +11,7 @@ pub trait InlineValue: Release {
 
     fn required() -> Bool where carries()
 
-    fn option(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name)
-
-    fn positional(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name)
+    fn from_value(sink value: Option[Self.Value]) -> Result[Self, CliError] where carries(.Ok: value)
 }
 
 default impl[T: ArgumentValue] InlineValue for T {
@@ -23,12 +21,11 @@ default impl[T: ArgumentValue] InlineValue for T {
         true
     }
 
-    fn option(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        matches.get[T](name)
-    }
-
-    fn positional(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        matches.get_positional[T](name)
+    fn from_value(sink value: Option[T]) -> Result[Self, CliError] where carries(.Ok: value) {
+        match value {
+            Some(parsed) => .Ok(parsed),
+            None => .Err(.InvalidValue("required inline argument is missing")),
+        }
     }
 }
 
@@ -39,17 +36,19 @@ impl[T: ArgumentValue] InlineValue for Option[T] {
         false
     }
 
-    fn option(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        matches.get_optional[T](name)
-    }
-
-    fn positional(matches: ArgumentRawMatches, name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
-        matches.get_optional_positional[T](name)
+    fn from_value(sink value: Option[T]) -> Result[Self, CliError] where carries(.Ok: value) {
+        .Ok(value)
     }
 }
 
 pub fn inline_option[T: InlineValue](inout command: ArgumentCommand, name: Str, long: Str, about: Str, short: Option[Str], global: Bool) -> Result[Field[T.Value], CliError] where retains(command: name, long, about, short), carries(.Ok: name) {
-    &command.typed_option[T.Value](copy(name), copy(long), about: copy(about), short: copy(short), required: T.required(), global: global)
+    let field = &command.typed_option[T.Value](copy(name), copy(long), about: copy(about), short: copy(short), required: T.required(), global: global)?
+    &command.defer_inline_field(field)
+}
+
+pub fn inline_default_option[T: Parse + Display + Equatable + Release](inout command: ArgumentCommand, name: Str, long: Str, sink default: T, about: Str, short: Option[Str], global: Bool) -> Result[Field[T], CliError] where retains(command: name, long, about, short), carries(.Ok: name) {
+    let field = &command.typed_option_default[T](copy(name), copy(long), default: default, about: copy(about), short: copy(short), global: global)?
+    &command.defer_inline_field(field)
 }
 
 pub fn inline_positional[T: InlineValue](inout command: ArgumentCommand, name: Str, about: Str, identity: Str) -> Result[Field[T.Value], CliError] where retains(command: name, about, identity), carries(.Ok: name) {
@@ -57,26 +56,32 @@ pub fn inline_positional[T: InlineValue](inout command: ArgumentCommand, name: S
     if identity != name {
         &command.positional_identities.push(.{ field = copy(identity), spelling = copy(name) }).settled()?
     }
-    .Ok(field)
+    &command.defer_inline_field(field)
 }
 
 pub trait InlinePairPayload: Release {
+    type First: ArgumentValue
+    type Second: ArgumentValue
+
     fn register(inout command: ArgumentCommand, first: Str, second: Str, about: Str) -> Result[(), CliError] where retains(command: first, second, about), carries()
 
-    fn decode(matches: ArgumentRawMatches, first: Str, second: Str) -> Result[Option[Self], CliError] where carries(.Err: matches, first, second)
+    fn from_pair(sink first: Option[Self.First], sink second: Option[Self.Second]) -> Result[Option[Self], CliError] where carries(.Ok: first, second)
 }
 
-impl[T: Parse + Release, U: Parse + Release] InlinePairPayload for (T, U) {
+impl[T: ArgumentValue, U: ArgumentValue] InlinePairPayload for (T, U) {
+    type First = T
+    type Second = U
+
     fn register(inout command: ArgumentCommand, first: Str, second: Str, about: Str) -> Result[(), CliError] where retains(command: first, second, about), carries() {
-        let a = &command.typed_positional[T](copy(first), about: copy(about), required: false)?
-        let b = &command.typed_positional[U](copy(second), about: copy(about), required: false)?
+        let first_field = &command.typed_positional[T](copy(first), about: copy(about), required: false)?
+        let second_field = &command.typed_positional[U](copy(second), about: copy(about), required: false)?
+        let a = &command.defer_inline_field(first_field)?
+        let b = &command.defer_inline_field(second_field)?
         &command.together(a.key(), b.key())
     }
 
-    fn decode(matches: ArgumentRawMatches, first: Str, second: Str) -> Result[Option[Self], CliError] where carries(.Err: matches, first, second) {
-        defer let a = matches.get_optional_positional[T](first)?
-        let b = matches.get_optional_positional[U](second)?
-        match (a, b) {
+    fn from_pair(sink first: Option[T], sink second: Option[U]) -> Result[Option[Self], CliError] where carries(.Ok: first, second) {
+        match (first, second) {
             (Some(left), Some(right)) => .Ok(.Some((left, right))),
             (None, None) => .Ok(.None),
             (Some(left), None) => {
@@ -92,18 +97,24 @@ impl[T: Parse + Release, U: Parse + Release] InlinePairPayload for (T, U) {
 }
 
 pub trait InlinePositionalPair: Release {
+    type First: ArgumentValue
+    type Second: ArgumentValue
+
     fn register(inout command: ArgumentCommand, first: Str, second: Str, about: Str) -> Result[(), CliError] where retains(command: first, second, about), carries()
 
-    fn decode(matches: ArgumentRawMatches, first: Str, second: Str) -> Result[Self, CliError] where carries(.Err: matches, first, second)
+    fn from_pair(sink first: Option[Self.First], sink second: Option[Self.Second]) -> Result[Self, CliError] where carries(.Ok: first, second)
 }
 
 impl[P: InlinePairPayload] InlinePositionalPair for Option[P] {
+    type First = P.First
+    type Second = P.Second
+
     fn register(inout command: ArgumentCommand, first: Str, second: Str, about: Str) -> Result[(), CliError] where retains(command: first, second, about), carries() {
         P.register(&command, first, second, about)
     }
 
-    fn decode(matches: ArgumentRawMatches, first: Str, second: Str) -> Result[Self, CliError] where carries(.Err: matches, first, second) {
-        P.decode(matches, first, second)
+    fn from_pair(sink first: Option[P.First], sink second: Option[P.Second]) -> Result[Self, CliError] where carries(.Ok: first, second) {
+        P.from_pair(first, second)
     }
 }
 
@@ -118,6 +129,92 @@ pub fn inline_aliases[T: Parse + Display + Equatable + Copyable + Release, let n
     .Ok(())
 }
 
+// Only private policies can authorize deferred validation. The public
+// typed decoder entry points select them under their own checked bounds.
+@(copyable, derive(Release, Equatable))
+enum InlineConstraintKind {
+    Plain,
+    Choice,
+    Range,
+    RangeChoice,
+}
+
+impl[A: Allocator] TypedDef[A] {
+    fn inline_constraint_kind(self: Self) -> InlineConstraintKind {
+        if self.range.is_some() {
+            if self.choices.length() > 0 {
+                .RangeChoice
+            } else {
+                .Range
+            }
+        } else if self.choices.length() > 0 {
+            .Choice
+        } else {
+            .Plain
+        }
+    }
+}
+
+trait InlineCheck[T: ArgumentValue] {
+    fn kind() -> InlineConstraintKind where carries()
+
+    fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries()
+}
+
+struct PlainCheck {}
+
+struct ChoiceCheck {}
+
+struct RangeCheck {}
+
+struct RangeChoiceCheck {}
+
+impl[T: ArgumentValue] InlineCheck[T] for PlainCheck {
+    fn kind() -> InlineConstraintKind where carries() {
+        .Plain
+    }
+
+    fn accepts(_value: T, _definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
+        true
+    }
+}
+
+impl[T: ArgumentValue + Choice + Equatable] InlineCheck[T] for ChoiceCheck {
+    fn kind() -> InlineConstraintKind where carries() {
+        .Choice
+    }
+
+    fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
+        registered_choice_value(value, definition.choices.as_slice())
+    }
+}
+
+impl[T: ArgumentValue + RangeValue] InlineCheck[T] for RangeCheck {
+    fn kind() -> InlineConstraintKind where carries() {
+        .Range
+    }
+
+    fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
+        match read definition.range {
+            Some(range) => range.accepts_parsed(value),
+            None => false,
+        }
+    }
+}
+
+impl[T: ArgumentValue + RangeValue + Choice] InlineCheck[T] for RangeChoiceCheck {
+    fn kind() -> InlineConstraintKind where carries() {
+        .RangeChoice
+    }
+
+    fn accepts(value: T, definition: TypedDef[mem.SystemAllocator]) -> Bool where carries() {
+        match read definition.range {
+            Some(range) => range.accepts_parsed(value) && registered_choice_value(value, definition.choices.as_slice()),
+            None => false,
+        }
+    }
+}
+
 impl[T] ArgumentMatches[T] {
     fn admit_inline(self: Self) -> Result[(), CliError] where carries() {
         if self.decoded >= self.expected {
@@ -126,31 +223,158 @@ impl[T] ArgumentMatches[T] {
         .Ok(())
     }
 
-    pub fn inline_value[F: InlineValue](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where carries(.Err: self, name) {
-        self.admit_inline()?
-        let value = if positional {
-            F.positional(*self.matches, name)?
-        } else {
-            F.option(*self.matches, name)?
+    fn reject_inline(self: Self, name: Str, kind: FieldKind) -> CliError where carries(self, name) {
+        match kind {
+            Positional => match self.matches.positional(name) {
+                Some(value) => .InvalidArgumentValue(copy(name), value),
+                None => .InvalidValue("stored inline positional value failed validation"),
+            },
+            Option => {
+                let record = self.matches.option_record(name) else {
+                    return .InvalidValue("registered inline option is missing")
+                }
+                match copy(record.value) {
+                    Some(value) => .InvalidOptionValue(copy(record.flag), value),
+                    None => .InvalidValue("stored inline default or alias failed validation"),
+                }
+            },
+            Flag => .InvalidValue("inline flag cannot have value constraints"),
         }
+    }
+
+    fn validate_deferred[F: ArgumentValue, V: InlineCheck[F]](self: Self, pending: Option[UInt64], value: F, name: Str, kind: FieldKind) -> Result[(), CliError] where carries(.Err: self, name) {
+        let index = copy(pending) else {
+            return .Ok(())
+        }
+        let command = copy(self.command) else {
+            return .Err(.InvalidValue("inline validation lost its schema"))
+        }
+        if !V.accepts(value, command.typed[index]) {
+            return .Err(self.reject_inline(name, kind))
+        }
+        .Ok(())
+    }
+
+    fn inline_checked_value[F: InlineValue, V: InlineCheck[F.Value]](inout self: Self, name: Str, positional: Bool) -> Result[F, CliError] where carries(.Err: self, name) {
+        self.admit_inline()?
+        let kind = if positional {
+            FieldKind.Positional
+        } else {
+            FieldKind.Option
+        }
+        let pending = self.pending_deferred[F.Value](name, kind, policy: V.kind())?
+        defer let parsed = if positional {
+            (*self.matches).get_optional_positional[F.Value](name)?
+        } else {
+            (*self.matches).get_optional[F.Value](name)?
+        }
+        match read parsed {
+            Some(value) => self.validate_deferred[F.Value, V](pending, value, name, kind)?,
+            None => (),
+        }
+        let value = F.from_value(parsed)?
+        &self.commit_deferred(pending)
         self.decoded += 1
         .Ok(value)
     }
 
-    pub fn inline_default[F: Parse](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+    fn inline_required[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where carries(.Err: self, name) {
         self.admit_inline()?
-        let value = self.matches.typed_option_value[F](name)? else {
-            return .Err(.InvalidValue("defaulted option has no stored value"))
+        let kind = if positional {
+            FieldKind.Positional
+        } else {
+            FieldKind.Option
         }
+        let pending = self.pending_deferred[F](name, kind, policy: V.kind())?
+        defer let value = if positional {
+            (*self.matches).get_positional[F](name)?
+        } else {
+            (*self.matches).get[F](name)?
+        }
+        self.validate_deferred[F, V](pending, value, name, kind)?
+        &self.commit_deferred(pending)
         self.decoded += 1
         .Ok(value)
+    }
+
+    pub fn inline_value[F: InlineValue](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where carries(.Err: self, name) {
+        &self.inline_checked_value[F, PlainCheck](name, positional)
+    }
+
+    pub fn inline_choice_value[F: InlineValue](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where F.Value: Choice + Equatable, carries(.Err: self, name) {
+        &self.inline_checked_value[F, ChoiceCheck](name, positional)
+    }
+
+    pub fn inline_range_value[F: InlineValue](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where F.Value: RangeValue, carries(.Err: self, name) {
+        &self.inline_checked_value[F, RangeCheck](name, positional)
+    }
+
+    pub fn inline_range_choice_value[F: InlineValue](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where F.Value: RangeValue + Choice, carries(.Err: self, name) {
+        &self.inline_checked_value[F, RangeChoiceCheck](name, positional)
+    }
+
+    fn inline_checked_default[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        self.admit_inline()?
+        let pending = self.pending_deferred[F](name, .Option, policy: V.kind())?
+        defer let value = self.matches.typed_option_value[F](name)? else {
+            return .Err(.InvalidValue("defaulted option has no stored value"))
+        }
+        self.validate_deferred[F, V](pending, value, name, .Option)?
+        &self.commit_deferred(pending)
+        self.decoded += 1
+        .Ok(value)
+    }
+
+    pub fn inline_default[F: ArgumentValue](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        &self.inline_checked_default[F, PlainCheck](name)
+    }
+
+    pub fn inline_choice_default[F: ArgumentValue + Choice + Equatable](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        &self.inline_checked_default[F, ChoiceCheck](name)
+    }
+
+    pub fn inline_range_default[F: ArgumentValue + RangeValue](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        &self.inline_checked_default[F, RangeCheck](name)
+    }
+
+    pub fn inline_range_choice_default[F: ArgumentValue + RangeValue + Choice](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        &self.inline_checked_default[F, RangeChoiceCheck](name)
     }
 
     pub fn inline_pair[F: InlinePositionalPair](inout self: Self, names: [Str; 2]) -> Result[F, CliError] where carries(.Err: self, names) {
         self.admit_inline()?
-        let value = F.decode(*self.matches, names[0], names[1])?
+        let first_pending = self.pending_deferred[F.First](names[0], .Positional)?
+        let second_pending = self.pending_deferred[F.Second](names[1], .Positional, previous: first_pending)?
+        defer let first = self.matches.get_optional_positional[F.First](names[0])?
+        let second = self.matches.get_optional_positional[F.Second](names[1])?
+        let value = F.from_pair(first, second)?
+        &self.commit_deferred(first_pending)
+        &self.commit_deferred(second_pending)
         self.decoded += 1
         .Ok(value)
+    }
+
+    fn inline_repeated[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, kind: FieldKind) -> Result[Vec[F], CliError] where carries(.Err: self, name) {
+        self.admit_inline()?
+        let pending = self.pending_deferred[F](name, kind, policy: V.kind(), repeated: true)?
+        let command = copy(self.command)
+        let values: Vec[F] = self.matches.repeated_values_checked_in(
+            name,
+            kind,
+            mem.system(),
+            [pending, command] |value| {
+                match read pending {
+                    Some(index) => match read command {
+                        Some(command) => V.accepts(value, command.typed[index]),
+                        None => false,
+                    },
+                    None => true,
+                }
+            },
+        )?
+        &self.commit_deferred(pending)
+        self.decoded += 1
+        .Ok(values)
     }
 
     pub fn inline_flag(inout self: Self, name: Str) -> Result[Bool, CliError] where carries() {

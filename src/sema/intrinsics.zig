@@ -340,6 +340,9 @@ pub const RawAccesses = struct {
     environment_count: DeclId = .none,
     environment_entry: DeclId = .none,
     stride: DeclId = DeclId.none,
+    /// A private, process-local witness for a concrete type. Lowering
+    /// uses the settled monomorphized TypeId without forming an address.
+    type_identity: DeclId = DeclId.none,
     slot_column_extent: DeclId = .none,
     slot_relocate_columns: DeclId = .none,
     slot_take_columnar: DeclId = .none,
@@ -570,6 +573,7 @@ pub const RawAccesses = struct {
             .argument_span = rawAccessDecl(program, ast, "argument_span", 1),
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
+            .type_identity = rawAccessDecl(program, ast, "slot_type_identity", 1),
             .slot_column_extent = rawAccessDecl(program, ast, "slot_column_extent", 2),
             .slot_relocate_columns = rawAccessDecl(program, ast, "slot_relocate_columns", 6),
             .slot_take_columnar = rawAccessDecl(program, ast, "slot_take_columnar", 5),
@@ -1166,7 +1170,7 @@ pub const RawAccesses = struct {
     }
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or self.relayout(d) != null or self.columnarSlotTransfer(d) != null or d == self.stride or d == self.type_identity or d == self.slot_column_extent or d == self.slot_relocate_columns or d == self.slot_empty_columnar or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

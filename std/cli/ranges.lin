@@ -53,6 +53,10 @@ fn validate_range_value[T: Parse + RangeValue + Release](value: Str, minimum: Op
     defer let parsed = value.parse[T]() else |_| {
         return false
     }
+    validate_range_parsed(parsed, minimum, maximum, choices)
+}
+
+fn validate_range_parsed[T: Parse + RangeValue + Release](parsed: T, minimum: Option[RangeText], maximum: Option[RangeText], choices: mem.Slice[Str]) -> Bool where carries() {
     if !parsed.finite() {
         return false
     }
@@ -82,7 +86,7 @@ fn validate_range_value[T: Parse + RangeValue + Release](value: Str, minimum: Op
 }
 
 impl[A: Allocator] TypedRange[A] {
-    fn accepts_with_choices(self: Self, value: Str, choices: mem.Slice[Str]) -> Bool {
+    fn bounds(self: Self) -> (Option[RangeText], Option[RangeText]) where borrows(self), carries(self) {
         let minimum: Option[RangeText] = match read self.minimum {
             Some(bound) => .Some(.{ text = bound.text.view(), inclusive = bound.inclusive }),
             None => .None,
@@ -91,7 +95,18 @@ impl[A: Allocator] TypedRange[A] {
             Some(bound) => .Some(.{ text = bound.text.view(), inclusive = bound.inclusive }),
             None => .None,
         }
+        (minimum, maximum)
+    }
+
+    fn accepts_with_choices(self: Self, value: Str, choices: mem.Slice[Str]) -> Bool {
+        let (minimum, maximum) = self.bounds()
         (self.validate)(value, minimum, maximum, choices)
+    }
+
+    fn accepts_parsed[T: Parse + RangeValue + Release](self: Self, value: T) -> Bool {
+        let (minimum, maximum) = self.bounds()
+        let no_choices: [Str; 0] = []
+        validate_range_parsed(value, minimum, maximum, no_choices.as_slice())
     }
 
     fn accepts(self: Self, value: Str) -> Bool {

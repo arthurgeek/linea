@@ -6948,6 +6948,10 @@ const Lowerer = struct {
         if (d == self.library.raw.stride) {
             return self.emit(.constant, .u64, span, .{ .constant = @max(self.types().layoutOf(settled[0]).size, 1) });
         }
+        if (d == self.library.raw.type_identity) {
+            std.debug.assert(settled.len == 1 and settled[0] != .poison);
+            return self.emit(.constant, .u64, span, .{ .constant = @intFromEnum(settled[0]) });
+        }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
         if (d == self.library.raw.slot_relocate_columns)

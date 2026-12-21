@@ -5735,6 +5735,15 @@ from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
 
+The private `std.mem` primitive `slot_type_identity[T]` takes a phantom
+`SlotType[T]` and answers a UInt64 naming T's canonical settled type in
+the current executable. The compiler checks that exact generic signature
+and lowers the call to a constant. It has no foreign definition, carries
+no observation, names no address and grants no operation on a value of T.
+The internal `mem.type_identity[T]` seals it in opaque `mem.TypeIdentity`,
+whose equality proves canonical nominal type identity. The command schema
+uses this storage witness to prove its decoder agrees with its declaration.
+
 The private `std.mem` primitive `slot_column_extent` takes a row shape and
 a capacity. It answers the padded byte extent of the columns, or `.None`
 if the row cannot be laid out in the backing buffer or the extent exceeds

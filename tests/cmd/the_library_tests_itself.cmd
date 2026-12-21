@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2246 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2248 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -32,6 +32,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.completion honors typed constraints and supplied values across commands
   ok    cli.completion scripts quote registration names and share one parser protocol
   ok    cli.custom_usage overrides usage output
+  ok    cli.deferred inline decoding proves exact type and cannot commit a parse refusal
   ok    cli.expect_end verifies all tokens consumed
   ok    cli.find_flag searches hierarchically
   ok    cli.find_option searches hierarchically
@@ -1547,6 +1548,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    mem.store traps past the end
   ok    mem.store_byte traps past the end
   ok    mem.take leaves the default behind
+  ok    mem.type identities distinguish nominal types of identical layout
   ok    mem.typed slots move an aggregate to independent storage
   ok    mem.vec allocator preserves the arena after the original vector ends
   ok    mem.vec append_slice copies the elements after the live ones
@@ -2251,4 +2253,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2212 passed, 0 failed
+  non-GPU: 2214 passed, 0 failed

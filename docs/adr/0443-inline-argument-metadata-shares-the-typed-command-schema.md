@@ -6,6 +6,7 @@ Extends [0414](0414-typed-command-fields-share-one-parser.md),
 [0423](0423-derived-argument-records-share-typed-command-schema.md),
 [0430](0430-structural-reflection-exposes-documentation-text.md) and
 [0434](0434-named-relationships-keep-structural-field-identities.md).
+Extended by [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md).
 
 ## Context
 
@@ -71,8 +72,32 @@ original parser, match identities, and completion protocol. Materializing
 the consuming Arguments derive removes its site metadata so an equivalent
 ordinary implementation is left.
 
-The current parser validates values before record decoding, which can
-invoke custom Parse repeatedly. A future one-pass derived decoder must
-retain the checked public Command.parse contract and checked schema
-relationships. Plain defaulted fields hold their typed values; callers
+The process invocation path can defer initial value parsing for a leaf
+command whose typed value-bearing fields all use inline or built-in derived
+descriptor decoding. A specialized `ArgumentDecode` dispatch reuses the
+existing public `ArgumentField` registration and eager decode contracts.
+Only generated descriptor registration marks its known typed slots for
+deferred decoding. The ordinary handwritten generic operation remains eager.
+
+The decoder checks the registered field's type witness, cardinality,
+constraint kind and place in declaration order before parsing. It validates
+each parsed value against its registered choice or range before committing
+the field. Repeated fields settle each parsed value into the owned collection
+in supply order. An optional positional pair commits both fields after
+both values settle. Errors leave fields uncommitted and release provisional
+values. Finalization refuses a record with any uncommitted typed declaration,
+even if a handwritten decoder reports the expected field count. The compiler
+lowers the private storage identity from the settled type, so types with
+identical storage remain distinct. Opaque `mem.TypeIdentity` values are
+process-local and never hold an address or an erased value.
+
+A strict process parse records failure depth. Diagnostic replay uses that
+receipt to reconstruct structural help and suggestions without reexecuting
+custom value parsers. A deferred leaf decode failure uses its matched command
+directly. The public Command parser, completion, non-terminating ArgumentSchema
+parse, nested commands and schemas with unmarked typed fields retain eager
+checks. A failed relationship also retains eager checks, preserving typed
+error precedence. A wider one-pass decoder must preserve their checked value
+and diagnostic contracts. Plain defaulted fields hold their typed values;
+callers
 that need explicit-supply state can use a DefaultOption descriptor.

@@ -114,6 +114,33 @@ pub trait ArgumentField: Release {
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name)
 }
 
+pub trait ArgumentDecode: ArgumentField {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries()
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name)
+}
+
+default impl[F: ArgumentField] ArgumentDecode for F {
+    fn mark_registered(inout _command: ArgumentCommand, _first: UInt64) -> Result[(), CliError] where carries() {
+        .Ok(())
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[F, CliError] where carries(.Err: matches, name) {
+        matches.admit_inline()?
+        let value = F.decode(*matches.matches, name)?
+        matches.decoded += 1
+        .Ok(value)
+    }
+}
+
+fn mark_one_registered[T](inout command: ArgumentCommand, first: UInt64, repeated: Bool = false) -> Result[(), CliError] where carries() {
+    if first > command.typed.length() || command.typed.length() - first != 1 {
+        return .Err(.InvalidValue("typed descriptor registration did not declare its expected fields"))
+    }
+    let key = copy(command.typed[first].key)
+    &command.defer_field_key[T](key, repeated: repeated)
+}
+
 @derive(Release)
 pub struct RequiredOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
@@ -131,6 +158,16 @@ impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField f
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = matches.get[T](name)? })
+    }
+}
+
+impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for RequiredOption[T, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_required[T, PlainCheck](name)? })
     }
 }
 
@@ -155,6 +192,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliase
     }
 }
 
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for RequiredChoiceOption[T, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_required[T, ChoiceCheck](name)? })
+    }
+}
+
 @derive(Release)
 pub struct OptionalOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: Option[T],
@@ -172,6 +219,16 @@ impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentField f
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = matches.get_optional[T](name)? })
+    }
+}
+
+impl[T: Parse + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for OptionalOption[T, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_value[Option[T]](name)? })
     }
 }
 
@@ -193,6 +250,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliase
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = matches.get_optional[T](name)? })
+    }
+}
+
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for OptionalChoiceOption[T, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_choice_value[Option[T]](name)? })
     }
 }
 
@@ -223,6 +290,17 @@ impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: Argumen
     }
 }
 
+impl[T: Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultOption[T, D, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        let value = &matches.inline_default[T](name)?
+        .Ok(.{ value, supplied = matches.matches.is_supplied(name) })
+    }
+}
+
 @derive(Release)
 pub struct DefaultChoiceOption[T, phantom D: ArgumentDefault[T], phantom I: ArgumentInfo = NoArgumentInfo, phantom A: ArgumentAliases[T] = NoArgumentAliases] {
     value: T,
@@ -248,6 +326,17 @@ impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I
             return .Err(.InvalidValue("defaulted option has no stored value"))
         }
         .Ok(.{ value, supplied = matches.is_supplied(name) })
+    }
+}
+
+impl[T: Choice + Parse + Display + Equatable + Release, D: ArgumentDefault[T], I: ArgumentInfo, A: ArgumentAliases[T]] ArgumentDecode for DefaultChoiceOption[T, D, I, A] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        let value = &matches.inline_choice_default[T](name)?
+        .Ok(.{ value, supplied = matches.matches.is_supplied(name) })
     }
 }
 
@@ -290,6 +379,16 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for RequiredPositional[T
     }
 }
 
+impl[T: Parse + Release, I: ArgumentInfo] ArgumentDecode for RequiredPositional[T, I] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_required[T, PlainCheck](I.details().positional_spelling(name), positional: true)? })
+    }
+}
+
 @derive(Release)
 pub struct RequiredChoicePositional[T, phantom I: ArgumentInfo = NoArgumentInfo] {
     value: T,
@@ -308,6 +407,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = matches.get_positional[T](I.details().positional_spelling(name))? })
+    }
+}
+
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentDecode for RequiredChoicePositional[T, I] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_required[T, ChoiceCheck](I.details().positional_spelling(name), positional: true)? })
     }
 }
 
@@ -331,6 +440,16 @@ impl[T: Parse + Release, I: ArgumentInfo] ArgumentField for OptionalPositional[T
     }
 }
 
+impl[T: Parse + Release, I: ArgumentInfo] ArgumentDecode for OptionalPositional[T, I] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_value[Option[T]](I.details().positional_spelling(name), positional: true)? })
+    }
+}
+
 @derive(Release)
 pub struct OptionalChoicePositional[T, phantom I: ArgumentInfo = NoArgumentInfo] {
     value: Option[T],
@@ -349,6 +468,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentField for
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ value = matches.get_optional_positional[T](I.details().positional_spelling(name))? })
+    }
+}
+
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo] ArgumentDecode for OptionalChoicePositional[T, I] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ value = &matches.inline_choice_value[Option[T]](I.details().positional_spelling(name), positional: true)? })
     }
 }
 
@@ -391,6 +520,16 @@ impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentField 
     }
 }
 
+impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for RepeatedOption[T, I, C] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first, repeated: true)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ values = &matches.inline_repeated[T, PlainCheck](name, .Option)? })
+    }
+}
+
 @derive(Release)
 pub struct RepeatedChoiceOption[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom C: RepeatedCardinality = OptionalValues] {
     values: Vec[T, mem.SystemAllocator],
@@ -407,6 +546,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardin
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ values = matches.repeated_values_in[T, mem.SystemAllocator](name, .Option, mem.system())? })
+    }
+}
+
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for RepeatedChoiceOption[T, I, C] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first, repeated: true)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ values = &matches.inline_repeated[T, ChoiceCheck](name, .Option)? })
     }
 }
 
@@ -430,6 +579,16 @@ impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentField 
     }
 }
 
+impl[T: Parse + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for VariadicPositional[T, I, C] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first, repeated: true)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ values = &matches.inline_repeated[T, PlainCheck](I.details().positional_spelling(name), .Positional)? })
+    }
+}
+
 @derive(Release)
 pub struct VariadicChoicePositional[T, phantom I: ArgumentInfo = NoArgumentInfo, phantom C: RepeatedCardinality = RequiredValues] {
     values: Vec[T, mem.SystemAllocator],
@@ -447,6 +606,16 @@ impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardin
 
     fn decode(matches: Matches[mem.SystemAllocator], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
         .Ok(.{ values = matches.repeated_values_in[T, mem.SystemAllocator](I.details().positional_spelling(name), .Positional, mem.system())? })
+    }
+}
+
+impl[T: Choice + Parse + Equatable + Release, I: ArgumentInfo, C: RepeatedCardinality] ArgumentDecode for VariadicChoicePositional[T, I, C] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        mark_one_registered[T](&command, first, repeated: true)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], name: Str) -> Result[Self, CliError] where carries(.Err: matches, name) {
+        .Ok(.{ values = &matches.inline_repeated[T, ChoiceCheck](I.details().positional_spelling(name), .Positional)? })
     }
 }
 
@@ -492,6 +661,23 @@ impl[T: Parse + Release, U: Parse + Release, I: PairInfo] ArgumentField for Opti
                 .Err(.InvalidValue("only the second positional of a pair was supplied"))
             },
         }
+    }
+}
+
+impl[T: Parse + Release, U: Parse + Release, I: PairInfo] ArgumentDecode for OptionalPositionalPair[T, U, I] {
+    fn mark_registered(inout command: ArgumentCommand, first: UInt64) -> Result[(), CliError] where carries() {
+        if first > command.typed.length() || command.typed.length() - first != 2 {
+            return .Err(.InvalidValue("typed descriptor registration did not declare its expected fields"))
+        }
+        let key = copy(command.typed[first].key)
+        &command.defer_field_key[T](key, repeated: false)?
+        let key2 = copy(command.typed[first + 1].key)
+        &command.defer_field_key[U](key2, repeated: false)
+    }
+
+    fn decode_in[R](inout matches: ArgumentMatches[R], _name: Str) -> Result[Self, CliError] where carries(.Err: matches, _name) {
+        let pair = I.details()
+        .Ok(.{ value = &matches.inline_pair[Option[(T, U)]]([copy(pair.first), copy(pair.second)])? })
     }
 }
 
@@ -661,6 +847,8 @@ impl[I: ArgumentInfo, C: RepeatedCardinality] ArgumentField for VariadicTextPosi
 @opaque
 struct ArgumentMatches[phantom T] {
     matches: borrow Matches[mem.SystemAllocator],
+    command: Option[borrow ArgumentCommand],
+    validated_until: UInt64,
     identity: UInt64,
     expected: UInt64,
     decoded: UInt64,
@@ -670,12 +858,56 @@ impl[T] ArgumentMatches[T] {
     // Low-level operation for Arguments implementations. The ordinary
     // schema parser only returns the completed record.
     pub fn decode_field[F: ArgumentField](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        if self.decoded >= self.expected {
-            return .Err(.InvalidValue("argument decoder read too many fields"))
-        }
+        self.admit_inline()?
         let value = F.decode(*self.matches, name)?
         self.decoded += 1
         .Ok(value)
+    }
+
+    pub fn decode_derived_field[F: ArgumentDecode](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
+        F.decode_in[T](&self, name)
+    }
+
+    // The field registration and typed decode must name the same exact
+    // type. The monotonically advanced index rejects duplicate, reordered
+    // or missing deferred fields without additional allocations.
+    fn pending_deferred[F](self: Self, name: Str, kind: FieldKind, policy: InlineConstraintKind = .Plain, previous: Option[UInt64] = .None, repeated: Bool = false) -> Result[Option[UInt64], CliError] where carries() {
+        let command = copy(self.command) else {
+            return .Ok(.None)
+        }
+        let key = FieldKey { identity = self.identity, name = copy(name), kind }
+        let index = command.typed_index(key) else {
+            return .Ok(.None)
+        }
+        if !command.typed[index].inline_deferred {
+            return .Ok(.None)
+        }
+        var expected = match read previous {
+            Some(index) => index + 1,
+            None => self.validated_until,
+        }
+        while expected < command.typed.length() && !command.typed[expected].inline_deferred {
+            expected += 1
+        }
+        let slot = command.field_slot(key) else {
+            return .Err(.InvalidValue("inline decoder field has no registered slot"))
+        }
+        let varied = match slot.kind {
+            Option => command.options[slot.index].repeatable,
+            Positional => command.positionals[slot.index].variadic,
+            Flag => false,
+        }
+        if varied != repeated || expected != index || command.typed[index].type_witness != mem.type_identity[F]() || command.typed[index].inline_constraint_kind() != policy {
+            return .Err(.InvalidValue("inline decoder disagrees with its registered field type, constraints or order"))
+        }
+        .Ok(.Some(expected))
+    }
+
+    fn commit_deferred(inout self: Self, pending: Option[UInt64]) {
+        match read pending {
+            Some(index) => self.validated_until = index + 1,
+            None => (),
+        }
     }
 
     // A record cannot be published from a foreign match or incomplete
@@ -684,6 +916,14 @@ impl[T] ArgumentMatches[T] {
     pub fn finish(self: Self) -> Result[(), CliError] where carries() {
         if self.matches.identity != self.identity || self.decoded != self.expected {
             return .Err(.InvalidValue("argument decoder did not complete its schema"))
+        }
+        match read self.command {
+            Some(command) => for index in self.validated_until..command.typed.length() {
+                if command.typed[index].inline_deferred {
+                    return .Err(.InvalidValue("argument decoder left a typed field unchecked"))
+                }
+            },
+            None => (),
         }
         .Ok(())
     }
@@ -707,6 +947,12 @@ pub fn register_argument[F: ArgumentField](inout command: ArgumentCommand, name:
     F.register(&command, name, long)?
     &command.describe_argument(name, copy(documentation), first_flag: first_flag, first_option: first_option, first_positional: first_positional)
     .Ok(())
+}
+
+pub fn register_derived_argument[F: ArgumentDecode](inout command: ArgumentCommand, name: Str, long: Str, documentation: Str = "") -> Result[(), CliError] where retains(command: name, long, documentation), carries() {
+    let first = command.typed.length()
+    register_argument[F](&command, name, long, documentation: documentation)?
+    F.mark_registered(&command, first)
 }
 
 template impl Arguments where reflect.target: struct {
@@ -823,7 +1069,7 @@ template impl Arguments where reflect.target: struct {
                         inline_text_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional && !component.has_default, default: default)?
                     } else {
                         let _field = if component.has_default && !component.optional {
-                            &command.typed_option_default[component.Type](component.name, long, default: component.default, about: about, short: short, global: global)?
+                            inline_default_option[component.Type](&command, component.name, long, default: component.default, about: about, short: short, global: global)?
                         } else {
                             inline_option[component.Type](&command, component.name, long, about: about, short: short, global: global)?
                         }
@@ -897,7 +1143,7 @@ template impl Arguments where reflect.target: struct {
                     },
                 )?
             } else {
-                register_argument[component.Type](&command, component.name, "--{component.name}", documentation: component.documentation)?
+                register_derived_argument[component.Type](&command, component.name, "--{component.name}", documentation: component.documentation)?
             }
             count += 1
         }
@@ -935,7 +1181,17 @@ template impl Arguments where reflect.target: struct {
                                     &matches.inline_text(name, positional: true)?
                                 }
                             } else {
-                                &matches.inline_value(name, positional: true)?
+                                if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
+                                    if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                        &matches.inline_range_choice_value(name, positional: true)?
+                                    } else {
+                                        &matches.inline_range_value(name, positional: true)?
+                                    }
+                                } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                    &matches.inline_choice_value(name, positional: true)?
+                                } else {
+                                    &matches.inline_value(name, positional: true)?
+                                }
                             }
                         }
                     } else if component.boolean {
@@ -947,12 +1203,32 @@ template impl Arguments where reflect.target: struct {
                             &matches.inline_text(component.name)?
                         }
                     } else if component.has_default && !component.optional {
-                        &matches.inline_default(component.name)?
+                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                                &matches.inline_range_choice_default(component.name)?
+                            } else {
+                                &matches.inline_range_default(component.name)?
+                            }
+                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                            &matches.inline_choice_default(component.name)?
+                        } else {
+                            &matches.inline_default(component.name)?
+                        }
                     } else {
-                        &matches.inline_value(component.name)?
+                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                                &matches.inline_range_choice_value(component.name)?
+                            } else {
+                                &matches.inline_range_value(component.name)?
+                            }
+                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                            &matches.inline_choice_value(component.name)?
+                        } else {
+                            &matches.inline_value(component.name)?
+                        }
                     }
                 } else {
-                    &matches.decode_field(component.name)?
+                    &matches.decode_derived_field(component.name)?
                 }
                 field
             },
@@ -1044,7 +1320,7 @@ fn check_command_match(matches: ArgumentRawMatches) -> Result[UInt64, CliError] 
 
 pub fn decode_command_case[T: Arguments + Release](matches: ArgumentRawMatches) -> Result[T, CliError] where carries(.Err: matches) {
     let expected = check_command_match(matches)?
-    var child = ArgumentMatches[T] { matches = borrow matches, identity = matches.identity, expected, decoded = 0 }
+    var child = ArgumentMatches[T] { matches = borrow matches, command = .None, validated_until = 0, identity = matches.identity, expected, decoded = 0 }
     let decoded = decode_arguments(&child) else |error| {
         return match read error {
             Allocation(reason) => .Err(.Allocation(reason)),
@@ -1215,7 +1491,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         if parsed.is_help() {
             return .Ok(.Help(self.command.format_help(borrow parsed)?))
         }
-        var matches = ArgumentMatches[T] { matches = borrow parsed, identity = self.command.identity, expected = self.fields, decoded = 0 }
+        var matches = ArgumentMatches[T] { matches = borrow parsed, command = .None, validated_until = 0, identity = self.command.identity, expected = self.fields, decoded = 0 }
         let decoded = decode_arguments(&matches) else |error| {
             // Allocation has no borrowed diagnostic payload. Other decoder
             // errors may refer to temporary matches, so report the contract
@@ -1228,10 +1504,10 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         .Ok(.Parsed(decoded))
     }
 
-    fn process_error(self: Self, args: env.Args, error: CliError, report_error: Option[fn(phase: ArgumentFailurePhase, error: CliError) -> UInt8 where carries()]) -> UInt8 {
+    fn process_error(self: Self, args: env.Args, error: CliError, report_error: Option[fn(phase: ArgumentFailurePhase, error: CliError) -> UInt8 where carries()], receipt: Option[UInt64] = .None) -> UInt8 {
         match read report_error {
             Some(report) => report(.Arguments, error),
-            None => self.command.report(args, error),
+            None => self.command.report_with_receipt(args, error, receipt),
         }
     }
 
@@ -1242,16 +1518,34 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             Some(status) => return .Err(status),
             None => {},
         }
-        defer let parsed = self.command.parse_args(args) else |error| {
-            return .Err(self.process_error(args, error, report_error))
+        var receipt: Option[UInt64] = .None
+        defer let parsed = self.command.parse_inline_args(args, &receipt) else |error| {
+            return .Err(self.process_error(args, error, report_error, receipt: receipt))
         }
         if parsed.is_help() {
             return .Err(self.command.print_help(borrow parsed))
         }
-        var matches = ArgumentMatches[T] { matches = borrow parsed, identity = self.command.identity, expected = self.fields, decoded = 0 }
+        var matches = ArgumentMatches[T] {
+            matches = borrow parsed,
+            command = if self.command.can_defer_inline() {
+                .Some(borrow self.command)
+            } else {
+                .None
+            },
+            validated_until = 0,
+            identity = self.command.identity,
+            expected = self.fields,
+            decoded = 0,
+        }
         match decode_arguments(&matches) {
             Ok(options) => .Ok(options),
-            Err(error) => .Err(self.process_error(args, error, report_error)),
+            Err(error) => .Err(
+                if self.command.can_defer_inline() && report_error.is_none() {
+                    self.command.report_decoded_leaf(borrow parsed, error)
+                } else {
+                    self.process_error(args, error, report_error)
+                },
+            ),
         }
     }
 }
@@ -1448,4 +1742,32 @@ test "fixed aliases respect choices independently of declaration order" {
     var cursor = ArgCursor.from_slice(input.as_slice())
     defer let parsed = after.parse(&cursor).unwrap()
     testing.assert(parsed.value(second).unwrap() == PartialAliasMode.Allowed, "accepted choice changed during alias refusal")
+}
+
+test "deferred inline decoding proves exact type and cannot commit a parse refusal" {
+    defer var command = Command.new("inline")
+    let _ = inline_option[UInt64](&command, "count", "--count", about: "", short: .None, global: false).unwrap()
+    let invalid = ["--count", "bad"]
+    var ordinary = ArgCursor.from_slice(invalid.as_slice())
+    defer let eager = command.parse(&ordinary)
+    testing.assert(eager.is_err(), "public Command.parse stopped validating typed values")?
+
+    var cursor = ArgCursor.from_slice(invalid.as_slice())
+    defer let parsed = command.parse_inline(&cursor).unwrap()
+    var decoder = ArgumentMatches[()] { matches = borrow parsed, command = .Some(borrow command), validated_until = 0, identity = command.identity, expected = 1, decoded = 0 }
+    let wrong = &decoder.inline_value[Float64]("count")
+    testing.assert(match read wrong { Err(InvalidValue(_)) => true, _ => false }, "deferred decoder accepted an unrelated field type")?
+    let invalid_value = &decoder.inline_value[UInt64]("count")
+    testing.assert(match read invalid_value { Err(InvalidOptionValue(_, _)) => true, _ => false }, "deferred decoder admitted invalid text")?
+    // Even if a handwritten decoder fills the descriptor count by another
+    // operation, the refused field has no completed validation record.
+    decoder.decoded = 1
+    testing.assert(decoder.finish().is_err(), "a refused field was published")?
+
+    let valid = ["--count", "42"]
+    var good = ArgCursor.from_slice(valid.as_slice())
+    defer let accepted = command.parse_inline(&good).unwrap()
+    var completed = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow command), validated_until = 0, identity = command.identity, expected = 1, decoded = 0 }
+    testing.assert_eq((&completed.inline_value[UInt64]("count")).unwrap(), UInt64(42), "typed inline value changed")?
+    testing.assert(completed.finish().is_ok(), "validated inline record was not published")
 }

@@ -238,7 +238,7 @@ true of a different implementation.
 | [0284](0284-serving-moves-a-factory-error-and-keeps-its-listener.md) | Serving moves a factory's error and keeps its listener on the calling task | Accepted; supersedes the `Shareable` error clause of 0259 §2; bound on the factory's error superseded by 0290 |
 | [0290](0290-a-handler-factory-error-holds-no-end-of-a-session.md) | A handler factory's error holds no end of a session | Accepted; supersedes the bound 0284 gives a factory's error |
 | [0285](0285-a-serving-task-announces-the-bound-address.md) | A serving task announces the bound address once every task has its handler | Accepted; supersedes 0259 §4 |
-| [0255](0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md) | An erased value is reached through an address that names its type | Accepted; supersedes the writer containment clause of 0193, the `Shareable` containment clause of 0250, the direct runtime call clause of 0171 and the granted-address, corpus and skip clauses of 0197; extends 0254; extended by 0264 and 0295; dependency-table clause superseded by 0264 |
+| [0255](0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md) | An erased value is reached through an address that names its type | Accepted; supersedes the writer containment clause of 0193, the `Shareable` containment clause of 0250, the direct runtime call clause of 0171 and the granted-address, corpus and skip clauses of 0197; extends 0254; extended by 0264, 0295 and 0447; dependency-table clause superseded by 0264 |
 | [0264](0264-an-address-lives-no-longer-than-what-it-was-made-from.md) | An address lives no longer than what it was made from | Accepted; supersedes the dependency-table clause of 0255 §1; extends 0255 §2 |
 | [0260](0260-a-handle-to-a-c-object-is-not-shareable-unless-its-wrapper-vouches.md) | A handle to a C object is not `Shareable` unless its wrapper vouches | Accepted; extends 0228 and 0250 |
 | [0262](0262-a-hand-written-c-declaration-is-held-to-the-c-compilers-prototype.md) | A hand-written C declaration is held to the C compiler's prototype | Accepted; extends 0228; `ifunc` clause superseded by 0279 |
@@ -438,7 +438,8 @@ ones most likely to be superseded as the compiler grows.
 | [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
 | [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
-| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447 |
+| [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255 |
 
 ## Open questions
 

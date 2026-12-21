@@ -13,7 +13,8 @@ storage through the runtime, and pass over a case recording a storage report;
 extends [0254](0254-a-newtype-takes-type-parameters.md). Extended by
 [0264](0264-an-address-lives-no-longer-than-what-it-was-made-from.md),
 which supersedes the clause of §1 that keeps an address out of the
-dependency table.
+dependency table. Extended by
+[0447](0447-deferred-cli-decoding-proves-registered-type-identity.md).
 
 ## Context
 

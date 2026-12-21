@@ -24616,7 +24616,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24659,6 +24659,21 @@ const Checker = struct {
         if (self.raw_accesses.erasure(d)) return self.validErasureSignature(d);
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
+        if (d == raw.type_identity) {
+            const parameters = self.ast.declTypeParams(d);
+            const ps = self.ast.declParams(d);
+            if (self.ast.declVisibility(d) != .private or parameters.len != 1 or
+                parameters[0].kind != .type or parameters[0].bounds.len() != 0 or
+                parameters[0].default.wasWritten() or parameters[0].phantom or
+                self.ast.declWherePredicates(d).len != 0 or ps.len != 1 or
+                ps[0].convention != .read or ps[0].default != .none or
+                try self.declaredResultType(d) != .u64) return false;
+            const shape = try self.declaredParamType(d, 0);
+            const declared = self.program.libraryDeclIn("mem", "SlotType") orelse return false;
+            const applied = self.builder.appliedTo(shape);
+            return self.builder.view().declOfType(shape) == declared and applied.len == 1 and
+                applied[0] == self.param_types[d.index()][0];
+        }
         if (d == raw.span or d == raw.buffer_span or d == raw.subspan or d == raw.slice_place or d == raw.view_place or raw.processText(d) != null) return self.validSpanSignature(d);
         const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_column_extent or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.slice_address or d == raw.number_address) 1 else 2;
         const tps = self.ast.declTypeParams(d);
