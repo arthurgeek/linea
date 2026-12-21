@@ -499,9 +499,22 @@ impl Duration {
         .{ nanoseconds = milliseconds * nanoseconds_per_millisecond }
     }
 
+    /// Make a duration from untrusted milliseconds, refusing overflow.
+    pub fn checked_from_milliseconds(milliseconds: UInt64) -> Option[Duration] {
+        if milliseconds > UInt64.max / nanoseconds_per_millisecond {
+            return .None
+        }
+        .Some(Duration.from_milliseconds(milliseconds))
+    }
+
     test "a duration is made from_milliseconds" {
         testing.assert_eq(Duration.from_milliseconds(250), Duration.from_nanoseconds(250000000), "a quarter second changed")?
         testing.assert_eq(Duration.from_milliseconds(0), Duration.from_nanoseconds(0), "no time changed")?
+        let largest = UInt64.max / nanoseconds_per_millisecond
+        testing.assert_eq(Duration.checked_from_milliseconds(0), .Some(Duration.from_nanoseconds(0)), "checked zero milliseconds changed")?
+        testing.assert_eq(Duration.checked_from_milliseconds(largest), .Some(Duration.from_milliseconds(largest)), "largest milliseconds refused")?
+        testing.assert_eq(Duration.checked_from_milliseconds(largest + 1), .None, "first overflowing millisecond admitted")?
+        testing.assert_eq(Duration.checked_from_milliseconds(UInt64.max), .None, "maximum integer milliseconds admitted")?
         .Ok(())
     }
 
@@ -511,9 +524,22 @@ impl Duration {
         .{ nanoseconds = seconds * nanoseconds_per_second }
     }
 
+    /// Make a duration from untrusted seconds, refusing overflow.
+    pub fn checked_from_seconds(seconds: UInt64) -> Option[Duration] {
+        if seconds > UInt64.max / nanoseconds_per_second {
+            return .None
+        }
+        .Some(Duration.from_seconds(seconds))
+    }
+
     test "a duration is made from_seconds" {
         testing.assert_eq(Duration.from_seconds(2), Duration.from_milliseconds(2000), "two seconds changed")?
         testing.assert_eq(Duration.from_seconds(0), Duration.from_nanoseconds(0), "no time changed")?
+        let largest = UInt64.max / nanoseconds_per_second
+        testing.assert_eq(Duration.checked_from_seconds(0), .Some(Duration.from_nanoseconds(0)), "checked zero seconds changed")?
+        testing.assert_eq(Duration.checked_from_seconds(largest), .Some(Duration.from_seconds(largest)), "largest seconds refused")?
+        testing.assert_eq(Duration.checked_from_seconds(largest + 1), .None, "first overflowing second admitted")?
+        testing.assert_eq(Duration.checked_from_seconds(UInt64.max), .None, "maximum integer seconds admitted")?
         .Ok(())
     }
 }
@@ -563,7 +589,10 @@ impl Deadline {
     // clock. A moment past the clock's range, about 584 years from its start,
     // is `never`.
     pub fn after(duration: Duration) -> Deadline {
-        let now = Instant.now().nanoseconds
+        Deadline.after_at(duration, Instant.now().nanoseconds)
+    }
+
+    fn after_at(duration: Duration, now: UInt64) -> Deadline {
         if duration.nanoseconds >= never_nanoseconds - now {
             return never
         }
@@ -578,6 +607,10 @@ impl Deadline {
 
     test "a deadline too far away never passes" {
         testing.assert_eq(Deadline.after(Duration.from_nanoseconds(UInt64.max)), never, "a deadline past the clock's range was not never")?
+        let now = UInt64(100)
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now - 1), now), Deadline { nanoseconds = never_nanoseconds - 1 }, "last finite deadline changed")?
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now), now), never, "reserved never reading was finite")?
+        testing.assert_eq(Deadline.after_at(Duration.from_nanoseconds(never_nanoseconds - now + 1), now), never, "overflowing addition was finite")?
     }
 
     // `remaining` returns how long is left until the deadline: zero once it

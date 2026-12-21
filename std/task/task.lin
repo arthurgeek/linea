@@ -917,10 +917,7 @@ struct Handout[T, F] {
 // outside a loop cannot be moved inside it.
 fn taken_out[T](inout holder: Option[T]) -> T where carries(holder) {
     let empty: Option[T] = .None
-    match mem.exchange(&holder, empty) {
-        Some(value) => value,
-        None => panic("a holder was emptied twice"),
-    }
+    mem.exchange(&holder, empty).expect("a holder was emptied twice")
 }
 
 // Put `value` into the empty `holder`.
@@ -1243,10 +1240,7 @@ where I.Item: Owned {
         }
         match busy {
             Some(waiting) => {
-                let spot = match &me.free.pop() {
-                    Some(spot) => spot,
-                    None => panic("a lazy map started more workers than it has room for"),
-                }
+                let spot = (&me.free.pop()).expect("a lazy map started more workers than it has room for")
                 me.visits += 1
                 if me.set != 0 {
                     linea_waitset_rehome(me.set)

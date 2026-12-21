@@ -35,3 +35,35 @@ fetching a page or requiring operands.
   $ ./wait_for_service 5432 "$(printf '\377')" > out 2> err
   [64]
   $ test ! -s out && grep -q 'argument 2 is not valid UTF-8' err
+
+The server examples admit precisely one port argument before they open a
+listener or prepare a database. Invalid bytes and excess arguments are
+refused; the ordinary settings example retains its argument-free sample.
+
+  $ for name in hello_http word_count_server welcome_back guest-book; do
+  >     source="$LINEA_ROOT/examples/$name.lin"; test "$name" != guest-book || source="$LINEA_ROOT/examples/guest-book"
+  >     linea build "$source" -o server || exit 1
+  >     ./server --help > help || exit 1
+  >     grep -q '<port>' help || exit 1
+  >     status=0; timeout 5 ./server > out 2> err || status=$?
+  >     test "$status" = 64 && test ! -s out && grep -q 'missing required argument' err || exit 1
+  >     status=0; timeout 5 ./server 0 extra > out 2> err || status=$?
+  >     test "$status" = 64 && test ! -s out && grep -q 'unexpected argument' err || exit 1
+  >     status=0; timeout 5 ./server 65536 > out 2> err || status=$?
+  >     test "$status" = 64 && test ! -s out && grep -q 'invalid value' err || exit 1
+  >     status=0; timeout 5 ./server "$(printf '\377')" > out 2> err || status=$?
+  >     test "$status" = 64 && test ! -s out && grep -q 'argument 1 is not valid UTF-8' err || exit 1
+  >     : > server.log; GUEST_BOOK_DATABASE=arity.db ./server 0 > server.log 2>&1 & server=$!
+  >     for i in $(seq 2400); do grep -q listening server.log && break; kill -0 "$server" 2>/dev/null || break; sleep 0.05; done
+  >     status=0; grep -q listening server.log || status=1
+  >     kill -TERM "$server" 2>/dev/null || true; wait "$server" || status=1
+  >     test "$status" = 0 || { cat server.log; exit 1; }
+  > done
+  $ linea build "$LINEA_ROOT/examples/server_settings.lin" -o settings
+  $ ./settings
+  listening on 127.0.0.1:8080 with 4 workers
+  $ ./settings --help > help
+  $ grep -q 'settings_file' help
+  $ ./settings missing.settings extra > out 2> err
+  [2]
+  $ test ! -s out && grep -q 'unexpected argument' err

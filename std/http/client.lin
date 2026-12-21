@@ -13,14 +13,15 @@ import std.uuid
 
 // `ClientLimits` bounds what a client holds and how long it waits. Lines and
 // headers bound a response's head as `Limits` bounds a request's. Timeouts are
-// milliseconds, and zero waits forever: `connect_timeout_ms` bounds opening a
-// connection, and `read_timeout_ms` and `write_timeout_ms` each read and
+// milliseconds. Zero and a duration too long to represent wait forever:
+// `connect_timeout_ms` bounds opening a connection, and `read_timeout_ms` and `write_timeout_ms` each read and
 // write separately. A whole request is bounded by the `deadline:` that
 // `send`, `send_from` and `get` take, not by a limit.
 // `max_idle_connections` bounds the connections the pool keeps open between
 // requests, `max_idle_per_host` how many of them may reach one origin, and
 // `idle_timeout_ms` how long one may sit unused before it is closed rather
-// than reused. Zero idle connections closes each connection after its
+// than reused. Zero or an unrepresentable idle timeout does not expire a
+// pooled connection. Zero idle connections closes each connection after its
 // response. `max_outstanding` bounds the responses a client has answered and
 // not yet had settled, each of which holds a connection. `max_redirects`
 // bounds the redirects one `send` follows; zero answers a redirect as it is.
@@ -1435,8 +1436,25 @@ impl[A: Allocator] Client[A] {
     }
 
     test "two requests to one origin share a pooled connection" {
-        defer let said = asked_while_serving(1, ask_twice)
+        defer let said = asked_while_serving(1, |port| ask_twice(port, ClientLimits.default()))
         testing.assert_eq(said.view(), "hello hello idle=1 outstanding=0", "the second request did not reuse the connection")
+    }
+
+    test "unrepresentable HTTP timeouts preserve a loopback connection" {
+        defer let said = asked_while_serving(
+            1,
+            |port| ask_twice(port, ClientLimits { idle_timeout_ms = UInt64.max, ..ClientLimits.default() }),
+            server_idle_ms: UInt64.max,
+            first_byte_ms: UInt64.max,
+        )
+        testing.assert_eq(said.view(), "hello hello idle=1 outstanding=0", "an unrepresentable timeout expired a connection")?
+        defer let indefinite = asked_while_serving(
+            1,
+            |port| ask_twice(port, ClientLimits { idle_timeout_ms = 0, ..ClientLimits.default() }),
+            server_idle_ms: 0,
+            first_byte_ms: 0,
+        )
+        testing.assert_eq(indefinite.view(), said.view(), "zero and unrepresentable timeouts differed")
     }
 
     test "a redirect is followed to its location" {
@@ -1779,11 +1797,19 @@ impl[A: Allocator] Client[A] {
     // every one found idle past `idle_timeout_ms` on the way. The pool holds at most
     // `max_idle_connections`, so the walk is bounded by that.
     fn take_idle(inout self: Self, origin: Origin) -> Option[Link] {
+        let timeout = if self.limits.idle_timeout_ms == 0 {
+            .None
+        } else {
+            time.Duration.checked_from_milliseconds(self.limits.idle_timeout_ms)
+        }
         var taken: Option[Link] = .None
         var at = self.idle.length()
         while at > 0 {
             at -= 1
-            let expired = self.limits.idle_timeout_ms != 0 && self.idle[at].since.elapsed() > time.Duration.from_milliseconds(self.limits.idle_timeout_ms)
+            let expired = match copy(timeout) {
+                Some(duration) => self.idle[at].since.elapsed() > duration,
+                None => false,
+            }
             let matches = taken.is_none() && self.idle[at].is_https == origin.is_https() && self.idle[at].port == origin.port() && self.idle[at].host.view().equals_ascii_folded(origin.host())
             if expired || matches {
                 let Idle { host, port: _, is_https: _, link, since: _ } = &self.idle.remove(at).unwrap()
@@ -2275,7 +2301,7 @@ struct PostedNote {
 // time, until `connections` connections have been served, while `ask` runs
 // on another task against that port, and answer what `ask` answered. A
 // connection idle for `server_idle_ms` is closed by the server.
-fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, server_idle_ms: UInt64 = 2000) -> String {
+fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, server_idle_ms: UInt64 = 2000, first_byte_ms: UInt64 = 500) -> String {
     let listener = net.listen(net.Address.loopback(0)).unwrap()
     let port = listener.local_address().unwrap().port
     let asking = task.prepare(
@@ -2283,7 +2309,7 @@ fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, ser
             me.send(ask(port)).close()
         },
     ).unwrap().start()
-    let limits = Limits { connections = .Some(connections), idle_timeout_ms = server_idle_ms, ..Limits.default() }
+    let limits = Limits { connections = .Some(connections), idle_timeout_ms = server_idle_ms, first_byte_timeout_ms = first_byte_ms, ..Limits.default() }
     match serve(listener, client_test_router, limits: limits, policy: .Sequential) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
@@ -2791,8 +2817,8 @@ fn ask_hello(port: UInt16) -> String {
     said
 }
 
-fn ask_twice(port: UInt16) -> String {
-    var client = Client.new()
+fn ask_twice(port: UInt16, limits: ClientLimits) -> String {
+    var client = Client.new(limits)
     let first = &client.get("http://127.0.0.1:{port}/hello").unwrap()
     let one = &client.read_text(first, max_bytes: 64).unwrap()
     let second = &client.get("http://127.0.0.1:{port}/hello").unwrap()

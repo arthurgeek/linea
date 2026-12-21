@@ -713,7 +713,7 @@ of its connection handler:
 <!-- guide: excerpt examples/bounded_echo.lin -->
 ```linea
     var bounded = connection
-    &bounded.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(bounds.session_ms)))
+    &bounded.set_deadline(time.Deadline.after(bounds.session))
 ```
 
 Run it the same way. It takes its port with a `--port` flag, and its log goes
@@ -810,6 +810,14 @@ answers how long is left, zero once it has passed, and `.None` for
 `time.never`, which has no end to count to. `a.earlier(b)` is whichever of two
 deadlines comes first, for a step that has a limit of its own but must still
 finish when the whole exchange must.
+
+A `time.Duration` stores nanoseconds in a `UInt64`. Use
+`Duration.checked_from_seconds(value)` or `checked_from_milliseconds(value)`
+when reading a user-supplied duration. Each answers an `Option[Duration]`
+and refuses a length that cannot fit; the direct constructors trap on
+overflow. A checked duration can still extend past the monotonic clock's
+range, where `Deadline.after` answers `time.never`. Network and HTTP timeout
+settings treat zero or an unrepresentable duration as no limit.
 
 ### Retrying until the deadline
 

@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2250 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2253 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -91,6 +91,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    cli.parse_args parses process arguments
   ok    cli.path.declarative native path owns bytes independently of its cursor
   ok    cli.path.declarative native path rejects a synthetic NUL with its byte offset
+  ok    cli.path.native path copies settle every allocation for certificate and key
+  ok    cli.path.native path record settles a successful first field when the second is refused
   ok    cli.peek inspects token without advancing
   ok    cli.positional registers positional arguments
   ok    cli.positional retrieves positional arguments
@@ -899,6 +901,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.typed JSON decoding failure leaves no outstanding response
   ok    http.typed cgi endpoints keep the configured form limit
   ok    http.unescaping keeps bytes that are not utf8
+  ok    http.unrepresentable HTTP timeouts preserve a loopback connection
   ok    http.whitespace around pairs is tolerated and names match exactly
   ok    http.with_state lends its state to every request
   ok    http.zero link pages do not open a request
@@ -2255,4 +2258,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2216 passed, 0 failed
+  non-GPU: 2219 passed, 0 failed

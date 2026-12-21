@@ -10,14 +10,18 @@ fn invalid_path_byte(bytes: mem.Slice[UInt8]) -> Option[UInt64] where carries() 
     }
 }
 
-fn owned_path(bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[mem.SystemAllocator], cli.CliError] where carries(.Err: name) {
+fn owned_path_in[A: Allocator](allocator: A, bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[A], cli.CliError] where carries(.Ok: allocator), carries(.Err: name) {
     let path = fs.Path.from_bytes(bytes) else |error| {
         return match error {
             Nul(offset) => .Err(.InvalidNativeValue(copy(name), offset)),
             InvalidFinalComponent => .Err(.InvalidValue("invalid final path component")),
         }
     }
-    .Ok(path.to_owned()?)
+    .Ok(path.to_owned_in(allocator)?)
+}
+
+fn owned_path(bytes: mem.Slice[UInt8], name: Str) -> Result[fs.OwnedPath[mem.SystemAllocator], cli.CliError] where carries(.Err: name) {
+    owned_path_in(mem.system(), bytes, name)
 }
 
 @derive(Release)
@@ -186,4 +190,55 @@ test "declarative native path rejects a synthetic NUL with its byte offset" {
         "native path decoder lost invalid byte diagnostic",
     )?
     .Ok(())
+}
+
+@derive(Release, cli.Arguments)
+struct NativeTlsOptions {
+    certificate: RequiredOption,
+    key: RequiredOption,
+}
+
+test "native path record settles a successful first field when the second is refused" {
+    defer let schema: cli.ArgumentSchema[NativeTlsOptions] = cli.ArgumentSchema.new("tls").unwrap()
+    let invalid = [UInt8(107), 0, 121]
+    let input = ["--certificate".as_bytes(), "cert.pem".as_bytes(), "--key".as_bytes(), invalid.as_slice()]
+    var cursor = cli.ArgCursor.from_byte_slices(input.as_slice())
+    testing.assert(
+        match schema.parse(&cursor) {
+            Err(InvalidNativeValue(name, offset)) => name == "key" && offset == 1,
+            Err(error) => {
+                error.release()
+                false
+            },
+            Ok(result) => {
+                result.release()
+                false
+            },
+        },
+        "the second native field did not retain its diagnostic",
+    )?
+    let valid = ["--certificate", "cert.pem", "--key", "key.pem"]
+    var next = cli.ArgCursor.from_slice(valid.as_slice())
+    defer let parsed = schema.parse(&next).unwrap()
+    match read parsed {
+        Parsed(options) => {
+            testing.assert_eq(options.certificate.value.view().as_bytes(), "cert.pem".as_bytes(), "certificate path changed")?
+            testing.assert_eq(options.key.value.view().as_bytes(), "key.pem".as_bytes(), "key path changed")?
+        },
+        Help(_) => return testing.assert(false, "valid certificate and key became help"),
+    }
+    .Ok(())
+}
+
+test "native path copies settle every allocation for certificate and key" {
+    let checked = testing.each_allocation_failure(
+        mem.system(),
+        |allocator| -> Result[(), cli.CliError] {
+            defer let _certificate = owned_path_in(allocator, "cert.pem".as_bytes(), "certificate")?
+            defer let _key = owned_path_in(allocator, "key.pem".as_bytes(), "key")?
+            .Ok(())
+        },
+        |error| match read error { Allocation(_) => true, _ => false },
+    )
+    testing.assert_eq(checked.unwrap_or(0), UInt64(2), "a native path allocation refusal escaped")
 }

@@ -151,10 +151,10 @@ fn main() -> UInt8 {
     let port = options.port.value
     let offered = copy(options.seconds.value)
     let seconds = offered.unwrap_or(30)
-    if seconds > UInt64.max / 1000000000 {
+    let duration = time.Duration.checked_from_seconds(seconds) else {
         return command.report(args, .InvalidValue("SECONDS exceeds the representable duration."))
     }
-    let deadline = time.Deadline.after(time.Duration.from_seconds(seconds))
+    let deadline = time.Deadline.after(duration)
     if deadline.remaining().is_none() {
         return command.report(args, .InvalidValue("SECONDS exceeds the monotonic deadline range."))
     }
