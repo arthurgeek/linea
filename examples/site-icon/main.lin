@@ -58,8 +58,7 @@ test "the icon is answered byte for byte" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/favicon.ico").unwrap()
-    var nothing = ()
-    let answer = &sent.send_to(&router, &nothing).unwrap()
+    let answer = &sent.send(&router).unwrap()
     testing.assert_eq(answer.header("Content-Type"), Option.Some("image/x-icon"), "the icon is not an icon")?
     let body = answer.body().unwrap()
     testing.assert_eq(body.length(), favicon.length(), "the icon lost bytes")?
@@ -72,8 +71,7 @@ test "the page names the icon" {
     routes(&router).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/").unwrap()
-    var nothing = ()
-    let answer = &sent.send_to(&router, &nothing).unwrap()
+    let answer = &sent.send(&router).unwrap()
     testing.assert(answer.text().unwrap().find(r#"<link rel="icon" href="favicon.ico""#).is_some(), "the page names no icon")?
 }
 

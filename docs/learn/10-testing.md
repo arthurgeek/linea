@@ -683,7 +683,9 @@ content_type:)` builds the request a client would send in it. The body is sent
 with its `Content-Length`, a body longer than the limits allow is refused with
 413 before any handler sees it, as `serve` refuses it, and the handler reads
 the body through its `http.RequestBody`, as it reads one from a connection. `&sent.send_to(&router,
-&state)` hands the request to the router:
+&state)` hands the request to the router. A stateless test can use
+`&sent.send(&router)` instead; the examples below show the explicit state
+argument so the same pattern also works with stateful handlers:
 
 `greeting.lin`:
 

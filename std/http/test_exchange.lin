@@ -236,13 +236,19 @@ impl[P: Allocator] TestRequest[P] {
         &handler.serve_http(&state, self.message.request(), &self.body)
     }
 
+    // Send to a stateless handler without supplying a dummy application state.
+    pub fn send[H: Handler[(), P]](inout self: Self, inout handler: H) -> Result[Response[P], Error[P]] where borrows(self, handler) {
+        var state = ()
+        &self.send_to(&handler, &state)
+    }
+
     test "a request sends its body to the handler" {
         defer var router: Router[()] = Router.new()
         &router.route_raw("POST /echo", echoed).unwrap()
-        var nothing = ()
+
         defer let exchange = TestExchange.open()
         defer var sent = exchange.request("POST", "/echo", body: "hello").unwrap()
-        let response = &sent.send_to(&router, &nothing).unwrap()
+        let response = &sent.send(&router).unwrap()
         testing.assert_ok_eq(response.text(), "hello", "the handler read another body")?
         .Ok(())
     }
