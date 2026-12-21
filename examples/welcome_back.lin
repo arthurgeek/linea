@@ -100,16 +100,19 @@ test "a name with markup is shown as text" {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "welcome_back", about: "Serve a greeting and track visits with a cookie.")
 struct Options {
     /// TCP port on which to serve greetings.
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("welcome_back", "Serve a greeting and track visits with a cookie.") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
-    serve(options.port.value)
+    serve(options.port)
 }
 
 // A serving task's router. Registering a route can be refused, so the

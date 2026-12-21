@@ -37,18 +37,22 @@ fn validate[A: Allocator](settings: Settings[A]) -> Result[(), Str] {
 let sample = r#"{"name":"catalog","ports":[8080,8081]}"#
 
 @derive(Release, cli.Arguments)
+@cli(name: "json_settings", about: "Read, validate and print service settings as JSON, or use a sample.")
 struct Options {
     /// JSON settings file. Omit to use the sample.
     file: path.OptionalPositional,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("json_settings", "Read, validate and print service settings as JSON, or use a sample.") else |status| {
-        return if status == cli.usage_status {
-            1
-        } else {
-            status
-        }
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => {
+            return if status == cli.usage_status {
+                1
+            } else {
+                status
+            }
+        },
     }
     let loaded: Result[Settings, json.DecodeFileError] = match read options.file.value {
         None => json.decode(sample).map_err(.Decode),

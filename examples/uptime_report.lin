@@ -226,18 +226,22 @@ fn write_summaries[W: Writer](inout output: W, rows: OrderedTallies) -> Result[(
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "uptime_report", about: "Summarize JSON Lines health checks from a file or stdin.")
 struct Options {
     /// JSON Lines file. Omit to read standard input.
     checks: path.OptionalPositional,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("uptime_report", "Summarize JSON Lines health checks from a file or stdin.") else |status| {
-        return if status == cli.usage_status {
-            1
-        } else {
-            status
-        }
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => {
+            return if status == cli.usage_status {
+                1
+            } else {
+                status
+            }
+        },
     }
     defer var tallies = Tallies.new()
     let tallied = match read options.checks.value {

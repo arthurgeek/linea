@@ -925,10 +925,11 @@ help and usage through the standard argument parser:
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("guest-book", "Serve a guest book stored in SQLite.") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
-    let port = options.port.value
+    let port = options.port
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
     // Client sockets and readiness registrations need two descriptors each.

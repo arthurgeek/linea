@@ -234,13 +234,16 @@ enum ConfigFailure {
 @derive(Release, cli.Arguments)
 struct Options {
     /// Read configuration from stdin; requires a value.
-    stdin: cli.Switch,
+    @cli(option: "--stdin")
+    stdin: Bool = false,
     /// Configuration file to publish.
     path: path.RequiredPositional,
     /// Setting to replace.
-    key: cli.RequiredTextPositional,
+    @cli.positional
+    key: String,
     /// Replacement value, or prompt if omitted.
-    value: cli.OptionalTextPositional,
+    @cli.positional
+    value: Option[String],
 }
 
 fn argument_error(_phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
@@ -256,8 +259,8 @@ fn main() -> UInt8 {
     defer let options = cli.read_arguments[Options]("config_editor", "Rewrite normalized key=value lines atomically.", report_error: .Some(argument_error)) else |status| {
         return status
     }
-    let batch = options.stdin.value
-    let replacement: Option[Str] = match read options.value.value {
+    let batch = options.stdin
+    let replacement: Option[Str] = match read options.value {
         Some(value) => .Some(value.view()),
         None => .None,
     }
@@ -265,7 +268,7 @@ fn main() -> UInt8 {
         report(.Usage)
         return 1
     }
-    match edit_configuration(options.path.value.view(), options.key.value.view(), replacement: replacement, batch: batch) {
+    match edit_configuration(options.path.value.view(), options.key.view(), replacement: replacement, batch: batch) {
         Ok(_) => 0,
         Err(failure) => {
             report(failure)

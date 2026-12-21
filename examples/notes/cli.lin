@@ -104,30 +104,6 @@ impl text.Choice for StatusFilter {
     }
 }
 
-struct JsonInfo {}
-
-impl cli.ArgumentInfo for JsonInfo {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(global: true, exclusive_with: .Some("table"))
-    }
-}
-
-struct TableInfo {}
-
-impl cli.ArgumentInfo for TableInfo {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(global: true)
-    }
-}
-
-struct FormatInfo {}
-
-impl cli.ArgumentInfo for FormatInfo {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(global: true)
-    }
-}
-
 struct ConfigInfo {}
 
 impl cli.ArgumentInfo for ConfigInfo {
@@ -139,25 +115,31 @@ impl cli.ArgumentInfo for ConfigInfo {
 @derive(Release, cli.Arguments)
 struct AddArguments {
     /// note title
-    title: cli.RequiredTextPositional,
+    @cli.positional
+    title: String,
     /// comma-separated list of tags
-    tags: cli.OptionalTextOption,
+    @cli(option: "--tags")
+    tags: Option[String],
     /// note priority (low, normal, high)
-    priority: cli.OptionalChoiceOption[Priority],
+    @cli(option: "--priority", choice: true)
+    priority: Option[Priority],
 }
 
 @derive(Release, cli.Arguments)
 struct ListArguments {
     /// filter by status (open, done, all)
-    status: cli.OptionalChoiceOption[StatusFilter],
+    @cli(option: "--status", choice: true)
+    status: Option[StatusFilter],
     /// filter by tag
-    tag: cli.OptionalTextOption,
+    @cli(option: "--tag")
+    tag: Option[String],
 }
 
 @derive(Release, cli.Arguments)
 struct IdArguments {
     /// note id
-    id: cli.RequiredPositional[UInt64],
+    @cli.positional
+    id: UInt64,
 }
 
 @derive(Release, cli.Commands)
@@ -175,13 +157,17 @@ enum NotesCommand {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "notes", about: "Manage personal notes")
 struct NotesArguments {
     /// shortcut for --format json
-    json: cli.Switch[JsonInfo],
+    @cli(option: "--json", global: true, conflicts: table)
+    json: Bool = false,
     /// shortcut for --format table
-    table: cli.Switch[TableInfo],
+    @cli(option: "--table", global: true)
+    table: Bool = false,
     /// output format: table or json
-    format: cli.OptionalChoiceOption[OutputFormat, FormatInfo],
+    @cli(option: "--format", global: true, choice: true)
+    format: Option[OutputFormat],
     /// path to configuration file (default: notes.cfg)
     config: path.OptionalOption[ConfigInfo],
     @cli.subcommand
@@ -191,7 +177,7 @@ struct NotesArguments {
 alias NotesCli = cli.ArgumentSchema[NotesArguments]
 
 pub fn build_cli() -> Result[NotesCli, cli.CliError] where carries() {
-    cli.ArgumentSchema.new("notes", "Manage personal notes")
+    cli.argument_schema[NotesArguments]()
 }
 
 // Convert parsed input to the domain action once. CSV tags and filter
@@ -200,10 +186,8 @@ fn decoded_action(sink command: NotesCommand) -> Result[Action, cli.CliError] wh
     match command {
         Add(args) => {
             let { title, tags, priority } = args
-            let { value: title_text } = title
-            defer let owned_title = title_text
-            let { value: tags_text } = tags
-            defer let tag_input = tags_text
+            defer let owned_title = title
+            defer let tag_input = tags
             if owned_title.view().trim_ascii().length() == 0 {
                 return .Err(.InvalidValue("note title cannot be empty"))
             }
@@ -211,20 +195,19 @@ fn decoded_action(sink command: NotesCommand) -> Result[Action, cli.CliError] wh
                 Some(input) => parse_tags_in(mem.system(), input.view())?,
                 None => Vec.new(),
             }
-            .Ok(.Add(.{ title = owned_title, priority = copy(priority.value), tags }))
+            .Ok(.Add(.{ title = owned_title, priority = priority, tags }))
         },
         List(args) => {
             let { status, tag } = args
-            let filter: Option[Status] = match read status.value {
+            let filter: Option[Status] = match read status {
                 Some(Only(value)) => .Some(value),
                 _ => .None,
             }
-            let { value: tag_text } = tag
-            .Ok(.List(.{ status = filter, tag = tag_text }))
+            .Ok(.List(.{ status = filter, tag = tag }))
         },
-        Done(args) => .Ok(.Done(args.id.value)),
-        Remove(args) => .Ok(.Remove(args.id.value)),
-        Show(args) => .Ok(.Show(.{ id = args.id.value })),
+        Done(args) => .Ok(.Done(args.id)),
+        Remove(args) => .Ok(.Remove(args.id)),
+        Show(args) => .Ok(.Show(.{ id = args.id })),
     }
 }
 
@@ -260,12 +243,12 @@ impl CliParser {
         defer let action = command
 
         var format: Option[OutputFormat] = .None
-        if json.value {
+        if json {
             format = .Some(.Json)
-        } else if table.value {
+        } else if table {
             format = .Some(.Table)
         }
-        match read requested.value {
+        match read requested {
             Some(parsed_format) => {
                 if format.is_some() && format.unwrap() != parsed_format {
                     return .Err(cli.ArgumentRefusal.after_decode(.InvalidValue("conflicting output format options")))

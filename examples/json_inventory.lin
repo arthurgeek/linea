@@ -183,18 +183,22 @@ fn summarize(file: Option[fs.Path]) -> Result[(), InventoryError] {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "json_inventory", about: "Summarize an inventory JSON document, or use a sample.")
 struct Options {
     /// Inventory document. Omit to use the sample.
     file: path.OptionalPositional,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("json_inventory", "Summarize an inventory JSON document, or use a sample.") else |status| {
-        return if status == cli.usage_status {
-            1
-        } else {
-            status
-        }
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => {
+            return if status == cli.usage_status {
+                1
+            } else {
+                status
+            }
+        },
     }
     let file: Option[fs.Path] = match read options.file.value {
         Some(value) => .Some(value.view()),

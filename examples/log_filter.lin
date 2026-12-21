@@ -47,18 +47,11 @@ enum LogFailure {
     Output,
 }
 
-struct SeverityName {}
-
-impl cli.ArgumentInfo for SeverityName {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(positional_name: .Some("minimum-severity"))
-    }
-}
-
 @derive(Release, cli.Arguments)
 struct Options {
     /// Unsigned decimal severity threshold.
-    minimum: cli.RequiredPositional[UInt64, SeverityName],
+    @cli.positional("minimum-severity")
+    minimum: UInt64,
 }
 
 fn argument_error(phase: cli.ArgumentFailurePhase, error: cli.CliError) -> UInt8 where carries() {
@@ -79,7 +72,7 @@ fn main() -> UInt8 {
     defer let options = cli.read_arguments[Options]("log_filter", "Emit log records whose numeric severity reaches the threshold.", report_error: .Some(argument_error)) else |status| {
         return status
     }
-    let minimum = options.minimum.value
+    let minimum = options.minimum
     var input = io.BufferedReader.open(capacity: stream_capacity, reader: io.stdin()) else |_| {
         io.eprintln("could not allocate the input buffer")
         return 1

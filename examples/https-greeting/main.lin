@@ -77,8 +77,9 @@ test "a greeting is served over TLS" {
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("https-greeting", "Greetings over HTTPS") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
     let logger = log.to_stderr(minimum: .Info)
     // `open_files` reads the PEM certificate chain and private key. A file
@@ -88,12 +89,12 @@ fn main() -> UInt8 {
         io.eprintln("https-greeting: the certificate cannot be used: {error}")
         return 1
     }
-    let limits = http.Limits { connections = copy(options.requests.value), ..http.Limits.default() }
+    let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
     let serving = [sink logger = copy(logger)] || {
         routed().map([sink logger = copy(logger)] |sink router: http.Router[()]| http.logged(copy(logger), router))
     }
     // Serving borrows the configuration, so it is closed once serving ends.
-    let served = http.listen_and_serve(net.Address.loopback(options.port.value), serving, limits: limits, tls: .Some(borrow config))
+    let served = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, tls: .Some(borrow config))
     config.close()
     let _ = served else |error| {
         logger.error("serving stopped", log.field("error", error))
@@ -104,11 +105,14 @@ fn main() -> UInt8 {
 
 // The port, how many requests to serve before stopping, and native paths.
 @derive(Release, cli.Arguments)
+@cli(name: "https-greeting", about: "Greetings over HTTPS")
 struct Options {
     /// port to listen on
-    port: cli.RequiredOption[UInt16],
+    @cli(option: "--port")
+    port: UInt16,
     /// number of requests to serve
-    requests: cli.OptionalOption[UInt64],
+    @cli(option: "--requests")
+    requests: Option[UInt64],
     /// PEM certificate chain
     certificate: path.RequiredOption,
     /// PEM private key

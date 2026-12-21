@@ -504,16 +504,19 @@ fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteErro
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "guest-book", about: "Serve a guest book stored in SQLite.")
 struct Options {
     /// TCP port to listen on
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("guest-book", "Serve a guest book stored in SQLite.") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
-    let port = options.port.value
+    let port = options.port
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
     // Client sockets and readiness registrations need two descriptors each.

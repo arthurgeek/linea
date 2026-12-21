@@ -23,11 +23,14 @@ import std.uuid
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
 @derive(Release, cli.Arguments)
+@cli(name: "http-json-echo", about: "HTTP JSON echo server")
 struct Options {
     /// port to listen on
-    port: cli.RequiredOption[UInt16],
+    @cli(option: "--port")
+    port: UInt16,
     /// number of requests to serve
-    requests: cli.OptionalOption[UInt64],
+    @cli(option: "--requests")
+    requests: Option[UInt64],
 }
 
 // `Message` is the JSON object POST /echo expects, such as
@@ -439,8 +442,9 @@ fn routed() -> Result[http.Router[Ctx], http.RouteError] {
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("http-json-echo", "HTTP JSON echo server") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
     // Request fibers and the task owning App share this loop. Its clients
     // serialize counter updates without binding the callers to one carrier.
@@ -454,7 +458,7 @@ fn main() -> UInt8 {
     // `..http.Limits.default()` takes every limit not written here from the
     // standard limits. `copy` takes the limit out of `options` and leaves
     // `options` whole.
-    let limits = http.Limits { connections = copy(options.requests.value), ..http.Limits.default() }
+    let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
     // Each serving task builds its own handler with this closure, given a
     // client of the task that owns the `App`. `http.with_state` lends the
     // task's `Ctx` to the router on every request; `http.logged` wraps it, logs
@@ -480,7 +484,7 @@ fn main() -> UInt8 {
     // task while serving, joins every serving task and closes the listener
     // when it stops. It returns the `App`, so `main` reads what the routes
     // changed and releases it.
-    let finished = http.listen_and_serve_with(net.Address.loopback(options.port.value), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
+    let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }

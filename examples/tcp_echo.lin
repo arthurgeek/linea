@@ -18,15 +18,18 @@ use net.Acceptor
 @derive(Release, cli.Arguments)
 struct ServeArguments {
     /// port to listen on
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
     /// number of clients to serve
-    clients: cli.OptionalPositional[UInt64],
+    @cli.positional
+    clients: Option[UInt64],
 }
 
 @derive(Release, cli.Arguments)
 struct SendArguments {
     /// server port to connect to
-    port: cli.RequiredPositional[UInt16],
+    @cli.positional
+    port: UInt16,
     /// messages to send
     message: cli.VariadicTextPositional,
 }
@@ -40,6 +43,7 @@ enum Command {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "tcp_echo", about: "Echo text over TCP")
 struct Options {
     @cli.subcommand
     command: Option[Command],
@@ -47,7 +51,7 @@ struct Options {
 
 fn main() -> UInt8 {
     let args = env.args()
-    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("tcp_echo", "Echo text over TCP") else |error| {
+    defer let schema: cli.ArgumentSchema[Options] = cli.argument_schema[Options]() else |error| {
         io.eprintln("error: {error}")
         return 1
     }
@@ -55,8 +59,8 @@ fn main() -> UInt8 {
         return status
     }
     match read options.command {
-        Some(Serve(options)) => serve(options.port.value, options.clients.value),
-        Some(Send(options)) => send(options.port.value, options.message.values),
+        Some(Serve(options)) => serve(options.port, options.clients),
+        Some(Send(options)) => send(options.port, options.message.values),
         None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
 }

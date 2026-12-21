@@ -123,20 +123,24 @@ let sample =
     \\
 
 @derive(Release, cli.Arguments)
+@cli(name: "frequency_report", about: "Count trimmed nonempty UTF-8 lines, or a sample.")
 struct Options {
     /// UTF-8 lines to count. Omit to use the sample.
     file: path.OptionalPositional,
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer let options = cli.read_arguments[Options]("frequency_report", "Count trimmed nonempty UTF-8 lines, or a sample.") else |status| {
-        return .Ok(
-            if status == cli.usage_status {
-                1
-            } else {
-                status
-            },
-        )
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => {
+            return .Ok(
+                if status == cli.usage_status {
+                    1
+                } else {
+                    status
+                },
+            )
+        },
     }
     let counted = match read options.file.value {
         None => count_lines(sample),

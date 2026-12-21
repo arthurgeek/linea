@@ -61,20 +61,24 @@ fn load(path: Option[fs.Path]) -> Option[String] {
 // `main` returns an exit status in `Ok`. The `?` after `io.println` returns
 // the printing error instead when writing to standard output fails.
 @derive(Release, cli.Arguments)
+@cli(name: "server_settings", about: "Read the server settings file, or a sample.")
 struct Options {
     /// Settings file. Omit to use the built-in sample.
     settings_file: path.OptionalPositional,
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer let options = cli.read_arguments[Options]("server_settings", "Read the server settings file, or a sample.") else |status| {
-        return .Ok(
-            if status == cli.usage_status {
-                2
-            } else {
-                status
-            },
-        )
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => {
+            return .Ok(
+                if status == cli.usage_status {
+                    2
+                } else {
+                    status
+                },
+            )
+        },
     }
     let file: Option[fs.Path] = match read options.settings_file.value {
         Some(value) => .Some(value.view()),

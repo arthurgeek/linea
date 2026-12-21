@@ -30,23 +30,21 @@ struct Bounds {
     max_echo_bytes: UInt64,
 }
 
-struct ServeOptions {
-    port: UInt16,
-    connections: Option[UInt64],
-}
-
 @derive(Release, cli.Arguments)
 struct ServeArguments {
     /// port to listen on
-    port: cli.RequiredOption[UInt16],
+    @cli(option: "--port")
+    port: UInt16,
     /// maximum connections to accept
-    connections: cli.OptionalOption[UInt64],
+    @cli(option: "--connections")
+    connections: Option[UInt64],
 }
 
 @derive(Release, cli.Arguments)
 struct SendArguments {
     /// server port to connect to
-    port: cli.RequiredOption[UInt16],
+    @cli(option: "--port")
+    port: UInt16,
     /// messages to send
     message: cli.VariadicTextPositional,
 }
@@ -60,6 +58,7 @@ enum Command {
 }
 
 @derive(Release, cli.Arguments)
+@cli(name: "bounded_echo", about: "Bounded echo server and client")
 struct Options {
     @cli.subcommand
     command: Option[Command],
@@ -67,7 +66,7 @@ struct Options {
 
 fn main() -> UInt8 {
     let args = env.args()
-    defer let schema: cli.ArgumentSchema[Options] = cli.ArgumentSchema.new("bounded_echo", "Bounded echo server and client") else |error| {
+    defer let schema: cli.ArgumentSchema[Options] = cli.argument_schema[Options]() else |error| {
         io.eprintln("error: {error}")
         return 1
     }
@@ -75,13 +74,13 @@ fn main() -> UInt8 {
         return status
     }
     match read options.command {
-        Some(Serve(options)) => run_serve(.{ port = options.port.value, connections = copy(options.connections.value) }),
-        Some(Send(options)) => run_send(options.port.value, options.message.values),
+        Some(Serve(options)) => run_serve(options),
+        Some(Send(options)) => run_send(options.port, options.message.values),
         None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
 }
 
-fn run_serve(options: ServeOptions) -> UInt8 {
+fn run_serve(options: ServeArguments) -> UInt8 {
     // The server's logger writes lines at `Info` and above to standard error.
     let logger = log.to_stderr(minimum: .Info)
     let address = net.Address.loopback(options.port)

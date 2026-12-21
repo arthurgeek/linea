@@ -77,32 +77,19 @@ test "a service that never listens is given up on before the deadline" {
     testing.assert_eq(took, time.Duration.from_milliseconds(750), "the wait took other than its four pauses")?
 }
 
-struct PortName {}
-
-impl cli.ArgumentInfo for PortName {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(positional_name: .Some("PORT"))
-    }
-}
-
-struct SecondsName {}
-
-impl cli.ArgumentInfo for SecondsName {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(positional_name: .Some("SECONDS"))
-    }
-}
-
 @derive(Release, cli.Arguments)
+@cli(name: "wait_for_service", about: "Wait for a local service to accept connections (default wait: 30 seconds).")
 struct Options {
     /// port to connect to
-    port: cli.RequiredPositional[UInt16, PortName],
+    @cli.positional("PORT")
+    port: UInt16,
     /// maximum wait (default 30)
-    seconds: cli.OptionalPositional[UInt64, SecondsName],
+    @cli.positional("SECONDS")
+    seconds: Option[UInt64],
 }
 
 fn wait_command() -> Result[cli.ArgumentSchema[Options], cli.CliError] where carries() {
-    cli.ArgumentSchema.new("wait_for_service", "Wait for a local service to accept connections (default wait: 30 seconds).")
+    cli.argument_schema[Options]()
 }
 
 test "the wait is 30 seconds unless given" {
@@ -111,14 +98,14 @@ test "the wait is 30 seconds unless given" {
     var default_cursor = cli.ArgCursor.from_slice(default_args.as_slice())
     defer let defaults = command.parse(&default_cursor).unwrap()
     match read defaults {
-        Parsed(options) => testing.assert_eq(copy(options.seconds.value).unwrap_or(30), UInt64(30), "default wait changed")?,
+        Parsed(options) => testing.assert_eq(copy(options.seconds).unwrap_or(30), UInt64(30), "default wait changed")?,
         Help(_) => return testing.assert(false, "unexpected help"),
     }
     let explicit_args = ["5432", "5"]
     var explicit_cursor = cli.ArgCursor.from_slice(explicit_args.as_slice())
     defer let explicit = command.parse(&explicit_cursor).unwrap()
     match read explicit {
-        Parsed(options) => testing.assert_eq(options.seconds.value, .Some(UInt64(5)), "given wait was not read")?,
+        Parsed(options) => testing.assert_eq(options.seconds, .Some(UInt64(5)), "given wait was not read")?,
         Help(_) => return testing.assert(false, "unexpected help"),
     }
     let invalid_args = ["5432", "soon"]
@@ -148,8 +135,8 @@ fn main() -> UInt8 {
     defer let options = command.parse_process(args) else |status| {
         return status
     }
-    let port = options.port.value
-    let offered = copy(options.seconds.value)
+    let port = options.port
+    let offered = copy(options.seconds)
     let seconds = offered.unwrap_or(30)
     let duration = time.Duration.checked_from_seconds(seconds) else {
         return command.report(args, .InvalidValue("SECONDS exceeds the representable duration."))

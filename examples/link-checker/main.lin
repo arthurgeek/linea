@@ -237,19 +237,19 @@ fn old_guide[P: Allocator](inout _: (), request: http.Request[P], inout body: ht
 type Jobs = UInt64 where it in 1..=18446744073709551615
 
 @derive(Release, cli.Arguments)
+@cli(name: "link-checker", about: "Report the broken and moved links a file lists")
 struct Options {
     /// a file listing one URL per line
     file: path.RequiredPositional,
     /// the most links fetched at once (automatic by default)
-    jobs: cli.OptionalOption[Jobs],
+    @cli(option: "--jobs")
+    jobs: Option[Jobs],
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options](
-        "link-checker",
-        "Report the broken and moved links a file lists",
-    ) else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
 
     // A list of links longer than a mebibyte is refused rather than read.
@@ -262,7 +262,7 @@ fn main() -> UInt8 {
         return error.report("the URL list")
     }
     text.release()
-    let policy: task.Policy = match read options.jobs.value {
+    let policy: task.Policy = match read options.jobs {
         Some(Jobs(limit)) => .Threads(limit),
         None => .Automatic,
     }

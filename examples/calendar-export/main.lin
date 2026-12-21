@@ -151,8 +151,9 @@ fn routed() -> Result[http.Router[App], http.RouteError] {
 }
 
 fn main() -> UInt8 {
-    defer let options = cli.read_arguments[Options]("calendar-export", "Calendar export server") else |status| {
-        return status
+    defer let options = match cli.parse[Options]() {
+        Run(arguments) => arguments,
+        Exit(status) => return status,
     }
     let execution = io.Loop.open(carriers: env.available_parallelism()) else |error| {
         io.eprintln("{error}")
@@ -161,7 +162,7 @@ fn main() -> UInt8 {
     let logger = log.to_stderr(minimum: .Info)
     // `..http.Limits.default()` takes every limit not written here from the
     // standard limits, so only the connection count changes.
-    let limits = http.Limits { connections = copy(options.requests.value), ..http.Limits.default() }
+    let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
     // Each serving task builds its own handler with this closure: a router
     // lent an `App` of the task's own by `http.with_state`, inside
     // `http.logged`, which logs the address the server listens on and then one
@@ -183,7 +184,7 @@ fn main() -> UInt8 {
     // reports a failure to listen or to serve through `error`. Port 0 asks the
     // operating system for any free port, and `http.logged` logs the one it
     // chose.
-    let _ = http.listen_and_serve(net.Address.loopback(options.port.value), serving, limits: limits, on: execution) else |error| {
+    let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
         return 1
     }
@@ -194,11 +195,14 @@ fn main() -> UInt8 {
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
 @derive(Release, cli.Arguments)
+@cli(name: "calendar-export", about: "Calendar export server")
 struct Options {
     /// port to listen on
-    port: cli.RequiredOption[UInt16],
+    @cli(option: "--port")
+    port: UInt16,
     /// number of requests to serve
-    requests: cli.OptionalOption[UInt64],
+    @cli(option: "--requests")
+    requests: Option[UInt64],
 }
 
 // The tests hand the handler a state whose logger writes only errors, so the
