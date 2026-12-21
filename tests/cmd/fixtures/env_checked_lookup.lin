@@ -1,0 +1,15 @@
+import std.env
+import std.io
+
+fn main() -> Result[UInt8, io.IoError] {
+    match env.variable_checked("LINEA_CHECKED_VALUE") {
+        Ok(Some(value)) => io.println("checked: {value}")?,
+        Ok(None) => io.println("checked: absent")?,
+        Err(error) => io.println("checked: invalid UTF-8 at {error.offset}")?,
+    }
+    match env.variable("LINEA_CHECKED_VALUE") {
+        Some(value) => io.println("ordinary: {value}")?,
+        None => io.println("ordinary: absent")?,
+    }
+    .Ok(0)
+}

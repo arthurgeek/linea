@@ -9,7 +9,6 @@
 //   tail -n 1000 checks.jsonl | linea run examples/uptime_report.lin
 import std.collections
 import std.cli
-import std.cli.path
 import std.fs
 import std.io
 import std.json
@@ -229,48 +228,53 @@ fn write_summaries[W: Writer](inout output: W, rows: OrderedTallies) -> Result[(
 @cli(name: "uptime_report", about: "Summarize JSON Lines health checks from a file or stdin.")
 struct Options {
     /// JSON Lines file. Omit to read standard input.
-    checks: path.OptionalPositional,
+    @cli.positional
+    checks: Option[fs.OwnedPath],
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => {
-            return if status == cli.usage_status {
-                1
-            } else {
-                status
-            }
+fn main() -> Result[UInt8, Never] {
+    let status = cli.run[Options, Never](run)?
+    .Ok(
+        if status == cli.usage_status {
+            1
+        } else {
+            status
         },
-    }
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     defer var tallies = Tallies.new()
-    let tallied = match read options.checks.value {
+    let tallied = match read options.checks {
         None => tally_checks(io.stdin(), &tallies),
         Some(path) => {
             let file = fs.File.open(path.view()) else |error| {
                 io.eprintln("cannot open the checks: {error}")
-                return 1
+                return .Ok(1)
             }
             tally_checks(file, &tallies)
         },
     }
     let reading = tallied else |refusal| {
-        return refusal.report("the tallies")
+        return .Ok(refusal.report("the tallies"))
     }
     let _ = write_report(tallies) else |failure| {
         match failure {
             Memory => io.eprintln("out of memory"),
             Output => io.eprintln("cannot write the report"),
         }
-        return 1
+        return .Ok(1)
     }
     if reading.not_checks > 0 {
         io.eprintln("{reading.not_checks} lines were not checks")
-        return 1
+        return .Ok(1)
     }
-    if reading.unreadable {
-        1
-    } else {
-        0
-    }
+    .Ok(
+        if reading.unreadable {
+            1
+        } else {
+            0
+        },
+    )
 }

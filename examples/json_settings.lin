@@ -1,10 +1,13 @@
 // Read service settings from JSON, validate them, and print them back as JSON.
 import std.cli
-import std.cli.path
+import std.env
+import std.fs
+import std.fmt
 import std.io
 import std.json
 import std.mem
 import std.testing
+import std.text
 
 // `@derive` gives `Settings` three implementations for every allocator type
 // `A`. Release frees each owned field, Encode writes the struct as a JSON
@@ -36,16 +39,124 @@ fn validate[A: Allocator](settings: Settings[A]) -> Result[(), Str] {
 // With no argument the program decodes this sample.
 let sample = r#"{"name":"catalog","ports":[8080,8081]}"#
 
+// The same checked domain values and declared defaults serve both CLI and
+// JSON. Environment overrides also use their ordinary Parse implementations.
+@(copyable, derive(Release, Equatable, Display, fmt.CanonicalText, text.Parse, json.Encode, json.Decode[mem.SystemAllocator]))
+type ServicePort = UInt16 where it in 1..=65535
+
+@(copyable, derive(Release, Equatable, Display, fmt.CanonicalText, text.Parse, json.Encode, json.Decode[mem.SystemAllocator]))
+type ServiceWorkers = UInt8 where it in 1..=255
+
+@(copyable, derive(Release, cli.Arguments, json.Encode, json.Decode[mem.SystemAllocator]))
+struct ServiceTuning {
+    /// TCP listening port.
+    port: ServicePort = ServicePort(8080),
+    /// Number of workers.
+    workers: ServiceWorkers = ServiceWorkers(8),
+    /// Enable verbose reporting.
+    verbose: Bool = false,
+}
+
 @derive(Release, cli.Arguments)
 @cli(name: "json_settings", about: "Read, validate and print service settings as JSON, or use a sample.")
 struct Options {
     /// JSON settings file. Omit to use the sample.
-    file: path.OptionalPositional,
+    @cli.positional
+    file: Option[fs.OwnedPath],
+    /// Resolve service tuning from defaults, JSON, environment and options.
+    service: Bool = false,
+    @cli.flatten
+    tuning: ServiceTuning,
+    /// Disable verbose reporting.
+    quiet: Bool = false,
+}
+
+@derive(Release, Display)
+enum ConfigurationError {
+    @display("{0}")
+    File(json.DecodeFileError),
+    @display("invalid LINEA_SERVICE_PORT")
+    Port,
+    @display("invalid LINEA_SERVICE_WORKERS")
+    Workers,
+    @display("invalid LINEA_SERVICE_VERBOSE")
+    Verbose,
+    @display("service tuning options require --service")
+    Mode,
+    @display("--verbose conflicts with --quiet")
+    Conflict,
+}
+
+@derive(Release)
+enum Selection {
+    Original(Option[fs.OwnedPath]),
+    Tuning(ServiceTuning),
+}
+
+fn resolve(sink options: Options, presence: cli.ArgumentPresence) -> Result[Selection, ConfigurationError] where carries(options) {
+    let Options { file: path, service, tuning: supplied, quiet } = options
+    defer let file = path
+    defer let tuning = supplied
+    let port_supplied = presence.supplied("port")
+    let workers_supplied = presence.supplied("workers")
+    let verbose_supplied = presence.supplied("verbose")
+    if !service {
+        if port_supplied || workers_supplied || verbose_supplied || quiet {
+            return .Err(.Mode)
+        }
+        return .Ok(.Original(file))
+    }
+    if verbose_supplied && quiet {
+        return .Err(.Conflict)
+    }
+
+    defer var resolved: ServiceTuning = match read file {
+        Some(path) => json.decode_file(path.view()).map_err(.File)?,
+        // The CLI record already holds the declared defaults, plus any
+        // explicit values which will be reapplied after the environment.
+        None => copy(tuning),
+    }
+    // Each source is checked when read. An explicitly supplied CLI value
+    // overrides the previous layer even if it equals the declared default.
+    match env.variable_checked("LINEA_SERVICE_PORT").map_err(|sink _| ConfigurationError.Port)? {
+        Some(value) => {
+            resolved.port = value.parse[ServicePort]().map_err(|sink _| ConfigurationError.Port)?
+        },
+        None => (),
+    }
+    match env.variable_checked("LINEA_SERVICE_WORKERS").map_err(|sink _| ConfigurationError.Workers)? {
+        Some(value) => {
+            resolved.workers = value.parse[ServiceWorkers]().map_err(|sink _| ConfigurationError.Workers)?
+        },
+        None => (),
+    }
+    match env.variable_checked("LINEA_SERVICE_VERBOSE").map_err(|sink _| ConfigurationError.Verbose)? {
+        Some(value) => {
+            resolved.verbose = if value == "true" {
+                true
+            } else if value == "false" {
+                false
+            } else {
+                return .Err(.Verbose)
+            }
+        },
+        None => (),
+    }
+    if port_supplied {
+        resolved.port = copy(tuning.port)
+    }
+    if workers_supplied {
+        resolved.workers = copy(tuning.workers)
+    }
+    if verbose_supplied || quiet {
+        resolved.verbose = tuning.verbose
+    }
+    .Ok(.Tuning(resolved))
 }
 
 fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
+    let selected = match cli.parse_with[Options, Result[Selection, ConfigurationError]](resolve) {
+        Run(selected) => selected,
         Exit(status) => {
             return if status == cli.usage_status {
                 1
@@ -54,7 +165,31 @@ fn main() -> UInt8 {
             }
         },
     }
-    let loaded: Result[Settings, json.DecodeFileError] = match read options.file.value {
+    let selected = selected else |error| {
+        defer error.release()
+        io.eprintln("{error}")
+        return 1
+    }
+    match selected {
+        Original(file) => original(file),
+        Tuning(tuning) => print_tuning(tuning),
+    }
+}
+
+fn print_tuning(sink tuning: ServiceTuning) -> UInt8 {
+    defer let settings = tuning
+    var output = io.stdout()
+    let _ = json.encode_line(&output, settings) else |error| {
+        defer error.release()
+        io.eprintln("{error:?}")
+        return 1
+    }
+    0
+}
+
+fn original(sink path: Option[fs.OwnedPath]) -> UInt8 {
+    defer let file_option = path
+    let loaded: Result[Settings, json.DecodeFileError] = match read file_option {
         None => json.decode(sample).map_err(.Decode),
         Some(file) => {
             // `decode_file` reads the file no further than the parser accepts,

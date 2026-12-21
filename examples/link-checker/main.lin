@@ -13,7 +13,6 @@
 // skipped. An `https` link is checked over TLS, its certificate against the
 // operating system's roots.
 import std.cli
-import std.cli.path
 import std.text
 import std.fmt
 import std.fs
@@ -141,9 +140,13 @@ test "link collection and redirect resolution report allocation refusal" {
     testing.assert(checked.is_ok(), "a refused allocation was not reported")?
 }
 
+// Reporting may mutate its own state, but it may not retain a borrowed
+// link through its result.
+alias Report[E] = inout fn(checked: Checked) -> Result[(), E] where carries()
+
 // Check every link in `urls` under `policy`, and call `report` with
 // each result as its check finishes. Answers how many checks failed.
-fn check_all[E, F: inout fn(checked: Checked) -> Result[(), E] where carries()](sink urls: mem.Vec[String, mem.SystemAllocator], sink policy: task.Policy, inout report: F) -> Result[UInt64, E] where carries() {
+fn check_all[E, F: Report[E]](sink urls: mem.Vec[String], inout report: F, sink policy: task.Policy = .Automatic) -> Result[UInt64, E] where carries() {
     // `lazy_map_with` starts a check only when a worker is free.
     // `order: .Completion` hands each result back as soon as its check
     // finishes, the fastest first, rather than in the order of the list;
@@ -188,7 +191,7 @@ fn check_recorded_site(policy: task.Policy, connections: UInt64) -> Result[(), t
             var report = inout [inout lines] |checked: Checked| -> Result[(), mem.Oom] where carries() {
                 "{checked}\n".fmt(&lines)
             }
-            let failed = check_all(urls, copy(policy), &report).unwrap()
+            let failed = check_all(urls, &report, policy: copy(policy)).unwrap()
             "{failed} failed".fmt(&lines).unwrap()
             me.send(lines).close()
         },
@@ -240,46 +243,52 @@ type Jobs = UInt64 where it in 1..=18446744073709551615
 @cli(name: "link-checker", about: "Report the broken and moved links a file lists")
 struct Options {
     /// a file listing one URL per line
-    file: path.RequiredPositional,
+    @cli.positional
+    file: fs.OwnedPath,
     /// the most links fetched at once (automatic by default)
-    @cli(option: "--jobs")
     jobs: Option[Jobs],
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => return status,
-    }
+@derive(Display, Release)
+enum AppError {
+    @display("{0}: {1}")
+    Read(fs.OwnedPath, fs.ReadTextError),
+    @display("not enough memory for the URL list")
+    List(@from mem.Oom),
+    @display("{0}")
+    Output(@from io.IoError),
+}
 
+fn main() -> Result[UInt8, AppError] {
+    cli.run[Options, AppError](run)
+}
+
+fn run(sink options: Options) -> Result[UInt8, AppError] {
+    let { file, jobs } = options
+    defer let filename = file
     // A list of links longer than a mebibyte is refused rather than read.
-    let text = fs.read_text(options.file.value.view(), max_bytes: 1048576) else |error| {
-        io.eprintln("error: {options.file.value}: {error}")
-        return 1
+    defer let urls = {
+        defer let input = fs.read_text(filename.view(), max_bytes: 1048576) else |error| {
+            return .Err(.Read(filename, error))
+        }
+        listed_in(mem.system(), input.view())?
     }
-    defer let urls = listed_in(mem.system(), text.view()) else |error| {
-        text.release()
-        return error.report("the URL list")
-    }
-    text.release()
-    let policy: task.Policy = match read options.jobs {
+    let policy: task.Policy = match jobs {
         Some(Jobs(limit)) => .Threads(limit),
         None => .Automatic,
     }
-    let at_once = policy.worker_limit()
-    if io.println("checking {urls.length()} links, {at_once} at a time, each reported as its check finishes").is_err() {
-        return 1
-    }
+    io.println("checking {urls.length()} links, {policy.worker_limit()} at a time, each reported as its check finishes")?
     var report = |checked: Checked| -> Result[(), io.IoError] where carries() {
         io.println("{checked}")
     }
-    let failed = check_all(urls, policy, &report) else |_| {
-        return 1
-    }
-    if failed > 0 {
-        return 1
-    }
-    0
+    let failed = check_all(urls, &report, policy: policy)?
+    .Ok(
+        if failed > 0 {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 test "a failed report abandons remaining link checks safely" {
@@ -289,6 +298,6 @@ test "a failed report abandons remaining link checks safely" {
         reported += 1
         .Err(1)
     }
-    let refused = check_all(urls, .Sequential, &report)
+    let refused = check_all(urls, &report, policy: .Sequential)
     testing.assert(refused.is_err() && reported == 1, "a failed report did not stop the worker pipeline")?
 }

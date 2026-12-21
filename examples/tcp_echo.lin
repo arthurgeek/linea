@@ -59,7 +59,7 @@ fn main() -> UInt8 {
         return status
     }
     match read options.command {
-        Some(Serve(options)) => serve(options.port, options.clients),
+        Some(Serve(options)) => serve(options.port, clients: options.clients),
         Some(Send(options)) => send(options.port, options.message.values),
         None => schema.report_detailed(args, cli.ArgumentRefusal.after_decode(.InvalidValue("no command given"))),
     }
@@ -78,7 +78,7 @@ fn serve(port: UInt16, clients: Option[UInt64]) -> UInt8 {
         return 1
     }
     io.eprintln("listening on {address}")
-    let accepted = accept_clients(&listener, clients)
+    let accepted = accept_clients(&listener, clients: clients)
     // The listener is closed here, once, whether or not accepting worked.
     let closed = listener.close()
     if closed.is_err() {
@@ -212,8 +212,8 @@ test "an omitted limit accepts until the first error and settles the connection"
     var client = net.connect(bound).unwrap()
     &client.shutdown_write().unwrap()
     let failure = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
-    var accepting = net.scripted(listener, [.None, .Some(.Io(failure))], .None)
-    let served = accept_clients(&accepting, .None)
+    var accepting = net.scripted(listener, [.None, .Some(.Io(failure))], close_failure: .None)
+    let served = accept_clients(&accepting, clients: .None)
     let closed = accepting.close()
     defer let received = io.read_text(&client, max_bytes: 4096).unwrap()
     client.close().unwrap()

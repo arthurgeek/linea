@@ -137,14 +137,15 @@ fn routed() -> Result[http.Router[App], http.RouteError] {
     }
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => return status,
-    }
+fn main() -> Result[UInt8, Never] {
+    cli.run[Options, Never](run)
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     let execution = io.Loop.open(carriers: env.available_parallelism()) else |error| {
         io.eprintln("{error}")
-        return 1
+        return .Ok(1)
     }
     let logger = log.to_stderr(minimum: .Info)
     // `..http.Limits.default()` takes every limit not written here from the
@@ -173,9 +174,9 @@ fn main() -> UInt8 {
     // chose.
     let _ = http.listen_and_serve(net.Address.loopback(options.port), serving, limits: limits, on: execution) else |error| {
         logger.error("serving stopped", log.field("error", error))
-        return 1
+        return .Ok(1)
     }
-    0
+    .Ok(0)
 }
 
 // `Options` holds what the command line asked for: the port to listen on,
@@ -188,7 +189,6 @@ struct Options {
     @cli(option: "--port")
     port: UInt16,
     /// number of requests to serve
-    @cli(option: "--requests")
     requests: Option[UInt64],
 }
 

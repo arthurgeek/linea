@@ -29,8 +29,8 @@ With no arguments, the tool displays its usage.
     help           display this help message
   
   options:
-    --json                            shortcut for --format json
-    --table                           shortcut for --format table
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
     --format <value>                  output format: table or json
     --config <value>                  path to configuration file (default: notes.cfg)
     -h, --help                        show help
@@ -38,9 +38,6 @@ With no arguments, the tool displays its usage.
   
   choices:
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
 
 
 Adding notes records titles, priorities, and tags.
@@ -121,8 +118,8 @@ An unknown command reports a usage error.
     help           display this help message
   
   options:
-    --json                            shortcut for --format json
-    --table                           shortcut for --format table
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
     --format <value>                  output format: table or json
     --config <value>                  path to configuration file (default: notes.cfg)
     -h, --help                        show help
@@ -130,9 +127,6 @@ An unknown command reports a usage error.
   
   choices:
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 A subcommand displays its own usage and options when requested.
@@ -151,17 +145,14 @@ A subcommand displays its own usage and options when requested.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
 
 The help command followed by a subcommand also displays that subcommand's usage.
 
@@ -179,17 +170,14 @@ The help command followed by a subcommand also displays that subcommand's usage.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
 
 Omitting a required positional argument reports an error.
 
@@ -208,17 +196,14 @@ Omitting a required positional argument reports an error.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Providing an invalid value for an option reports an error.
@@ -238,17 +223,14 @@ Providing an invalid value for an option reports an error.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Passing duplicate options across root and subcommand is rejected.
@@ -265,17 +247,14 @@ Passing duplicate options across root and subcommand is rejected.
     -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
     --status: all, open, done
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 An explicit configuration file that does not exist is rejected.
@@ -288,31 +267,24 @@ Conflicting format options are rejected.
 
   $ ./notes list --json --table
   error: conflicting output format options: cannot specify both --json and --table
-  usage: notes <command> [options]
+  usage: notes list [options]
   
-  Manage personal notes
-  
-  commands:
-    add <title>    add a new note
-    list           list matching notes
-    done <id>      mark a note as completed
-    remove <id>    delete a note by ID
-    show <id>      display single note details
-    help           display this help message
+  list matching notes
   
   options:
-    --json                            shortcut for --format json
-    --table                           shortcut for --format table
-    --format <value>                  output format: table or json
-    --config <value>                  path to configuration file (default: notes.cfg)
-    -h, --help                        show help
-    --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+    --status <value>    filter by status (open, done, all)
+    --tag <value>       filter by tag
+    -h, --help          show help
+  
+  global options:
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
+    --format <value>    output format: table or json
+    --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
+    --status: all, open, done
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Providing an invalid note ID reports an error.
@@ -330,16 +302,16 @@ Providing an invalid note ID reports an error.
     -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
     --format: table, json
   
-  constraints:
-    --json and --table cannot be supplied together
+  expected values:
+    id: value in 1..=18446744073709551615
   [64]
 
 Adding a note with an empty title is rejected.
@@ -359,17 +331,14 @@ Adding a note with an empty title is rejected.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Extra unexpected positional arguments are rejected.
@@ -389,17 +358,14 @@ Extra unexpected positional arguments are rejected.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Providing an invalid status filter reports an error.
@@ -416,17 +382,14 @@ Providing an invalid status filter reports an error.
     -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
     --status: all, open, done
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 
@@ -447,17 +410,14 @@ An argument that is not UTF-8 is reported by its position.
     -h, --help            show help
   
   global options:
-    --json                shortcut for --format json
-    --table               shortcut for --format table
+    --json                Equivalent to --format json
+    --table               Equivalent to --format table
     --format <value>      output format: table or json
     --config <value>      path to configuration file (default: notes.cfg)
   
   choices:
     --priority: low, normal, high
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 A value can be attached to its option with `=`.
@@ -479,17 +439,14 @@ An option followed by a declared flag has no value.
     -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
     --status: all, open, done
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 Help for a command that does not exist is an error.
@@ -509,8 +466,8 @@ Help for a command that does not exist is an error.
     help           display this help message
   
   options:
-    --json                            shortcut for --format json
-    --table                           shortcut for --format table
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
     --format <value>                  output format: table or json
     --config <value>                  path to configuration file (default: notes.cfg)
     -h, --help                        show help
@@ -518,9 +475,6 @@ Help for a command that does not exist is an error.
   
   choices:
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 After `--`, a word is an argument and never a command.
@@ -540,8 +494,8 @@ After `--`, a word is an argument and never a command.
     help           display this help message
   
   options:
-    --json                            shortcut for --format json
-    --table                           shortcut for --format table
+    --json                            Equivalent to --format json
+    --table                           Equivalent to --format table
     --format <value>                  output format: table or json
     --config <value>                  path to configuration file (default: notes.cfg)
     -h, --help                        show help
@@ -549,9 +503,6 @@ After `--`, a word is an argument and never a command.
   
   choices:
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
   [64]
 
 The help of a subcommand lists the global options too.
@@ -567,17 +518,14 @@ The help of a subcommand lists the global options too.
     -h, --help          show help
   
   global options:
-    --json              shortcut for --format json
-    --table             shortcut for --format table
+    --json              Equivalent to --format json
+    --table             Equivalent to --format table
     --format <value>    output format: table or json
     --config <value>    path to configuration file (default: notes.cfg)
   
   choices:
     --status: all, open, done
     --format: table, json
-  
-  constraints:
-    --json and --table cannot be supplied together
 
 A closed output stream after persistence reports confirmation failure without
 panicking. Each mutation still takes effect.

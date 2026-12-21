@@ -23,63 +23,54 @@ struct Options {
     @cli.positional
     repo: String,
     /// the API's address
-    @cli(option: "--api")
     api: String = "https://api.github.com",
     /// the most pages of 100 issues to fetch
-    @cli(option: "--pages")
     pages: UInt64 = 10,
     /// allow GITHUB_TOKEN to be sent to a custom HTTPS API origin
-    @cli(option: "--trust-api")
     trust_api: Bool = false,
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => return status,
-    }
-    let api = http.Url.parse(options.api.view()) else |error| {
-        io.eprintln("error: {error}")
-        return 1
-    }
-    let repo = options.repo.view()
+@derive(Display, Release)
+enum AppError {
+    @display("{0}")
+    Url(@from http.UrlError),
+    @display("{0}")
+    Fetch(@from FetchError),
+}
+
+fn run(sink options: Options) -> Result[UInt8, AppError] {
+    defer let arguments = options
+    let api = http.Url.parse(arguments.api.view())?
+    let repo = arguments.repo.view()
     let token = env.variable("GITHUB_TOKEN")
-    let _ = validate_api_credentials(api, token, trust_api: options.trust_api) else |error| {
-        io.eprintln("error: {error}")
-        return 1
-    }
-    // A client keeps the connection to the API open between pages, so every
-    // page after the first is fetched without connecting again.
-    var client = http.Client.new()
-    let fetched = fetch_open_issues_at(&client, api, repo, token, options.pages)
-    client.release()
-    defer let report = match fetched {
-        Ok(report) => report,
-        Err(error) => {
-            io.eprintln("error: {error}")
-            return 1
-        },
-    }
+    validate_api_credentials(api, token, trust_api: arguments.trust_api)?
+    // The client keeps the connection open between pages.
+    defer var client = http.Client.new()
+    defer let report = fetch_open_issues_at(&client, api, repo, token, arguments.pages)?
     for issue in report.issues.as_slice() {
-        let kind = if issue.is_pull_request {
+        let kind = if issue.pull_request.is_present() {
             "pull request"
         } else {
             "issue"
         }
-        if io.println("#{issue.number} {issue.title.view()} ({kind} by {issue.author.view()})").is_err() {
-            return 1
+        if io.println("#{issue.number} {issue.title.view()} ({kind} by {issue.user.login.view()})").is_err() {
+            return .Ok(1)
         }
     }
     if io.println("{report.issues.length()} open in {repo}, {report.pages} pages").is_err() {
-        return 1
+        return .Ok(1)
     }
     match read report.remaining {
         Some(remaining) => {
             if io.println("{remaining} requests left in this rate-limit window").is_err() {
-                return 1
+                return .Ok(1)
             }
         },
         None => {},
     }
-    0
+    .Ok(0)
+}
+
+fn main() -> Result[UInt8, AppError] {
+    cli.run[Options, AppError](run)
 }

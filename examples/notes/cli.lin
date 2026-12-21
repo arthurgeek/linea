@@ -1,5 +1,4 @@
 import std.cli
-import std.cli.path
 import std.env
 import std.fs
 import std.mem
@@ -104,14 +103,6 @@ impl text.Choice for StatusFilter {
     }
 }
 
-struct ConfigInfo {}
-
-impl cli.ArgumentInfo for ConfigInfo {
-    fn details() -> cli.ArgumentDetails where carries() {
-        cli.ArgumentDetails.new(global: true)
-    }
-}
-
 @derive(Release, cli.Arguments)
 struct AddArguments {
     /// note title
@@ -158,14 +149,8 @@ enum NotesCommand {
 
 @derive(Release, cli.Arguments)
 struct OutputArguments {
-    /// shortcut for --format json
-    @cli(option: "--json", global: true, conflicts: table)
-    json: Bool = false,
-    /// shortcut for --format table
-    @cli(option: "--table", global: true)
-    table: Bool = false,
     /// output format: table or json
-    @cli(option: "--format", global: true, choice: true)
+    @cli(option: "--format", global: true, choice: true, aliases: [("--json", OutputFormat.Json), ("--table", OutputFormat.Table)], consistent_aliases: true)
     format: Option[OutputFormat],
 }
 
@@ -175,7 +160,8 @@ struct NotesArguments {
     @cli.flatten
     output: OutputArguments,
     /// path to configuration file (default: notes.cfg)
-    config: path.OptionalOption[ConfigInfo],
+    @cli(option: "--config", global: true)
+    config: Option[fs.OwnedPath],
     @cli.subcommand
     command: Option[NotesCommand],
 }
@@ -254,26 +240,9 @@ impl CliParser {
             Version(version) => return .Ok(.{ action = .Help(version), format = .None, config_path = .None }),
         }
         let { output, config, command } = parsed
-        let { json, table, format: requested } = output
-        let { value: native_config } = config
-        defer let config_path = native_config
-        defer let action = command
-
-        var format: Option[OutputFormat] = .None
-        if json {
-            format = .Some(.Json)
-        } else if table {
-            format = .Some(.Table)
-        }
-        match read requested {
-            Some(parsed_format) => {
-                if format.is_some() && format.unwrap() != parsed_format {
-                    return .Err(cli.ArgumentRefusal.after_decode(.InvalidValue("conflicting output format options")))
-                }
-                format = .Some(parsed_format)
-            },
-            None => (),
-        }
+        let { format } = output
+        defer let config_path = config
+        let action = command
 
         let decoded = match action {
             Some(command) => decoded_action(command)?,
@@ -307,8 +276,10 @@ fn cli_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
         } else {
             error
         },
-        ConflictingFields(first, second) => if first == "--json" && second == "--table" {
+        ConflictingFields(first, second) => if (first == "--json" && second == "--table") || (first == "--table" && second == "--json") {
             .InvalidValue("conflicting output format options: cannot specify both --json and --table")
+        } else if (first == "--format" && (second == "--json" || second == "--table")) || (second == "--format" && (first == "--json" || first == "--table")) {
+            .InvalidValue("conflicting output format options")
         } else {
             error
         },
@@ -344,4 +315,52 @@ test "note ID CLI enforces the stored domain" {
         },
         _ => false,
     }, "highest ID was refused by the argument schema")
+}
+
+test "notes output aliases agree with explicit typed formats across command scope" {
+    defer let schema = build_cli().unwrap()
+    for read inputs in [
+        ["--json", "list", "--format", "JSON"],
+        ["--format", "json", "list", "--json"],
+        ["--table", "list", "--format", "TABLE"],
+        ["--format", "table", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let parsed = schema.parse(&cursor).unwrap()
+        testing.assert(
+            match read parsed {
+                Parsed(options) => options.output.format == .Some(
+                    if inputs[0] == "--json" || inputs[1] == "json" {
+                        OutputFormat.Json
+                    } else {
+                        OutputFormat.Table
+                    },
+                ),
+                _ => false,
+            },
+            "consistent global output format did not decode",
+        )?
+    }
+    for read inputs in [
+        ["--json", "list", "--format", "table"],
+        ["--format", "table", "list", "--json"],
+        ["--table", "list", "--format", "json"],
+        ["--format", "json", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let refused = schema.parse(&cursor)
+        testing.assert(match read refused { Err(ConflictingFields(_, _)) => true, _ => false }, "conflicting output aliases accepted")?
+    }
+    for read inputs in [
+        ["--json", "list", "--json"],
+        ["--table", "list", "--table"],
+    ] {
+        var cursor = cli.ArgCursor.from_slice(inputs.as_slice())
+        defer let refused = schema.parse(&cursor)
+        testing.assert(match read refused { Err(DuplicateOption(_)) => true, _ => false }, "duplicate output alias accepted")?
+    }
+    let duplicate = ["--format", "JSON", "list", "--format", "json"]
+    var cursor = cli.ArgCursor.from_slice(duplicate.as_slice())
+    defer let refused = schema.parse(&cursor)
+    testing.assert(match read refused { Err(DuplicateOption(_)) => true, _ => false }, "duplicate explicit format accepted")
 }

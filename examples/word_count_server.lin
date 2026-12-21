@@ -86,12 +86,13 @@ struct Options {
 }
 
 fn main() -> UInt8 {
-    match cli.parse[Options]() {
-        Run(options) => {
-            defer let arguments = options
-            serve(arguments.port)
+    match cli.run[Options, http.ListenAndServeError[http.RouteError]](serve) {
+        Ok(status) => status,
+        Err(error) => {
+            defer error.release()
+            io.eprintln("{error}")
+            1
         },
-        Exit(status) => status,
     }
 }
 
@@ -107,11 +108,9 @@ fn announce(address: net.Address) {
     io.eprintln("listening on http://127.0.0.1:{address.port}")
 }
 
-fn serve(port: UInt16) -> UInt8 {
+fn serve(sink options: Options) -> Result[UInt8, http.ListenAndServeError[http.RouteError]] {
+    let { port } = options
     let make = || serving_router().map(|sink router: http.Router[()]| http.on_listening(router, announce))
-    let _ = http.listen_and_serve(net.Address.loopback(port), make, limits: service_limits()) else |error| {
-        io.eprintln("{error}")
-        return 1
-    }
-    0
+    http.listen_and_serve(net.Address.loopback(port), make, limits: service_limits())?
+    .Ok(0)
 }

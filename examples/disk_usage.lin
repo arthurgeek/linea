@@ -4,7 +4,6 @@
 // on it and removes it again.
 import std.collections
 import std.cli
-import std.cli.path
 import std.fmt
 import std.fs
 import std.io
@@ -348,38 +347,41 @@ fn report_on(root: fs.Path, shown: fs.Path) -> UInt8 {
 @cli(name: "disk_usage", about: "Report storage used by a directory, or a sample project.")
 struct Options {
     /// Directory to measure. Omit to use the sample project.
-    directory: path.OptionalPositional,
+    @cli.positional
+    directory: Option[fs.OwnedPath],
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => {
-            return if status == cli.usage_status {
-                1
-            } else {
-                status
-            }
+fn main() -> Result[UInt8, Never] {
+    let status = cli.run[Options, Never](run)?
+    .Ok(
+        if status == cli.usage_status {
+            1
+        } else {
+            status
         },
-    }
-    match read options.directory.value {
-        Some(directory) => return report_on(directory.view(), shown: directory.view()),
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
+    match read options.directory {
+        Some(directory) => return .Ok(report_on(directory.view(), shown: directory.view())),
         None => (),
     }
     // A fresh name keeps two runs of the program from meeting in /tmp.
     defer let sample = fmt.render_owned("/tmp/disk-usage-{uuid.Uuid.v4()}") else |_| {
         io.eprintln("cannot allocate the sample project name")
-        return 1
+        return .Ok(1)
     }
     defer let project = SampleProject.prepare(mem.system(), sample.view()) else |error| {
         io.eprintln("cannot build the sample project: {error}")
         error.release()
-        return 1
+        return .Ok(1)
     }
     let _ = project.build(mem.system()) else |error| {
         io.eprintln("cannot build the sample project: {error}")
         error.release()
-        return 1
+        return .Ok(1)
     }
     // The sample's place in /tmp changes with every run, so the report names
     // it by what it is.
@@ -387,9 +389,9 @@ fn main() -> UInt8 {
     let _ = project.remove(project.entries.length()) else |error| {
         io.eprintln("cannot remove the sample project: {error}")
         error.release()
-        return 1
+        return .Ok(1)
     }
-    status
+    .Ok(status)
 }
 
 test "a path below a root ending in a slash keeps its first letter" {

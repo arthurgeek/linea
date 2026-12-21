@@ -56,6 +56,13 @@ refused; the ordinary settings example retains its argument-free sample.
   >     : > server.log; GUEST_BOOK_DATABASE=arity.db ./server 0 > server.log 2>&1 & server=$!
   >     for i in $(seq 2400); do grep -q listening server.log && break; kill -0 "$server" 2>/dev/null || break; sleep 0.05; done
   >     status=0; grep -q listening server.log || status=1
+  >     if test "$status" = 0 && test "$name" != guest-book; then
+  >         port=$(sed -n 's/^listening on http:\/\/127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' server.log | head -n 1)
+  >         if test -z "$port"; then status=1; else
+  >             duplicate=0; timeout 15 ./server "$port" > duplicate.out 2> duplicate.err || duplicate=$?
+  >             test "$duplicate" = 1 && test ! -s duplicate.out && test -s duplicate.err && ! grep -q '^error: ' duplicate.err || status=1
+  >         fi
+  >     fi
   >     kill -TERM "$server" 2>/dev/null || true; wait "$server" || status=1
   >     test "$status" = 0 || { cat server.log; exit 1; }
   > done

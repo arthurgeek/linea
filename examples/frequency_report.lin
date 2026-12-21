@@ -1,7 +1,6 @@
 // Count how often each line appears in a file, or in a built-in sample.
 import std.collections
 import std.cli
-import std.cli.path
 import std.fs
 import std.io
 import std.mem
@@ -126,23 +125,24 @@ let sample =
 @cli(name: "frequency_report", about: "Count trimmed nonempty UTF-8 lines, or a sample.")
 struct Options {
     /// UTF-8 lines to count. Omit to use the sample.
-    file: path.OptionalPositional,
+    @cli.positional
+    file: Option[fs.OwnedPath],
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => {
-            return .Ok(
-                if status == cli.usage_status {
-                    1
-                } else {
-                    status
-                },
-            )
+    let status = cli.run[Options, io.IoError](run)?
+    .Ok(
+        if status == cli.usage_status {
+            1
+        } else {
+            status
         },
-    }
-    let counted = match read options.file.value {
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, io.IoError] {
+    defer let options = arguments
+    let counted = match read options.file {
         None => count_lines(sample),
         Some(file) => {
             // `read_text` reads the file and decodes it as UTF-8. Its error says

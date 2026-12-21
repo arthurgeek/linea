@@ -9,36 +9,29 @@ import std.testing
 import std.time
 import std.tls
 
-// An `Issue` is the part of an issue from GitHub's REST API that this program
-// reports: its number, title and author, and whether it is a pull request,
-// which the issues list includes too. The API sends dozens of other fields
-// and adds more over time, so `Issue` decodes the fields it reads and leaves
-// the rest, where a derived `json.Decode` would refuse a field it does not
-// declare.
-@derive(Release)
+// The API may add members without changing the fields this report reads.
+@derive(Release, json.Decode[A])
 pub struct Issue[A: Allocator] {
     number: UInt64,
     title: String[A],
-    author: String[A],
-    is_pull_request: Bool,
+    user: Author[A],
+    pull_request: json.Presence,
 }
 
-impl[A: Allocator] json.Decode[A] for Issue[A] {
-    fn decode[B: Allocator](value: json.Value[B], allocator: A) -> Result[Self, json.DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
-        var fields = json.ObjectDecoder.open_in(allocator, value)?
-        defer fields.release()
-        let number: UInt64 = json.ObjectDecoder.required(&fields, value, "number")?
-        let title: String[A] = json.ObjectDecoder.required(&fields, value, "title")?
-        defer title.release()
-        let user: Author[A] = json.ObjectDecoder.required(&fields, value, "user")?
-        let Author { login } = user
-        // A pull request carries a `pull_request` object; an issue has none.
-        let is_pull_request = value.get("pull_request").is_some()
-        .Ok(.{ number, title, author = login, is_pull_request })
+impl[A: Allocator] json.ObjectPolicy for Issue[A] {
+    fn unknown_fields() -> json.UnknownFields {
+        .Ignore
     }
+}
 
-    fn missing(allocator: A) -> Result[Self, json.DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
-        .Err(json.DecodeError.failure_in(allocator, .MissingField))
+@derive(Release, json.Decode[A])
+pub struct Author[A: Allocator] {
+    login: String[A],
+}
+
+impl[A: Allocator] json.ObjectPolicy for Author[A] {
+    fn unknown_fields() -> json.UnknownFields {
+        .Ignore
     }
 }
 
@@ -47,29 +40,10 @@ test "an issue decodes the fields it reads and leaves the rest" {
     defer let issues = decoded.unwrap()
     testing.assert_eq(issues.length(), UInt64(2), "the page held another number of issues")?
     testing.assert_eq(issues[UInt64(0)].number, UInt64(212), "the first number changed")?
-    testing.assert_eq(issues[UInt64(0)].author.view(), "ada", "the first author changed")?
-    testing.assert(!issues[UInt64(0)].is_pull_request, "an issue was read as a pull request")?
-    testing.assert(issues[UInt64(1)].is_pull_request, "a pull request was read as an issue")?
+    testing.assert_eq(issues[UInt64(0)].user.login.view(), "ada", "the first author changed")?
+    testing.assert(!issues[UInt64(0)].pull_request.is_present(), "an issue was read as a pull request")?
+    testing.assert(issues[UInt64(1)].pull_request.is_present(), "a pull request was read as an issue")?
     .Ok(())
-}
-
-// The author of an issue, of which only the login is read.
-@derive(Release)
-struct Author[A: Allocator] {
-    login: String[A],
-}
-
-impl[A: Allocator] json.Decode[A] for Author[A] {
-    fn decode[B: Allocator](value: json.Value[B], allocator: A) -> Result[Self, json.DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
-        var fields = json.ObjectDecoder.open_in(allocator, value)?
-        defer fields.release()
-        let login: String[A] = json.ObjectDecoder.required(&fields, value, "login")?
-        .Ok(.{ login })
-    }
-
-    fn missing(allocator: A) -> Result[Self, json.DecodeError[A]] where carries(.Ok: allocator), carries(.Err: allocator) {
-        .Err(json.DecodeError.failure_in(allocator, .MissingField))
-    }
 }
 
 // What fetching a repository's open issues found: the issues in the order
@@ -89,27 +63,51 @@ pub struct Report {
 // repository that does not exist or that the token cannot see, `403` once
 // the rate limit is spent), or a page was not the JSON list of issues the API
 // documents.
-@(copyable, derive(Debug, Release))
+@(copyable, derive(Debug, Display, Release))
 pub enum FetchError {
+    @display("{0}")
     Request(@from http.ClientError),
+    @display("{0}")
     Allocation(@from mem.Oom),
+    @display("GitHub answered {0}")
     Status(UInt16),
+    @display("GitHub answered something other than a list of issues")
     NotIssues,
+    @display("GITHUB_TOKEN requires an HTTPS API")
     PlaintextCredential,
+    @display("use --trust-api to authorize GITHUB_TOKEN for this custom HTTPS origin")
     UntrustedCredentialOrigin,
 }
 
-impl Display for FetchError {
-    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
-        match read self {
-            Request(error) => error.fmt(&w),
-            Allocation(error) => error.fmt(&w),
-            Status(code) => "GitHub answered {code}".fmt(&w),
-            NotIssues => &w.write_str("GitHub answered something other than a list of issues"),
-            PlaintextCredential => &w.write_str("GITHUB_TOKEN requires an HTTPS API"),
-            UntrustedCredentialOrigin => &w.write_str("use --trust-api to authorize GITHUB_TOKEN for this custom HTTPS origin"),
-        }
+fn decode_failure[A: Allocator](sink error: json.DecodeError[A]) -> FetchError {
+    match error {
+        Allocation => .Allocation(.Exhausted),
+        Parse(reason) => if reason.kind == .Allocation {
+            .Allocation(.Exhausted)
+        } else {
+            .NotIssues
+        },
+        Value(failure) => {
+            failure.release()
+            .NotIssues
+        },
     }
+}
+
+fn read_page[A: Allocator](inout client: http.Client[A], sink response: http.ClientResponse[A]) -> Result[mem.Vec[Issue[A], A], FetchError] where carries(.Ok: client) {
+    match &client.read_json[mem.Vec[Issue[A], A]](response, max_page_bytes) {
+        Ok(issues) => .Ok(issues),
+        Err(Read(error)) => .Err(.Request(error)),
+        Err(Decode(error)) => .Err(decode_failure(error)),
+    }
+}
+
+fn append_page[A: Allocator](inout collected: mem.Vec[Issue[A], A], sink issues: mem.Vec[Issue[A], A]) -> Result[(), FetchError] where retains(collected: issues), carries() {
+    defer var pending = issues.drain()
+    for issue in &pending {
+        &collected.push(issue).settled()?
+    }
+    .Ok(())
 }
 
 // Pages larger than this are refused rather than read: a page of 100 issues
@@ -191,21 +189,8 @@ fn fetch_open_issues_at(inout client: http.Client, base: http.Url, repo: Str, to
             &client.discard(response)
             return .Err(.Status(status))
         }
-        let decoded = &client.read_json[mem.Vec[Issue[mem.SystemAllocator]]](response, max_page_bytes)
-        let issues = match decoded {
-            Ok(value) => value,
-            Err(Read(error)) => return .Err(.Request(error)),
-            Err(Decode(error)) => {
-                error.release()
-                return .Err(.NotIssues)
-            },
-        }
-        defer var pending = issues.drain()
-        for issue in &pending {
-            let _ = &report.issues.push(issue).settled() else |_| {
-                return .Err(.Request(.Allocation))
-            }
-        }
+        let issues = read_page(&client, response)?
+        append_page(&report.issues, issues)?
         report.pages += 1
     }
     .Ok(report)
@@ -409,4 +394,93 @@ fn recorded_page[P: Allocator](request: http.Request[P], cycle: Bool = false) ->
         &response.set_header("Link", r#"<?state=open&per_page=100&page=2>; rel="next", <?state=open&per_page=100&page=2>; rel="last""#)?
     }
     .Ok(response)
+}
+
+// The tiny response keeps the allocation walk inexpensive while exercising
+// the same HTTP body reader, JSON parser, derived wire records and report
+// accumulation as the real pages. Explicit null still marks a pull request.
+let allocation_page = r#"[{"number":1,"title":"one","user":{"login":"ada","future":true},"extra":42},{"number":2,"title":"two","user":{"login":"lin"},"pull_request":null}]"#
+
+test "derived issue records preserve pull request presence and required fields" {
+    let decoded: Result[mem.Vec[Issue[mem.SystemAllocator]], json.DecodeError] = json.decode(allocation_page)
+    defer let issues = decoded.unwrap()
+    testing.assert(!issues[0].pull_request.is_present(), "omitted pull request became present")?
+    testing.assert(issues[1].pull_request.is_present(), "explicit null pull request became absent")?
+    testing.assert_eq(issues[0].user.login.view(), "ada", "unknown author field changed the login")?
+    for page in [r#"[{"number":1,"title":"one"}]"#, r#"[{"number":1,"title":"one","user":null}]"#, r#"[{"number":1,"title":"one","user":{}}]"#] {
+        defer let refused: Result[mem.Vec[Issue[mem.SystemAllocator]], json.DecodeError] = json.decode(page)
+        testing.assert(refused.is_err(), "missing or null author accepted")?
+    }
+    .Ok(())
+}
+
+@(copyable, derive(Release))
+struct BodyAllocationObservation {
+    attempts: UInt64,
+    accepted: Bool,
+    refusal: Bool,
+    outstanding: UInt64,
+    settled: Bool,
+}
+
+fn allocation_router() -> http.Router[()] {
+    var router = http.Router.new()
+    &router.route_raw("GET /issues", allocation_response).unwrap()
+    router
+}
+
+fn allocation_response[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    http.text(request, allocation_page)
+}
+
+// Fault injection starts after the response head was acquired. Every
+// attempt therefore has a live connection and the server can always retire;
+// this exercises all allocations of the body, parser, records and report.
+fn counted_body(sink fail_offset: Option[UInt64]) -> BodyAllocationObservation {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let port = listener.local_address().unwrap().port
+    let asking = task.prepare(
+        sink [port, sink fail_offset] |sink me: session.Chan[session.Send[BodyAllocationObservation, session.End]]| {
+            defer let allocation = testing.TestAllocator.open(mem.system()).unwrap()
+            let allocator = allocation.handle()
+            defer let url = fmt.render_owned("http://127.0.0.1:{port}/issues").unwrap()
+            var client = http.Client.new_in(allocator, limits: http.ClientLimits { max_idle_connections = 0, ..http.ClientLimits.default() })
+            let request = http.ClientRequest.new_in(allocator, "GET", url.view()).unwrap()
+            let response = &client.send(request).unwrap()
+            let before = allocation.attempts()
+            match read fail_offset {
+                Some(offset) => allocation.fail_at(.Some(before + offset)),
+                None => (),
+            }
+            var collected: mem.Vec[Issue[testing.TestHandle[mem.SystemAllocator]], testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(allocator)
+            let outcome = match read_page(&client, response) {
+                Ok(issues) => append_page(&collected, issues),
+                Err(error) => .Err(error),
+            }
+            let accepted = outcome.is_ok() && collected.length() == 2
+            let refusal = match read outcome { Err(Allocation(_)) => true, Err(Request(Allocation)) => true, _ => false }
+            let settled = client.outstanding() == 0
+            let attempts = allocation.attempts() - before
+            collected.release()
+            client.release()
+            me.send(.{ attempts, accepted, refusal, outstanding = allocation.outstanding(), settled }).close()
+        },
+    ).unwrap().start()
+    let limits = http.Limits { connections = .Some(1), idle_timeout_ms = 2000, ..http.Limits.default() }
+    match http.serve(listener, allocation_router, limits: limits, policy: .Sequential) { _ => () }
+    let (observed, done) = asking.recv()
+    done.close()
+    observed
+}
+
+test "reading and collecting issues settles every refused body allocation" {
+    let baseline = counted_body(.None)
+    testing.assert(baseline.accepted && baseline.settled && baseline.outstanding == 0 && baseline.attempts > 0, "unrefused issue body failed")?
+    for attempt in UInt64(1)..(baseline.attempts + 1) {
+        let observed = counted_body(.Some(attempt))
+        testing.assert(!observed.accepted && observed.refusal, "body allocation did not preserve an allocation error")?
+        testing.assert(observed.settled && observed.outstanding == 0, "refused body left live storage or response")?
+    }
+    .Ok(())
 }

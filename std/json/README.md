@@ -269,8 +269,13 @@ returning `.Ignore` accepts additional members. Nested record types select
 their own policies. Parsing still checks every member, including duplicate
 names and invalid syntax.
 
-An absent Option field becomes None, as does an explicit `null`. Other built-in
-targets report MissingField. A `json.Presence` field reports `.Absent` for an
+A derived field with a declared default uses that default when its JSON member
+is absent. Present members are always decoded normally, including explicit
+`null`, and an invalid value still reports its decoding error. Without a
+declared default, an absent Option field becomes None, as does an explicit
+`null`. Other built-in targets report MissingField. Handwritten decoders can
+use `ObjectDecoder.field_or` to supply an owned fallback with the same
+behavior; the fallback is settled if the member is present or decoding fails. A `json.Presence` field reports `.Absent` for an
 absent member or `.Present` for any present JSON value, including `null` and
 `false`. `is_present()` answers the Boolean decision; a presence marker stores
 no payload. `json.Defaulted[T]` uses `T.default()` when a member is absent and
@@ -286,7 +291,11 @@ preserved. Enums require handwritten codecs to choose their wire representation.
 Field renaming uses the
 explicit member name given to `ObjectDecoder.field`, `required` or `optional`;
 derived codecs use declared field names. See the complete
-[settings program](../../examples/json_settings.lin).
+[settings program](../../examples/json_settings.lin). Its `--service` mode uses
+one record for derived CLI and JSON decoding. It resolves declared defaults,
+then JSON, then environment values and finally explicitly supplied CLI options.
+It validates every provided textual layer, and a supplied CLI value overrides
+even when equal to its declared default.
 
 ```sh
 linea run examples/json_settings.lin

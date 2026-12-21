@@ -2,7 +2,6 @@
 // Parsed entries borrow slices of the input text, while the rendered file owns
 // its bytes and so stays valid after the input is released.
 import std.cli
-import std.cli.path
 import std.fs
 import std.io
 import std.mem
@@ -234,10 +233,10 @@ enum ConfigFailure {
 @derive(Release, cli.Arguments)
 struct Options {
     /// Read configuration from stdin; requires a value.
-    @cli(option: "--stdin")
     stdin: Bool = false,
     /// Configuration file to publish.
-    path: path.RequiredPositional,
+    @cli.positional
+    path: fs.OwnedPath,
     /// Setting to replace.
     @cli.positional
     key: String,
@@ -268,7 +267,7 @@ fn main() -> UInt8 {
         report(.Usage)
         return 1
     }
-    match edit_configuration(options.path.value.view(), options.key.view(), replacement: replacement, batch: batch) {
+    match edit_configuration(options.path.view(), options.key.view(), replacement: replacement, batch: batch) {
         Ok(_) => 0,
         Err(failure) => {
             report(failure)

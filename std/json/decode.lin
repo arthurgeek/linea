@@ -50,7 +50,11 @@ template impl[A: Allocator] Decode[A] where
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = ObjectDecoder.field(&fields, value, component.name)?
+                defer let field: component.Type = if component.has_default {
+                    ObjectDecoder.field_or(&fields, value, component.name, component.default)?
+                } else {
+                    ObjectDecoder.field(&fields, value, component.name)?
+                }
                 field
             },
             {
@@ -244,6 +248,31 @@ test "derived JSON record policies distinguish absence null and explicit values"
     defer var output = String.new()
     encode(&output, scalar).unwrap()
     testing.assert_eq(output.view(), "7", "defaulted encoding changed the inner representation")?
+}
+
+// A written field default takes precedence over the type's missing value.
+// Required fields without a written default retain their ordinary behavior.
+@derive(Release, Decode[A])
+struct DeclaredDefaults[A: Allocator] {
+    required: String[A],
+    retries: RetryLimit = RetryLimit(4),
+    enabled: Bool = false,
+    optional: Option[UInt8] = .Some(UInt8(7)),
+}
+
+test "derived JSON honors shared declared defaults only for absent fields" {
+    defer let missing: DeclaredDefaults[mem.SystemAllocator] = decode(r#"{"required":"tea"}"#).unwrap()
+    testing.assert_eq(missing.retries, RetryLimit(4), "written default was lost")?
+    testing.assert(!missing.enabled, "written false default was lost")?
+    testing.assert_eq(missing.optional, .Some(UInt8(7)), "optional written default was lost")?
+    defer let present: DeclaredDefaults[mem.SystemAllocator] = decode(r#"{"required":"tea","retries":1,"enabled":true,"optional":null}"#).unwrap()
+    testing.assert_eq(present.retries, RetryLimit(1), "explicit refinement replaced by default")?
+    testing.assert(present.enabled && present.optional.is_none(), "explicit true or null replaced by default")?
+    for input in [r#"{}"#, r#"{"required":"tea","retries":0}"#, r#"{"required":"tea","retries":null}"#, r#"{"required":"tea","extra":1}"#] {
+        defer let refused: Result[DeclaredDefaults[mem.SystemAllocator], DecodeError] = decode(input)
+        testing.assert(refused.is_err(), "invalid present value or required field was hidden by a default")?
+    }
+    .Ok(())
 }
 
 test "derived JSON record policies preserve nested strictness and malformed input errors" {
@@ -745,6 +774,21 @@ impl[A: Allocator] ObjectDecoder[A] {
         }
     }
 
+    /// Use the supplied owned default only when a member is absent. A present
+    /// member, including null, is always decoded normally. Settle the default
+    /// on both present and refused paths.
+    pub fn field_or[T: Decode[A], B: Allocator](inout self: Self, object: Value[B], name: Str, sink fallback: T) -> Result[T, DecodeError[A]] where carries(.Ok: self, fallback), carries(.Err: self) {
+        defer let absent = fallback
+        let present: Option[T] = &self.present(object, name)?
+        match present {
+            Some(value) => {
+                absent.release()
+                .Ok(value)
+            },
+            None => .Ok(absent),
+        }
+    }
+
     test "field takes the missing value of an absent member" {
         defer let document = parse(r#"{"present":null}"#).unwrap()
         defer var fields = ObjectDecoder.open(document).unwrap()
@@ -758,6 +802,21 @@ impl[A: Allocator] ObjectDecoder[A] {
         present.release()
         testing.assert(absent && null, "Option did not handle null and absence")?
         fields.finish(document).unwrap()
+    }
+
+    test "field_or settles owned defaults on present and refused paths" {
+        defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+        defer let document = parse(r#"{"text":"explicit","invalid":1}"#).unwrap()
+        {
+            defer var fields = ObjectDecoder.open_in(log.handle(), document).unwrap()
+            defer let missing = &fields.field_or(document, "missing", "fallback".to_owned_in(log.handle()).unwrap()).unwrap()
+            testing.assert_eq(missing.view(), "fallback", "absent owner was not returned")?
+            defer let text = &fields.field_or(document, "text", "fallback".to_owned_in(log.handle()).unwrap()).unwrap()
+            testing.assert_eq(text.view(), "explicit", "present member was replaced")?
+            defer let refused = &fields.field_or(document, "invalid", "fallback".to_owned_in(log.handle()).unwrap())
+            testing.assert(refused.is_err(), "malformed explicit member was hidden")?
+        }
+        testing.assert_eq(log.outstanding(), UInt64(0), "fallback or decoded member leaked")
     }
 
     test "object decoder copies queries and decoded results outlive document" {

@@ -3,7 +3,6 @@
 // that file. Each step that can fail uses `let … else`: on success the value is
 // bound to the name, and on failure the `else` block reports why and returns.
 import std.cli
-import std.cli.path
 import std.fs
 import std.io
 import std.testing
@@ -64,23 +63,24 @@ fn load(path: Option[fs.Path]) -> Option[String] {
 @cli(name: "server_settings", about: "Read the server settings file, or a sample.")
 struct Options {
     /// Settings file. Omit to use the built-in sample.
-    settings_file: path.OptionalPositional,
+    @cli.positional
+    settings_file: Option[fs.OwnedPath],
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => {
-            return .Ok(
-                if status == cli.usage_status {
-                    2
-                } else {
-                    status
-                },
-            )
+    let status = cli.run[Options, io.IoError](run)?
+    .Ok(
+        if status == cli.usage_status {
+            2
+        } else {
+            status
         },
-    }
-    let file: Option[fs.Path] = match read options.settings_file.value {
+    )
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, io.IoError] {
+    defer let options = arguments
+    let file: Option[fs.Path] = match read options.settings_file {
         Some(value) => .Some(value.view()),
         None => .None,
     }

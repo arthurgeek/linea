@@ -5,7 +5,7 @@
 // issued by `test_ca.pem`, a root no system trusts, so a client is told to
 // trust it: `curl --cacert test_ca.pem https://localhost:PORT/hello/ada`.
 import std.cli
-import std.cli.path
+import std.fs
 import std.http
 import std.io
 import std.log
@@ -76,18 +76,19 @@ test "a greeting is served over TLS" {
     testing.assert(answer.view().ends_with("\r\n\r\nHello, ada.\n"), "the greeting did not arrive over TLS")?
 }
 
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => return status,
-    }
+fn main() -> Result[UInt8, Never] {
+    cli.run[Options, Never](run)
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     let logger = log.to_stderr(minimum: .Info)
     // `open_files` reads the PEM certificate chain and private key. A file
     // that cannot be read, or PEM text that is not a certificate and its
     // key, is reported here, before anything listens.
-    let config = tls.ServerConfig.open_files(options.certificate.value.view(), options.key.value.view()) else |error| {
+    let config = tls.ServerConfig.open_files(options.certificate.view(), options.key.view()) else |error| {
         io.eprintln("https-greeting: the certificate cannot be used: {error}")
-        return 1
+        return .Ok(1)
     }
     let limits = http.Limits { connections = copy(options.requests), ..http.Limits.default() }
     let serving = [sink logger = copy(logger)] || {
@@ -98,9 +99,9 @@ fn main() -> UInt8 {
     config.close()
     let _ = served else |error| {
         logger.error("serving stopped", log.field("error", error))
-        return 1
+        return .Ok(1)
     }
-    0
+    .Ok(0)
 }
 
 // The port, how many requests to serve before stopping, and native paths.
@@ -111,10 +112,11 @@ struct Options {
     @cli(option: "--port")
     port: UInt16,
     /// number of requests to serve
-    @cli(option: "--requests")
     requests: Option[UInt64],
     /// PEM certificate chain
-    certificate: path.RequiredOption,
+    @cli(option: "--certificate")
+    certificate: fs.OwnedPath,
     /// PEM private key
-    key: path.RequiredOption,
+    @cli(option: "--key")
+    key: fs.OwnedPath,
 }
