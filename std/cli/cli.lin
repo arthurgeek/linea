@@ -1688,7 +1688,6 @@ struct ScopedOption {
 @derive(Release)
 struct ParseState[A: Allocator] {
     flags: Vec[ScopedFlag, A],
-    alias_values: Vec[Option[String[A]], A],
     options: Vec[ScopedOption, A],
     found: Vec[Matches[A], A],
     ended: Bool,
@@ -1707,7 +1706,6 @@ struct ParseState[A: Allocator] {
 fn parse_state[A: Allocator](allocator: A, lenient: Bool) -> ParseState[A] where carries(allocator) {
     .{
         flags = Vec.new_in(allocator),
-        alias_values = Vec.new_in(allocator),
         options = Vec.new_in(allocator),
         found = Vec.new_in(allocator),
         ended = false,
@@ -1881,13 +1879,13 @@ impl[A: Allocator] ParseState[A] {
     }
 
     // Record a present flag for the command that declared it.
-    fn record_flag(inout self: Self, scoped: ScopedFlag) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
+    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
         match read scoped.alias {
             Some(alias) => {
                 if self.supplied(scoped.depth, alias.name) {
                     return .Err(.DuplicateOption(copy(alias.canonical)))
                 }
-                let text = mem.exchange(&self.alias_values[alias.slot], .None).unwrap()
+                let text = alias_values[alias.slot].to_owned_in(self.found[scoped.depth].allocator)?
                 &self.found[scoped.depth].typed_defaults.push(.{ name = copy(alias.name), text }).settled()?
                 &self.found[scoped.depth].options.push(.{ name = copy(alias.name), flag = copy(scoped.def.long), value = .None, supplied = true }).settled()?
                 return .Ok(())
@@ -1917,7 +1915,7 @@ impl[A: Allocator] ParseState[A] {
 
     // Read a `--name` or `--name=value` argument using the same spelling
     // lookup for both text and native values.
-    fn take_long(inout self: Self, arg: ArgumentToken, inout cursor: ArgCursor) -> Result[(), CliError] where retains(self: arg, cursor), carries(.Err: self, arg, cursor) {
+    fn take_long(inout self: Self, arg: ArgumentToken, inout cursor: ArgCursor, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: arg, cursor), carries(.Err: self, arg, cursor) {
         let end = arg.bytes.length()
         var split = end
         for index in 0..end {
@@ -1934,7 +1932,7 @@ impl[A: Allocator] ParseState[A] {
                 if attached {
                     return .Err(.UnexpectedValue(copy(scoped.def.long)))
                 }
-                return &self.record_flag(scoped)
+                return &self.record_flag(scoped, alias_values)
             },
             None => (),
         }
@@ -1954,7 +1952,7 @@ impl[A: Allocator] ParseState[A] {
     }
 
     // Read a short switch or cluster, stopping at the first option's value.
-    fn take_short(inout self: Self, arg: ArgumentToken, inout cursor: ArgCursor) -> Result[(), CliError] where retains(self: arg, cursor), carries(.Err: self, arg, cursor) {
+    fn take_short(inout self: Self, arg: ArgumentToken, inout cursor: ArgCursor, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: arg, cursor), carries(.Err: self, arg, cursor) {
         var start: UInt64 = 1
         while start < arg.bytes.length() {
             let letter = token_character(arg, start) else {
@@ -1967,7 +1965,7 @@ impl[A: Allocator] ParseState[A] {
                         let _ = arg.require_text()?
                         return .Err(.UnexpectedValue(copy(scoped.def.short).unwrap()))
                     }
-                    &self.record_flag(scoped)?
+                    &self.record_flag(scoped, alias_values)?
                     start = end
                     continue
                 },
@@ -2364,42 +2362,36 @@ impl[A: Allocator] Command[A] {
         if documentation.length() == 0 {
             return
         }
-        let flag = self.flags.as_slice().subspan(first_flag, self.flags.length() - first_flag).unwrap().position([name] |sink field| field.name == name)
-        match flag {
-            Some(offset) => {
-                let index = first_flag + offset
-                if self.flags[index].about.length() == 0 {
-                    self.flags[index].about = documentation
+        match self.find_field(name, .Flag, start: first_flag) {
+            Some(slot) => {
+                if self.flags[slot.index].about.length() == 0 {
+                    self.flags[slot.index].about = documentation
                 }
                 return
             },
-            None => {},
+            None => (),
         }
-        let option = self.options.as_slice().subspan(first_option, self.options.length() - first_option).unwrap().position([name] |sink field| field.name == name)
-        match option {
-            Some(offset) => {
-                let index = first_option + offset
-                if self.options[index].about.length() == 0 {
-                    self.options[index].about = documentation
+        match self.find_field(name, .Option, start: first_option) {
+            Some(slot) => {
+                if self.options[slot.index].about.length() == 0 {
+                    self.options[slot.index].about = documentation
                 }
                 return
             },
-            None => {},
+            None => (),
         }
-        let positional = self.positionals.as_slice().subspan(first_positional, self.positionals.length() - first_positional).unwrap().position([name] |sink field| field.name == name)
-        let offset = if self.positionals.length() - first_positional == 1 {
-            .Some(UInt64(0))
+        let positional: Option[FieldSlot] = if self.positionals.length() - first_positional == 1 {
+            .Some(.{ kind = FieldKind.Positional, index = first_positional })
         } else {
-            positional
+            self.find_field(name, .Positional, start: first_positional)
         }
-        match offset {
-            Some(value) => {
-                let index = first_positional + value
-                if self.positionals[index].about.length() == 0 {
-                    self.positionals[index].about = documentation
+        match positional {
+            Some(slot) => {
+                if self.positionals[slot.index].about.length() == 0 {
+                    self.positionals[slot.index].about = documentation
                 }
             },
-            None => {},
+            None => (),
         }
     }
 
@@ -2737,13 +2729,25 @@ impl[A: Allocator] Command[A] {
         .Ok(self.find_field(effective, .Positional).unwrap())
     }
 
-    fn find_field(self: Self, name: Str, kind: FieldKind) -> Option[FieldSlot] where carries() {
-        let found = match kind {
-            Flag => self.flags.as_slice().position([name] |sink field| field.name == name),
-            Option => self.options.as_slice().position([name] |sink field| field.name == name),
-            Positional => self.positionals.as_slice().position([name] |sink field| field.name == name),
+    fn find_field(self: Self, name: Str, kind: FieldKind, start: UInt64 = 0) -> Option[FieldSlot] where carries() {
+        match kind {
+            Flag => for index in start..self.flags.length() {
+                if self.flags[index].name == name {
+                    return .Some(.{ kind, index })
+                }
+            },
+            Option => for index in start..self.options.length() {
+                if self.options[index].name == name {
+                    return .Some(.{ kind, index })
+                }
+            },
+            Positional => for index in start..self.positionals.length() {
+                if self.positionals[index].name == name {
+                    return .Some(.{ kind, index })
+                }
+            },
         }
-        .Some(.{ kind, index = found? })
+        .None
     }
 
     fn field_slot(self: Self, key: FieldKey) -> Option[FieldSlot] where carries() {
@@ -2839,31 +2843,28 @@ impl[A: Allocator] Command[A] {
         resolved
     }
 
+    fn validate_schema_switch(self: Self, name: Str, long: Str, short: Option[Str]) -> Result[(), CliError] where carries() {
+        if name.length() == 0 || self.name_count(name) != 1 || !long_spelling(long) || long.find("\0").is_some() || self.spelling_count(long) != 1 {
+            return .Err(.InvalidValue("duplicate schema field or spelling"))
+        }
+        match read short {
+            Some(spelling) => if !short_spelling(spelling) || spelling.find("\0").is_some() || self.spelling_count(spelling) != 1 {
+                return .Err(.InvalidValue("duplicate short spelling"))
+            },
+            None => (),
+        }
+        .Ok(())
+    }
+
     fn validate_typed_schema(self: Self) -> Result[(), CliError] where carries() {
         if self.identity == 0 {
             return .Ok(())
         }
         for read f in self.flags {
-            if f.name.length() == 0 || self.name_count(f.name) != 1 || !long_spelling(f.long) || f.long.find("\0").is_some() || self.spelling_count(f.long) != 1 {
-                return .Err(.InvalidValue("duplicate schema field or spelling"))
-            }
-            match read f.short {
-                Some(short) => if !short_spelling(short) || short.find("\0").is_some() || self.spelling_count(short) != 1 {
-                    return .Err(.InvalidValue("duplicate short spelling"))
-                },
-                None => (),
-            }
+            self.validate_schema_switch(f.name, f.long, f.short)?
         }
         for read o in self.options {
-            if o.name.length() == 0 || self.name_count(o.name) != 1 || !long_spelling(o.long) || o.long.find("\0").is_some() || self.spelling_count(o.long) != 1 {
-                return .Err(.InvalidValue("duplicate schema field or spelling"))
-            }
-            match read o.short {
-                Some(short) => if !short_spelling(short) || short.find("\0").is_some() || self.spelling_count(short) != 1 {
-                    return .Err(.InvalidValue("duplicate short spelling"))
-                },
-                None => (),
-            }
+            self.validate_schema_switch(o.name, o.long, o.short)?
         }
         var optional = false
         var variadic = false
@@ -3056,6 +3057,28 @@ impl[A: Allocator] Command[A] {
         defer let values = matches.options_all("count").unwrap()
         testing.assert(values.length() == 1 && values[0] == "2", "multi-value retrieval lost alias")?
         testing.assert(matches.is_supplied("count"), "alias lost explicit supply when command retired")
+    }
+
+    test "unused fixed aliases share transient schema views" {
+        defer let allocator = testing.TestAllocator.open(mem.system()).unwrap()
+        var attempts = [UInt64(0), 0]
+        for index in UInt64(0)..2 {
+            defer var command = Command.new_in(allocator.handle(), "demo")
+            let field = &command.typed_option_default[UInt64]("count", "--count", default: 1).unwrap()
+            &command.fixed_alias(field, "--two", UInt64(2)).unwrap()
+            if index == 1 {
+                &command.fixed_alias(field, "--three", UInt64(3)).unwrap()
+            }
+            // Both scope vectors start with four slots. No unused value
+            // should be cloned into an owned allocation during parsing.
+            let before = allocator.attempts()
+            let args: [Str; 0] = []
+            var cursor = ArgCursor.from_slice(args.as_slice())
+            defer let matched = command.parse(&cursor).unwrap()
+            testing.assert_eq(matched.value(field).unwrap(), UInt64(1), "unused alias changed the default")?
+            attempts[index] = allocator.attempts() - before
+        }
+        testing.assert_eq(attempts[0], attempts[1], "unused alias allocated its value")
     }
 
     test "fixed aliases settle all allocation refusal paths" {
@@ -3484,7 +3507,7 @@ impl[A: Allocator] Command[A] {
 
     // Match the arguments left in `cursor` against this command, the one at
     // `depth`, and return its matches.
-    fn descend(self: Self, depth: UInt64, inout state: ParseState[A], inout cursor: ArgCursor, defer_scope: Bool = false) -> Result[Matches[A], CliError] where retains(state: self, cursor), carries(.Ok: self, cursor, state), carries(.Err: self, cursor, state) {
+    fn descend(self: Self, depth: UInt64, inout state: ParseState[A], inout cursor: ArgCursor, inout alias_values: Vec[Str, A], defer_scope: Bool = false) -> Result[Matches[A], CliError] where retains(state: self, cursor), retains(alias_values: borrow self), carries(.Ok: self, cursor, state), carries(.Err: self, cursor, state) {
         let _ = self.validate_typed_schema() else |error| {
             &state.refuse(depth, error)?
             return .Ok(empty_matches(self.allocator, false))
@@ -3510,12 +3533,13 @@ impl[A: Allocator] Command[A] {
             }
         }
         &state.options.truncate(kept)
+        // Keep views of owned alias text in transient parse storage only.
+        // Returned matches copy the selected value and never carry this borrow.
         for read f in self.flags {
             let alias: Option[FixedAliasBinding] = match self.fixed_alias_index(f.name) {
                 Some(index) => {
-                    let slot = state.alias_values.length()
-                    let text = self.aliases[index].value.view().to_owned_in(self.allocator)?
-                    &state.alias_values.push(.Some(text)).settled()?
+                    let slot = alias_values.length()
+                    &alias_values.push(self.aliases[index].value.view()).settled()?
                     let target = self.field_slot(self.aliases[index].target).unwrap()
                     .Some(.{ name = copy(self.aliases[index].target.name), canonical = copy(self.options[target.index].long), slot })
                 },
@@ -3534,49 +3558,12 @@ impl[A: Allocator] Command[A] {
             let token = &cursor.next_raw() else {
                 break
             }
-            let arg = token.require_text() else |error| {
-                if state.help_path {
+            var selected: Option[UInt64] = .None
+            if state.help_path {
+                let arg = token.require_text() else |error| {
                     &state.refuse(depth, error)?
                     break
                 }
-                // An undecodable token cannot be an option name, help path,
-                // or subcommand. Only an explicit native schema can receive it.
-                var raw_option = false
-                for read scoped in state.options {
-                    if scoped.native_bytes {
-                        raw_option = true
-                        break
-                    }
-                }
-                if !state.ended && token.has_dash() && token.bytes.length() > 1 {
-                    if !raw_option {
-                        &state.refuse(depth, error)?
-                        break
-                    }
-                    let result = if token.long_word() {
-                        &state.take_long(token, &cursor)
-                    } else {
-                        &state.take_short(token, &cursor)
-                    }
-                    match result {
-                        Ok(_) => {},
-                        Err(refused) => {
-                            &state.refuse(depth, refused)?
-                            break
-                        },
-                    }
-                    continue
-                }
-                match self.take_positional(depth, token, &filled, &state) {
-                    Ok(_) => {},
-                    Err(refused) => {
-                        &state.refuse(depth, refused)?
-                        break
-                    },
-                }
-                continue
-            }
-            if state.help_path {
                 let index = self.child_index(arg) else {
                     let error: CliError = if self.subcommands.length() > 0 {
                         .UnknownCommand(arg)
@@ -3586,54 +3573,86 @@ impl[A: Allocator] Command[A] {
                     &state.refuse(depth, error)?
                     break
                 }
-                let child = self.subcommands[index].descend(depth + 1, &state, &cursor, defer_scope: defer_scope && self.can_defer_child())?
-                return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
-            }
-            if !state.ended {
-                if arg == "--" {
-                    state.ended = true
-                    continue
-                }
-                if state.asks_for_help(arg) {
-                    state.help = true
-                    help_here = true
-                    continue
-                }
-                if arg.starts_with("--") {
-                    match &state.take_long(token, &cursor) {
-                        Ok(_) => {},
-                        Err(error) => {
-                            &state.refuse(depth, error)?
-                            break
-                        },
-                    }
-                    continue
-                }
-                // A negative number such as `-2` is a value unless a declared short
-                // switch is named by its first character after the dash.
-                if state.option_word(arg) {
-                    match &state.take_short(token, &cursor) {
-                        Ok(_) => {},
-                        Err(error) => {
-                            &state.refuse(depth, error)?
-                            break
-                        },
-                    }
-                    continue
-                }
-                if help_registered && arg == "help" {
-                    state.help = true
-                    state.help_path = true
-                    help_here = true
-                    continue
-                }
-                match self.child_index(arg) {
-                    Some(index) => {
-                        let child = self.subcommands[index].descend(depth + 1, &state, &cursor, defer_scope: defer_scope && self.can_defer_child())?
-                        return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
+                selected = .Some(index)
+            } else if !state.ended {
+                let switch: Option[Bool] = match read token.text {
+                    Some(arg) => {
+                        if arg == "--" {
+                            state.ended = true
+                            continue
+                        }
+                        if state.asks_for_help(arg) {
+                            state.help = true
+                            help_here = true
+                            continue
+                        }
+                        if arg.starts_with("--") {
+                            .Some(true)
+                        } else if state.option_word(arg) {
+                            // An unclaimed negative number remains a value.
+                            .Some(false)
+                        } else {
+                            .None
+                        }
                     },
-                    None => {},
+                    None => {
+                        // An undecodable switch is only admitted when an
+                        // explicit native schema could receive its bytes.
+                        if token.has_dash() && token.bytes.length() > 1 {
+                            var raw_option = false
+                            for read scoped in state.options {
+                                if scoped.native_bytes {
+                                    raw_option = true
+                                    break
+                                }
+                            }
+                            if !raw_option {
+                                &state.refuse(depth, .NotText(token.index))?
+                                break
+                            }
+                            .Some(token.long_word())
+                        } else {
+                            .None
+                        }
+                    },
                 }
+                match read switch {
+                    Some(long) => {
+                        let result = if long {
+                            &state.take_long(token, &cursor, alias_values)
+                        } else {
+                            &state.take_short(token, &cursor, alias_values)
+                        }
+                        match result {
+                            Ok(_) => (),
+                            Err(error) => {
+                                &state.refuse(depth, error)?
+                                break
+                            },
+                        }
+                        continue
+                    },
+                    None => (),
+                }
+                match read token.text {
+                    Some(arg) => {
+                        if help_registered && arg == "help" {
+                            state.help = true
+                            state.help_path = true
+                            help_here = true
+                            continue
+                        }
+                        selected = self.child_index(arg)
+                    },
+                    None => (),
+                }
+            }
+            match read selected {
+                Some(index) => {
+                    let child = self.subcommands[index].descend(depth + 1, &state, &cursor, &alias_values, defer_scope: defer_scope && self.can_defer_child())?
+                    return self.settle(depth, help_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
+                },
+                None => (),
             }
             match self.take_positional(depth, token, &filled, &state) {
                 Ok(_) => {},
@@ -3754,7 +3773,8 @@ impl[A: Allocator] Command[A] {
             None => {},
         }
         defer var state = parse_state(self.allocator, false)
-        self.descend(0, &state, &cursor)
+        defer var alias_values: Vec[Str, A] = Vec.new_in(self.allocator)
+        self.descend(0, &state, &cursor, &alias_values)
     }
 
     // Defer only registered fields with a typed decoding proof. Arbitrary
@@ -3869,7 +3889,8 @@ impl[A: Allocator] Command[A] {
             None => (),
         }
         defer var state = parse_state(self.allocator, false)
-        let matches = self.descend(0, &state, &cursor, defer_scope: true) else |error| {
+        defer var alias_values: Vec[Str, A] = Vec.new_in(self.allocator)
+        let matches = self.descend(0, &state, &cursor, &alias_values, defer_scope: true) else |error| {
             receipt = copy(state.stopped)
             return .Err(error)
         }
@@ -4384,11 +4405,12 @@ impl[A: Allocator] Command[A] {
             None => {},
         }
         defer var state = parse_state(self.allocator, true)
+        defer var alias_values: Vec[Str, A] = Vec.new_in(self.allocator)
         state.diagnostic_replay = match read scope {
             Replay => false,
             _ => true,
         }
-        defer let matches = self.descend(0, &state, &cursor) else |refused| {
+        defer let matches = self.descend(0, &state, &cursor, &alias_values) else |refused| {
             return match read refused {
                 Allocation(reason) => .Err(reason),
                 _ => panic("a lenient parse returned an error other than a refused allocation"),

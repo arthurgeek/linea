@@ -462,8 +462,9 @@ impl[A: Allocator] Command[A] {
             None => {},
         }
         defer var state = parse_state(self.allocator, true)
+        defer var alias_values: Vec[Str, A] = Vec.new_in(self.allocator)
         state.completing = true
-        defer let matches = self.descend(0, &state, &cursor) else |refused| {
+        defer let matches = self.descend(0, &state, &cursor, &alias_values) else |refused| {
             return match read refused {
                 Allocation(reason) => .Err(.Allocation(reason)),
                 NotText(index) => .Err(.NotText(index)),

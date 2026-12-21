@@ -12,6 +12,41 @@ struct Vec[T, A: Allocator = SystemAllocator] {
     len: UInt64,
 }
 
+// Decide the byte extent of row-vector growth independently of the element
+// type. Zero means that the current capacity already covers the request.
+fn vec_growth_bytes(capacity_bytes: UInt64, live: UInt64, additional: UInt64, stride: UInt64) -> Result[UInt64, Oom] where carries() {
+    let limit = UInt64.max / stride
+    if additional > limit - live {
+        return .Err(.Exhausted)
+    }
+    let required = live + additional
+    let capacity = capacity_bytes / stride
+    if required <= capacity {
+        return .Ok(0)
+    }
+    // Start with four element slots, then double capacity to avoid an
+    // allocation per push. Clamp both choices to the byte-size limit.
+    let doubled = if capacity == 0 {
+        if limit < 4 {
+            limit
+        } else {
+            4
+        }
+    } else {
+        if capacity > limit / 2 {
+            limit
+        } else {
+            capacity * 2
+        }
+    }
+    let grown = if required > doubled {
+        required
+    } else {
+        doubled
+    }
+    .Ok(grown * stride)
+}
+
 // A PushFailure returns the value a vector could not take, with the allocation
 // reason.
 @derive(Release)
@@ -1005,36 +1040,11 @@ impl[T, A: Allocator] Vec[T, A] {
     pub fn reserve(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
         let shape: SlotType[T] = .Type
         let stride = slot_stride(shape)
-        let limit = UInt64.max / stride
-        if additional > limit - self.len {
-            return .Err(Oom.Exhausted)
-        }
-        let required = self.len + additional
-        let capacity = self.capacity_for_stride(stride)
-        if required <= capacity {
+        let bytes = vec_growth_bytes(self.storage.capacity(), self.len, additional, stride)?
+        if bytes == 0 {
             return .Ok(())
         }
-        // Start with four element slots, then double capacity to avoid an
-        // allocation per push. Clamp both choices to the byte-size limit.
-        let doubled = if capacity == 0 {
-            if limit < 4 {
-                limit
-            } else {
-                4
-            }
-        } else {
-            if capacity > limit / 2 {
-                limit
-            } else {
-                capacity * 2
-            }
-        }
-        let grown = if required > doubled {
-            required
-        } else {
-            doubled
-        }
-        let acquired = self.storage.allocator().acquire(grown * stride)?
+        let acquired = self.storage.allocator().acquire(bytes)?
         let Vec { storage: previous, len: length } = self
         var storage = previous
         var next: Storage[T, A] = Storage.from_buffer(acquired)
@@ -1048,6 +1058,17 @@ impl[T, A: Allocator] Vec[T, A] {
     }
 
     test "vec reserved insertions do not allocate" {
+        // Exercise the pure planning boundary without enormous allocations.
+        testing.assert_eq(vec_growth_bytes(0, 0, 0, 8), .Ok(UInt64(0)), "empty zero reserve allocated")?
+        testing.assert_eq(vec_growth_bytes(0, 0, 1, 8), .Ok(UInt64(32)), "initial four slots changed")?
+        testing.assert_eq(vec_growth_bytes(32, 4, 1, 8), .Ok(UInt64(64)), "geometric doubling changed")?
+        testing.assert_eq(vec_growth_bytes(32, 3, 1, 8), .Ok(UInt64(0)), "spare slot allocated")?
+        testing.assert_eq(vec_growth_bytes(32, 4, 6, 8), .Ok(UInt64(80)), "explicit reservation was rounded beyond doubling")?
+        let large_stride = UInt64.max / 2
+        testing.assert_eq(vec_growth_bytes(0, 0, 1, large_stride), .Ok(large_stride * 2), "initial growth exceeded byte limit")?
+        testing.assert_eq(vec_growth_bytes(large_stride * 2, 2, 1, large_stride), .Err(Oom.Exhausted), "overflow was admitted")?
+        testing.assert_eq(vec_growth_bytes(UInt64.max / 2 + 1, 1, UInt64.max - 1, 1), .Ok(UInt64.max), "saturated doubling changed")?
+        testing.assert_eq(vec_growth_bytes(UInt64.max, UInt64.max, 1, 1), .Err(Oom.Exhausted), "live length overflow was admitted")?
         defer let log = testing.allocated(system().acquire(72), "allocation log was refused")?
         let record = VecTestLog { buffer = borrow log }
         let allocator = VecTestAllocator { log = borrow record }
