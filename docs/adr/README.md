@@ -313,6 +313,8 @@ ones most likely to be superseded as the compiler grows.
 
 | # | Decision | Status |
 | --- | --- | --- |
+| [0412](0412-typed-sql-operations-own-statement-settlement.md) | Typed SQL operations own statement settlement | Accepted |
+| [0413](0413-validated-gregorian-dates-own-calendar-arithmetic.md) | Validated Gregorian dates own calendar arithmetic | Accepted |
 | [0002](0002-project-structure.md) | Compiler lives under `src/`, one directory per pass | Accepted |
 | [0004](0004-soa-token-representation.md) | Tokens are stored SoA as `{ tag, span }` | Accepted |
 | [0005](0005-lossless-token-stream.md) | The token stream is lossless; the syntax tree is abstract | Accepted |

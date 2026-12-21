@@ -193,11 +193,12 @@ error[O-Leak]: `statement` (a linear `sqlite.Statement`) is still owned when thi
   = help: settle it first with `statement.release()` or `statement.finish()`
 ```
 
-Because `Statement` also implements `Release` by calling `finish`, a caller in
-`examples/guest-book/book/book.lin` can write `defer var insert` or `defer var
-select` and let the statement finish on every return path, including early `?`
-returns, while `defer let` in `read_entry` and `defer var entries` in `newest`
-release partial row or vector allocations if a later step fails:
+Because `Statement` implements `Release` by calling `finish`, a caller can
+write `defer var statement` and let the statement finish on every return path.
+The SQLite wrapper also offers `execute_bound` to check the exact parameter
+count and execute a statement, and `query` to bind parameters, decode each
+owned row, and release all partially decoded rows if a later step fails.
+The application supplies its domain decoder:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
@@ -205,7 +206,7 @@ release partial row or vector allocations if a later step fails:
 // `message` if reading a later column fails, and skips that release when all
 // three move into the returned `Entry`. Out-of-range timestamps return
 // `BookError.InvalidTimestamp` rather than fabricating a current time.
-fn read_entry(select: Statement) -> Result[Entry, BookError] {
+fn read_entry(select: Statement) -> Result[Entry, BookError] where carries() {
     defer let name = select.text(0)?
     defer let message = select.text(1)?
     let seconds = select.integer(2)?
@@ -220,22 +221,13 @@ and in `Book.newest`:
 
 <!-- guide: excerpt examples/guest-book/book/book.lin -->
 ```linea
-    // Read up to `limit` entries, newest first. `defer var select` finishes the
-    // statement when `newest` returns, and `defer var entries` releases any
-    // entries already read if a later row or push fails; `.Ok(entries)` moves
-    // the completed vector to the caller.
+    // Read up to `limit` entries, newest first. The query owns statement
+    // settlement and releases previously decoded rows on failure.
     pub fn newest(inout self: Self, limit: Int64) -> Result[Vec[Entry], BookError] {
         if limit < 0 {
             return .Err(.NegativeLimit(limit))
         }
-        defer var select = self.database.prepare("SELECT name, message, signed_at FROM entries ORDER BY id DESC LIMIT ?1")?
-        &select.bind_integer(1, limit)?
-        defer var entries: Vec[Entry] = Vec.new()
-        while &select.step()? {
-            let entry = read_entry(select)?
-            &entries.push(entry).settled().map_err(|sink _| BookError.OutOfMemory)?
-        }
-        .Ok(entries)
+        self.database.query("SELECT name, message, signed_at FROM entries ORDER BY id DESC LIMIT ?1", [sqlite.Parameter.Integer(limit)], read_entry)
     }
 ```
 
@@ -259,6 +251,7 @@ pub enum Error {
     InteriorNul(UInt64),
     TooLong,
     InvalidParameter(UInt32),
+    ParameterCount(UInt64, UInt64),
     InvalidColumn(UInt32),
     NoRow,
     OutOfMemory,
