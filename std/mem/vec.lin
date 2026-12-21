@@ -1049,8 +1049,9 @@ impl[T, A: Allocator] Vec[T, A] {
         var storage = previous
         var next: Storage[T, A] = Storage.from_buffer(acquired)
         for i in 0..length {
-            let element: T = slot_take(&storage, i * stride)
-            slot_put(&next, i * stride, element)
+            let offset = i * stride
+            let element: T = slot_take(&storage, offset)
+            slot_put(&next, offset, element)
         }
         storage.dispose()
         self = .{ storage = next, len = length }

@@ -668,6 +668,15 @@ choose, such as an arena ([Memory](07-memory.md)). A part can be any type that
 implements `text.AsStr`, the trait that views a value as a `Str`; `Str` and
 every `String` implement it.
 
+When you already own a `String`, `&text.append_joined(parts, separator: ", ")`
+appends the joined sequence after its existing contents. The separator defaults
+to the empty string and appears only between the supplied parts. The operation
+reserves their entire byte length first, and an allocation refusal leaves the
+original prefix intact. Use `&text.truncate(length)` to shorten a string by
+byte offset while keeping its allocated capacity. It answers `.None` and
+leaves the text unchanged if the offset is beyond its end or bisects a UTF-8
+scalar.
+
 ## Reading text as a value
 
 `parse` goes the other way: `"8080".parse[UInt16]()` reads text as a number
@@ -1147,6 +1156,8 @@ Network-relative path refused: true
 | the parts of a line around a separator | `let (name, value) = line.split_once("=") else { … }` |
 | one text from several parts, with a separator between them | `String.join(parts.as_slice(), ", ")`, or `String.join_in(allocator, …)` |
 | several parts side by side | `String.from_parts(parts.as_slice())`, or `String.from_parts_in(allocator, …)` |
+| append multiple parts to existing text | `&text.append_joined(parts.as_slice(), separator: ", ")` |
+| shorten owned text at a UTF-8 byte boundary | `&text.truncate(length)` |
 | a number or your own type from text | `"80".parse[UInt16]()`, `impl text.Parse for T` |
 | braces or backslashes as text | `r"…"`, or `r#"…"#` when the text has a `"` |
 | several lines | a run of `\\` lines |

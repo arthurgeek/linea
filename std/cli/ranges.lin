@@ -146,8 +146,7 @@ fn range_description[A: Allocator](allocator: A, about: Str, minimum: Option[Ren
             } else {
                 " > "
             }
-            &out.append(relation)?
-            &out.append(bound.text.view())?
+            &out.append_joined([relation, bound.text.view()].as_slice())?
         },
         None => (),
     }
@@ -158,8 +157,7 @@ fn range_description[A: Allocator](allocator: A, about: Str, minimum: Option[Ren
             } else {
                 " < "
             }
-            &out.append(relation)?
-            &out.append(bound.text.view())?
+            &out.append_joined([relation, bound.text.view()].as_slice())?
         },
         None => (),
     }

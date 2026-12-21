@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2261 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2264 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -826,6 +826,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.interim heads are skipped and a response to HEAD has no body
   ok    http.into_state returns the state and releases the handler
   ok    http.invalid next link retains the failure and settles its response
+  ok    http.joined URL reference assembly settles every allocation refusal
   ok    http.json decodes the body or names what is wrong
   ok    http.json is named by its media type
   ok    http.json reads the explicit body instead of the metadata payload
@@ -2047,6 +2048,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.an argument past the count is nothing
   ok    text.an empty allocator refuses owned text
   ok    text.an empty str has no bytes
+  ok    text.append_joined keeps the old prefix on allocation refusal
   ok    text.as_bytes views the encoded bytes
   ok    text.ascii folding agrees with the letter pair relation at chunk boundaries
   ok    text.ascii folding ignores case and nothing else
@@ -2140,6 +2142,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.text statistics count byte lengths newlines and runs independently
   ok    text.trim_ascii removes only ascii whitespace at the ends
   ok    text.trim_unicode removes white space at the ends
+  ok    text.truncate preserves UTF-8 boundaries and allows storage reuse
   ok    text.two hex digits spell one byte
   ok    text.uint16 parse checks limits
   ok    text.uint32 parse checks limits
@@ -2266,4 +2269,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2227 passed, 0 failed
+  non-GPU: 2230 passed, 0 failed

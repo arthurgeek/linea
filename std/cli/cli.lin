@@ -387,16 +387,8 @@ struct ChoiceHelp {
 }
 
 fn append_choices[A: Allocator](inout out: String[A], help: ChoiceHelp) -> Result[(), mem.Oom] {
-    &out.append("\n  ")?
-    &out.append(help.label)?
-    &out.append(": ")?
-    for (index, value) in copy(help.values).enumerate() {
-        if index > 0 {
-            &out.append(", ")?
-        }
-        &out.append(*value)?
-    }
-    .Ok(())
+    &out.append_joined(["\n  ", copy(help.label), ": "].as_slice())?
+    &out.append_joined(help.values, separator: ", ")
 }
 
 @(copyable, derive(Release))
@@ -407,14 +399,12 @@ struct ConstraintHelp {
 }
 
 fn append_constraint[A: Allocator](inout out: String[A], constraint: ConstraintHelp) -> Result[(), mem.Oom] {
-    let first = copy(constraint.first)
-    let second = copy(constraint.second)
-    match constraint.relationship {
-        Exclusive => "\n  {first} and {second} cannot be supplied together".fmt(&out)?,
-        Together => "\n  {first} and {second} must be supplied together".fmt(&out)?,
-        Requires => "\n  {first} requires {second}".fmt(&out)?,
+    let (between, suffix) = match constraint.relationship {
+        Exclusive => (" and ", " cannot be supplied together"),
+        Together => (" and ", " must be supplied together"),
+        Requires => (" requires ", ""),
     }
-    .Ok(())
+    &out.append_joined(["\n  ", copy(constraint.first), between, copy(constraint.second), suffix].as_slice())
 }
 
 fn checked_option_rendering[T: Parse + fmt.CanonicalText + Equatable + Release, A: Allocator](allocator: A, value: T, syntax_error: Str, changed_error: Str) -> Result[String[A], CliError] where carries(.Ok: allocator), carries(.Err: syntax_error, changed_error) {
@@ -561,6 +551,41 @@ fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A]
 }
 
 impl[A: Allocator] Matches[A] {
+    // Record a present flag in its declaring command's match.
+    fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
+        match read scoped.alias {
+            Some(alias) => {
+                if self.is_supplied(alias.name) {
+                    return .Err(.DuplicateOption(copy(alias.canonical)))
+                }
+                let text = alias_values[alias.slot].to_owned_in(self.allocator)?
+                &self.typed_defaults.push(.{ name = copy(alias.name), text }).settled()?
+                &self.options.push(.{ name = copy(alias.name), flag = copy(scoped.def.long), value = .None, supplied = true }).settled()?
+                return .Ok(())
+            },
+            None => (),
+        }
+        &self.flags.push(copy(scoped.def.name)).settled()?
+        .Ok(())
+    }
+
+    // Record a supplied option value in this match.
+    fn record_option(inout self: Self, scoped: ScopedOption, value: ArgumentToken) -> Result[(), CliError] where retains(self: scoped, value), carries(.Err: scoped) {
+        let def = copy(scoped.def)
+        if !def.repeatable && self.is_supplied(def.name) {
+            return .Err(.DuplicateOption(copy(def.long)))
+        }
+        if scoped.native_bytes {
+            let record: NativeMatch = .{ name = copy(def.name), kind = .Option, flag = .Some(copy(def.long)), value = .Some(copy(value.bytes)) }
+            &self.native.push(record).settled()?
+            return .Ok(())
+        }
+        let text = value.require_text()?
+        let record: OptionMatch = .{ name = copy(def.name), flag = copy(def.long), value = .Some(text), supplied = true }
+        &self.options.push(record).settled()?
+        .Ok(())
+    }
+
     fn owns(self: Self, key: FieldKey) -> Bool {
         self.identity != 0 && key.identity == self.identity
     }
@@ -1878,39 +1903,13 @@ impl[A: Allocator] ParseState[A] {
         .Ok(next)
     }
 
-    // Record a present flag for the command that declared it.
+    // Lend the declaring command's match once; update that owner directly.
     fn record_flag(inout self: Self, scoped: ScopedFlag, alias_values: Vec[Str, A]) -> Result[(), CliError] where retains(self: scoped), carries(.Err: scoped) {
-        match read scoped.alias {
-            Some(alias) => {
-                if self.supplied(scoped.depth, alias.name) {
-                    return .Err(.DuplicateOption(copy(alias.canonical)))
-                }
-                let text = alias_values[alias.slot].to_owned_in(self.found[scoped.depth].allocator)?
-                &self.found[scoped.depth].typed_defaults.push(.{ name = copy(alias.name), text }).settled()?
-                &self.found[scoped.depth].options.push(.{ name = copy(alias.name), flag = copy(scoped.def.long), value = .None, supplied = true }).settled()?
-                return .Ok(())
-            },
-            None => (),
-        }
-        &self.found[scoped.depth].flags.push(copy(scoped.def.name)).settled()?
-        .Ok(())
+        &self.found[scoped.depth].record_flag(scoped, alias_values)
     }
 
-    // Record a supplied option value for the command that declared it.
     fn record_option(inout self: Self, scoped: ScopedOption, value: ArgumentToken) -> Result[(), CliError] where retains(self: scoped, value), carries(.Err: scoped) {
-        let def = copy(scoped.def)
-        if !def.repeatable && self.supplied(scoped.depth, def.name) {
-            return .Err(.DuplicateOption(copy(def.long)))
-        }
-        if scoped.native_bytes {
-            let record: NativeMatch = .{ name = copy(def.name), kind = .Option, flag = .Some(copy(def.long)), value = .Some(copy(value.bytes)) }
-            &self.found[scoped.depth].native.push(record).settled()?
-            return .Ok(())
-        }
-        let text = value.require_text()?
-        let record: OptionMatch = .{ name = copy(def.name), flag = copy(def.long), value = .Some(text), supplied = true }
-        &self.found[scoped.depth].options.push(record).settled()?
-        .Ok(())
+        &self.found[scoped.depth].record_option(scoped, value)
     }
 
     // Read a `--name` or `--name=value` argument using the same spelling
@@ -2087,24 +2086,32 @@ fn character_end(text: Str, start: UInt64) -> UInt64 {
 // ` [name]` for an optional one; a variadic one is ` <name>...` or
 // ` [name...]`.
 fn append_positionals[A: Allocator](inout out: String[A], positionals: mem.Slice[PositionalDef]) -> Result[(), mem.Oom] {
-    for read p in positionals {
-        if p.required {
-            &out.append(" <")?
-            &out.append(p.name)?
-            &out.append(">")?
-            if p.variadic {
-                &out.append("...")?
-            }
-        } else {
-            &out.append(" [")?
-            &out.append(p.name)?
-            if p.variadic {
-                &out.append("...")?
-            }
-            &out.append("]")?
-        }
+    for read positional in positionals {
+        append_positional(&out, positional)?
     }
     .Ok(())
+}
+
+fn append_positional[A: Allocator](inout out: String[A], positional: PositionalDef) -> Result[(), mem.Oom] {
+    let opening = if positional.required {
+        " <"
+    } else {
+        " ["
+    }
+    let closing = if positional.required {
+        if positional.variadic {
+            ">..."
+        } else {
+            ">"
+        }
+    } else {
+        if positional.variadic {
+            "...]"
+        } else {
+            "]"
+        }
+    }
+    &out.append_joined([opening, copy(positional.name), closing].as_slice())
 }
 
 // Return the number of columns `text` occupies: one per Unicode scalar.
@@ -2112,32 +2119,38 @@ fn columns(text: Str) -> UInt64 {
     text.scalars().count()
 }
 
+fn positional_length(positional: PositionalDef) -> UInt64 {
+    columns(positional.name) + if positional.variadic {
+        UInt64(6)
+    } else {
+        UInt64(3)
+    }
+}
+
 // Return the columns of what `append_positionals` writes.
 fn positionals_length(positionals: mem.Slice[PositionalDef]) -> UInt64 {
     var length: UInt64 = 0
-    for read p in positionals {
-        length += columns(p.name) + 3
-        if p.variadic {
-            length += 3
-        }
+    for read positional in positionals {
+        length += positional_length(positional)
     }
     length
 }
 
+fn switch_label_length(long: Str, short: Option[Str]) -> UInt64 {
+    match read short {
+        Some(s) => columns(s) + 2 + columns(long),
+        None => columns(long),
+    }
+}
+
 // Return the columns of a flag's label in an options table.
 fn flag_label_length(f: Flag) -> UInt64 {
-    match read f.short {
-        Some(s) => columns(s) + 2 + columns(f.long),
-        None => columns(f.long),
-    }
+    switch_label_length(f.long, f.short)
 }
 
 // Return the columns of an option's label in an options table.
 fn option_label_length(o: OptionDef) -> UInt64 {
-    match read o.short {
-        Some(s) => columns(s) + 2 + columns(o.long) + 8,
-        None => columns(o.long) + 8,
-    }
+    switch_label_length(o.long, o.short) + 8
 }
 
 // Return the larger of `a` and `b`.
@@ -2159,46 +2172,40 @@ fn append_spaces[A: Allocator](inout out: String[A], count: UInt64) -> Result[()
 
 // Append the rows of an options table, each label padded to `width`.
 fn append_option_rows[A: Allocator](inout out: String[A], flags: mem.Slice[Flag], options: mem.Slice[OptionDef], width: UInt64) -> Result[(), mem.Oom] {
-    for read f in flags {
-        &out.append("\n  ")?
-        match read f.short {
-            Some(s) => {
-                &out.append(s)?
-                &out.append(", ")?
-            },
-            None => {},
-        }
-        &out.append(f.long)?
-        if f.about.length() > 0 {
-            append_spaces(&out, width - flag_label_length(f))?
-            &out.append(f.about)?
-        }
+    for read flag in flags {
+        append_flag_row(&out, flag, width)?
     }
-    for read o in options {
-        &out.append("\n  ")?
-        match read o.short {
-            Some(s) => {
-                &out.append(s)?
-                &out.append(", ")?
-            },
-            None => {},
-        }
-        &out.append(o.long)?
-        &out.append(" <value>")?
-        if o.about.length() > 0 {
-            append_spaces(&out, width - option_label_length(o))?
-            &out.append(o.about)?
-        }
-        match read o.default {
-            Some(d) => {
-                &out.append(" (default: ")?
-                &out.append(d)?
-                &out.append(")")?
-            },
-            None => {},
-        }
+    for read option in options {
+        append_option_row(&out, option, width)?
     }
     .Ok(())
+}
+
+fn append_switch_row[A: Allocator](inout out: String[A], long: Str, short: Option[Str], suffix: Str, about: Str, width: UInt64, suffix_width: UInt64) -> Result[(), mem.Oom] {
+    let prefix = copy(short).unwrap_or("")
+    let comma = if short.is_some() {
+        ", "
+    } else {
+        ""
+    }
+    &out.append_joined(["\n  ", prefix, comma, copy(long), copy(suffix)].as_slice())?
+    if about.length() > 0 {
+        append_spaces(&out, width - (switch_label_length(long, short) + suffix_width))?
+        &out.append(about)?
+    }
+    .Ok(())
+}
+
+fn append_flag_row[A: Allocator](inout out: String[A], flag: Flag, width: UInt64) -> Result[(), mem.Oom] {
+    append_switch_row(&out, flag.long, flag.short, "", flag.about, width, 0)
+}
+
+fn append_option_row[A: Allocator](inout out: String[A], option: OptionDef, width: UInt64) -> Result[(), mem.Oom] {
+    append_switch_row(&out, option.long, option.short, " <value>", option.about, width, 8)?
+    match read option.default {
+        Some(value) => &out.append_joined([" (default: ", copy(value), ")"].as_slice()),
+        None => .Ok(()),
+    }
 }
 
 // Command schema builder and parser. The builders record the first
@@ -3206,8 +3213,7 @@ impl[A: Allocator] Command[A] {
             None => {},
         }
         defer var out = String.new_in(allocator)
-        &out.append("usage: ")?
-        &out.append(path)?
+        &out.append_joined(["usage: ", copy(path)].as_slice())?
         // A command's positionals come before its subcommand's name.
         append_positionals(&out, self.positionals.as_slice())?
         if self.subcommands.length() > 0 {
@@ -3234,22 +3240,21 @@ impl[A: Allocator] Command[A] {
             &out.append(" [options]")?
         }
         if self.about.length() > 0 {
-            &out.append("\n\n")?
-            &out.append(self.about)?
+            &out.append_joined(["\n\n", copy(self.about)].as_slice())?
         }
         let has_positional_range = self.typed.as_slice().any(|sink definition| definition.key.kind == .Positional && definition.range.is_some())
         if has_positional_range || self.positionals.as_slice().any(|sink positional| positional.about.length() > 0) {
             &out.append("\n\narguments:")?
             var widest = UInt64(16)
             for read positional in self.positionals {
-                widest = larger(widest, positionals_length([copy(positional)].as_slice()))
+                widest = larger(widest, positional_length(positional))
             }
             for read raw_positional in self.positionals {
                 let positional = self.resolved_positional(copy(raw_positional))
                 &out.append("\n ")?
-                append_positionals(&out, [copy(positional)].as_slice())?
+                append_positional(&out, positional)?
                 if positional.about.length() > 0 {
-                    append_spaces(&out, widest + 4 - positionals_length([copy(positional)].as_slice()))?
+                    append_spaces(&out, widest + 4 - positional_length(positional))?
                     &out.append(positional.about)?
                 }
             }
@@ -3264,8 +3269,7 @@ impl[A: Allocator] Command[A] {
                 }
             }
             for read sc in self.subcommands {
-                &out.append("\n  ")?
-                &out.append(sc.name)?
+                &out.append_joined(["\n  ", copy(sc.name)].as_slice())?
                 append_positionals(&out, sc.positionals.as_slice())?
                 if sc.about.length() > 0 {
                     append_spaces(&out, widest + 4 - columns(sc.name) - positionals_length(sc.positionals.as_slice()))?
@@ -3292,19 +3296,16 @@ impl[A: Allocator] Command[A] {
             }
             if own_options {
                 &out.append("\n\noptions:")?
-                let no_options: [OptionDef; 0] = []
-                let no_flags: [Flag; 0] = []
                 for read flag in self.flags {
                     let resolved = self.resolved_flag(copy(flag))
-                    append_option_rows(&out, [resolved].as_slice(), no_options.as_slice(), widest + 4)?
+                    append_flag_row(&out, resolved, widest + 4)?
                 }
                 for read option in self.options {
                     let resolved = self.resolved_option(copy(option))
-                    append_option_rows(&out, no_flags.as_slice(), [resolved].as_slice(), widest + 4)?
+                    append_option_row(&out, resolved, widest + 4)?
                 }
                 if help_label.length() > 0 {
-                    &out.append("\n  ")?
-                    &out.append(help_label)?
+                    &out.append_joined(["\n  ", copy(help_label)].as_slice())?
                     append_spaces(&out, widest + 4 - columns(help_label))?
                     &out.append("show help")?
                 }
@@ -3430,8 +3431,7 @@ impl[A: Allocator] Command[A] {
                             &choices.push(.{ label = self.field_label(field.key), values = field.choices.as_slice() }).settled()?
                         }
                     }
-                    &path.append(" ")?
-                    &path.append(sub.name)?
+                    &path.append_joined([" ", copy(sub.name)].as_slice())?
                     return self.subcommands[index].help_for(allocator, borrow sub.matches, levels - 1, &path, &flags, &options, &constraints, &choices)
                 },
                 None => {},

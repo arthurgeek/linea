@@ -746,10 +746,7 @@ fn append_script[A: Allocator](inout out: String[A], lines: mem.Slice[Str], name
         loop {
             match rest.split_once("_linea_") {
                 Some((before, after)) => {
-                    &out.append(before)?
-                    &out.append("_linea_")?
-                    &out.append(namespace)?
-                    &out.append("_")?
+                    &out.append_joined([before, "_linea_", copy(namespace), "_"].as_slice())?
                     rest = after
                 },
                 None => {
@@ -820,9 +817,7 @@ impl[A: Allocator] Command[A] {
         }
         shell_word(&script, executable, shell)?
         if shell == .Fish {
-            &script.append(" -f -a '(__linea_")?
-            &script.append(namespace.view())?
-            &script.append("_complete)'\n")?
+            &script.append_joined([" -f -a '(__linea_", namespace.view(), "_complete)'\n"].as_slice())?
         } else {
             &script.append("\n")?
         }

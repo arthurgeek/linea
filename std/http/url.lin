@@ -226,6 +226,25 @@ test "a reference resolves against its base" {
     testing.assert(match read refused { Err(Url(UnsupportedScheme)) => true, _ => false }, "a reference to ftp resolved")
 }
 
+test "joined URL reference assembly settles every allocation refusal" {
+    for reference in ["https://other.test/a", "//cdn.test/lib.js", "/login?next=1", "setup#install", "?page=2", "#top", ""] {
+        let attempts = testing.each_allocation_failure(
+            mem.system(),
+            [reference] |allocator| -> Result[(), ResolveError] {
+                let base = Url.parse("http://example.test:8080/docs/guide/intro?x=1").unwrap()
+                defer let _resolved = resolve_url_in(allocator, base, reference)?
+                .Ok(())
+            },
+            |error| error == ResolveError.Allocation,
+        )?
+        testing.assert(attempts > 0, "resolving a reference allocated no owned text")?
+        if reference.starts_with("//") {
+            testing.assert_eq(attempts, UInt64(1), "joined scheme-relative URL allocated more than once")?
+        }
+    }
+    .Ok(())
+}
+
 // Resolve `reference` against `base` with the system allocator.
 pub fn resolve_url(base: Url, reference: Str) -> Result[String[mem.SystemAllocator], ResolveError] {
     resolve_url_in(mem.system(), base, reference)
@@ -268,24 +287,20 @@ fn write_resolved[A: Allocator](inout resolved: String[A], base: Url, reference:
         return &resolved.append(unfragmented)
     }
     if unfragmented.starts_with("//") {
-        &resolved.append(base.origin.scheme())?
-        &resolved.append(":")?
-        return &resolved.append(unfragmented)
+        return &resolved.append_joined([base.origin.scheme(), ":", unfragmented].as_slice())
     }
     base.origin.fmt(&resolved)?
     if unfragmented.starts_with("/") {
         return &resolved.append(unfragmented)
     }
     if unfragmented.length() == 0 {
-        &resolved.append(base.target_path())?
         return match read base.query {
-            Some(query) => "?{query}".fmt(&resolved),
-            None => .Ok(()),
+            Some(query) => &resolved.append_joined([base.target_path(), "?", copy(query)].as_slice()),
+            None => &resolved.append(base.target_path()),
         }
     }
     if unfragmented.starts_with("?") {
-        &resolved.append(base.target_path())?
-        return &resolved.append(unfragmented)
+        return &resolved.append_joined([base.target_path(), unfragmented].as_slice())
     }
     let path = base.target_path()
     var last_slash: UInt64 = 0
@@ -294,8 +309,7 @@ fn write_resolved[A: Allocator](inout resolved: String[A], base: Url, reference:
             last_slash = at
         }
     }
-    &resolved.append(path.slice(0, last_slash + 1).unwrap())?
-    &resolved.append(unfragmented)
+    &resolved.append_joined([path.slice(0, last_slash + 1).unwrap(), unfragmented].as_slice())
 }
 
 // Whether `reference` starts with a scheme: letters, digits, `+`, `-` or `.`
