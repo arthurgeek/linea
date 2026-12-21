@@ -4,6 +4,7 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
+const DeclId = @TypeOf(@as(mir.Origin, undefined).decl);
 
 pub const Walk = struct {
     function: mir.FunctionId,
@@ -20,6 +21,7 @@ pub const Walk = struct {
     next: mir.InstId,
     callback: mir.InstId,
     callback_argument: mir.InstId,
+    direct_target: mir.FunctionId,
     payload_offset: u32,
     append: mir.InstId,
     append_unwrap: mir.InstId,
@@ -146,13 +148,86 @@ fn metadataStore(f: *const mir.Mir, id: mir.InstId, locations: []const mir.InstI
 /// Discover one exact source loop and retain real instruction identities.
 /// Every answer still needs independent semantic helper verification. No
 /// library/type/function spelling is consulted here.
+/// A direct unary adapter can be removed only when the verified body does
+/// not observe its receiver or unit worker and forwards the scalar unchanged.
+/// Address formation and a dead unit borrow are harmless; all loads, stores,
+/// calls and the return are independently constrained.
+fn unaryAdapter(module: *const mir.Module, function: mir.FunctionId, element: TypeId) ?mir.FunctionId {
+    if (module.isExternal(function)) return null;
+    const f = module.functionOf(function);
+    if (f.param_count != 3 or f.blockCount() != 1 or f.return_type != element or
+        f.slotRoleOf(.at(0)) != .managed_address or f.slotRoleOf(.at(1)) != .managed_address or
+        f.locals[1] != .unit or f.locals[2] != element or f.slotRoleOf(.at(2)) != .value) return null;
+    const end = f.terminatorOf(f.entry);
+    if (f.tagOf(end) != .ret) return null;
+    const called = f.unaryOf(end);
+    if (f.tagOf(called) != .call) return null;
+    const call = f.callOf(called);
+    if (call.args.len != 1 or module.isExternal(call.func)) return null;
+    const target = module.functionOf(call.func);
+    if (target.param_count != 1 or target.locals[0] != element or target.slotRoleOf(.at(0)) != .value or target.return_type != element) return null;
+    const argument = call.args[0];
+    if (f.tagOf(argument) != .load or f.localOf(argument) != mir.LocalId.at(2)) return null;
+    for (f.instsOf(f.entry)) |id| switch (f.tagOf(id)) {
+        .constant => {},
+        .load => {
+            const local = f.localOf(id);
+            if (local.index() >= f.param_count or (local == mir.LocalId.at(2) and id != argument)) return null;
+        },
+        .borrow => {
+            const base = f.unaryOf(id);
+            if (f.tagOf(base) != .load or f.localOf(base) != mir.LocalId.at(1)) return null;
+        },
+        .field_addr => {
+            const field = f.binaryOf(id);
+            if (f.tagOf(field.lhs) != .load or f.localOf(field.lhs) != mir.LocalId.at(0) or f.tagOf(field.rhs) != .constant) return null;
+        },
+        .store => {
+            const stored = f.storeOf(id);
+            if (stored.local.index() < f.param_count or f.tagOf(stored.value) != .borrow) return null;
+        },
+        .call => if (id != called) return null,
+        else => return null,
+    };
+    return call.func;
+}
+
 pub fn discover(gpa: std.mem.Allocator, module: *const mir.Module, function: mir.FunctionId) !?Walk {
     const f = module.functionOf(function);
-    if (f.param_count != 2 or f.blockCount() != 5 or f.loop_calls.len != 1) return null;
-    const row = f.loop_calls[0];
+    if ((f.param_count != 2 and f.param_count != 3) or f.blockCount() != 5) return null;
+    const row: mir.LoopCall = if (f.loop_calls.len == 1) f.loop_calls[0] else adapted: {
+        // Retained numeric call memberships identify unary source calls.
+        // A worker adapter has three source operands; recover only the
+        // candidate's fixed five-block topology, then prove it below.
+        if (f.param_count != 3 or f.loop_calls.len != 0) return null;
+        const entry = f.terminatorOf(f.entry);
+        if (f.tagOf(entry) != .jump) return null;
+        const header = f.targetOf(entry);
+        const term = f.terminatorOf(header);
+        if (f.tagOf(term) != .branch) return null;
+        const latch = f.branchOf(term).then_block;
+        var buffer: [3]mir.InstId = undefined;
+        const body_calls = calls(f, latch, &buffer) orelse return null;
+        if (body_calls.len != 3) return null;
+        break :adapted .{ .header = header, .latch = latch, .call = body_calls[0] };
+    };
     const callback = row.call;
-    if (!f.typeOf(callback).isFloat() or args(f, callback).len != 1) return null;
-    const callback_argument = args(f, callback)[0];
+    if (!f.typeOf(callback).isFloat()) return null;
+    const arguments = args(f, callback);
+    const adapted = f.param_count == 3;
+    var direct_target: mir.FunctionId = .none;
+    if (adapted) {
+        if (f.tagOf(callback) != .call or arguments.len != 3 or
+            f.slotRoleOf(.at(1)) != .managed_address or f.slotRoleOf(.at(2)) != .managed_address or f.locals[2] != .unit) return null;
+        for (arguments[0..2], 1..) |argument, ordinal| {
+            if (f.tagOf(argument) != .load or f.localOf(argument).index() != ordinal) return null;
+        }
+        direct_target = unaryAdapter(module, f.callOf(callback).func, f.typeOf(callback)) orelse return null;
+    } else {
+        if (arguments.len != 1) return null;
+        if (f.tagOf(callback) == .call) direct_target = f.callOf(callback).func;
+    }
+    const callback_argument = arguments[arguments.len - 1];
     if (f.typeOf(callback_argument) != f.typeOf(callback)) return null;
     const entry_jump = f.terminatorOf(f.entry);
     if (f.tagOf(entry_jump) != .jump or f.targetOf(entry_jump) != row.header) return null;
@@ -239,6 +314,7 @@ pub fn discover(gpa: std.mem.Allocator, module: *const mir.Module, function: mir
         .load_indirect => if (id != compared.lhs and id != input_value) return null,
         .load => {
             if (view.scalar(id) != input_value) {
+                if (adapted and (id == arguments[0] or id == arguments[1])) continue;
                 if (f.tagOf(callback) != .call_indirect or f.indirectCallOf(callback).callee != id or f.localOf(id) != mir.LocalId.at(1)) return null;
             }
         },
@@ -250,7 +326,7 @@ pub fn discover(gpa: std.mem.Allocator, module: *const mir.Module, function: mir
         else => return null,
     };
     if (output_initializer == .none or cursor_initializer == .none or output_initializer == cursor_initializer) return null;
-    return .{ .function = function, .entry_predecessor = f.entry, .header = row.header, .body = body, .latch = row.latch, .normal_exit = exit, .made = made, .count = count, .reserve = reserve, .reserve_unwrap = reserve_unwrap, .cursor_factory = factory, .next = next, .callback = callback, .callback_argument = callback_argument, .payload_offset = payload_offset, .append = append, .append_unwrap = append_unwrap, .finish = finish, .finish_unwrap = finish_unwrap, .result = result, .cursor = cursor };
+    return .{ .function = function, .entry_predecessor = f.entry, .header = row.header, .body = body, .latch = row.latch, .normal_exit = exit, .made = made, .count = count, .reserve = reserve, .reserve_unwrap = reserve_unwrap, .cursor_factory = factory, .next = next, .callback = callback, .callback_argument = callback_argument, .direct_target = direct_target, .payload_offset = payload_offset, .append = append, .append_unwrap = append_unwrap, .finish = finish, .finish_unwrap = finish_unwrap, .result = result, .cursor = cursor };
 }
 
 /// A place in its summary's FunctionId scope. A returned root identifies the
@@ -1061,10 +1137,45 @@ pub const TransferShape = struct {
     output_extent: Projection,
     backing_move: mir.InstId,
     offset_add: mir.InstId,
+    base_load: mir.InstId,
     extent_load: mir.InstId,
     extent_store: mir.InstId,
     pointer_store: mir.InstId,
 };
+
+const DirectTransportFields = struct {
+    input_base: u32,
+    input_extent: u32,
+    output_base: u32,
+    output_extent: u32,
+};
+
+/// The checked zero displacement can lower directly to the Buffer's scalar
+/// address. Without an addition to distinguish that read, require the exact
+/// canonical Buffer and Storage fields and their settled element identity.
+fn directTransportFields(module: *const mir.Module, f: *const mir.Mir) ?DirectTransportFields {
+    const types = &module.types;
+    const raw = types.raw_accesses;
+    const fields = @import("../sema/intrinsics.zig").RawAccesses.StorageField;
+    const buffer = f.locals[0];
+    const storage = f.return_type;
+    if (raw.buffer == .none or raw.storage == .none or types.declOfType(buffer) != raw.buffer or
+        types.declOfType(storage) != raw.storage or types.fieldCount(buffer) < 2 or types.fieldCount(storage) != 4) return null;
+    if (!std.mem.eql(u8, types.fieldName(buffer, 0), "at") or !std.mem.eql(u8, types.fieldName(buffer, 1), "len") or
+        types.fieldType(buffer, 0) != .u64 or types.fieldType(buffer, 1) != .u64) return null;
+    const address = types.fieldType(storage, fields.at.index());
+    const arguments = types.appliedTo(storage);
+    const allocator = types.appliedTo(buffer);
+    if (arguments.len != 2 or allocator.len != 1 or allocator[0] != arguments[1] or
+        raw.addressElement(types, address) != arguments[0] or types.erased(address) != .u64 or
+        types.fieldType(storage, fields.len.index()) != .u64) return null;
+    return .{
+        .input_base = types.fieldOffset(buffer, 0),
+        .input_extent = types.fieldOffset(buffer, 1),
+        .output_base = types.fieldOffset(storage, fields.at.index()),
+        .output_extent = types.fieldOffset(storage, fields.len.index()),
+    };
+}
 
 /// A call-free field transport, not an allocator or a container-name rule.
 /// Retain both aliases of the input allocation: its owned backing value and
@@ -1084,6 +1195,8 @@ pub fn storageTransfer(gpa: std.mem.Allocator, module: *const mir.Module, functi
     var output_backing: ?Projection = null;
     var pointer_store = mir.InstId.none;
     var offset_add = mir.InstId.none;
+    var base_load = mir.InstId.none;
+    const direct_fields = directTransportFields(module, f);
     var extent_store = mir.InstId.none;
     var extent_load = mir.InstId.none;
     var input_base: ?Projection = null;
@@ -1122,16 +1235,32 @@ pub fn storageTransfer(gpa: std.mem.Allocator, module: *const mir.Module, functi
                 if (!parameter(base, 0) or base.ty != .u64 or zero == .none or !constant(f, zero, .u64, 0)) return null;
                 pointer_store = id;
                 offset_add = value;
+                base_load = places.scalar.scalar(added.lhs);
                 input_base = base;
                 output_base = destination;
             } else if (f.typeOf(id) == .u64 and f.tagOf(value) == .load_indirect) {
-                if (extent_store != .none) return null;
-                const extent = places.read(value) orelse return null;
-                if (!parameter(extent, 0) or extent.ty != .u64) return null;
-                extent_store = id;
-                extent_load = value;
-                input_extent = extent;
-                output_extent = destination;
+                const input = places.read(value) orelse return null;
+                if (!parameter(input, 0) or input.ty != .u64) return null;
+                const identity_base = if (direct_fields) |fields|
+                    destination.byte_offset == fields.output_base and input.byte_offset == fields.input_base
+                else
+                    false;
+                if (identity_base) {
+                    if (pointer_store != .none) return null;
+                    pointer_store = id;
+                    base_load = value;
+                    input_base = input;
+                    output_base = destination;
+                } else {
+                    if (direct_fields) |fields| {
+                        if (destination.byte_offset != fields.output_extent or input.byte_offset != fields.input_extent) return null;
+                    }
+                    if (extent_store != .none) return null;
+                    extent_store = id;
+                    extent_load = value;
+                    input_extent = input;
+                    output_extent = destination;
+                }
             } else if (destination.byte_offset == 0 and constant(f, value, .u64, 1)) {
                 some_tags += 1;
             } else {
@@ -1149,7 +1278,7 @@ pub fn storageTransfer(gpa: std.mem.Allocator, module: *const mir.Module, functi
     if (end_backing[1] != 0 or output_backing.?.byte_offset == 0 or
         (output_base.?.byte_offset >= output_backing.?.byte_offset and output_base.?.byte_offset < end_backing[0]) or
         (output_extent.?.byte_offset >= output_backing.?.byte_offset and output_extent.?.byte_offset < end_backing[0])) return null;
-    return .{ .function = function, .result = result, .input_base = input_base.?, .input_extent = input_extent.?, .output_base = output_base.?, .output_extent = output_extent.?, .backing_move = backing_move, .offset_add = offset_add, .extent_load = extent_load, .extent_store = extent_store, .pointer_store = pointer_store };
+    return .{ .function = function, .result = result, .input_base = input_base.?, .input_extent = input_extent.?, .output_base = output_base.?, .output_extent = output_extent.?, .backing_move = backing_move, .offset_add = offset_add, .base_load = base_load, .extent_load = extent_load, .extent_store = extent_store, .pointer_store = pointer_store };
 }
 
 // This finds supporting IDs. It is NOT a privacy certificate and must never
@@ -1190,6 +1319,188 @@ fn instructionBlock(f: *const mir.Mir, wanted: mir.InstId) ?mir.BlockId {
         if (f.terminatorOf(block) == wanted) return block;
     }
     return null;
+}
+
+/// A fresh mapper destination has the zero prefix established by
+/// emptyConstruction. A reserve wrapper may take a metadata-only early
+/// return or delegate to the implementation which owns its allocation.
+fn freshMetadata(
+    gpa: std.mem.Allocator,
+    module: *const mir.Module,
+    target: mir.FunctionId,
+    place: Projection,
+    append: AppendShape,
+) !bool {
+    const field = (try getter(gpa, module, target)) orelse return false;
+    const offset = @addWithOverflow(place.byte_offset, field.byte_offset);
+    return parameter(field, 0) and offset[1] == 0 and field.ty == .u64 and
+        (offset[0] == append.prefix.byte_offset or offset[0] == append.byte_extent.byte_offset);
+}
+
+fn freshSpareCapacity(gpa: std.mem.Allocator, module: *const mir.Module, target: mir.FunctionId, append: AppendShape) !bool {
+    const f = module.functionOf(target);
+    if (module.isExternal(target) or f.param_count != 1 or f.blockCount() != 1 or f.return_type != .u64 or
+        f.slotRoleOf(.at(0)) != .managed_address or f.locals[0] != module.functionOf(append.function).locals[0]) return false;
+    const places = try Places.init(gpa, module, f);
+    defer places.deinit();
+    for (f.instsOf(f.entry)) |id| switch (f.tagOf(id)) {
+        .constant, .load, .field_addr, .sub, .check => {},
+        .store => {
+            const stored = f.storeOf(id);
+            if (stored.local.index() < f.param_count or f.resultRoleOf(stored.value) != .value or receiverAt(places, stored.value)) return false;
+        },
+        .load_indirect => {
+            const projection = places.read(id) orelse return false;
+            if (!sameProjection(projection, append.prefix)) return false;
+        },
+        .call => {
+            if (!direct(f, id, 2)) return false;
+            const call = f.callOf(id);
+            const receiver = places.at(call.args[0], f.typeOf(call.args[0])) orelse return false;
+            if (!parameter(receiver, 0) or receiver.byte_offset != 0) return false;
+            const capacity = (try capacityProjection(gpa, module, call.func)) orelse return false;
+            if (!sameProjection(capacity, append.byte_extent)) return false;
+            const stride = places.scalar.scalar(call.args[1]);
+            if (stride == .none or !constant(f, stride, .u64, append.element.floatBits().? / 8)) return false;
+        },
+        else => return false,
+    };
+    const end = f.terminatorOf(f.entry);
+    return f.tagOf(end) == .ret and !receiverAt(places, f.unaryOf(end));
+}
+
+fn declaredTarget(module: *const mir.Module, function: mir.FunctionId, declaration: DeclId) bool {
+    if (declaration == .none or function.index() >= module.origins.len) return false;
+    const origin = module.originOf(function).body;
+    return origin == .declaration and origin.declaration == declaration;
+}
+
+fn freshCondition(places: Places, append: AppendShape, condition: mir.InstId) ?bool {
+    const f = places.f;
+    const id = places.scalar.scalar(condition);
+    if (id == .none) return null;
+    const kind = f.tagOf(id);
+    if (kind != .cmp_eq and kind != .cmp_ne) return null;
+    const operands = f.binaryOf(id);
+    for ([_]mir.InstId{ operands.lhs, operands.rhs }, [_]mir.InstId{ operands.rhs, operands.lhs }) |read, zero| {
+        const projection = places.read(read) orelse continue;
+        const scalar = places.scalar.scalar(zero);
+        if (sameProjection(projection, append.prefix) and scalar != .none and constant(f, scalar, .u64, 0)) return kind == .cmp_eq;
+    }
+    return null;
+}
+
+/// Prove each possible path for an initially empty receiver. No path may
+/// expose or alter its address before the one certified delegate. A branch
+/// proven to test the same zero prefix can omit its nonempty sibling;
+/// unknown conditions are walked in both directions. The original reserve
+/// call still executes, so scalar computations and failure behavior remain.
+fn freshDelegate(
+    gpa: std.mem.Allocator,
+    module: *const mir.Module,
+    function: mir.FunctionId,
+    append: AppendShape,
+    target_decl: DeclId,
+) !?mir.FunctionId {
+    if (module.isExternal(function)) return null;
+    const f = module.functionOf(function);
+    if (f.param_count != 2 or f.slotRoleOf(.at(0)) != .managed_address or f.slotRoleOf(.at(1)) != .value or
+        f.locals[1] != .u64 or f.locals[0] != module.functionOf(append.function).locals[0]) return null;
+    const places = try Places.init(gpa, module, f);
+    defer places.deinit();
+    const visited = try gpa.alloc(bool, f.blockCount());
+    defer gpa.free(visited);
+    @memset(visited, false);
+    var pending: std.ArrayList(mir.BlockId) = .empty;
+    defer pending.deinit(gpa);
+    try pending.append(gpa, f.entry);
+    var delegate: ?mir.FunctionId = null;
+    while (pending.pop()) |block| {
+        if (visited[block.index()]) continue;
+        visited[block.index()] = true;
+        for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+            .constant, .load, .addr_of, .field_addr, .cmp_eq, .cmp_ne, .cmp_le, .cmp_ge, .cmp_lt, .cmp_gt, .add, .sub, .mul, .div, .rem, .check => {},
+            .store => {
+                const stored = f.storeOf(id);
+                if (stored.local.index() < f.param_count or f.resultRoleOf(stored.value) != .value or receiverAt(places, stored.value)) return null;
+            },
+            .load_indirect => {
+                const read = places.at(f.unaryOf(id), f.typeOf(id)) orelse return null;
+                if (read.root == .parameter and !sameProjection(read, append.prefix) and !sameProjection(read, append.byte_extent)) return null;
+            },
+            .store_indirect => {
+                const store = f.binaryOf(id);
+                const destination = places.at(store.lhs, f.typeOf(id)) orelse return null;
+                if (destination.root != .local or f.resultRoleOf(store.rhs) != .value or receiverAt(places, store.rhs)) return null;
+            },
+            .copy_value, .move_value => {
+                const moved = f.binaryOf(id);
+                const destination = places.at(moved.lhs, f.typeOf(id)) orelse return null;
+                const source = places.at(moved.rhs, f.typeOf(id)) orelse return null;
+                if (destination.root != .local or source.root == .parameter) return null;
+            },
+            .call => {
+                const call = f.callOf(id);
+                if (declaredTarget(module, call.func, target_decl)) {
+                    if (delegate != null or call.args.len != 2 or f.typeOf(call.args[1]) != .u64 or receiverAt(places, call.args[1])) return null;
+                    const receiver = places.at(call.args[0], f.typeOf(call.args[0])) orelse return null;
+                    if (!parameter(receiver, 0) or receiver.byte_offset != 0 or receiver.ty != f.locals[0]) return null;
+                    delegate = call.func;
+                } else {
+                    var receiver: ?Projection = null;
+                    for (call.args) |argument| {
+                        if (receiverAt(places, argument)) {
+                            if (receiver != null) return null;
+                            receiver = places.at(argument, f.typeOf(argument)) orelse return null;
+                        } else if (f.resultRoleOf(argument) != .value or f.typeOf(argument) != .u64) return null;
+                    }
+                    if (receiver) |held| {
+                        if (call.args.len != 1) return null;
+                        if (!try freshMetadata(gpa, module, call.func, held, append) and
+                            !(held.byte_offset == 0 and held.ty == f.locals[0] and try freshSpareCapacity(gpa, module, call.func, append))) return null;
+                    }
+                }
+            },
+            else => return null,
+        };
+        const end = f.terminatorOf(block);
+        switch (f.tagOf(end)) {
+            .ret => {
+                const returned = places.at(f.unaryOf(end), f.return_type) orelse return null;
+                if (returned.root == .parameter) return null;
+            },
+            .jump => {
+                const next = f.targetOf(end);
+                if (next.index() <= block.index()) return null;
+                try pending.append(gpa, next);
+            },
+            .branch => {
+                const branch = f.branchOf(end);
+                const known = freshCondition(places, append, branch.cond);
+                if (known == null or known.?) {
+                    if (branch.then_block.index() <= block.index()) return null;
+                    try pending.append(gpa, branch.then_block);
+                }
+                if (known == null or !known.?) {
+                    if (branch.else_block.index() <= block.index()) return null;
+                    try pending.append(gpa, branch.else_block);
+                }
+            },
+            else => return null,
+        }
+    }
+    return delegate;
+}
+
+/// Identify the acquired private storage body behind the two ordinary
+/// reserve entry points. Source identity selects the contracts to inspect;
+/// the actual receiver, metadata, and reachable MIR establish the proof.
+pub fn freshReserveTarget(gpa: std.mem.Allocator, module: *const mir.Module, function: mir.FunctionId, append: AppendShape) !?mir.FunctionId {
+    const raw = module.types.raw_accesses;
+    if (!append.element.isFloat() or append.function.index() >= module.functions.len or
+        !declaredTarget(module, function, raw.vec_reserve)) return null;
+    const growing = (try freshDelegate(gpa, module, function, append, raw.vec_reserve_growing)) orelse return null;
+    return freshDelegate(gpa, module, growing, append, raw.vec_reserve_empty);
 }
 
 pub fn reserveCandidate(gpa: std.mem.Allocator, module: *const mir.Module, function: mir.FunctionId, append: AppendShape) !?ReserveCandidate {
@@ -1322,7 +1633,7 @@ fn reserveCandidateUsing(gpa: std.mem.Allocator, module: *const mir.Module, func
         const destination = places.at(stored.lhs, .u64) orelse continue;
         if (!localRoot(destination, owner_local)) continue;
         var source = places.read(stored.rhs);
-        if (source == null) {
+        if (source == null or f.tagOf(stored.rhs) == .load) {
             // A saved scalar is not a general cross-block alias answer. Its
             // only definition must be this success arm's exact field read,
             // and its address may never be formed. Full MIR initialization
@@ -1366,7 +1677,7 @@ fn orderedIn(f: *const mir.Mir, block: mir.BlockId, wanted: []const mir.InstId) 
 
 /// This is an exact region witness, not a general dominator solver. The
 /// initial supported reserve has one closed copy loop after allocation.
-const ReserveRegion = struct { acquisition: mir.BlockId, header: mir.BlockId, body: mir.BlockId, runout: mir.BlockId };
+const ReserveRegion = struct { acquisition: mir.BlockId, header: ?mir.BlockId, body: ?mir.BlockId, runout: ?mir.BlockId };
 
 fn reserveOrder(places: Places, candidate: ReserveCandidate) ?ReserveRegion {
     const f = places.f;
@@ -1377,6 +1688,19 @@ fn reserveOrder(places: Places, candidate: ReserveCandidate) ?ReserveRegion {
     if (!orderedIn(f, acquisition, &.{ candidate.acquire, candidate.condition }) or
         !orderedIn(f, candidate.success, &.{ candidate.acquired, candidate.prefix_definition, candidate.transfer_call, candidate.storage_move }) or
         !orderedIn(f, candidate.publication_block, &.{ candidate.embedding, candidate.prefix_store, candidate.publication })) return null;
+    // An empty reservation transfers no old slots. All acquired storage is
+    // published within the success arm, which has exactly one entry edge.
+    if (candidate.success == candidate.publication_block) {
+        if (!orderedIn(f, candidate.success, &.{ candidate.storage_move, candidate.embedding, candidate.prefix_store, candidate.publication }) or
+            f.tagOf(f.terminatorOf(candidate.success)) != .ret or f.tagOf(f.terminatorOf(candidate.failure)) != .ret) return null;
+        for (0..f.blockCount()) |ordinal| {
+            const from = mir.BlockId.at(@intCast(ordinal));
+            for (f.successorsOf(f.terminatorOf(from))) |successor| {
+                if (successor == candidate.success and from != acquisition) return null;
+            }
+        }
+        return .{ .acquisition = acquisition, .header = null, .body = null, .runout = null };
+    }
     const success_end = f.terminatorOf(candidate.success);
     if (f.tagOf(success_end) != .jump) return null;
     const header = f.targetOf(success_end);
@@ -1418,15 +1742,27 @@ const ReserveOpaqueCalls = struct { factory: mir.InstId, next: mir.InstId, clean
 /// from their names or bodies. They cannot receive any new allocation carrier.
 fn reserveOpaqueCalls(places: Places, candidate: ReserveCandidate, region: ReserveRegion) ?ReserveOpaqueCalls {
     const f = places.f;
+    if (region.header == null) {
+        var storage: [2]mir.InstId = undefined;
+        const only = calls(f, candidate.success, &storage) orelse return null;
+        if (only.len != 2 or only[0] != candidate.transfer_call) return null;
+        const cleanup = only[1];
+        if (!direct(f, cleanup, 1) or f.typeOf(cleanup) != .unit or
+            !orderedIn(f, candidate.success, &.{ candidate.storage_move, cleanup, candidate.embedding, candidate.prefix_store, candidate.publication })) return null;
+        const previous = places.at(args(f, cleanup)[0], f.typeOf(args(f, cleanup)[0])) orelse return null;
+        if (previous.root != .local or previous.byte_offset != 0 or privateCarrier(candidate, previous) or
+            previous.ty != f.locals[candidate.storage.index()]) return null;
+        return .{ .factory = .none, .next = .none, .cleanup = cleanup };
+    }
     var success_storage: [2]mir.InstId = undefined;
     var header_storage: [1]mir.InstId = undefined;
     var cleanup_storage: [1]mir.InstId = undefined;
     var no_storage: [0]mir.InstId = .{};
     const success_calls = calls(f, candidate.success, &success_storage) orelse return null;
-    const header_calls = calls(f, region.header, &header_storage) orelse return null;
+    const header_calls = calls(f, region.header.?, &header_storage) orelse return null;
     const cleanup_calls = calls(f, candidate.publication_block, &cleanup_storage) orelse return null;
-    const body_calls = calls(f, region.body, &no_storage) orelse return null;
-    const runout_calls = calls(f, region.runout, &no_storage) orelse return null;
+    const body_calls = calls(f, region.body.?, &no_storage) orelse return null;
+    const runout_calls = calls(f, region.runout.?, &no_storage) orelse return null;
     if (success_calls.len != 2 or success_calls[0] != candidate.transfer_call or header_calls.len != 1 or
         cleanup_calls.len != 1 or body_calls.len != 0 or runout_calls.len != 0) return null;
     const factory = success_calls[1];
@@ -1696,7 +2032,7 @@ pub const ProofCache = struct {
         empty: AppendShape,
         reserve: AppendShape,
     };
-    pub const ReserveProof = struct { shape: ReserveCandidate };
+    pub const ReserveProof = struct { entry: mir.FunctionId, shape: ReserveCandidate };
     const Answer = union(enum) {
         fresh,
         busy,
@@ -1815,9 +2151,10 @@ pub const ProofCache = struct {
             .reserve => reserve: {
                 const expected = (try self.append(query.reserve.function)) orelse break :reserve .missing;
                 if (!std.meta.eql(expected, query.reserve)) break :reserve .missing;
-                const shape = (try reserveCandidateUsing(gpa, module, key.function, expected, self)) orelse break :reserve .missing;
+                const body = (try freshReserveTarget(gpa, module, key.function, expected)) orelse key.function;
+                const shape = (try reserveCandidateUsing(gpa, module, body, expected, self)) orelse break :reserve .missing;
                 if (!try reservePrivacyUsing(gpa, module, shape, self)) break :reserve .missing;
-                break :reserve .{ .reserve = .{ .shape = shape } };
+                break :reserve .{ .reserve = .{ .entry = key.function, .shape = shape } };
             },
             .allocation => if (try allocationShape(gpa, module, key.function)) |value| .{ .allocation = value } else .missing,
             .transfer => if (try storageTransfer(gpa, module, key.function)) |value| .{ .transfer = value } else .missing,

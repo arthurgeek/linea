@@ -1055,20 +1055,31 @@ impl[T, A: Allocator] Vec[T, A] {
         if bytes == 0 {
             return .Ok(())
         }
-        let acquired = self.storage.allocator().acquire(bytes)?
-        // An empty vector has no initialized slots to transfer, even
-        // when it already owns capacity (for example, after clear).
+        // Empty storage has no initialized slots to relocate. Its fresh
+        // allocation and publication also supplies the private-destination
+        // proof used by the dynamic numerical optimizer.
         if self.len == 0 {
-            let next: Storage[T, A] = Storage.from_buffer(acquired)
-            exchange(&self.storage, next).dispose()
-            return .Ok(())
+            return &self.reserve_empty(bytes)
         }
+        let acquired = self.storage.allocator().acquire(bytes)?
         var next: Storage[T, A] = Storage.from_buffer(acquired)
         if !slot_relocate_rows(&next, &self.storage, self.len) {
             next.dispose()
             return .Err(.Exhausted)
         }
         exchange(&self.storage, next).dispose()
+        .Ok(())
+    }
+
+    fn reserve_empty(inout self: Self, bytes: UInt64) -> Result[(), Oom] where carries() {
+        if self.len != 0 {
+            return .Err(.Exhausted)
+        }
+        let acquired = self.storage.allocator().acquire(bytes)?
+        let Vec { storage: previous, len: length } = self
+        let next: Storage[T, A] = Storage.from_buffer(acquired)
+        previous.dispose()
+        self = .{ storage = next, len = length }
         .Ok(())
     }
 
@@ -1729,6 +1740,9 @@ impl[T: Release, A: Allocator] Vec[T, A] {
             push_element(&values, number, log)
         }
         let capacity = values.storage.capacity()
+        testing.assert((&values.reserve_empty(capacity)).is_err(), "empty reservation accepted a live prefix")?
+        testing.assert_eq(values.length(), UInt64(3), "refused empty reservation changed the live prefix")?
+        testing.assert_eq(log.load(0), UInt64(0), "refused empty reservation released a live element")?
         &values.clear()
         testing.assert_eq(values.length(), 0, "clearing left elements")?
         testing.assert(log.load(0) == 3 && log.load(8) == 2 && log.load(24) == 0, "clearing did not release every element last first")?

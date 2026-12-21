@@ -423,7 +423,7 @@ pub const Index = struct {
                 const parameter = parameters[0];
                 if (parameter.stable_address or (parameter.convention != .read and parameter.convention != .sink) or module.parameterByAddress(parameter) or module.types.erased(parameter.ty) != append.element) continue;
             }
-            try self.dynamic_maps.put(gpa, walk.function, .{ .walk = walk, .cursor = cursor, .append = append, .target = if (f.tagOf(walk.callback) == .call) f.callOf(walk.callback).func else .none });
+            try self.dynamic_maps.put(gpa, walk.function, .{ .walk = walk, .cursor = cursor, .append = append, .target = walk.direct_target });
         }
     }
 

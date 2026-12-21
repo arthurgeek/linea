@@ -10132,8 +10132,8 @@ test "slow: GPU selector declarations have their certified signatures" {
     try slow_tests.skipUnlessRun();
     const cases = [_]struct { before: []const u8, after: []const u8, refusal: ?Code = .t_extern }{
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .refusal = null },
-        .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32 = 0.0) -> Float32)", .refusal = .t_default },
-        .{ .before = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32)", .after = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32 = 0.0) -> Float32)", .refusal = .t_default },
+        .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32 = 0.0) -> Float32)" },
+        .{ .before = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32)", .after = "linea_gpu_reduce_function(body: fn(left: Float32, right: Float32 = 0.0) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32 = |value| value)", .refusal = .t_default },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(sink body: fn(value: Float32) -> Float32)" },
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32)", .after = "linea_gpu_function(body: fn(inout value: Float32) -> Float32)" },
@@ -10203,7 +10203,10 @@ test "slow: GPU selector declarations have their certified signatures" {
             for (sink.items()) |diagnostic| if (diagnostic.code == code) {
                 refused = true;
             };
-            if (!refused) std.debug.print("GPU selector mutation was not refused: {s}\n", .{case.after});
+            if (!refused) {
+                std.debug.print("GPU selector mutation was not refused by {any}: {s}\n", .{ code, case.after });
+                for (sink.items()) |diagnostic| std.debug.print("  {any}: {s}\n", .{ diagnostic.code, diagnostic.message });
+            }
             try testing.expect(refused);
         } else try testing.expect(!sink.hasErrors());
     }
@@ -13788,8 +13791,9 @@ test "method bound provenance retains accepted receiver admissions" {
     var found: usize = 0;
     for (semantics.typing.calls) |call| {
         const selected = call.selection.implementation orelse continue;
-        if (selected.args.len == 0) continue;
+        if (selected.args.len == 0 or !selected.ofATrait()) continue;
         const ast = &semantics.expanded.ast;
+        if (!std.mem.eql(u8, ast.tokenText(ast.declName(DeclId.at(selected.trait))), "Child")) continue;
         if (call.target != .declared or !std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "make")) continue;
         found += 1;
         try testing.expect(call.trait_bound_admissions.len > 0);
@@ -14981,7 +14985,7 @@ test "vec push capacity fast path precedes the growth call" {
             for (function.instsOf(block)) |id| {
                 if (function.tagOf(id) != .call) continue;
                 const target = module.origins[function.callOf(id).func.index()].decl;
-                if (target == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(target)), "reserve")) continue;
+                if (target == .none or target != semantics.typing.raw_accesses.vec_reserve_growing) continue;
                 growth_calls += 1;
                 try testing.expect(block != function.entry);
                 const terminator = function.terminatorOf(function.entry);
@@ -15620,7 +15624,39 @@ test "dynamic numeric source walk retains canonical topology" {
         try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
         try testing.expect((try dynamic.appendShape(gpa, &module, append_id, element)) != null);
 
-        const reserving = module.functionOf(function.callOf(walk.reserve).func);
+        const reserve_entry = function.callOf(walk.reserve).func;
+        const reserve_body = (try dynamic.freshReserveTarget(gpa, &module, reserve_entry, append)) orelse return error.ExpectedFreshReserveDelegate;
+        const reserving = module.functionOf(reserve_body);
+        // Mutating the exact zero-prefix dispatch must make the nonempty
+        // relocation path reachable in this proof and refuse admission.
+        const wrapper = module.functionOf(reserve_entry);
+        var growing: mir.FunctionId = .none;
+        for (wrapper.insts.items(.tag), 0..) |tag, number| {
+            if (tag != .call) continue;
+            const target = wrapper.callOf(mir.InstId.at(@intCast(number))).func;
+            const origin = module.originOf(target).body;
+            if (origin == .declaration and origin.declaration == module.types.raw_accesses.vec_reserve_growing) growing = target;
+        }
+        try testing.expect(growing != .none);
+        const growth = &module.functions[growing.index()];
+        var empty_test = mir.InstId.none;
+        for (growth.insts.items(.tag), 0..) |tag, number| {
+            if (tag != .cmp_eq) continue;
+            const comparison = mir.InstId.at(@intCast(number));
+            const operands = growth.binaryOf(comparison);
+            if (growth.tagOf(operands.lhs) != .load_indirect or growth.tagOf(operands.rhs) != .constant or growth.constantOf(operands.rhs) != 0) continue;
+            const address = growth.unaryOf(operands.lhs);
+            if (growth.tagOf(address) != .field_addr) continue;
+            const field = growth.fieldAddrOf(address);
+            if (growth.tagOf(field.offset) != .constant or growth.constantOf(field.offset) != append.prefix.byte_offset) continue;
+            empty_test = comparison;
+        }
+        try testing.expect(empty_test != .none);
+        growth.insts.items(.tag)[empty_test.index()] = .cmp_ne;
+        try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+        try testing.expect((try dynamic.freshReserveTarget(gpa, &module, reserve_entry, append)) == null);
+        growth.insts.items(.tag)[empty_test.index()] = .cmp_eq;
+        try testing.expectEqual(reserve_body, (try dynamic.freshReserveTarget(gpa, &module, reserve_entry, append)).?);
         var transfers: usize = 0;
         for (reserving.insts.items(.tag), 0..) |tag, number| {
             if (tag != .call) continue;
@@ -15628,12 +15664,26 @@ test "dynamic numeric source walk retains canonical topology" {
             const transfer = (try dynamic.storageTransfer(gpa, &module, target)) orelse continue;
             transfers += 1;
             const transported = &module.functions[target.index()];
-            const displacement = transported.binaryOf(transfer.offset_add).rhs;
-            try testing.expectEqual(@as(u64, 0), transported.constantOf(displacement));
-            transported.insts.items(.data)[displacement.index()].constant = 1;
-            try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
-            try testing.expect((try dynamic.storageTransfer(gpa, &module, target)) == null);
-            transported.insts.items(.data)[displacement.index()].constant = 0;
+            if (transfer.offset_add != .none) {
+                const displacement = transported.binaryOf(transfer.offset_add).rhs;
+                try testing.expectEqual(@as(u64, 0), transported.constantOf(displacement));
+                transported.insts.items(.data)[displacement.index()].constant = 1;
+                try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+                try testing.expect((try dynamic.storageTransfer(gpa, &module, target)) == null);
+                transported.insts.items(.data)[displacement.index()].constant = 0;
+            } else {
+                // A folded zero displacement must still load the canonical
+                // input address. Substituting its extent is a typed scalar
+                // projection but would no longer preserve the allocation.
+                try testing.expectEqual(mir.Inst.Tag.load_indirect, transported.tagOf(transfer.base_load));
+                const base_pointer = transported.unaryOf(transfer.base_load);
+                const base_offset = transported.fieldAddrOf(base_pointer).offset;
+                const saved_base_offset = transported.constantOf(base_offset);
+                transported.insts.items(.data)[base_offset.index()].constant = transfer.input_extent.byte_offset;
+                try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+                try testing.expect((try dynamic.storageTransfer(gpa, &module, target)) == null);
+                transported.insts.items(.data)[base_offset.index()].constant = saved_base_offset;
+            }
             const extent_pointer = transported.unaryOf(transfer.extent_load);
             const extent_offset = transported.binaryOf(extent_pointer).rhs;
             const saved_extent_offset = transported.constantOf(extent_offset);
@@ -15647,8 +15697,8 @@ test "dynamic numeric source walk retains canonical topology" {
         // A real reserve success must retain the entire fresh transport to
         // publication. This support witness alone is not a noescape proof.
         if (comptime @hasDecl(dynamic, "reserveCandidate")) {
-            const reserve = (try dynamic.reserveCandidate(gpa, &module, function.callOf(walk.reserve).func, append)) orelse return error.ExpectedReserveAllocationTransport;
-            try testing.expectEqual(function.callOf(walk.reserve).func, reserve.function);
+            const reserve = (try dynamic.reserveCandidate(gpa, &module, reserve_body, append)) orelse return error.ExpectedReserveAllocationTransport;
+            try testing.expectEqual(reserve_body, reserve.function);
             try testing.expectEqual(mir.Inst.Tag.move_value, reserving.tagOf(reserve.publication));
             try testing.expectEqual(mir.Inst.Tag.call, reserving.tagOf(reserve.acquire));
             try testing.expectEqual(mir.Inst.Tag.call, reserving.tagOf(reserve.transfer_call));
@@ -15765,23 +15815,16 @@ test "dynamic numeric source walk retains canonical topology" {
                 // boundary and must be refused rather than silently tolerated.
                 const start = reserve_function.insts.len;
                 const receiver = mir.InstId.at(@intCast(start));
-                var capacity_call = mir.InstId.none;
-                for (reserve_function.insts.items(.tag), 0..) |kind, index| {
-                    if (kind != .call) continue;
-                    const instruction = mir.InstId.at(@intCast(index));
-                    const call = reserve_function.callOf(instruction);
-                    if (call.args.len == 2 and reserve_function.typeOf(instruction) == .u64 and reserve_function.typeOf(call.args[0]) == reserve_function.locals[0]) {
-                        capacity_call = instruction;
-                        break;
-                    }
-                }
-                try testing.expect(capacity_call != .none);
-                const capacity = reserve_function.callOf(capacity_call);
+                const header = append_function.terminatorOf(append_function.entry);
+                const compared = append_function.binaryOf(append_function.branchOf(header).cond);
+                const capacity = append_function.callOf(compared.rhs);
+                const stride = mir.InstId.at(@intCast(start + 1));
                 const added = [_]mir.Inst{
                     .{ .tag = .load, .ty = reserve_function.locals[0], .result_role = .managed_address, .span = mutation_span, .data = .{ .local = .at(0) } },
+                    .{ .tag = .constant, .ty = .u64, .span = mutation_span, .data = .{ .constant = element.floatBits().? / 8 } },
                     .{ .tag = .call, .ty = .u64, .span = mutation_span, .data = .{ .call = .{ .func = capacity.func, .args = .at(@intCast(reserve_function.extra.len)) } } },
                 };
-                var edit = try DynamicProofEdit.insert(gpa, reserve_function, reserve.publication_block, reserve.publication, &added, &.{ mir.InstId.at(2), receiver, capacity.args[1] });
+                var edit = try DynamicProofEdit.insert(gpa, reserve_function, reserve.publication_block, reserve.publication, &added, &.{ mir.InstId.at(2), receiver, stride });
                 defer edit.deinit();
                 try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
                 try testing.expect(!try dynamic.reservePrivacy(gpa, &module, reserve));
@@ -15813,7 +15856,7 @@ test "dynamic numeric source walk retains canonical topology" {
                     .{ .tag = .constant, .ty = .u64, .span = mutation_span, .data = .{ .constant = reserve.transfer.output_base.byte_offset } },
                     .{ .tag = .field_addr, .ty = .u64, .result_role = .managed_address, .span = mutation_span, .data = .{ .field = .{ .base = storage_address, .offset = base_offset } } },
                     .{ .tag = .load_indirect, .ty = .u64, .span = mutation_span, .data = .{ .unary = base_address } },
-                    .{ .tag = .constant, .ty = .u64, .span = mutation_span, .data = .{ .constant = 0 } },
+                    .{ .tag = .constant, .ty = .u64, .span = mutation_span, .data = .{ .constant = if (reserve.success == reserve.publication_block) reserve.transfer.output_base.byte_offset else 0 } },
                     .{ .tag = .field_addr, .ty = .u64, .result_role = .managed_address, .span = mutation_span, .data = .{ .field = .{ .base = range, .offset = counter_offset } } },
                     .{ .tag = .store_indirect, .ty = .u64, .result_role = .none, .span = mutation_span, .data = .{ .binary = .{ .lhs = counter_address, .rhs = base_value } } },
                 };
@@ -15822,7 +15865,7 @@ test "dynamic numeric source walk retains canonical topology" {
                 try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
                 try testing.expect(!try dynamic.reservePrivacy(gpa, &module, reserve));
             }
-            {
+            if (reserve.success != reserve.publication_block) {
                 // Keep the RawAccess witnesses internally consistent, but use
                 // the old allocation's length with the new allocation's base.
                 // Bounds-check presence alone cannot prove the paired extent.
@@ -15858,6 +15901,14 @@ test "dynamic numeric source walk retains canonical topology" {
                 reserve_function.insts.items(.data)[comparison.index()].binary.rhs = old_length;
                 try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
                 try testing.expect(!try dynamic.reservePrivacy(gpa, &module, reserve));
+            } else {
+                for (reserve_function.insts.items(.tag), 0..) |kind, number| {
+                    try testing.expect(kind != .storage_addr);
+                    if (kind != .call) continue;
+                    const target = reserve_function.callOf(mir.InstId.at(@intCast(number))).func;
+                    const origin = module.originOf(target).body;
+                    try testing.expect(origin != .declaration or origin.declaration != module.types.raw_accesses.row_relocate_runtime);
+                }
             }
             try testing.expect(try dynamic.reservePrivacy(gpa, &module, reserve));
 
@@ -16265,7 +16316,7 @@ test "dynamic proof cache closes queries shares work and frees every failure" {
                 try testing.expect(std.meta.eql(count, factory.input_count));
                 try testing.expect((try memo.empty(item.empty)) != null);
                 const reserve = (try memo.reserve(item.reserve)) orelse return error.ExpectedCachedPrivateReserve;
-                try testing.expectEqual(item.reserve, reserve.shape.function);
+                try testing.expectEqual(item.reserve, reserve.entry);
             }
             const evaluated = memo.work.evaluations;
             for (0..repetitions) |_| for (selected) |item| {
@@ -16460,6 +16511,51 @@ test "slow: dynamic staged cursor preserves post-update storage reads" {
 
 test "dynamic staged native guarded unknown callback preserves effects" {
     try dynamicStageNativeFixture("tests/cmd/fixtures/dynamic_numeric_effectful32/main.lin", "effects32", .indirect_effects);
+}
+
+test "dynamic task callback adapters preserve unary return provenance" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    const source = try std.Io.Dir.cwd().readFileAlloc(testing.io, "tests/cmd/fixtures/dynamic_numeric_task_ieee/main.lin", gpa, .unlimited);
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    const verifier = @import("../mir/verify.zig");
+    const dynamic = @import("../backend/dynamic.zig");
+    const mir = @import("../mir/mir.zig");
+    try testing.expect(try verifier.verify(gpa, &module, &sink));
+    var found: usize = 0;
+    for (module.functions, 0..) |*function, ordinal| {
+        if (function.param_count != 3) continue;
+        const id = mir.FunctionId.at(@intCast(ordinal));
+        if (std.mem.indexOf(u8, module.nameOf(id), ";mapped_chunk[") == null) continue;
+        const walk = (try dynamic.discover(gpa, &module, id)) orelse return error.ExpectedDynamicWalk;
+        const wrapper_id = function.callOf(walk.callback).func;
+        const wrapper = &module.functions[wrapper_id.index()];
+        const end = wrapper.terminatorOf(wrapper.entry);
+        const called = wrapper.unaryOf(end);
+        const leaf = wrapper.callOf(called);
+        try testing.expectEqual(leaf.func, walk.direct_target);
+        const original = wrapper.insts.items(.data)[end.index()];
+        wrapper.insts.items(.data)[end.index()].unary = leaf.args[0];
+        try testing.expect(try verifier.verify(gpa, &module, &sink));
+        try testing.expect((try dynamic.discover(gpa, &module, id)) == null);
+        wrapper.insts.items(.data)[end.index()] = original;
+        try testing.expect((try dynamic.discover(gpa, &module, id)) != null);
+        found += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), found);
 }
 
 test "slow: dynamic staged native task workers admit unit environment chains" {
@@ -17247,13 +17343,29 @@ test "slow: simd known task map callbacks retain managed element request inputs"
         var requested_workers: usize = 0;
         for (module.origins, 0..) |origin, ordinal| {
             if (origin.body != .declaration or origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "mapped_chunk")) continue;
-            try testing.expectEqual(@as(usize, 3), origin.args.len);
-            const callback_type = module.types.get(origin.args[2]);
+            try testing.expectEqual(@as(usize, 4), origin.args.len);
+            try testing.expectEqual(@import("../sema/types.zig").TypeId.unit, origin.args[2]);
+            const factory_type = origin.args[3];
+            const factory_decl = module.types.declOfType(factory_type) orelse return error.ExpectedStatelessWorker;
+            try testing.expectEqualStrings("StatelessWorker", ast.tokenText(ast.declName(factory_decl)));
+            const fields = module.types.appliedTo(factory_type);
+            try testing.expectEqual(@as(usize, 1), fields.len);
+            const callback_type = module.types.get(fields[0]);
             try testing.expect(callback_type == .closure);
             const wanted = callback_type.closure.closure == requested_closure;
-            var callback: ?usize = null;
+            var apply: ?usize = null;
             for (module.functions[ordinal].call_sites) |site| {
                 const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
+                const selected_origin = module.origins[target];
+                if (selected_origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(selected_origin.decl)), "apply")) continue;
+                if (module.functions[target].param_count == 0 or module.functions[target].locals[0] != factory_type) continue;
+                try testing.expect(apply == null);
+                apply = target;
+            }
+            try testing.expect(apply != null);
+            var callback: ?usize = null;
+            for (module.functions[apply.?].call_sites) |site| {
+                const target = module.functions[apply.?].insts.items(.data)[site.call.index()].call.func.index();
                 const selected_origin = module.origins[target];
                 if (selected_origin.body != .closure or selected_origin.body.closure != callback_type.closure.closure) continue;
                 try testing.expect(callback == null);

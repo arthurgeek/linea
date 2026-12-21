@@ -73,6 +73,18 @@ typed prefix. The vector length remains unchanged. No element release runs durin
 spare row is moved, and no source view can remain live across the exclusive
 reservation. Allocation and release continue to use the original allocator.
 
+An empty destination has no live rows to relocate. Its private growth
+member checks the zero length and acquires, transfers and publishes fresh
+storage once. The dynamic numerical mapper independently proves the initial
+empty destination and follows the exact zero-prefix delegation in the
+ordinary reserve path. It certifies every reachable receiver use, the
+acquired storage transport, cleanup, and unique publication. Unknown
+conditions keep both successors in the proof; only the proven fresh prefix
+can exclude the native nonempty relocation branch. The original reserve
+call remains in execution, so allocation refusal and ordinary effects are
+preserved. The measured fast path still guards actual available capacity
+before writing its destination.
+
 ## Alternatives
 
 Retain every per-element slot transfer. It preserves semantics, but each
