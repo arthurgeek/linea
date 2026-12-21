@@ -49,7 +49,7 @@ impl TableFormatter {
     test "json serialization escapes special characters" {
         var tags: Vec[String] = Vec.new()
         &tags.push("tag\"with\"quotes".to_owned().unwrap()).unwrap()
-        let note = Note.new(42, "Title with \"quotes\" and \n newline", .Normal, tags).unwrap()
+        let note = Note.new(NoteId(42), "Title with \"quotes\" and \n newline", .Normal, tags).unwrap()
         defer note.release()
         defer let json_str = TableFormatter.render_detail_json(borrow note).unwrap()
         let expected = r#"{"id":42,"title":"Title with \"quotes\" and \n newline","status":"open","priority":"normal","tags":["tag\"with\"quotes"]}"#
@@ -76,7 +76,7 @@ impl TableFormatter {
                 if title_len > max_title_len {
                     max_title_len = title_len
                 }
-                let digits = fmt.decimal_digits(note.id)
+                let digits = fmt.decimal_digits(note.id.number())
                 if digits > max_id_digits {
                     max_id_digits = digits
                 }
@@ -97,7 +97,7 @@ impl TableFormatter {
 
         for read note in notes {
             if note.matches_status(status_filter) && note.matches_tag(tag_filter) {
-                fmt.write_integer(note.id, fmt.Spec { align = .Some(.Left), ..fmt.Spec.padded(id_col_width) }, &output)?
+                fmt.write_integer(note.id.number(), fmt.Spec { align = .Some(.Left), ..fmt.Spec.padded(id_col_width) }, &output)?
                 fmt.write_display("[{note.status.as_str()}]", fmt.Spec.padded(8), &output)?
                 fmt.write_display(note.priority.as_str(), fmt.Spec.padded(10), &output)?
                 fmt.write_display(note.title.view(), fmt.Spec.padded(title_col_width), &output)?
@@ -112,12 +112,12 @@ impl TableFormatter {
         var tags1: Vec[String] = Vec.new()
         &tags1.push("work".to_owned().unwrap()).unwrap()
         &tags1.push("spec".to_owned().unwrap()).unwrap()
-        let note1 = Note.new(1, "Write design doc", .High, tags1).unwrap()
+        let note1 = Note.new(NoteId(1), "Write design doc", .High, tags1).unwrap()
 
         var tags2: Vec[String] = Vec.new()
         &tags2.push("home".to_owned().unwrap()).unwrap()
         &tags2.push("errands".to_owned().unwrap()).unwrap()
-        let note2 = Note.new(2, "Buy groceries", .Low, tags2).unwrap()
+        let note2 = Note.new(NoteId(2), "Buy groceries", .Low, tags2).unwrap()
 
         defer var notes_vec: Vec[Note] = Vec.new()
         &notes_vec.push(note1).unwrap()
@@ -138,8 +138,8 @@ impl TableFormatter {
     }
 
     test "table width uses scalar counts and propagates a refused writer" {
-        let first = Note.new(UInt64.max, "café", .Normal, Vec.new()).unwrap()
-        let second = Note.new(2, "é", .Normal, Vec.new()).unwrap()
+        let first = Note.new(NoteId?(UInt64.max).unwrap(), "café", .Normal, Vec.new()).unwrap()
+        let second = Note.new(NoteId(2), "é", .Normal, Vec.new()).unwrap()
         defer var notes: Vec[Note] = Vec.new()
         &notes.push(first).unwrap()
         &notes.push(second).unwrap()
@@ -167,10 +167,10 @@ impl TableFormatter {
     test "filtered json holds only the matching notes" {
         var work: Vec[String] = Vec.new()
         &work.push("work".to_owned().unwrap()).unwrap()
-        let report = Note.new(1, "Write report", .High, work).unwrap()
+        let report = Note.new(NoteId(1), "Write report", .High, work).unwrap()
         var home: Vec[String] = Vec.new()
         &home.push("home".to_owned().unwrap()).unwrap()
-        let groceries = Note.new(2, "Buy groceries", .Low, home).unwrap()
+        let groceries = Note.new(NoteId(2), "Buy groceries", .Low, home).unwrap()
 
         defer var notes: Vec[Note] = Vec.new()
         &notes.push(report).unwrap()

@@ -1,12 +1,33 @@
+import std.fmt
 import std.io
 import std.json
 import std.mem
 import std.testing
+import std.text
+
+/// A persisted and command-line note identifier, always positive.
+@(copyable, derive(Release, Equatable, Debug, text.Parse, json.Encode))
+@derive[A: Allocator](json.Decode[A])
+pub type NoteId = UInt64 where it in 1..=18446744073709551615
+
+impl NoteId {
+    pub fn number(self: Self) -> UInt64 {
+        let read NoteId(value) = self
+        value
+    }
+}
+
+// The application's existing textual representation is the decimal ID.
+impl fmt.Display for NoteId {
+    fn fmt[W: io.Writer](self: Self, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        fmt.Display.fmt(self.number(), &w)
+    }
+}
 
 // A single note entry.
 @derive(Release, json.Encode, json.Decode[A])
 pub struct Note[A: Allocator = mem.SystemAllocator] {
-    id: UInt64,
+    id: NoteId,
     title: String[A],
     status: Status,
     priority: Priority,
@@ -15,7 +36,7 @@ pub struct Note[A: Allocator = mem.SystemAllocator] {
 
 impl Note[mem.SystemAllocator] {
     // Construct a new note using the system allocator.
-    pub fn new(id: UInt64, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[Self, mem.Oom] {
+    pub fn new(id: NoteId, title: Str, priority: Priority, sink tags: Vec[String]) -> Result[Self, mem.Oom] {
         Note.new_in(mem.system(), id, title, priority, tags)
     }
 
@@ -24,8 +45,8 @@ impl Note[mem.SystemAllocator] {
         &tags.push("work".to_owned().unwrap()).unwrap()
         &tags.push("urgent".to_owned().unwrap()).unwrap()
 
-        defer let note = Note.new(1, "Finish report", .High, tags).unwrap()
-        testing.assert_eq(note.id, UInt64(1), "note id changed")?
+        defer let note = Note.new(NoteId(1), "Finish report", .High, tags).unwrap()
+        testing.assert_eq(note.id, NoteId(1), "note id changed")?
         testing.assert_eq(note.title.view(), "Finish report", "note title changed")?
         testing.assert_eq(note.status, Status.Open, "initial status is not open")?
         testing.assert_eq(note.priority, Priority.High, "note priority changed")?
@@ -48,13 +69,13 @@ impl Note[mem.SystemAllocator] {
 
 impl[A: Allocator] Note[A] {
     // Construct a new note with a specified allocator.
-    pub fn new_in(allocator: A, id: UInt64, title: Str, priority: Priority, sink tags: Vec[String[A], A]) -> Result[Self, mem.Oom] where carries(.Ok: allocator, tags) {
+    pub fn new_in(allocator: A, id: NoteId, title: Str, priority: Priority, sink tags: Vec[String[A], A]) -> Result[Self, mem.Oom] where carries(.Ok: allocator, tags) {
         let title_owned = title.to_owned_in(allocator) else |oom| {
             tags.release()
             return .Err(oom)
         }
         .Ok(.{
-            id,
+            id = copy(id),
             title = title_owned,
             status = .Open,
             priority,

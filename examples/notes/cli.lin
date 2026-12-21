@@ -11,8 +11,8 @@ import std.text
 pub enum Action {
     Add(AddOptions),
     List(ListOptions),
-    Done(UInt64),
-    Remove(UInt64),
+    Done(NoteId),
+    Remove(NoteId),
     Show(SingleOptions),
     Help(String),
 }
@@ -32,7 +32,7 @@ pub struct ListOptions {
 
 @derive(Release)
 pub struct SingleOptions {
-    id: UInt64,
+    id: NoteId,
 }
 
 @derive(Release)
@@ -139,7 +139,7 @@ struct ListArguments {
 struct IdArguments {
     /// note id
     @cli.positional
-    id: UInt64,
+    id: NoteId,
 }
 
 @derive(Release, cli.Commands)
@@ -205,9 +205,18 @@ fn decoded_action(sink command: NotesCommand) -> Result[Action, cli.CliError] wh
             }
             .Ok(.List(.{ status = filter, tag = tag }))
         },
-        Done(args) => .Ok(.Done(args.id)),
-        Remove(args) => .Ok(.Remove(args.id)),
-        Show(args) => .Ok(.Show(.{ id = args.id })),
+        Done(args) => {
+            let { id } = args
+            .Ok(.Done(id))
+        },
+        Remove(args) => {
+            let { id } = args
+            .Ok(.Remove(id))
+        },
+        Show(args) => {
+            let { id } = args
+            .Ok(.Show(.{ id }))
+        },
     }
 }
 
@@ -281,8 +290,12 @@ fn cli_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
                 error
             }
         },
-        InvalidArgumentValue(name, _) => if name == "id" {
-            .InvalidValue("invalid note ID, expected a number")
+        InvalidArgumentValue(name, value) => if name == "id" {
+            if value.parse[UInt64]().is_ok() {
+                .InvalidValue("invalid note ID, expected a positive number")
+            } else {
+                .InvalidValue("invalid note ID, expected a number")
+            }
         } else {
             error
         },
@@ -293,4 +306,34 @@ fn cli_error(sink error: cli.CliError) -> cli.CliError where carries(error) {
         },
         _ => error,
     }
+}
+
+test "note ID CLI enforces the stored domain" {
+    defer let schema = build_cli().unwrap()
+    let zero = ["done", "0"]
+    var cursor = cli.ArgCursor.from_slice(zero.as_slice())
+    let refused = schema.parse(&cursor)
+    testing.assert(
+        match refused {
+            Err(error) => match read error {
+                InvalidArgumentValue(name, value) => name == "id" && value == "0",
+                _ => false,
+            },
+            Ok(parsed) => {
+                parsed.release()
+                false
+            },
+        },
+        "zero ID passed the argument schema",
+    )?
+    let highest = ["show", "18446744073709551615"]
+    var high_cursor = cli.ArgCursor.from_slice(highest.as_slice())
+    defer let parsed = schema.parse(&high_cursor).unwrap()
+    testing.assert(match read parsed {
+        Parsed(options) => match read options.command {
+            Some(Show(args)) => args.id.number() == UInt64.max,
+            _ => false,
+        },
+        _ => false,
+    }, "highest ID was refused by the argument schema")
 }

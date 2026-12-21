@@ -2267,7 +2267,9 @@ may capture nothing that must be released.
 What `write` produces is buffered and sent 4 KiB at a time. A body that paces
 itself — a line now, the next a second later — calls `body.flush()` to send
 each line before it waits. The [countdown server](../../examples/countdown-server/main.lin)
-counts down to a launch this way. Its handler checks the count and streams:
+counts down to a launch this way. Its handler converts the path number to a
+refined countdown, preserving the HTTP error message if the value is out of
+range. Only a checked countdown reaches the streaming body:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
@@ -2275,11 +2277,10 @@ counts down to a launch this way. Its handler checks the count and streams:
 // number before `countdown` runs, and the router answers 400 when it is not
 // one. `.value` is the number.
 fn countdown(inout app: App, path: http.Path[UInt64], request: http.Request) -> Result[http.Response, http.Error] {
-    let seconds = path.value
-    if seconds < 1 || seconds > longest_countdown {
-        return .Err(http.error(request, .BadRequest, "{seconds} is not a count from 1 to {longest_countdown}"))
+    let seconds = CountdownSeconds?(path.value) else {
+        return .Err(http.error(request, .BadRequest, "{path.value} is not a count from 1 to 10"))
     }
-    app.logger.info("starting a countdown", log.field("seconds", seconds))
+    app.logger.info("starting a countdown", log.field("seconds", path.value))
     http.stream(request, [sink seconds] |inout body| count_down(seconds, &body))
 }
 ```
@@ -2288,9 +2289,10 @@ and the body writes one line a second:
 
 <!-- guide: excerpt examples/countdown-server/main.lin -->
 ```linea
-fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.Error] {
+fn count_down(count: CountdownSeconds, inout body: http.BodyWriter) -> Result[(), http.Error] {
+    let read CountdownSeconds(seconds) = count
     let tick = time.Duration.from_seconds(1)
-    // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
+    // `seconds..0` counts down to 1.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
         let _ = &body.flush()?

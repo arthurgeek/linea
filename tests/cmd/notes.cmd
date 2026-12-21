@@ -587,3 +587,23 @@ panicking. Each mutation still takes effect.
   $ grep -q 'note changes were saved, but the confirmation could not be written' err
   $ ./notes list --format=json > state
   $ ! grep -q '"id":4' state
+
+Zero is outside the note ID domain. Refusing the command leaves the existing
+archive byte-for-byte unchanged.
+
+  $ cp notes.json notes-before.json
+  $ ./notes done 0 > zero-error 2>&1
+  [64]
+  $ grep -q '^error: invalid note ID, expected a positive number$' zero-error
+  $ cmp -s notes.json notes-before.json
+
+A manually authored zero-ID archive is invalid. Opening it for a mutation
+fails before saving anything, so the original bytes remain available.
+
+  $ printf '%s\n' '[{"id":0,"title":"legacy zero","status":"open","priority":"normal","tags":[]}]' > notes.json
+  $ cp notes.json notes-zero.json
+  $ ./notes add "Must not rewrite" > zero-store-error 2>&1
+  [1]
+  $ grep -q '^error: failed to open notes store: failed to parse notes JSON data$' zero-store-error
+  $ cmp -s notes.json notes-zero.json
+  $ mv notes-before.json notes.json

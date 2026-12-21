@@ -660,7 +660,12 @@ the parse accepts as a number and as text.
 Flags, options with defaults, optional and variadic positionals, and
 subcommands keep their definitions in one place. The [notes example](../../examples/notes/)
 builds a multi-command CLI with table rendering, JSON export, and config
-defaults; [`bounded_echo`](../../examples/bounded_echo.lin) and
+defaults. Its positive `NoteId` refinement is parsed by the generated CLI,
+checked when loading JSON, and carried through storage operations; valid IDs
+retain their decimal spelling and numeric JSON representation. The store has
+always generated IDs starting at one. A manually edited archive containing
+a zero ID is now refused on opening, without rewriting the file.
+[`bounded_echo`](../../examples/bounded_echo.lin) and
 [`tcp_echo`](../../examples/tcp_echo.lin) demonstrate servers and clients with
 subcommands, options, and variadic trailing arguments.
 
