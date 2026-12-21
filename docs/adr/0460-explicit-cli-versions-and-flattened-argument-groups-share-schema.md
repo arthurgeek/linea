@@ -51,8 +51,13 @@ leaf fields. Shared spellings and positional ordering are checked by the
 same command schema. The wrapper field is required and has no default.
 
 Only the outer construction settles deferred validation. A nested command in
-a flattened record uses ordinary eager ancestor validation because its
-construction position need not be the first field in the root. That path
+a flattened record keeps the common parser's eager structural checks and
+defers proven typed value validation to construction. Its group is reached
+in ordinary enclosing field order: the group's own direct command is
+decoded before that group's other fields. Earlier enclosing fields may
+therefore refuse before a selected child's typed fields. Direct subcommands
+of an enclosing record retain their existing child-first policy. A refused
+relationship or an unproven handwritten decoder retains eager validation. That path
 validates typed values before decoding them, so custom parsers can run
 twice. Ordinary flattened option groups retain deferred single-pass
 decoding when the enclosing record otherwise qualifies. Handwritten

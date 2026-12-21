@@ -2307,6 +2307,7 @@ pub struct Command[A: Allocator = mem.SystemAllocator] {
     argument_type: Option[mem.TypeIdentity],
     scoped_commands: Bool,
     priority_commands: Bool,
+    flattened_commands: Bool,
     required_subcommand: Bool,
     typed: Vec[TypedDef[A], A],
     aliases: Vec[FixedOptionAlias[A], A],
@@ -2349,6 +2350,7 @@ impl[A: Allocator] Command[A] {
             argument_type = .None,
             scoped_commands = false,
             priority_commands = false,
+            flattened_commands = false,
             required_subcommand = false,
             typed = Vec.new_in(allocator),
             aliases = Vec.new_in(allocator),
@@ -3776,7 +3778,7 @@ impl[A: Allocator] Command[A] {
             }
             match read selected {
                 Some(index) => {
-                    let child = self.subcommands[index].descend(depth + 1, &state, &cursor, &alias_values, defer_scope: defer_scope && self.can_defer_child())?
+                    let child = self.subcommands[index].descend(depth + 1, &state, &cursor, &alias_values, defer_scope: defer_scope && self.can_defer_subcommands())?
                     return self.settle(depth, help_here, version_here, .Some(.{ name = copy(self.subcommands[index].name), matches = child }), &state, defer_scope: defer_scope)
                 },
                 None => (),
@@ -3870,7 +3872,7 @@ impl[A: Allocator] Command[A] {
         if stage_ancestor {
             matches.deferred_values = true
         } else if !state.diagnostic_replay && (state.checks_requirements() || (state.completing && !state.help && !state.version_requested)) {
-            let defer_values = defer_scope && self.can_defer_values() && (self.can_defer_inline() || self.can_defer_child()) && matches.subcommand_name().is_none()
+            let defer_values = defer_scope && self.can_defer_schema() && (self.can_defer_flattened() || matches.subcommand_name().is_none())
             let _ = self.validate_typed_matches(matches, complete: state.completing, defer_inline: defer_values) else |error| {
                 &state.refuse(depth, error)?
             }
@@ -4006,6 +4008,21 @@ impl[A: Allocator] Command[A] {
     // ancestor field. Every typed ancestor slot must have a proven decoder.
     fn can_defer_child(self: Self) -> Bool {
         self.scoped_commands && self.priority_commands && self.can_defer_values()
+    }
+
+    // A command reached through a flattened record constructs that child
+    // when the nested record is reached. Keep the same typed receipts but
+    // do not stage ancestor checks that require child-first construction.
+    fn can_defer_flattened(self: Self) -> Bool {
+        self.scoped_commands && self.flattened_commands && self.can_defer_values()
+    }
+
+    fn can_defer_subcommands(self: Self) -> Bool {
+        self.can_defer_child() || self.can_defer_flattened()
+    }
+
+    fn can_defer_schema(self: Self) -> Bool {
+        self.can_defer_inline() || self.can_defer_subcommands()
     }
 
     // Private process-record path. The corresponding ArgumentMatches

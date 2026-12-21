@@ -292,7 +292,7 @@ module.exports = grammar({
     variant_list: $ => seq('{', commaSep($.variant), '}'),
 
     variant: $ => seq(
-      optional(seq('@', 'display', '(', alias(choice($._quoted_string, $._raw_string), $.string_literal), ')')),
+      repeat(seq('@', 'display', '(', alias(choice($._quoted_string, $._raw_string), $.string_literal), ')')),
       field('name', alias($.identifier, $.type_identifier)),
       optional(seq('(', commaSep($._variant_payload), ')')),
     ),

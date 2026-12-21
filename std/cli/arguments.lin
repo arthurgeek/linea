@@ -973,7 +973,7 @@ impl[T] ArgumentMatches[T] {
                         }
                     }
                 }
-                if command.can_defer_child() && self.matches.subcommand_name().is_some() && !self.child_checked {
+                if command.can_defer_subcommands() && self.matches.subcommand_name().is_some() && !self.child_checked {
                     return .Err(.InvalidValue("argument decoder left its selected child unchecked"))
                 }
                 if self.matches.deferred_ancestor && !self.ancestor_checked {
@@ -1038,10 +1038,11 @@ pub fn register_flattened_arguments[T: Arguments + Release](inout command: Argum
     let before = command.scoped_commands
     let count = T.register_group(&command)?
     if !before && command.scoped_commands {
-        // A child nested in a flattened group is decoded at that group's
-        // construction position, not by the root's first-annotation order.
-        // Keep the common parser's ordinary eager ancestor checks here.
+        // The enclosing record constructs this child's group in its leaf
+        // order. Structural checks remain eager, typed fields use the shared
+        // monotonic receipt, and the child is settled when reached.
         command.priority_commands = false
+        command.flattened_commands = true
     }
     .Ok(count)
 }
@@ -1574,14 +1575,14 @@ impl[R] ArgumentMatches[R] {
         let command = copy(self.command) else {
             return .None
         }
-        if !command.can_defer_child() {
+        if !command.can_defer_subcommands() {
             return .None
         }
         let index = command.child_index(name) else {
             return .None
         }
         let child = borrow command.subcommands[index]
-        if child.can_defer_inline() || child.can_defer_child() {
+        if child.can_defer_schema() {
             .Some(child)
         } else {
             .None
@@ -1972,7 +1973,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         }
         var matches = ArgumentMatches[T] {
             matches = borrow parsed,
-            command = if self.command.can_defer_inline() || self.command.can_defer_child() {
+            command = if self.command.can_defer_schema() {
                 .Some(borrow self.command)
             } else {
                 .None
@@ -2028,7 +2029,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         }
         var matches = ArgumentMatches[T] {
             matches = borrow parsed,
-            command = if self.command.can_defer_inline() || self.command.can_defer_child() {
+            command = if self.command.can_defer_schema() {
                 .Some(borrow self.command)
             } else {
                 .None

@@ -1056,6 +1056,13 @@ impl[T, A: Allocator] Vec[T, A] {
             return .Ok(())
         }
         let acquired = self.storage.allocator().acquire(bytes)?
+        // An empty vector has no initialized slots to transfer, even
+        // when it already owns capacity (for example, after clear).
+        if self.len == 0 {
+            let next: Storage[T, A] = Storage.from_buffer(acquired)
+            exchange(&self.storage, next).dispose()
+            return .Ok(())
+        }
         var next: Storage[T, A] = Storage.from_buffer(acquired)
         if !slot_relocate_rows(&next, &self.storage, self.len) {
             next.dispose()
@@ -1729,6 +1736,14 @@ impl[T: Release, A: Allocator] Vec[T, A] {
         // Growing back into the kept storage allocates nothing new.
         push_element(&values, 9, log)
         testing.assert_eq(values.storage.capacity(), capacity, "refilling a cleared vector reallocated")?
+        &values.clear()
+        let released = log.load(0)
+        &values.reserve(capacity).unwrap()
+        testing.assert_eq(values.length(), UInt64(0), "empty growth changed the live count")?
+        testing.assert(values.storage.capacity() > capacity, "empty growth did not reserve capacity")?
+        testing.assert_eq(log.load(0), released, "empty growth released an absent element")?
+        push_element(&values, 10, log)
+        testing.assert_eq(values[0].value, UInt64(10), "empty growth lost the next element")?
     }
 }
 

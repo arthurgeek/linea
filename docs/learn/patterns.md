@@ -546,10 +546,13 @@ same command. Its option and positional spellings, defaults and relationships
 apply in the enclosing command's scope. Parsing constructs the nested record
 in the application value. The group field is required, with optionality and
 defaults expressed on its own leaf fields. The enclosing record supplies the
-command name, description and version. A group containing a subcommand
-uses eager validation, so its typed values may be parsed again during
-decoding. Handwritten implementations of `Arguments` supply group
-registration and decoding if they support use as a flattened group.
+command name, description and version. A command nested inside a flattened
+group is decoded when construction reaches that group. Its own direct child
+takes precedence within the group, but earlier enclosing fields may refuse
+first. Generated typed values in those groups are decoded once when their
+registered decoders prove the typed schema. Handwritten implementations of
+`Arguments` supply group registration and decoding if they support use as
+a flattened group.
 
 For non-terminating parsing with later diagnostics, use
 `ArgumentSchema.parse_detailed(&cursor)` or `parse_args_detailed(env.args())`.

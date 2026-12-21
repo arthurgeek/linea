@@ -25,8 +25,13 @@ of its command. A lazily claimed, saturating native counter supplies nonzero
 identities without allocation or reuse. Exhaustion returns the reserved zero
 without advancing or wrapping the counter; the command refuses the typed
 field and retains its unclaimed identity. The generic native identity entry
-has the same ABI in CPU-only and GPU-enabled runtimes. A borrow of a mutable command could
-not remain live through subsequent declarations or moving a subcommand into
+has the same ABI in CPU-only and GPU-enabled runtimes. Its identity domain is
+the linked runtime instance, which is process-wide in an ordinary Linea
+executable. Independently linked runtime images have separate identity
+domains. The typed command handle contract applies within its originating
+runtime domain.
+A borrow of a mutable command could not remain live through subsequent
+declarations or moving a subcommand into
 its parent. The opaque handle instead remains valid across those operations
 and is checked against the originating command's matches.
 
