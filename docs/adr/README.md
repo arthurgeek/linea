@@ -266,7 +266,8 @@ true of a different implementation.
 | [0442](0442-fallible-body-adapters-map-domain-errors-and-share-json-decoding.md) | Fallible body adapters map domain errors and share JSON decoding | Accepted; extends 0410 and 0297 |
 | [0232](0232-a-cookie-value-is-percent-encoded-text.md) | A cookie value is percent-encoded text: `set_cookie` takes any text and `Request.cookie` decodes it, reading a value that does not decode as absent | Accepted; extended by 0416 |
 | [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) | An HTTP client settles each response through the client that sent it | Accepted; extends 0154, 0299 and 0300; extended by 0416 |
-| [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232 |
+| [0416](0416-http-client-owns-encoded-components-and-bounded-link-pagination.md) | HTTP client owns encoded components and bounded Link pagination | Accepted; extends 0301 and 0232; extended by 0453 |
+| [0453](0453-request-query-appends-retain-canonical-targets.md) | Request query appends retain canonical targets | Accepted; extends 0416 |
 | [0294](0294-a-directory-walk-is-a-lazy-linear-iterator.md) | A directory walk is a lazy, linear iterator with bounded open directories | Accepted |
 | [0300](0300-tls-runs-over-rustls-linked-into-the-runtime.md) | TLS runs over rustls, linked into the runtime, and drives any transport from Linea | Accepted; extends 0154 and 0299; extended by 0301 |
 | [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |

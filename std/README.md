@@ -1300,7 +1300,12 @@ sent to the GitHub HTTPS origin or a custom HTTPS origin explicitly trusted
 with `--trust-api`. An authenticated HTTP endpoint is refused.
 Link pagination retains a terminal preparation, request or next-link error;
 construct a new paginator to retry. `with_path_segments` constructs the
-encoded path in one pass when several segments are known.
+encoded path in one pass when several segments are known. After the first builder
+operation canonicalizes the target, successive `with_query` calls append
+encoded pairs into its owned storage using the known query presence. A
+redirect starts from its new target, and a failed consumed builder releases
+its partial request. The original spelling is observed by `url()` until a
+builder operation changes it.
 
 ## Log what a program does
 

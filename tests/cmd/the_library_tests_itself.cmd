@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2248 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2250 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -776,6 +776,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.bodyless statuses emit no content type and no body
   ok    http.buffers in an arena last for any number of requests
   ok    http.bulk path construction avoids rebuilding each prefix
+  ok    http.canonical query appends reuse the stored target
   ok    http.cgi reserves full body storage while http streams it
   ok    http.closing a client closes its idle connections
   ok    http.codings and connection tokens are read from comma-separated values
@@ -874,6 +875,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.setting a header replaces every value
   ok    http.status returns the status the error answers with
   ok    http.streaming body limits do not reserve the body in the arena
+  ok    http.successive query appends preserve canonicalization and redirect targets
   ok    http.text and JSON adapters preserve independent owned borrowed and captured callables
   ok    http.text that does not decode answers 400
   ok    http.the bound address is logged as listening
@@ -2253,4 +2255,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2214 passed, 0 failed
+  non-GPU: 2216 passed, 0 failed

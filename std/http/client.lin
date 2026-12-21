@@ -225,6 +225,43 @@ impl[A: Allocator] Display for ClientJsonError[A] {
     }
 }
 
+// Once a builder operation has emitted a canonical URL, the query's
+// presence is known without rescanning the growing target. Redirects and
+// the original user spelling return to Raw.
+@copyable
+enum QueryPresence {
+    Absent,
+    Empty,
+    Present,
+}
+
+impl QueryPresence {
+    fn of(query: Option[Str]) -> Self where carries() {
+        match read query {
+            Some(value) => if value.length() == 0 {
+                .Empty
+            } else {
+                .Present
+            },
+            None => .Absent,
+        }
+    }
+
+    fn separator(self: Self) -> Str where carries() {
+        match self {
+            Absent => "?",
+            Empty => "",
+            Present => "&",
+        }
+    }
+}
+
+@copyable
+enum RequestUrlState {
+    Raw,
+    Canonical(QueryPresence),
+}
+
 // A `ClientRequest` is what a client sends: a method, a URL, the headers the
 // program adds, and a body held whole. It owns each of them, from its
 // allocator. A client writes `Host`, `Content-Length`, `Transfer-Encoding`
@@ -235,6 +272,7 @@ struct ClientRequest[A: Allocator = mem.SystemAllocator] {
     allocator: A,
     method: String[A],
     url: String[A],
+    url_state: RequestUrlState,
     head: String[A],
     header_fields: Vec[Field, A],
     body: Vec[UInt8, A],
@@ -273,7 +311,7 @@ impl[A: Allocator] ClientRequest[A] {
                 return .Err(.Url(error))
             },
         }
-        var request: ClientRequest[A] = .{ allocator = copy(allocator), method = String.new_in(allocator), url = String.new_in(allocator), head = String.new_in(allocator), header_fields = Vec.new_in(allocator), body = Vec.new_in(allocator) }
+        var request: ClientRequest[A] = .{ allocator = copy(allocator), method = String.new_in(allocator), url = String.new_in(allocator), url_state = .Raw, head = String.new_in(allocator), header_fields = Vec.new_in(allocator), body = Vec.new_in(allocator) }
         let stored = &request.method.append(method).is_ok() && &request.url.append(rendered.view().trim_ascii()).is_ok()
         rendered.release()
         if !stored {
@@ -397,7 +435,9 @@ impl[A: Allocator] ClientRequest[A] {
                 return .Err(.Allocation)
             }
         }
+        let query = QueryPresence.of(url.query())
         mem.exchange(&request.url, target).release()
+        request.url_state = .Canonical(query)
         .Ok(request)
     }
 
@@ -440,23 +480,24 @@ impl[A: Allocator] ClientRequest[A] {
         defer let rendered = fmt.render_owned_in(request.allocator, value) else |_| {
             return .Err(.Allocation)
         }
-        let url = Url.parse(request.url.view()).unwrap()
-        defer var target = String.new_in(request.allocator)
-        let _ = url.fmt(&target) else |_| {
-            return .Err(.Allocation)
-        }
-        let separator = match read url.query {
-            Some(query) => if query.length() == 0 {
-                ""
-            } else {
-                "&"
+        let presence = match copy(request.url_state) {
+            Raw => {
+                let url = Url.parse(request.url.view()).unwrap()
+                defer var target = String.new_in(request.allocator)
+                let _ = url.fmt(&target) else |_| {
+                    return .Err(.Allocation)
+                }
+                let query = QueryPresence.of(url.query())
+                mem.exchange(&request.url, target).release()
+                query
             },
-            None => "?",
+            Canonical(query) => query,
         }
-        let _ = "{separator}{percent_encoded(name)}={percent_encoded(rendered.view())}".fmt(&target) else |_| {
+        let separator = presence.separator()
+        let _ = "{separator}{percent_encoded(name)}={percent_encoded(rendered.view())}".fmt(&request.url) else |_| {
             return .Err(.Allocation)
         }
-        mem.exchange(&request.url, target).release()
+        request.url_state = .Canonical(.Present)
         .Ok(request)
     }
 
@@ -491,6 +532,37 @@ impl[A: Allocator] ClientRequest[A] {
         testing.assert_eq(empty_query.url(), "https://example.test/?page=1", "empty query gained a separator")
     }
 
+    test "successive query appends preserve canonicalization and redirect targets" {
+        defer let raw = ClientRequest.new("GET", "HTTP://Example.test:80?old=1#fragment").unwrap().with_query("tag&name", "").unwrap().with_query("page", 2).unwrap()
+        testing.assert_eq(raw.url(), "http://Example.test/?old=1&tag%26name=&page=2", "successive queries changed canonicalization")?
+        defer let no_query = ClientRequest.new("GET", "https://example.test/").unwrap().with_path_segments(["api", "items"].as_slice()).unwrap().with_query("tag", "a").unwrap().with_query("page", 2).unwrap()
+        testing.assert_eq(no_query.url(), "https://example.test/api/items?tag=a&page=2", "path builder lost query presence")?
+        let before = ClientRequest.new("GET", "https://example.test/").unwrap().with_query("page", 1).unwrap()
+        defer let after = redirected(before, .SeeOther, "https://example.test/new?".to_owned().unwrap()).unwrap().with_query("page", 2).unwrap().with_query("tag", "").unwrap()
+        testing.assert_eq(after.url(), "https://example.test/new?page=2&tag=", "redirect kept stale query presence")
+    }
+
+    test "canonical query appends reuse the stored target" {
+        defer let allocation = testing.TestAllocator.open(mem.system()).unwrap()
+        {
+            defer var pending = Option.Some(ClientRequest.new_in(allocation.handle(), "GET", "HTTP://Example.test:80/path?old=1#fragment").unwrap())
+            for index in UInt64(0)..64 {
+                let previous = mem.exchange(&pending, .None).unwrap()
+                let next = previous.with_query("tag", index).unwrap()
+                mem.exchange(&pending, .Some(next)).release()
+            }
+            defer let request = mem.exchange(&pending, .None).unwrap()
+            testing.assert(request.url().starts_with("http://Example.test/path?old=1&tag=0"), "query prefix changed")?
+            testing.assert(request.url().ends_with("&tag=63"), "query suffix changed")?
+            testing.assert_eq(request.url().length(), UInt64(468), "query length changed")?
+        }
+        testing.assert_eq(allocation.outstanding(), UInt64(0), "query construction retained storage")?
+        // The former rebuilding implementation took 443 allocation attempts
+        // on this exact 64-pair input. Allow spare capacity growth, but hold
+        // the append path well below the cost of repeated prefix copies.
+        testing.assert(allocation.attempts() <= 160, "query appends rebuilt the growing prefix")
+    }
+
     test "scoped bearer replaces credentials and requires plaintext opt in" {
         let origin = Url.parse("https://example.test/api").unwrap().origin()
         defer let own = ClientRequest.new("GET", "https://EXAMPLE.test:443/items").unwrap().with_scoped_bearer(origin, .Some("secret")).unwrap()
@@ -509,7 +581,7 @@ impl[A: Allocator] ClientRequest[A] {
             mem.system(),
             |allocator| -> Result[(), ClientError] {
                 let origin = Url.parse("https://example.test/").unwrap().origin()
-                defer let request = ClientRequest.new_in(allocator, "GET", "https://example.test/")?.with_path_segments(["a/b", "c d"].as_slice())?.with_query("q", "a&b")?.with_scoped_bearer(origin, .Some("secret"))?
+                defer let request = ClientRequest.new_in(allocator, "GET", "https://example.test/")?.with_path_segments(["a/b", "c d"].as_slice())?.with_query("q", "a&b")?.with_query("page", 2)?.with_scoped_bearer(origin, .Some("secret"))?
                 .Ok(())
             },
             |error| error == ClientError.Allocation,
@@ -2014,6 +2086,7 @@ fn redirected[A: Allocator](sink request: ClientRequest[A], status: Status, sink
         }
     }
     mem.exchange(&next.url, target).release()
+    next.url_state = .Raw
     .Ok(next)
 }
 

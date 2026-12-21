@@ -2,6 +2,8 @@
 
 Status: Accepted — 2026-12-20. Extends [0301](0301-an-http-client-settles-each-response-through-the-client-that-sent-it.md) and [0232](0232-a-cookie-value-is-percent-encoded-text.md).
 
+Extended by [0453](0453-request-query-appends-retain-canonical-targets.md).
+
 ## Context
 
 GitHub Issues owns a request and a report, but assembled URL components by
