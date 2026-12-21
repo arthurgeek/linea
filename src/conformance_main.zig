@@ -13716,6 +13716,17 @@ fn settledRefsWritten(ast: *const Ast, program: *const Program, in_library: []co
                     if (ownSettledRef(ast, in_library, f.written)) n += 1;
                 }
             }
+            // A from marker makes a synthetic derive entry whose argument
+            // copies the payload's written head into type_refs. Its nested
+            // arguments already share the original field's rows. Remove
+            // only the copied head from the flat census: the source wrote
+            // the payload once, and all its original references still count.
+            for (ast.attachedDeriveTraits(d)) |entry| {
+                if (!entry.from_marker) continue;
+                for (ast.typeArgs(entry.ref.args)) |argument| {
+                    if (ownSettledRef(ast, in_library, argument)) n -= 1;
+                }
+            }
             if (ownSettledRef(ast, in_library, ast.declReturnRef(d))) n += 1;
             // An equality's right-hand side is a written type no other type
             // holds, as a signature's are.
@@ -14180,6 +14191,8 @@ fn checkSettledRefs(
             // A derive item's clause is read once, at its first trait.
             var clause_keyword = TokenId.none;
             for (ast.attachedDeriveTraits(d)) |entry| {
+                // A from marker reuses a payload already visited above.
+                if (entry.from_marker) continue;
                 for (ast.typeArgs(entry.ref.args)) |argument| {
                     try heldToWhatSettles(gpa, &work, ast, program, typing, in_library, d, argument);
                 }
@@ -24881,6 +24894,34 @@ test "body type annotations receive every settled-reference oracle visit" {
     const in_library = try libraryFiles(gpa, &checked.program);
     const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
     try testing.expectEqual(@as(u32, 10), written);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "from markers count original payload type references exactly once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\import std.io
+        \\import std.fs
+        \\@derive(Release)
+        \\enum _Failure {
+        \\    Prompt(@from io.PromptError[io.IoError, io.IoError]),
+        \\    Save(@from fs.FsFailure),
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
+    try testing.expectEqual(@as(u32, 4), written);
     try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));

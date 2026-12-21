@@ -1,6 +1,6 @@
 # 447. Deferred CLI decoding proves registered type identity
 
-Status: Accepted — 2026-12-21.
+Status: Accepted — 2026-12-21; witness representation superseded by [0456](0456-type-equality-witnesses-follow-emission-order.md).
 
 Extends [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md)
 and [0255](0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md).

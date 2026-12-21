@@ -1,0 +1,40 @@
+import std.cli
+import std.cli.path
+import std.testing
+import std.text
+
+@(copyable, derive(Release, text.Parse))
+type Left = UInt64
+
+@(copyable, derive(Release, text.Parse))
+type Right = UInt64
+
+@derive(Release, cli.Arguments)
+@cli(name: "witness-probe", about: "Verify deferred argument type witnesses.")
+struct Options {
+    @cli(option: "--left")
+    left: Left,
+    @cli(option: "--right")
+    right: Right,
+    file: path.RequiredPositional,
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    defer let schema = cli.argument_schema[Options]().unwrap()
+    let args = ["--left", "7", "--right", "9", "fixture"]
+    var cursor = cli.ArgCursor.from_slice(args.as_slice())
+    defer let result = schema.parse(&cursor).unwrap()
+    match read result {
+        Parsed(options) => {
+            let read Left(left) = options.left
+            let read Right(right) = options.right
+            testing.assert_eq(left, UInt64(7), "left type witness changed")?
+            testing.assert_eq(right, UInt64(9), "right type witness changed")?
+            testing.assert_eq(options.file.value.view().as_bytes(), "fixture".as_bytes(), "native path witness changed")?
+        },
+        Help(_) => {
+            testing.assert(false, "unexpected help")?
+        },
+    }
+    .Ok(0)
+}

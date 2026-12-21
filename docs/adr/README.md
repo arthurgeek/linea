@@ -440,9 +440,10 @@ ones most likely to be superseded as the compiler grows.
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
 | [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
 | [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447, 0450 and 0455 |
-| [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255 |
+| [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255; witness representation superseded by 0456 |
 | [0450](0450-reflected-construction-can-prioritize-annotated-fields.md) | Reflected construction can prioritize annotated fields | Accepted; extends 0142 and 0443 |
 | [0455](0455-canonical-text-preserves-typed-value-spellings.md) | Canonical text preserves typed value spellings | Accepted; extends 0414 and 0443 |
+| [0456](0456-type-equality-witnesses-follow-emission-order.md) | Type equality witnesses follow emission order | Accepted; supersedes the witness representation clause of 0447 |
 
 ## Open questions
 

@@ -673,6 +673,11 @@ const Mono = struct {
     /// which no program can observe: a borrow's address is not comparable.
     statics: std.ArrayList(mir_mod.Static) = .empty,
     statics_at: std.HashMapUnmanaged(StaticKey, u32, StaticKey.Context, std.hash_map.default_max_load_percentage) = .empty,
+    /// Type equality witnesses reached by this emitted module. Concrete type
+    /// handles identify the keys, but their numeric indices depend on whether
+    /// checking resumed from a library snapshot. Use first emission order,
+    /// as for interned bytes, so independent checks emit the same constants.
+    type_witnesses: std.AutoHashMapUnmanaged(TypeId, u64) = .empty,
     /// Scratch for laying out a scalar constant, whose one part is its value
     /// and which needs no static.
     scratch_parts: std.ArrayList(mir_mod.StaticPart) = .empty,
@@ -730,8 +735,17 @@ const Mono = struct {
         return self.internBytes(written.items);
     }
 
+    fn typeWitness(self: *Mono, ty: TypeId) std.mem.Allocator.Error!u64 {
+        std.debug.assert(ty != .poison);
+        const next = self.type_witnesses.count();
+        const found = try self.type_witnesses.getOrPut(self.gpa, ty);
+        if (!found.found_existing) found.value_ptr.* = @intCast(next);
+        return found.value_ptr.*;
+    }
+
     fn deinit(self: *Mono) void {
         self.gpu_adapters.deinit(self.gpa);
+        self.type_witnesses.deinit(self.gpa);
         self.column_layouts.deinit(self.gpa);
         for (self.bytes.items) |bytes| self.gpa.free(bytes);
         self.bytes.deinit(self.gpa);
@@ -769,6 +783,25 @@ const Mono = struct {
         return FunctionId.at(found.index());
     }
 };
+
+test "type equality witnesses survive different type-pool numbering" {
+    const gpa = testing.allocator;
+    // The witness table consults only canonical keys and encounter order.
+    // These two lowerings represent the same encounters in different pools.
+    var fresh: Mono = .{ .gpa = gpa, .pool = undefined, .instances = undefined };
+    defer fresh.type_witnesses.deinit(gpa);
+    var resumed: Mono = .{ .gpa = gpa, .pool = undefined, .instances = undefined };
+    defer resumed.type_witnesses.deinit(gpa);
+    const fresh_first = try fresh.typeWitness(TypeId.at(17));
+    const fresh_second = try fresh.typeWitness(TypeId.at(18));
+    const resumed_first = try resumed.typeWitness(TypeId.at(26401));
+    const resumed_second = try resumed.typeWitness(TypeId.at(26400));
+    try testing.expectEqual(fresh_first, resumed_first);
+    try testing.expectEqual(fresh_second, resumed_second);
+    try testing.expect(fresh_first != fresh_second);
+    try testing.expectEqual(fresh_first, try fresh.typeWitness(TypeId.at(17)));
+    try testing.expectEqual(resumed_second, try resumed.typeWitness(TypeId.at(26400)));
+}
 
 /// Materializes a stored value in its canonical MIR representation.
 fn readStoredValue(b: *Mir.Builder, block: BlockId, typing: Typing, address: InstId, ty: TypeId, span: Span) !InstId {
@@ -6950,7 +6983,7 @@ const Lowerer = struct {
         }
         if (d == self.library.raw.type_identity) {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
-            return self.emit(.constant, .u64, span, .{ .constant = @intFromEnum(settled[0]) });
+            return self.emit(.constant, .u64, span, .{ .constant = try self.mono.typeWitness(settled[0]) });
         }
         if (d == self.library.raw.slot_column_extent)
             return self.columnarSlotExtent(ty, settled[0], args.items[1], span);
