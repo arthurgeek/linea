@@ -22,14 +22,14 @@ unsigned long linea_alloc(unsigned long size, unsigned long align);
 void linea_free(unsigned long at, unsigned long size, unsigned long align);
 void linea_set_args(int argc, char **argv);
 unsigned long linea_arg_count(void);
-uint64_t linea_claim_identity(void);
+unsigned long linea_claim_identity(void);
 unsigned long linea_arg_span(unsigned long i, unsigned long *length);
 unsigned long linea_env_count(void);
 unsigned long linea_env_span(unsigned long i, unsigned long *length);
 void linea_trap(int kind, const char *file, int line, int col);
 void linea_panic(unsigned long at, unsigned long len, const char *file, int line, int col);
 void linea_storage_extent(unsigned long at, unsigned long len);
-unsigned char linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
+uint8_t linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
     unsigned long source, unsigned long source_extent, unsigned long live, unsigned long size);
 int linea_thread_begin(unsigned long at, unsigned long bytes, unsigned long low, unsigned long high);
 long linea_read_some(int fd, unsigned long at, unsigned long len);

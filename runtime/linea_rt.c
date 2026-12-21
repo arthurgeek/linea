@@ -777,7 +777,7 @@ void linea_storage_extent(unsigned long at, unsigned long len) {
  * success. Refuse malformed geometry before either allocation is touched.
  * Copying an object representation with memcpy does not interpret padding
  * or payload bits, and never duplicates a live owner in the source API. */
-unsigned char linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
+uint8_t linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
         unsigned long source, unsigned long source_extent, unsigned long live, unsigned long size) {
     const unsigned long stride = size ? size : 1;
     if (live > (unsigned long)INT64_MAX / stride) return 0;
@@ -1304,7 +1304,7 @@ void linea_set_args(int argc, char **argv) {
 /* A process-local resource identity. Zero is reserved for exhaustion and is
  * never issued as an identity. The counter saturates rather than wrapping;
  * values are never recycled even after their resource is retired. */
-uint64_t linea_claim_identity(void) {
+unsigned long linea_claim_identity(void) {
     static uint64_t last = 0;
     return linea_next_identity(&last);
 }

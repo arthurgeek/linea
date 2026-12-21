@@ -1624,9 +1624,7 @@ const Function = struct {
                     try self.reportInstruction(id, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
                     return false;
                 }
-                const relocation = self.module.types.raw_accesses.row_relocate_runtime;
-                const function_origin = self.module.originOf(function).body;
-                if (relocation != .none and function_origin == .declaration and function_origin.declaration == relocation) {
+                if (self.isRowRelocationRuntime(function)) {
                     try self.reportInstruction(id, "%{d} code pointer cannot erase typed row relocation", .{id.index()});
                     return false;
                 }
@@ -3845,15 +3843,20 @@ const Function = struct {
             mir.typeOf(size) == .u64 and mir.constantOf(size) == types.layoutOf(elements[0]).size;
     }
 
+    fn isRowRelocationRuntime(self: *const Function, target: FunctionId) bool {
+        const relocation = self.module.types.raw_accesses.row_relocate_runtime;
+        // Synthetic modules without the runtime certificate have no source
+        // origin table. No relocation call can be present in those modules.
+        if (relocation == .none) return false;
+        const origin = self.module.originOf(target).body;
+        return origin == .declaration and origin.declaration == relocation;
+    }
+
     fn typedArguments(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const c = self.mir.callOf(id);
         const callee = self.module.functionOf(c.func);
         const result_type = self.directResultType(c.func);
-        const origin = self.module.originOf(c.func).body;
-        const relocation = self.module.types.raw_accesses.row_relocate_runtime;
-        if (relocation != .none and origin == .declaration and origin.declaration == relocation and
-            !self.validRowRelocation(id, c))
-        {
+        if (self.isRowRelocationRuntime(c.func) and !self.validRowRelocation(id, c)) {
             try self.reportInstruction(id, "%{d} row relocation lacks two certified storage headers and the settled element size", .{id.index()});
         }
         const is_noreturn = self.mir.tagOf(id) == .call_noreturn;

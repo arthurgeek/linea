@@ -3,7 +3,7 @@
 #include <errno.h>
 #include <stdint.h>
 
-uint64_t linea_claim_identity(void);
+unsigned long linea_claim_identity(void);
 
 int main(void) {
     const uint64_t identity = linea_claim_identity();
