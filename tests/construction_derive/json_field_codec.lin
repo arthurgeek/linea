@@ -19,7 +19,7 @@ fn as_switch(sink wire: UInt8) -> Result[Switch, json.DecodeReason] {
     .Ok(Switch { enabled = wire == 1 })
 }
 
-@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
 struct Settings {
     @json.field(rename: "enabled", aliases: ["old"], codec: json.codec[Switch, UInt8](as_number, as_switch))
     active: Switch = Switch { enabled = false },
@@ -40,6 +40,19 @@ fn main() -> UInt8 {
         defer let result = json.decode[Settings](invalid)
         if result.is_ok() {
             return 3
+        }
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var schema = String.new()
+        json.schema[Settings, String](&schema, direction).unwrap()
+        defer let document = json.parse(schema.view()).unwrap()
+        let properties = document.get("properties").unwrap()
+        let enabled = properties.get("enabled").unwrap()
+        if enabled.get("type").unwrap().as_str().unwrap() != "integer" {
+            return 4
+        }
+        if properties.get("old").is_some() != (direction == .Input) {
+            return 5
         }
     }
     0

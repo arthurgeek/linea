@@ -152,6 +152,14 @@ pub fn schema_property[T: Schema, W: Writer](inout encoder: Encoder, inout write
     &encoder.end_object(&writer)
 }
 
+/// The field codec's wire type owns the schema for both directions.
+impl[T, V: Schema] FieldCodec[T, V] {
+    pub fn describe_property[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        let _ = borrow self
+        schema_property[V, W](&encoder, &writer, name, documentation, direction)
+    }
+}
+
 pub fn schema_requires[W: Writer](inout encoder: Encoder, inout writer: W, name: Str) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, "required")?
@@ -192,6 +200,7 @@ pub fn schema_spellings[W: Writer, let n: UInt64](inout encoder: Encoder, inout 
 template impl Schema where reflect.target: struct, reflect.components: Schema {
     fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
         reflect.product.exclude_bounds(skip)
+        reflect.product.exclude_bounds(field, "codec")
         &encoder.begin_object(&writer)?
         &encoder.key(&writer, "type")?
         &encoder.string(&writer, "object")?
@@ -201,7 +210,6 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
         &encoder.begin_object(&writer)?
         for component in reflect.product.components {
             if !component.has_annotation(skip) {
-                component.require(!component.has_annotation(field, "codec"), "a custom JSON codec requires a wire schema", "implement Schema for the record or supply a schema for the codec")
                 let name: Str = if component.has_annotation(field, "rename") {
                     component.annotation(field, "rename")
                 } else if reflect.product.has_annotation(camel_case) {
@@ -209,11 +217,19 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
                 } else {
                     component.name
                 }
-                schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                if component.has_annotation(field, "codec") {
+                    component.annotation(field, "codec").describe_property(&encoder, &writer, name, component.documentation, direction)?
+                } else {
+                    schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                }
                 if component.has_annotation(field, "aliases") {
                     if direction == .Input {
                         for alternate in component.annotation(field, "aliases") {
-                            schema_property[component.Type, W](&encoder, &writer, alternate, component.documentation, direction)?
+                            if component.has_annotation(field, "codec") {
+                                component.annotation(field, "codec").describe_property(&encoder, &writer, alternate, component.documentation, direction)?
+                            } else {
+                                schema_property[component.Type, W](&encoder, &writer, alternate, component.documentation, direction)?
+                            }
                         }
                     }
                 }
