@@ -1853,6 +1853,9 @@ names: a field that implements `text.Parse`, such as a number, is parsed, a
 `Str` is taken as sent, and an `Option` of either is `.None` when the request
 leaves it out. `Outlook { days: Option[UInt64] }` is that. The [JSON echo
 server](../../examples/http-json-echo/main.lin) reads a form with `http.Form`.
+Use `@http.param(name: "page-size")` on a field named `size` to read
+`page-size` from the request. The same spelling appears in error messages,
+and the derive rejects two fields that claim it.
 
 `Station` is an extractor of the program's own. Any type becomes one by
 implementing `http.Extract` for every allocator `P`. `impl[P: Allocator]` is a

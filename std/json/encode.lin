@@ -44,6 +44,36 @@ pub trait Encode {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
 }
 
+// A codec may define what it means for a member to be empty. Presence takes
+// precedence for Option: Some("") and Some(false) are both present.
+pub trait EmptyMember {
+    fn empty_member(self: Self) -> Bool
+}
+
+impl[T] EmptyMember for Option[T] {
+    fn empty_member(self: Self) -> Bool {
+        self.is_none()
+    }
+}
+
+impl EmptyMember for Str {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
+impl[A: Allocator] EmptyMember for String[A] {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
+impl[T, A: Allocator] EmptyMember for Vec[T, A] {
+    fn empty_member(self: Self) -> Bool {
+        self.length() == 0
+    }
+}
+
 // Derived encoding writes members in declaration order.
 template impl Encode where
     reflect.target: struct,
@@ -54,16 +84,22 @@ template impl Encode where
         match read self {
             reflect.case => {
                 for component in reflect.components {
-                    let name: Str = if component.has_annotation("json", "field", "rename") {
-                        component.annotation("json", "field", "rename")
+                    if component.has_annotation("json", "skip") {
+                        component.require(!component.has_annotation("json", "field"), "a skipped field has no wire name", "remove the field's wire metadata")
                     } else {
-                        component.name
-                    }
-                    if component.has_annotation("json", "field", "omit_empty") {
-                        Encoder.optional_member(&encoder, &writer, name, component.of(self), component.annotation("json", "field", "omit_empty"))?
-                    } else {
-                        Encoder.key(&encoder, &writer, name)?
-                        Encoder.value(&encoder, &writer, component.of(self))?
+                        let name: Str = if component.has_annotation("json", "field", "rename") {
+                            component.require_unique(component.annotation_name("json", "field", "rename"), "duplicate JSON field name", "choose a different wire name")
+                            component.annotation("json", "field", "rename")
+                        } else {
+                            component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
+                            component.name
+                        }
+                        if component.has_annotation("json", "field", "omit_empty") {
+                            Encoder.member(&encoder, &writer, name, component.of(self), omit_empty: component.annotation("json", "field", "omit_empty"))?
+                        } else {
+                            Encoder.key(&encoder, &writer, name)?
+                            Encoder.value(&encoder, &writer, component.of(self))?
+                        }
                     }
                 }
             },
@@ -464,10 +500,10 @@ impl Encoder {
         .Ok(())
     }
 
-    // Omission is restricted to Option. An explicit Some is always written,
-    // including false, zero and empty strings.
-    pub fn optional_member[T: Encode, W: Writer](inout self: Self, inout writer: W, name: Str, value: Option[T], omit_empty: Bool) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
-        if omit_empty && value.is_none() {
+    // Decide omission before writing the key. A skipped member must not
+    // change the encoder's comma or value state.
+    pub fn member[T: Encode + EmptyMember, W: Writer](inout self: Self, inout writer: W, name: Str, value: T, omit_empty: Bool) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        if omit_empty && value.empty_member() {
             return .Ok(())
         }
         &self.key(&writer, name)?

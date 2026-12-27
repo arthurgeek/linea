@@ -50,15 +50,29 @@ template impl[A: Allocator] Decode[A] where
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                let name: Str = if component.has_annotation("json", "field", "rename") {
-                    component.annotation("json", "field", "rename")
+                defer let field: component.Type = if component.has_annotation("json", "skip") {
+                    component.require(component.has_default, "a skipped field needs a default", "declare the value to use when decoding")
+                    component.require(!component.has_annotation("json", "field"), "a skipped field has no wire name", "remove the field's wire metadata")
+                    component.default
                 } else {
-                    component.name
-                }
-                defer let field: component.Type = if component.has_default {
-                    ObjectDecoder.field_or(&fields, value, name, component.default)?
-                } else {
-                    ObjectDecoder.field(&fields, value, name)?
+                    let canonical: Str = if component.has_annotation("json", "field", "rename") {
+                        component.require_unique(component.annotation_name("json", "field", "rename"), "duplicate JSON field name", "choose a different wire name")
+                        component.annotation("json", "field", "rename")
+                    } else {
+                        component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
+                        component.name
+                    }
+                    let name = if component.has_annotation("json", "field", "aliases") {
+                        component.require_unique(component.annotation("json", "field", "aliases"), "duplicate JSON field name", "choose a different decoding alias")
+                        ObjectDecoder.member_name(fields, value, canonical, component.annotation("json", "field", "aliases"))?
+                    } else {
+                        canonical
+                    }
+                    if component.has_default {
+                        ObjectDecoder.field_or(&fields, value, name, component.default)?
+                    } else {
+                        ObjectDecoder.field(&fields, value, name)?
+                    }
                 }
                 field
             },
@@ -745,6 +759,25 @@ impl[A: Allocator] ObjectDecoder[A] {
             return .Err(DecodeError.failure_in(allocator, .WrongKind))
         }
         .Ok(.{ allocator = copy(allocator), used = Map.new_in(allocator), unknown })
+    }
+
+    // Resolve alternate spellings before decoding a member. Keep the canonical
+    // name for missing/default handling and report the actual name on a bad
+    // value. An explicit null still counts as a supplied member.
+    pub fn member_name[B: Allocator, let n: UInt64](self: Self, object: Value[B], name: Str, aliases: [Str; n]) -> Result[Str, DecodeError[A]] where carries(.Ok: name, aliases), carries(.Err: self) {
+        var selected = copy(name)
+        var found = object.get(name).is_some()
+        for candidate in copy(aliases) {
+            if object.get(candidate).is_some() {
+                if found {
+                    let error = DecodeError.failure_in(self.allocator, .DuplicateKey)
+                    return .Err(DecodeError.at_field_in(error, self.allocator, candidate))
+                }
+                selected = candidate
+                found = true
+            }
+        }
+        .Ok(selected)
     }
 
     // Decode the member `name` of `object` when it is present, and record

@@ -1,0 +1,31 @@
+import std.http
+
+@derive(http.Params)
+struct Page {
+    @http.param(name: "page-size")
+    size: UInt16,
+    @http.param(name: "filter")
+    tag: Option[Str],
+}
+
+fn main() -> UInt8 {
+    defer let exchange = http.TestExchange.open()
+    defer let supplied = exchange.request("GET", "/?page-size=15&filter=red+tea").unwrap()
+    let page: Page = http.Params.from_params(supplied.request().query_params().unwrap()).unwrap()
+    if page.size != 15 || copy(page.tag).unwrap() != "red tea" {
+        return 1
+    }
+    defer let missing = exchange.request("GET", "/?size=10").unwrap()
+    let absent: Result[Page, http.ParamError] = http.Params.from_params(missing.request().query_params().unwrap())
+    let missing_name = match read absent { Err(error) => error.name == "page-size", _ => false }
+    if !missing_name {
+        return 2
+    }
+    defer let repeated = exchange.request("GET", "/?page-size=2&page-size=3").unwrap()
+    let duplicate: Result[Page, http.ParamError] = http.Params.from_params(repeated.request().query_params().unwrap())
+    let refused = match read duplicate { Err(error) => error.problem == http.ParamProblem.Repeated, _ => false }
+    if !refused {
+        return 3
+    }
+    0
+}

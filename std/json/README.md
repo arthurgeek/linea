@@ -274,7 +274,21 @@ name for encoding and decoding. Missing-member and default handling use the
 wire name. On an Option field, `@json.field(omit_empty: true)` omits None
 during encoding. A present false, zero or empty string is still written.
 Without that setting, None is encoded as null. A field may specify both
-settings in the same annotation.
+settings in the same annotation. For strings and vectors, the same opt-in
+omits a value of length zero. A custom codec can implement
+`json.EmptyMember` to define its own empty value.
+
+For decoding, `@json.field(rename: "wire_id", aliases: ["id", "old_id"])`
+accepts any one of those spellings. Supplying two is a DuplicateKey error,
+even if one value is null or both values agree. A present alias is checked
+under its actual spelling. Missing fields use the canonical name, and encoding
+always uses that name. The existing unknown-member policy still applies.
+
+The derived decoder checks canonical names and aliases together during
+derivation. Two fields cannot claim the same spelling. Mark local state with
+`@json.skip` to omit it from the object. A derived decoder requires a field
+default for that state and uses it on construction. A supplied member with
+the skipped field's name is still subject to the object's unknown-field policy.
 
 A derived field with a declared default uses that default when its JSON member
 is absent. Present members are always decoded normally, including explicit

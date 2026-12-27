@@ -1,0 +1,13 @@
+import std.http
+
+@derive(http.Params)
+struct Page {
+    size: UInt16,
+    @http.param(name: "size")
+    limit: UInt16,
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Page] = .None
+    0
+}

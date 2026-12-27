@@ -1,0 +1,16 @@
+import std.http
+
+alias HealthCheck = fn(request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.Routes)
+struct Ambiguous {
+    @http.route("GET /health")
+    first: HealthCheck,
+    @http.route("GET /health")
+    second: HealthCheck,
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Ambiguous] = .None
+    0
+}

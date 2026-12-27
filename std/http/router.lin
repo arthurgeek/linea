@@ -155,6 +155,43 @@ struct Slot {
     method: Option[Method],
 }
 
+// The public template names this specialization through its own module.
+pub alias ServiceRouter = Router[(), mem.SystemAllocator]
+
+// A route group builds one router from reusable endpoints. Registration
+// uses the same endpoint contracts, pattern parser and failure cleanup as
+// an explicit series of route calls.
+pub trait Routes {
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self)
+}
+
+template impl Routes where
+    reflect.target: struct,
+    reflect.components: Endpoint[(), mem.SystemAllocator] + Release,
+{
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+        defer var routes: ServiceRouter = Router.new()
+        match read self {
+            reflect.case => {
+                for endpoint in reflect.components {
+                    endpoint.require(
+                        endpoint.annotation_count("http", "route") == 1,
+                        "a route needs one pattern",
+                        "write @http.route with a method and path",
+                    )
+                    endpoint.require_unique(
+                        endpoint.annotation_name("http", "route"),
+                        "duplicate route pattern",
+                        "choose a different method or path",
+                    )
+                    Router.route(&routes, endpoint.annotation("http", "route"), copy(endpoint.of(self)))?
+                }
+            },
+        }
+        .Ok(routes)
+    }
+}
+
 impl[S] Router[S, mem.SystemAllocator] {
     // `new` makes a router that keeps its routes in the system allocator. Its
     // state type comes from the context, and is `()` when nothing names one.

@@ -148,6 +148,7 @@ pub const MetadataPlan = struct {
         component_documentation,
         component_ordinal,
         component_requirement,
+        component_unique,
         component_has_default,
         component_default,
         component_has_annotation,
@@ -311,7 +312,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
                 .components_named, .case_has_display, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
                 .component_name, .component_annotation_name => .name,
-                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_requirement, .product_annotation, .product_documentation => null,
+                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_requirement, .component_unique, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -587,6 +588,9 @@ const Renderer = struct {
     bindings: std.ArrayList([]const u8) = .empty,
     binding_index: std.AutoHashMapUnmanaged(BindingKey, u32) = .empty,
     field_names: std.StringHashMapUnmanaged(void) = .empty,
+    // One set per expanded member. Keys backed by decoded literals live
+    // until the member is complete, independently of the source tokens.
+    unique_names: std.StringHashMapUnmanaged(void) = .empty,
     /// The identifiers the target and the derive spell, shared by every
     /// member rendered for one derive.
     spelled: *const Spelled,
@@ -615,6 +619,9 @@ const Renderer = struct {
         self.gpa.free(self.member_type_names);
         self.binding_index.deinit(self.gpa);
         self.field_names.deinit(self.gpa);
+        var names = self.unique_names.keyIterator();
+        while (names.next()) |name| self.gpa.free(name.*);
+        self.unique_names.deinit(self.gpa);
         self.occupied.deinit(self.gpa);
     }
 
@@ -1230,6 +1237,32 @@ const Renderer = struct {
         return self.field_names.contains(try self.descriptorName(plan, state, &scratch));
     }
 
+    fn requireUnique(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
+        const field = try self.componentField(state);
+        const value = if (plan.annotation.namespace == .none) ExprId.none else annotationValue(self.ast, field.annotations, plan.annotation);
+        if (value == .none and plan.annotation.namespace != .none) return error.MissingAnnotationValue;
+        const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
+        for (values) |item| {
+            var name: std.ArrayList(u8) = .empty;
+            defer name.deinit(self.gpa);
+            if (item == .none) {
+                try name.appendSlice(self.gpa, self.ast.tokenText(field.name));
+            } else if (self.ast.exprTag(item) == .name_ref) {
+                try name.appendSlice(self.gpa, self.ast.tokenText(self.ast.exprMain(item)));
+            } else if (self.ast.exprTag(item) != .str_literal or !try self.ast.literalText(self.gpa, &name, item)) {
+                return error.MissingAnnotationValue;
+            }
+            if (self.unique_names.contains(name.items)) {
+                const args = self.ast.call(plan.expression).args;
+                self.rejection.* = .{ .field = field.name, .value = item, .message = args[1], .label = args[2] };
+                return error.ComponentRequirementFailed;
+            }
+            const owned = try name.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(owned);
+            try self.unique_names.put(self.gpa, owned, {});
+        }
+    }
+
     fn metadataNumber(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!u64 {
         const ast = self.ast;
         return switch (plan.kind) {
@@ -1269,6 +1302,10 @@ const Renderer = struct {
             },
             .components_named, .case_has_display => try self.appendMetadataText(plan.kind, state),
             .case_display => try self.renderDisplay(plan.subject, state),
+            .component_unique => {
+                try self.requireUnique(plan, state);
+                try self.append("{}");
+            },
             .component_requirement => {
                 const args = self.ast.call(plan.expression).args;
                 const descriptors = self.plan.metadata[plan.requirement_start..plan.requirement_end];
@@ -1329,7 +1366,7 @@ const Renderer = struct {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
             .case_has_display => try self.append(if (self.displayExpression(case) != .none) "true" else "false"),
-            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
+            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
             .case_documentation => {
@@ -1543,7 +1580,7 @@ const Renderer = struct {
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                        .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .product_documentation => unreachable,
+                        .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .product_documentation => unreachable,
                     };
                 }
                 unreachable;

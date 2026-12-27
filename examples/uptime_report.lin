@@ -19,11 +19,12 @@ use mem.Lender
 
 // `json.Decode[A]` builds a `Check` from each line's document, and a line
 // missing a field or holding a field `Check` does not declare is refused.
+// The duration may be written as ms or duration_ms, with one spelling per line.
 @derive(Release, json.Decode[A])
 struct Check[A: Allocator = mem.SystemAllocator] {
     service: String[A],
     ok: Bool,
-    @json.field(rename: "ms")
+    @json.field(rename: "ms", aliases: ["duration_ms"])
     duration: UInt64,
 }
 

@@ -243,7 +243,8 @@ test "a param value parses borrows or is optional" {
 }
 
 // `Params` is a type a request's named values fill. `derive(http.Params)`
-// makes a struct one: each field is read from the value of its own name, as
+// makes a struct one: each field is read by name, or the wire spelling
+// selected by `@http.param(name: ...)`, as
 // its type reads a `ParamValue`, so
 //
 //     @derive(http.Params)
@@ -267,7 +268,19 @@ template impl Params where
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                let field: component.Type = values.field(component.name)?
+                let name: Str = if component.has_annotation("http", "param") {
+                    component.require(
+                        component.has_annotation("http", "param", "name"),
+                        "a parameter annotation needs a name",
+                        "supply the wire name",
+                    )
+                    component.require_unique(component.annotation_name("http", "param", "name"), "duplicate parameter name", "choose a different wire name")
+                    component.annotation("http", "param", "name")
+                } else {
+                    component.require_unique(component.name, "duplicate parameter name", "choose a different wire name")
+                    component.name
+                }
+                let field: component.Type = values.field(name)?
                 field
             },
             {},

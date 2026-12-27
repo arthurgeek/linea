@@ -63,7 +63,8 @@ fn invitation_for(request: http.Request, script: Str) -> Result[http.Response, h
 // missing one or holding a number that is not one with 400.
 @derive(http.Params, Release)
 struct Reply {
-    name: Str,
+    @http.param(name: "name")
+    guest_name: Str,
     guests: UInt32,
 }
 
@@ -80,7 +81,7 @@ struct Confirmed {
 // party's date in the `PARTY_DATE` variable; `env.variable` reads it, and
 // the answer says "soon" when the server sets none.
 fn reply(form: http.Form[Reply], request: http.Request) -> Result[http.Response, http.Error] {
-    let name = form.value.name.trim_ascii()
+    let name = form.value.guest_name.trim_ascii()
     if name.length() == 0 {
         return .Err(http.error(request, .UnprocessableContent, "a reply needs a name"))
     }
@@ -96,19 +97,27 @@ fn reply(form: http.Form[Reply], request: http.Request) -> Result[http.Response,
     http.json(request, Confirmed { name, guests, message = message.view() })
 }
 
-// Register both routes; `?` stops at the first refused pattern. A pattern
-// matches its own path alone, so `GET /` answers the root and a path no route
-// names is answered 404.
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route("GET /", invitation)?
-    &router.route("POST /reply", reply)
+// The route group checks the endpoints and registers each pattern on a new
+// router. If one registration fails, it releases the partial router.
+alias Invitation = fn(request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+alias Submission = fn(form: http.Form[Reply], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+@derive(http.Routes)
+struct Party {
+    @http.route("GET /")
+    invite: Invitation,
+    @http.route("POST /reply")
+    respond: Submission,
+}
+
+fn routes() -> Result[http.Router[()], http.RouteError] {
+    http.Routes.router(Party { invite = invitation, respond = reply })
 }
 
 // Each test builds a request in an arena, as `serve_cgi` does, and hands it
 // to the router.
 test "the invitation is an html form" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routes().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/").unwrap()
     let page = &sent.send(&router).unwrap()
@@ -129,8 +138,7 @@ test "the invitation action validates the script path and escapes its attribute"
 }
 
 test "a reply is confirmed as json" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routes().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("POST", "/reply", body: "name=+Ada+&guests=2", content_type: "application/x-www-form-urlencoded").unwrap()
     let confirmed = &sent.send(&router).unwrap()
@@ -139,8 +147,7 @@ test "a reply is confirmed as json" {
 }
 
 test "a reply without a name or with too many guests is refused" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routes().unwrap()
     defer let exchange = http.TestExchange.open()
     for form in ["name=&guests=1", "name=Ada&guests=9"] {
         defer var sent = exchange.request("POST", "/reply", body: form, content_type: "application/x-www-form-urlencoded").unwrap()
@@ -150,10 +157,8 @@ test "a reply without a name or with too many guests is refused" {
 
 fn main() -> UInt8 {
     let logger = log.to_stderr(minimum: .Info)
-    var router: http.Router[()] = http.Router.new()
-    let _ = routes(&router) else |error| {
+    let router = routes() else |error| {
         logger.error("cannot register a route", log.field("error", error))
-        router.release()
         return 2
     }
     // `serve_cgi` answers the one request this process was started for and

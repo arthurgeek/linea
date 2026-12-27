@@ -4072,6 +4072,14 @@ compared using `==` or `!=`. In a product component loop,
 matches the selected name. The lookup accepts a component name or an
 annotation name and compares the decoded spelling.
 
+A product component may also use `component.require_unique(name, message,
+label)`. The first argument selects the component's name, an annotation name
+or an annotation argument containing literal names. A list contributes each
+name separately. The template member shares one set across its selected
+branches and fields. An already selected spelling fails with [T-Derive] at
+the later occurrence. The other arguments supply the diagnostic text. No
+runtime name set is constructed.
+
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor
 has no runtime representation. Struct-level CLI metadata and field CLI

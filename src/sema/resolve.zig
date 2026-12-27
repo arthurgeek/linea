@@ -15385,6 +15385,33 @@ const Resolver = struct {
             });
             return true;
         }
+        if (component and std.mem.eql(u8, name, "require_unique")) {
+            if (context.target_shape != .struct_ or call.args.len != 3 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
+            {
+                try self.reportReflection(id, "write `component.require_unique(name, message, label)` with two literal strings", "a uniqueness check needs a name and diagnostic text");
+                return true;
+            }
+            for (self.ast.callNames(id)) |arg| if (arg != .none) {
+                try self.reportReflection(id, "pass the uniqueness check arguments positionally", "a uniqueness check has no named arguments");
+                return true;
+            };
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name))
+            {
+                try self.reportReflection(call.args[0], "select a field name or an annotation argument", "a uniqueness check needs a name descriptor");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = .component_unique,
+                .annotation = descriptors[0].annotation,
+            });
+            return true;
+        }
         if (component and std.mem.eql(u8, name, "require")) {
             if (context.target_shape != .struct_ or call.args.len < 3 or call.args.len > 4 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
@@ -15568,7 +15595,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

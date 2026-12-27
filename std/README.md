@@ -1135,8 +1135,17 @@ fn echo(inout app: App, caller: Caller, message: Message, request: http.Request)
 }
 ```
 
+A stateless route group can derive `http.Routes` on a struct of copyable
+endpoints. Annotate each field with its pattern, for example
+`@http.route("GET /health")`. Calling `group.router()` builds the ordinary
+router and returns a `RouteError` on failed registration. The derive catches
+repeated pattern spellings. Registration checks the pattern syntax and
+equivalent routes using the router's existing rules.
+
 `derive(http.Params)` fills a struct field by field from the values of the
-same names. A field is any `text.Parse` type, such as a number, read by
+same names. Use `@http.param(name: "page-size")` to select a different
+spelling for a field. The derive rejects duplicate parameter names.
+A field is any `text.Parse` type, such as a number, read by
 parsing its value; `Str`, the value as sent; or an `Option` of one, `None`
 when the request does not name it. `Path` also reads a single value, such as
 `Path[UInt64]` for a route with one `{board}`, from the only value there is;

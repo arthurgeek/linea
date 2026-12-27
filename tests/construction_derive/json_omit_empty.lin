@@ -1,0 +1,23 @@
+import std.json
+
+@derive(Release, json.Encode)
+struct Report {
+    @json.field(omit_empty: true)
+    title: Str,
+    @json.field(omit_empty: true)
+    labels: Vec[Str],
+    @json.field(omit_empty: true)
+    note: Option[Str],
+    @json.field(omit_empty: false)
+    raw: Str,
+}
+
+fn main() -> UInt8 {
+    defer let report = Report { title = "", labels = Vec.new(), note = .Some(""), raw = "" }
+    defer var output = String.new()
+    json.encode(&output, report).unwrap()
+    if output.view() != r#"{"note":"","raw":""}"# {
+        return 1
+    }
+    0
+}

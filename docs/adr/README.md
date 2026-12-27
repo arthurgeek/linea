@@ -449,7 +449,8 @@ ones most likely to be superseded as the compiler grows.
 | [0461](0461-refinement-expectations-follow-concrete-types.md) | Refinement expectations follow concrete types | Accepted; extends 0414 and 0443 |
 | [0462](0462-site-annotations-name-a-member.md) | Site annotations name a member | Accepted; partially supersedes 0443 and 0450; extended by 0463 |
 | [0463](0463-component-requirements-and-type-heads.md) | Component requirements and type heads | Accepted; extends 0462; partially supersedes 0443; extended by 0464 |
-| [0464](0464-reflected-product-field-names.md) | Reflected product field names | Accepted; extends 0463; partially supersedes 0443 |
+| [0464](0464-reflected-product-field-names.md) | Reflected product field names | Accepted; extends 0463; partially supersedes 0443; extended by 0465 |
+| [0465](0465-unique-reflected-names.md) | Unique reflected names | Accepted; extends 0464 |
 
 ## Open questions
 
