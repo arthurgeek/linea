@@ -4426,8 +4426,9 @@ test "declaration attribute completion offers only closed item names" {
     for (cases) |case| {
         const offered = try offeredAt(gpa, case.text, case.offset);
         defer releaseAll(gpa, offered);
-        try testing.expectEqual(@as(usize, 7), offered.len);
-        for ([_][]const u8{ "opaque", "linear", "copyable", "carrier", "unshareable", "shareable", "derive" }) |name| {
+        const expected = [_][]const u8{ "opaque", "linear", "copyable", "carrier", "unshareable", "shareable", "derive", "annotation" };
+        try testing.expectEqual(expected.len, offered.len);
+        for (expected) |name| {
             try testing.expect(holds(offered, name));
         }
     }
