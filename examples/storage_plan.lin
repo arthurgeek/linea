@@ -165,11 +165,11 @@ test "the typed client targets the same query as the router" {
 
 test "documentation can serve a local UI without a CDN" {
     defer let spec = document().unwrap()
-    let api: StorageApi[Disk] = http.Api.contract()
-    defer var routes = api.router().unwrap()
     let bundle = r"window.Scalar = {}"
     let ui = openapi.scalar(bundle, script_path: "/assets/scalar.js")
     defer let publication = openapi.docs[StorageDescribe](title: "Storage planning", version: "1.0.0", path: "/reference", spec_path: "/api/schema.json", ui: .Some(ui)).unwrap()
+    let api: StorageApi[Disk] = http.Api.contract()
+    defer var routes = api.router().unwrap()
     publication.view().install(&routes).unwrap()
 
     defer let exchange = http.TestExchange.open()
