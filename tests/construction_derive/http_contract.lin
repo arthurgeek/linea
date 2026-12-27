@@ -1,0 +1,71 @@
+import std.http
+
+use http.Api
+
+@derive(Release)
+enum LookupError { Unknown }
+
+struct ReadSize {}
+
+impl http.Procedure for ReadSize {
+    type Input = UInt64
+    type Output = UInt64
+    type Failure = LookupError
+
+    fn run(input: UInt64) -> Result[UInt64, LookupError] {
+        if input == 0 {
+            return .Err(.Unknown)
+        }
+        .Ok(input + 1)
+    }
+
+    fn status(failure: LookupError) -> http.Status {
+        match read failure {
+            Unknown => .NotFound,
+        }
+    }
+}
+
+@derive(http.Api)
+struct Service {
+    @http.get(path: r"/sizes/{id}")
+    size: http.Get[ReadSize],
+    @http.post(path: "/sizes")
+    add: http.Post[ReadSize],
+}
+
+fn main() -> UInt8 {
+    let api = Service.contract()
+    defer var router = api.router().unwrap()
+    defer let request = api.size.request("http://localhost", 7).unwrap()
+    if request.url() != "http://localhost/sizes/7" {
+        return 1
+    }
+    defer let exchange = http.TestExchange.open()
+    defer let path = api.size.target(7).unwrap()
+    defer var got = exchange.request("GET", path.view()).unwrap()
+    let value = &got.send(&router).unwrap()
+    if value.text().unwrap() != "8" {
+        return 2
+    }
+    defer var post = exchange.request("POST", "/sizes", body: "7", content_type: "application/json").unwrap()
+    let posted = &post.send(&router).unwrap()
+    if posted.text().unwrap() != "8" {
+        return 3
+    }
+    defer var client = http.Client.new()
+    defer let invalid = api.size.send(&client, "invalid", 7, max_bytes: 32)
+    if invalid.is_ok() {
+        return 4
+    }
+    defer var absent = exchange.request("GET", "/sizes/0").unwrap()
+    match &absent.send(&router) {
+        Ok(_) => return 5,
+        Err(error) => {
+            if error.status() != .NotFound {
+                return 6
+            }
+        },
+    }
+    0
+}

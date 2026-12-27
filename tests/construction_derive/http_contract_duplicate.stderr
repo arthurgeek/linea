@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate GET operation
+  --> tests/construction_derive/http_contract_duplicate.lin:31:21
+   |
+31 |     @http.get(path: r"/sizes/{other}")
+   |                     ^^^^^^^^^^^^^^^^^ choose a distinct path

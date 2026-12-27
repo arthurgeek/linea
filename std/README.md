@@ -1141,6 +1141,16 @@ effective inclusive bounds and type witnesses. Each bound has a
 \`base_is[U]()\` queries distinguish a named wrapper from its underlying
 integer type. The textual expectation remains available for diagnostics.
 
+A service can derive `http.Api` on a record of typed operations. Implement
+`http.Procedure` with input, output and failure types, a domain operation
+and its error-to-status mapping. Declare a `http.Get[Action]` field with
+`@http.get(path: ...)` for a single captured path value, or a
+`http.Post[Action]` field with `@http.post(path: ...)` for a JSON body.
+`Service.contract()` builds the operation descriptors. The same record
+provides `router()`, reverse GET targets and requests for the existing
+client. Each operation's `send` takes a response byte limit and returns a
+typed result. See the [contract fixture](../tests/construction_derive/http_contract.lin).
+
 A stateless route group can derive `http.Routes` on a struct of copyable
 endpoints. Annotate each field with its pattern, for example
 `@http.route("GET /health")`. Calling `group.router()` builds the ordinary

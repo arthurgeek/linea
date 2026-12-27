@@ -1,0 +1,205 @@
+import std.fmt
+import std.json as json_format
+import std.mem
+
+/// A transport-independent operation. Each application supplies the domain
+/// input, result and failure types, and the status for a domain failure.
+pub trait Procedure {
+    type Input
+    type Output
+    type Failure
+
+    fn run(input: Self.Input) -> Result[Self.Output, Self.Failure] where carries()
+
+    fn status(failure: Self.Failure) -> Status where carries()
+}
+
+/// One typed path value, decoded by the existing Path extractor.
+@annotation(field)
+pub fn get(path: Str) {
+    let _ = borrow path
+}
+
+/// A JSON request body decoded in the request arena.
+@annotation(field)
+pub fn post(path: Str) {
+    let _ = borrow path
+}
+
+@(copyable, derive(Release))
+pub struct Get[phantom Action] {
+    path: Str,
+}
+
+@(copyable, derive(Release))
+pub struct Post[phantom Action] {
+    path: Str,
+}
+
+pub trait Operation {
+    fn at(path: Str) -> Self where carries(path)
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries()
+}
+
+/// The operation record supplies the paths used by the router and clients.
+pub trait Api {
+    fn contract() -> Self
+
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self)
+}
+
+template impl Api where reflect.target: struct, reflect.components: Operation {
+    fn contract() -> Self {
+        reflect.construct(
+            reflect.product,
+            |component| {
+                let path = if component.has_annotation(get) {
+                    component.require(component.type_head_is(Get) && !component.has_annotation(post), "a GET operation requires a Get field", "declare a single request method")
+                    component.require_text(component.annotation(get, "path"), "a path starts with a slash", "use an absolute request path", prefix: "/", forbid: "\0?#")
+                    component.require_unique(component.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                    component.annotation(get, "path")
+                } else {
+                    component.require(component.has_annotation(post) && component.type_head_is(Post), "a POST operation requires a Post field", "declare a single request method")
+                    component.require_text(component.annotation(post, "path"), "a path starts with a slash", "use an absolute request path", prefix: "/", forbid: "\0?#")
+                    component.require_unique(component.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
+                    component.annotation(post, "path")
+                }
+                let operation: component.Type = Operation.at(path)
+                operation
+            },
+            {},
+        )
+    }
+
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+        defer var router = Router.new()
+        match read self {
+            reflect.case => {
+                for component in reflect.components {
+                    Operation.register(component.of(self), &router)?
+                }
+            },
+        }
+        .Ok(router)
+    }
+}
+
+impl[A: Procedure] Operation for Get[A] where A.Input: FromPath + Display + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn at(path: Str) -> Self where carries(path) {
+        .{ path = copy(path) }
+    }
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries() {
+        defer let pattern = fmt.render_owned("GET {self.path}") else |failure| {
+            return .Err(.Allocation(failure))
+        }
+        Router.route(&router, pattern.view(), copy(self))
+    }
+}
+
+impl[A: Procedure] Operation for Post[A] where A.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn at(path: Str) -> Self where carries(path) {
+        .{ path = copy(path) }
+    }
+
+    fn register(self: Self, inout router: ServiceRouter) -> Result[(), RouteError] where retains(router: self), carries() {
+        defer let pattern = fmt.render_owned("POST {self.path}") else |failure| {
+            return .Err(.Allocation(failure))
+        }
+        Router.route(&router, pattern.view(), copy(self))
+    }
+}
+
+impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Get[A] where A.Input: FromPath + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
+        defer let input = request.extract[Path[A.Input]]()?
+        defer let result = A.run(input)
+        mapped_json_result(request, result, A.status)
+    }
+}
+
+impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Post[A] where A.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+    fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
+        let _ = borrow self
+        let _ = borrow state
+        defer let input = read_json_body[mem.SystemAllocator, A.Input](request, &body)?
+        defer let result = A.run(input)
+        mapped_json_result(request, result, A.status)
+    }
+}
+
+@derive(Release)
+pub enum OperationError {
+    Transport(ClientError),
+    Response(ClientJsonError[mem.SystemAllocator]),
+    Status(Status),
+}
+
+fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink request: ClientRequest, max_bytes: UInt64) -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
+    let response = &client.send(request) else |error| {
+        return .Err(.Transport(error))
+    }
+    let status = response.status()
+    if status != .Ok {
+        &client.discard(response)
+        return .Err(.Status(status))
+    }
+    match &client.read_json[T](response, max_bytes) {
+        Ok(value) => .Ok(value),
+        Err(error) => .Err(.Response(error)),
+    }
+}
+
+impl[A: Procedure] Get[A] where A.Input: Display, A.Output: json_format.Decode[mem.SystemAllocator] {
+    /// Render and escape one captured segment, preserving the static path.
+    pub fn target(self: Self, input: A.Input) -> Result[String[mem.SystemAllocator], ClientError] {
+        let (prefix, rest) = self.path.split_once(r"{") else {
+            return .Err(.InvalidRequest)
+        }
+        let (name, suffix) = rest.split_once(r"}") else {
+            return .Err(.InvalidRequest)
+        }
+        if name.length() == 0 || name.ends_with("...") || !prefix.ends_with("/") || suffix.find(r"{").is_some() {
+            return .Err(.InvalidRequest)
+        }
+        defer let value = fmt.render_owned("{input}") else |_| {
+            return .Err(.Allocation)
+        }
+        if value.length() == 0 || value.view() == "." || value.view() == ".." {
+            return .Err(.InvalidRequest)
+        }
+        let rendered = fmt.render_owned("{prefix}{percent_encoded(value.view())}{suffix}") else |_| {
+            return .Err(.Allocation)
+        }
+        .Ok(rendered)
+    }
+
+    pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        defer let target = self.target(input)?
+        ClientRequest.new("GET", "{origin}{target.view()}")
+    }
+
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input) else |error| {
+            return .Err(.Transport(error))
+        }
+        receive(&client, request, max_bytes)
+    }
+}
+
+impl[A: Procedure] Post[A] where A.Input: json_format.Encode, A.Output: json_format.Decode[mem.SystemAllocator] {
+    pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        ClientRequest.new("POST", "{origin}{self.path}")?.with_json(input)
+    }
+
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input) else |error| {
+            return .Err(.Transport(error))
+        }
+        receive(&client, request, max_bytes)
+    }
+}
