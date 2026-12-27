@@ -1,3 +1,5 @@
+import links
+
 trait Marker {
     fn selected() -> Bool
 }
@@ -5,7 +7,7 @@ trait Marker {
 template impl Marker where reflect.target: struct {
     fn selected() -> Bool {
         for field in reflect.product.components {
-            if field.has_annotation("links", "reference", "target") {
+            if field.has_annotation(links.reference, "target") {
                 return true
             }
         }

@@ -4,6 +4,14 @@ import std.collections
 import std.hash
 import std.testing
 
+// The declaration identifies the annotation. Only structural templates read its arguments.
+@copyable
+pub struct JsonAnnotation {}
+
+pub let field = JsonAnnotation {}
+
+pub let skip = JsonAnnotation {}
+
 use collections.Map
 
 // EncodeError says why encoding stopped: the writer failed, a codec emitted an
@@ -84,18 +92,18 @@ template impl Encode where
         match read self {
             reflect.case => {
                 for component in reflect.components {
-                    if component.has_annotation("json", "skip") {
-                        component.require(!component.has_annotation("json", "field"), "a skipped field has no wire name", "remove the field's wire metadata")
+                    if component.has_annotation(skip) {
+                        component.require(!component.has_annotation(field), "a skipped field has no wire name", "remove the field's wire metadata")
                     } else {
-                        let name: Str = if component.has_annotation("json", "field", "rename") {
-                            component.require_unique(component.annotation_name("json", "field", "rename"), "duplicate JSON field name", "choose a different wire name")
-                            component.annotation("json", "field", "rename")
+                        let name: Str = if component.has_annotation(field, "rename") {
+                            component.require_unique(component.annotation_name(field, "rename"), "duplicate JSON field name", "choose a different wire name")
+                            component.annotation(field, "rename")
                         } else {
                             component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
                             component.name
                         }
-                        if component.has_annotation("json", "field", "omit_empty") {
-                            Encoder.member(&encoder, &writer, name, component.of(self), omit_empty: component.annotation("json", "field", "omit_empty"))?
+                        if component.has_annotation(field, "omit_empty") {
+                            Encoder.member(&encoder, &writer, name, component.of(self), omit_empty: component.annotation(field, "omit_empty"))?
                         } else {
                             Encoder.key(&encoder, &writer, name)?
                             Encoder.value(&encoder, &writer, component.of(self))?

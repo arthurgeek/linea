@@ -7,6 +7,8 @@ Status: Accepted — 2026-12-21.
 Extends [0142](0142-construction-derives-expand-to-ordinary-source.md)
 and [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
 
+The selector syntax is superseded by [0466](0466-site-annotations-resolve-declarations.md).
+
 ## Context
 
 A reflected product construction materializes independent component recipes in

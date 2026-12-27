@@ -1,0 +1,5 @@
+error[N-Duplicate]: this annotation is already declared
+ --> tests/construction_derive/annotation_alias_duplicate.lin:7:5
+  |
+7 |     @second.field(rename: "other")
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ an annotation identity is unique on its declaration

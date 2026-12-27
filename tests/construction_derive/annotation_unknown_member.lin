@@ -1,0 +1,12 @@
+import std.http
+
+@derive(http.Params)
+struct Record {
+    @http.unknown(name: "id")
+    value: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { value = 1 }
+    0
+}

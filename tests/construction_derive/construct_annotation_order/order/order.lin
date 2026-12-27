@@ -1,0 +1,4 @@
+@copyable
+pub struct OrderAnnotation {}
+
+pub let first = OrderAnnotation {}

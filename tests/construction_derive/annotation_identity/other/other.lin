@@ -1,0 +1,4 @@
+@copyable
+pub struct Reference {}
+
+pub let reference = Reference {}

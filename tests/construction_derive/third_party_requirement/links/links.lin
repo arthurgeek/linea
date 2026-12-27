@@ -1,0 +1,4 @@
+@copyable
+pub struct LinkAnnotation {}
+
+pub let reference = LinkAnnotation {}

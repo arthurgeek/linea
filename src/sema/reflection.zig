@@ -88,11 +88,12 @@ pub const SameCasePlan = struct {
     other_body: ?ExprId,
 };
 
-/// A metadata selector is written with literal identifier spellings in
-/// the template. An omitted key reads the positional argument.
+/// The resolver associates each written site with its declaration. Only
+/// the argument key remains a spelling local to that declaration.
+pub const AnnotationIds = std.AutoHashMapUnmanaged(token.TokenId, DeclId);
+
 pub const AnnotationSelector = struct {
-    namespace: token.TokenId = .none,
-    annotation: token.TokenId = .none,
+    declaration: DeclId = .none,
     key: token.TokenId = .none,
 };
 
@@ -184,20 +185,16 @@ pub fn selectorText(ast: *const Ast, literal: token.TokenId) []const u8 {
 
 /// Select one actual annotation by its namespace and member.
 /// Duplicate annotation identities are diagnosed in ordinary resolution.
-pub fn findAnnotation(ast: *const Ast, range: node.AnnotationRange, selector: AnnotationSelector) ?node.Annotation {
-    const namespace = selectorText(ast, selector.namespace);
-    const member = selectorText(ast, selector.annotation);
-    for (ast.annotations[range.start..range.end]) |annotation| {
-        if (annotation.namespace == .none) continue;
-        if (!std.mem.eql(u8, ast.tokenText(annotation.namespace), namespace)) continue;
-        const name = if (annotation.name == .none) "" else ast.tokenText(annotation.name);
-        if (std.mem.eql(u8, name, member)) return annotation;
+pub fn findAnnotation(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) ?node.Annotation {
+    if (selector.declaration == .none) return null;
+    for (ast.siteAnnotations(range)) |annotation| {
+        if (annotation_ids.get(annotation.namespace) == selector.declaration) return annotation;
     }
     return null;
 }
 
-pub fn annotationValue(ast: *const Ast, range: node.AnnotationRange, selector: AnnotationSelector) ExprId {
-    const annotation = findAnnotation(ast, range, selector) orelse return .none;
+pub fn annotationValue(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) ExprId {
+    const annotation = findAnnotation(ast, annotation_ids, range, selector) orelse return .none;
     const key = selectorText(ast, selector.key);
     for (ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
         const name = if (argument.name == .none) "" else ast.tokenText(argument.name);
@@ -209,6 +206,7 @@ pub fn annotationValue(ast: *const Ast, range: node.AnnotationRange, selector: A
 pub fn collectMetadataExpressions(
     gpa: std.mem.Allocator,
     ast: *const Ast,
+    annotation_ids: *const AnnotationIds,
     target: DeclId,
     members: []const ReflectionMemberPlan,
     out: *std.AutoHashMapUnmanaged(ExprId, void),
@@ -216,13 +214,13 @@ pub fn collectMetadataExpressions(
     for (members) |member| for (member.metadata) |metadata| {
         switch (metadata.kind) {
             .product_annotation => {
-                const value = annotationValue(ast, ast.declAnnotationRange(target), metadata.annotation);
+                const value = annotationValue(ast, annotation_ids, ast.declAnnotationRange(target), metadata.annotation);
                 if (value != .none) try out.put(gpa, value, {});
             },
             .component_default, .component_annotation => {
                 if (ast.declTag(target) != .struct_) continue;
                 for (ast.declFields(target)) |field| {
-                    const value = if (metadata.kind == .component_default) field.default_value else annotationValue(ast, field.annotations, metadata.annotation);
+                    const value = if (metadata.kind == .component_default) field.default_value else annotationValue(ast, annotation_ids, field.annotations, metadata.annotation);
                     if (value != .none) try out.put(gpa, value, {});
                 }
             },
@@ -231,13 +229,13 @@ pub fn collectMetadataExpressions(
     };
 }
 
-fn annotationPresent(ast: *const Ast, range: node.AnnotationRange, selector: AnnotationSelector) bool {
-    if (selector.key == .none) return findAnnotation(ast, range, selector) != null;
-    return annotationValue(ast, range, selector) != .none;
+fn annotationPresent(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) bool {
+    if (selector.key == .none) return findAnnotation(ast, annotation_ids, range, selector) != null;
+    return annotationValue(ast, annotation_ids, range, selector) != .none;
 }
 
-fn annotationCount(ast: *const Ast, range: node.AnnotationRange, selector: AnnotationSelector) u64 {
-    const value = annotationValue(ast, range, selector);
+fn annotationCount(ast: *const Ast, annotation_ids: *const AnnotationIds, range: node.AnnotationRange, selector: AnnotationSelector) u64 {
+    const value = annotationValue(ast, annotation_ids, range, selector);
     if (value == .none) return 0;
     return if (ast.exprTag(value) == .array_literal or ast.exprTag(value) == .tuple_literal)
         ast.call(value).args.len
@@ -582,6 +580,7 @@ const Renderer = struct {
     source: []const u8,
     target: DeclId,
     component_types: ComponentTypes,
+    annotation_ids: *const AnnotationIds,
     metadata_expressions: []const CopiedMetadataExpression,
     component_shapes: []const FieldInfo,
     rejection: *?Rejection,
@@ -1126,7 +1125,7 @@ const Renderer = struct {
         for (0..passes) |pass| {
             for (0..count) |index| {
                 if (plan.first_annotation) |selector| {
-                    const prioritized = findAnnotation(self.ast, self.fieldsOfCase(case)[index].annotations, selector) != null;
+                    const prioritized = findAnnotation(self.ast, self.annotation_ids, self.fieldsOfCase(case)[index].annotations, selector) != null;
                     if (prioritized != (pass == 0)) continue;
                 }
                 const component: ComponentOrdinal = @enumFromInt(index);
@@ -1225,8 +1224,8 @@ const Renderer = struct {
     /// annotation argument written as a name or a string literal.
     fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
         const field = try self.componentField(state);
-        if (plan.kind == .component_name or plan.annotation.namespace == .none) return self.ast.tokenText(field.name);
-        const value = annotationValue(self.ast, field.annotations, plan.annotation);
+        if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
+        const value = annotationValue(self.ast, self.annotation_ids, field.annotations, plan.annotation);
         if (value == .none) return error.MissingAnnotationValue;
         if (self.ast.exprTag(value) == .name_ref) return self.ast.tokenText(self.ast.exprMain(value));
         if (self.ast.exprTag(value) != .str_literal or !try self.ast.literalText(self.gpa, scratch, value)) return error.MissingAnnotationValue;
@@ -1246,8 +1245,8 @@ const Renderer = struct {
 
     fn requireUnique(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const field = try self.componentField(state);
-        const value = if (plan.annotation.namespace == .none) ExprId.none else annotationValue(self.ast, field.annotations, plan.annotation);
-        if (value == .none and plan.annotation.namespace != .none) return error.MissingAnnotationValue;
+        const value = if (plan.annotation.declaration == .none) ExprId.none else annotationValue(self.ast, self.annotation_ids, field.annotations, plan.annotation);
+        if (value == .none and plan.annotation.declaration != .none) return error.MissingAnnotationValue;
         const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
         for (values) |entry| {
             const item = if (plan.uniqueness.element) |index| selected: {
@@ -1308,11 +1307,11 @@ const Renderer = struct {
                 else => false,
             }),
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
-            .component_has_annotation => @intFromBool(annotationPresent(ast, (try self.componentField(state)).annotations, plan.annotation)),
-            .component_annotation_count => annotationCount(ast, (try self.componentField(state)).annotations, plan.annotation),
+            .component_has_annotation => @intFromBool(annotationPresent(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation)),
+            .component_annotation_count => annotationCount(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation),
             .product_has_field => @intFromBool(try self.hasField(plan, state)),
-            .product_has_annotation => @intFromBool(annotationPresent(ast, ast.declAnnotationRange(self.target), plan.annotation)),
-            .product_annotation_count => annotationCount(ast, ast.declAnnotationRange(self.target), plan.annotation),
+            .product_has_annotation => @intFromBool(annotationPresent(ast, self.annotation_ids, ast.declAnnotationRange(self.target), plan.annotation)),
+            .product_annotation_count => annotationCount(ast, self.annotation_ids, ast.declAnnotationRange(self.target), plan.annotation),
             else => error.UnsupportedReflectionTarget,
         };
     }
@@ -1342,7 +1341,7 @@ const Renderer = struct {
                 if (try self.evaluate(args[0], descriptors, state) == 0) {
                     self.rejection.* = .{
                         .field = (try self.componentField(state)).name,
-                        .value = if (plan.annotation.namespace != .none) annotationValue(self.ast, (try self.componentField(state)).annotations, plan.annotation) else .none,
+                        .value = if (plan.annotation.declaration != .none) annotationValue(self.ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation) else .none,
                         .message = args[1],
                         .label = args[2],
                     };
@@ -1352,9 +1351,9 @@ const Renderer = struct {
                 try self.append("{}");
             },
             .component_default => try self.copiedMetadataExpression((try self.componentField(state)).default_value, state),
-            .component_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, (try self.componentField(state)).annotations, plan.annotation), state),
+            .component_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation), state),
             .component_annotation_name => {
-                const value = annotationValue(self.ast, (try self.componentField(state)).annotations, plan.annotation);
+                const value = annotationValue(self.ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation);
                 if (value == .none) return error.MissingAnnotationValue;
                 switch (self.ast.exprTag(value)) {
                     .name_ref => {
@@ -1366,7 +1365,7 @@ const Renderer = struct {
                     else => return error.MissingAnnotationValue,
                 }
             },
-            .product_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, self.ast.declAnnotationRange(self.target), plan.annotation), state),
+            .product_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, self.annotation_ids, self.ast.declAnnotationRange(self.target), plan.annotation), state),
             .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
             .component_annotation_count, .product_annotation_count => {
                 try self.append("UInt64(");
@@ -1796,6 +1795,7 @@ pub fn renderMember(
     qualifier: ?[]const u8,
     template_arguments: []const []const u8,
     component_types: ComponentTypes,
+    annotation_ids: *const AnnotationIds,
     metadata_expressions: []const CopiedMetadataExpression,
     component_shapes: []const FieldInfo,
     rejection: *?Rejection,
@@ -1946,6 +1946,7 @@ pub fn renderMember(
         .target = target,
         .spelled = spelled,
         .component_types = component_types,
+        .annotation_ids = annotation_ids,
         .metadata_expressions = metadata_expressions,
         .component_shapes = component_shapes,
         .rejection = rejection,

@@ -1,3 +1,4 @@
+import order
 import std.io
 
 trait Build: Release {
@@ -40,7 +41,7 @@ template impl Build where reflect.target: struct, reflect.components: Build {
                     return .Err(fail)
                 }
             },
-            first_annotation: ("order", "first"),
+            first_annotation: order.first,
         )
         .Ok(value)
     }

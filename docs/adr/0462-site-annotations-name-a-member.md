@@ -5,6 +5,8 @@ Status: Accepted — 2026-12-26.
 Partially supersedes [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md)
 and [0450](0450-reflected-construction-can-prioritize-annotated-fields.md).
 
+Extended by [0466](0466-site-annotations-resolve-declarations.md).
+
 ## Context
 
 The syntax of a site annotation must work for independent libraries. The

@@ -82,14 +82,13 @@ const Validator = struct {
         return decoded.items;
     }
 
-    fn validateProduct(self: *Validator, target: DeclId) !void {
+    fn validateProduct(self: *Validator, resolver: anytype, trait: DeclId, target: DeclId) !void {
         const range = self.ast.declAnnotationRange(target);
         var about_seen = false;
         var name_seen = false;
         var version_seen = false;
         for (self.ast.annotations[range.start..range.end]) |annotation| {
-            if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
-            const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
+            const member = resolver.annotationMember(annotation, trait) orelse continue;
             const command = std.mem.eql(u8, member, "command");
             if (!command and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "version")) {
                 try self.at(annotation.name, "unknown CLI record annotation", "declare a command name, about or version text");
@@ -136,13 +135,12 @@ const Validator = struct {
         } else slot.* = argument.value;
     }
 
-    fn readField(self: *Validator, field: node.Field, shape: FieldShape) !?FieldOptions {
+    fn readField(self: *Validator, resolver: anytype, trait: DeclId, field: node.Field, shape: FieldShape) !?FieldOptions {
         var options: FieldOptions = .{};
         var seen = false;
         for (self.ast.annotations[field.annotations.start..field.annotations.end]) |annotation| {
-            if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
+            const member = resolver.annotationMember(annotation, trait) orelse continue;
             seen = true;
-            const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
             if (std.mem.eql(u8, member, "flatten")) {
                 if (options.flatten) try self.at(annotation.name, "a CLI field already declares flattening", "write the flatten annotation once");
                 options.flatten = true;
@@ -482,15 +480,15 @@ const Validator = struct {
 /// The caller has resolved the Arguments trait's identity and selected its
 /// structural product template. Existing wrapper fields without metadata
 /// keep their original schema behavior and cannot be inspected as literals.
-pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: DeclId, shapes: []const FieldShape) std.mem.Allocator.Error!bool {
+pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, resolver: anytype, target: DeclId, trait: DeclId, shapes: []const FieldShape) std.mem.Allocator.Error!bool {
     if (ast.declTag(target) != .struct_) return true;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var validator: Validator = .{ .ast = ast, .sink = sink, .scratch = arena.allocator() };
-    try validator.validateProduct(target);
+    try validator.validateProduct(resolver, trait, target);
     var subcommand_seen = false;
     for (ast.declFields(target), shapes) |field, shape| {
-        const options = try validator.readField(field, shape) orelse continue;
+        const options = try validator.readField(resolver, trait, field, shape) orelse continue;
         if (field.name == .none) continue;
         if (options.flatten) {
             if (field.default_value != .none)
@@ -530,9 +528,8 @@ pub fn validateFlattened(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, r
     const has_flatten = found: {
         for (ast.declFields(target)) |field| {
             for (ast.siteAnnotations(field.annotations)) |annotation| {
-                if (annotation.namespace != .none and annotation.name != .none and
-                    std.mem.eql(u8, ast.tokenText(annotation.namespace), "cli") and
-                    std.mem.eql(u8, ast.tokenText(annotation.name), "flatten")) break :found true;
+                const member = resolver.annotationMember(annotation, trait) orelse continue;
+                if (std.mem.eql(u8, member, "flatten")) break :found true;
             }
         }
         break :found false;
@@ -547,7 +544,7 @@ pub fn validateFlattened(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, r
     for (ast.declFields(target)) |field| {
         if (field.name == .none) continue;
         const shape = resolver.reflectedFieldShape(field);
-        const options = try validator.readField(field, shape) orelse continue;
+        const options = try validator.readField(resolver, trait, field, shape) orelse continue;
         validator.group = field.name;
         validator.flattened = options.flatten;
         if (!options.flatten) {
@@ -570,7 +567,7 @@ pub fn validateFlattened(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, r
             cursor.next += 1;
             if (child.name == .none) continue;
             const child_shape = resolver.reflectedFieldShape(child);
-            const child_options = try validator.readField(child, child_shape) orelse continue;
+            const child_options = try validator.readField(resolver, trait, child, child_shape) orelse continue;
             if (child_options.flatten) {
                 const child_target = resolver.cliFlattenTarget(child, trait) orelse continue;
                 const entry = try visited.getOrPut(validator.scratch, child_target);

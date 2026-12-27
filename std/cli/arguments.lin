@@ -6,6 +6,26 @@ import std.mem
 import std.text
 import std.testing
 
+// The declaration identifies the annotation. Only structural templates read its arguments.
+@copyable
+pub struct ArgumentAnnotation {}
+
+pub let command = ArgumentAnnotation {}
+
+pub let about = ArgumentAnnotation {}
+
+pub let version = ArgumentAnnotation {}
+
+pub let option = ArgumentAnnotation {}
+
+pub let positional = ArgumentAnnotation {}
+
+pub let choice = ArgumentAnnotation {}
+
+pub let flatten = ArgumentAnnotation {}
+
+pub let subcommand = ArgumentAnnotation {}
+
 // Declarative argument records use the ordinary typed Command parser.
 // Field types select option or positional behavior; the generated field name
 // is both the schema identity and the decoding identity.
@@ -1071,20 +1091,20 @@ impl[R] ArgumentMatches[R] {
 
 template impl Arguments where reflect.target: struct {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
-        if reflect.product.has_annotation("cli", "command", "name") {
-            describe_inline_command(&command, name: .Some(reflect.product.annotation("cli", "command", "name")))
+        if reflect.product.has_annotation(cli.command, "name") {
+            describe_inline_command(&command, name: .Some(reflect.product.annotation(cli.command, "name")))
         }
-        if reflect.product.has_annotation("cli", "about") {
-            describe_inline_command(&command, about: reflect.product.annotation("cli", "about"))
-        } else if reflect.product.has_annotation("cli", "command", "about") {
-            describe_inline_command(&command, about: reflect.product.annotation("cli", "command", "about"))
+        if reflect.product.has_annotation(about) {
+            describe_inline_command(&command, about: reflect.product.annotation(about))
+        } else if reflect.product.has_annotation(cli.command, "about") {
+            describe_inline_command(&command, about: reflect.product.annotation(cli.command, "about"))
         } else {
             describe_inline_command(&command, about: reflect.product.documentation)
         }
-        if reflect.product.has_annotation("cli", "version") {
-            describe_inline_version(&command, reflect.product.annotation("cli", "version"))
-        } else if reflect.product.has_annotation("cli", "command", "version") {
-            describe_inline_version(&command, reflect.product.annotation("cli", "command", "version"))
+        if reflect.product.has_annotation(version) {
+            describe_inline_version(&command, reflect.product.annotation(version))
+        } else if reflect.product.has_annotation(cli.command, "version") {
+            describe_inline_version(&command, reflect.product.annotation(cli.command, "version"))
         }
         register_argument_group[Self](&command)
     }
@@ -1092,9 +1112,9 @@ template impl Arguments where reflect.target: struct {
     fn register_group(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
         var count = UInt64(0)
         for component in reflect.product.components {
-            if component.has_annotation("cli", "flatten") {
+            if component.has_annotation(flatten) {
                 component.require(
-                    !component.has_annotation("cli", "subcommand") && !component.has_annotation("cli", "option") && !component.has_annotation("cli", "positional") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "about"),
+                    !component.has_annotation(subcommand) && !component.has_annotation(option) && !component.has_annotation(positional) && !component.has_annotation(choice) && !component.has_annotation(about),
                     "a flattened CLI field cannot combine other field metadata",
                     "declare metadata on the argument record's own fields",
                 )
@@ -1108,14 +1128,14 @@ template impl Arguments where reflect.target: struct {
                     return .Err(.InvalidValue("flattened argument count exceeds the schema range"))
                 }
                 count += fields
-            } else if component.has_annotation("cli", "subcommand") {
+            } else if component.has_annotation(subcommand) {
                 component.require(
-                    !component.has_annotation("cli", "option") && !component.has_annotation("cli", "positional") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "about"),
+                    !component.has_annotation(option) && !component.has_annotation(positional) && !component.has_annotation(choice) && !component.has_annotation(about),
                     "subcommands cannot combine option or positional metadata",
                     "put options and positionals on the command case's argument record",
                 )
                 register_inline_command[component.Type](&command)?
-            } else if component.has_default || component.optional || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+            } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
                 if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                     component.require(
                         component.optional || !component.has_default,
@@ -1123,85 +1143,85 @@ template impl Arguments where reflect.target: struct {
                         "use an optional path and choose a default at the application boundary",
                     )
                     component.require(
-                        !component.has_annotation("cli", "option", "aliases") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "option", "choice") && !component.has_annotation("cli", "positional", "choice"),
+                        !component.has_annotation(option, "aliases") && !component.has_annotation(choice) && !component.has_annotation(option, "choice") && !component.has_annotation(positional, "choice"),
                         "native path arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation("cli", "positional", "min") && !component.has_annotation("cli", "positional", "max") && !component.has_annotation("cli", "positional", "min_exclusive") && !component.has_annotation("cli", "positional", "max_exclusive"),
+                        !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
                         "native path arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation("cli", "option", "min") && !component.has_annotation("cli", "option", "max") && !component.has_annotation("cli", "option", "min_exclusive") && !component.has_annotation("cli", "option", "max_exclusive"),
+                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
                         "native path arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                 } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                     component.require(
-                        !component.has_annotation("cli", "option", "aliases") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "option", "choice") && !component.has_annotation("cli", "positional", "choice"),
+                        !component.has_annotation(option, "aliases") && !component.has_annotation(choice) && !component.has_annotation(option, "choice") && !component.has_annotation(positional, "choice"),
                         "owned text arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation("cli", "positional", "min") && !component.has_annotation("cli", "positional", "max") && !component.has_annotation("cli", "positional", "min_exclusive") && !component.has_annotation("cli", "positional", "max_exclusive"),
+                        !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
                         "owned text arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation("cli", "option", "min") && !component.has_annotation("cli", "option", "max") && !component.has_annotation("cli", "option", "min_exclusive") && !component.has_annotation("cli", "option", "max_exclusive"),
+                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
                         "owned text arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                 }
-                let about: Str = if component.has_annotation("cli", "option", "about") {
-                    component.annotation("cli", "option", "about")
-                } else if component.has_annotation("cli", "positional", "about") {
-                    component.annotation("cli", "positional", "about")
-                } else if component.has_annotation("cli", "about") {
-                    component.annotation("cli", "about")
+                let description: Str = if component.has_annotation(option, "about") {
+                    component.annotation(option, "about")
+                } else if component.has_annotation(positional, "about") {
+                    component.annotation(positional, "about")
+                } else if component.has_annotation(about) {
+                    component.annotation(about)
                 } else {
                     component.documentation
                 }
-                if component.has_annotation("cli", "positional") {
-                    if component.annotation_count("cli", "positional") == 0 {
+                if component.has_annotation(positional) {
+                    if component.annotation_count(positional) == 0 {
                         component.require_unique(component.name, r"positional '{name}' is already declared", "choose a unique CLI positional name")
                     } else {
-                        component.require_unique(component.annotation("cli", "positional"), r"positional '{name}' is already declared", "choose a unique CLI positional name")
+                        component.require_unique(component.annotation(positional), r"positional '{name}' is already declared", "choose a unique CLI positional name")
                     }
-                    if component.annotation_count("cli", "positional") == 2 {
-                        let names: [Str; 2] = component.annotation("cli", "positional")
-                        inline_pair[component.Type](&command, names, about)?
+                    if component.annotation_count(positional) == 2 {
+                        let names: [Str; 2] = component.annotation(positional)
+                        inline_pair[component.Type](&command, names, description)?
                     } else {
-                        let name: Str = if component.annotation_count("cli", "positional") == 1 {
-                            component.annotation("cli", "positional")
+                        let name: Str = if component.annotation_count(positional) == 1 {
+                            component.annotation(positional)
                         } else {
                             component.name
                         }
                         if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
-                            inline_native_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
+                            inline_native_positional(&command, name, about: description, identity: component.name, required: !component.optional)?
                         } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
-                            inline_text_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
+                            inline_text_positional(&command, name, about: description, identity: component.name, required: !component.optional)?
                         } else {
-                            let _field = inline_positional[component.Type](&command, name, about: about, identity: component.name)?
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
+                            let _field = inline_positional[component.Type](&command, name, about: description, identity: component.name)?
+                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
                                 &command.choices(_field)?
                             }
-                            if component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
+                            if component.has_annotation(positional, "min") || component.has_annotation(positional, "min_exclusive") || component.has_annotation(positional, "max") || component.has_annotation(positional, "max_exclusive") {
                                 inline_range[component.Type](
                                     &command,
                                     _field,
-                                    minimum: if component.has_annotation("cli", "positional", "min") {
-                                        .Some(.{ value = component.annotation("cli", "positional", "min"), inclusive = true })
-                                    } else if component.has_annotation("cli", "positional", "min_exclusive") {
-                                        .Some(.{ value = component.annotation("cli", "positional", "min_exclusive"), inclusive = false })
+                                    minimum: if component.has_annotation(positional, "min") {
+                                        .Some(.{ value = component.annotation(positional, "min"), inclusive = true })
+                                    } else if component.has_annotation(positional, "min_exclusive") {
+                                        .Some(.{ value = component.annotation(positional, "min_exclusive"), inclusive = false })
                                     } else {
                                         .None
                                     },
-                                    maximum: if component.has_annotation("cli", "positional", "max") {
-                                        .Some(.{ value = component.annotation("cli", "positional", "max"), inclusive = true })
-                                    } else if component.has_annotation("cli", "positional", "max_exclusive") {
-                                        .Some(.{ value = component.annotation("cli", "positional", "max_exclusive"), inclusive = false })
+                                    maximum: if component.has_annotation(positional, "max") {
+                                        .Some(.{ value = component.annotation(positional, "max"), inclusive = true })
+                                    } else if component.has_annotation(positional, "max_exclusive") {
+                                        .Some(.{ value = component.annotation(positional, "max_exclusive"), inclusive = false })
                                     } else {
                                         .None
                                     },
@@ -1210,200 +1230,200 @@ template impl Arguments where reflect.target: struct {
                         }
                     }
                 } else {
-                    let long: Str = if component.has_annotation("cli", "option", "long") {
-                        component.require_unique(component.annotation("cli", "option", "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
-                        component.annotation("cli", "option", "long")
-                    } else if component.annotation_count("cli", "option") == 1 {
-                        component.require_unique(component.annotation("cli", "option"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
-                        component.annotation("cli", "option")
+                    let long: Str = if component.has_annotation(option, "long") {
+                        component.require_unique(component.annotation(option, "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                        component.annotation(option, "long")
+                    } else if component.annotation_count(option) == 1 {
+                        component.require_unique(component.annotation(option), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                        component.annotation(option)
                     } else {
                         component.require_unique(component.kebab_name, r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", prefix: "--")
                         "--{component.kebab_name}"
                     }
-                    if component.has_annotation("cli", "option", "short") {
-                        component.require_unique(component.annotation("cli", "option", "short"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                    if component.has_annotation(option, "short") {
+                        component.require_unique(component.annotation(option, "short"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
                     }
-                    if component.has_annotation("cli", "option", "aliases") {
-                        component.require_unique(component.annotation("cli", "option", "aliases"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", element: 0)
+                    if component.has_annotation(option, "aliases") {
+                        component.require_unique(component.annotation(option, "aliases"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", element: 0)
                     }
-                    let short: Option[Str] = if component.has_annotation("cli", "option", "short") {
-                        .Some(component.annotation("cli", "option", "short"))
+                    let short: Option[Str] = if component.has_annotation(option, "short") {
+                        .Some(component.annotation(option, "short"))
                     } else {
                         .None
                     }
-                    let global: Bool = if component.has_annotation("cli", "option", "global") {
-                        component.annotation("cli", "option", "global")
+                    let global: Bool = if component.has_annotation(option, "global") {
+                        component.annotation(option, "global")
                     } else {
                         false
                     }
                     if component.boolean {
-                        let _ = &command.typed_flag(component.name, long, about: about, short: short, global: global)?
+                        let _ = &command.typed_flag(component.name, long, about: description, short: short, global: global)?
                     } else if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
-                        inline_native_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional)?
+                        inline_native_option(&command, component.name, long, about: description, short: short, global: global, required: !component.optional)?
                     } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                         let default: Option[Str] = if component.has_default && !component.optional {
                             .Some(component.default)
                         } else {
                             .None
                         }
-                        inline_text_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional && !component.has_default, default: default)?
+                        inline_text_option(&command, component.name, long, about: description, short: short, global: global, required: !component.optional && !component.has_default, default: default)?
                     } else {
                         let _field = if component.has_default && !component.optional {
-                            inline_default_option[component.Type](&command, component.name, long, default: component.default, about: about, short: short, global: global)?
+                            inline_default_option[component.Type](&command, component.name, long, default: component.default, about: description, short: short, global: global)?
                         } else {
-                            inline_option[component.Type](&command, component.name, long, about: about, short: short, global: global)?
+                            inline_option[component.Type](&command, component.name, long, about: description, short: short, global: global)?
                         }
-                        if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                             &command.choices(_field)?
                         }
-                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
                             inline_range[component.Type](
                                 &command,
                                 _field,
-                                minimum: if component.has_annotation("cli", "option", "min") {
-                                    .Some(.{ value = component.annotation("cli", "option", "min"), inclusive = true })
-                                } else if component.has_annotation("cli", "option", "min_exclusive") {
-                                    .Some(.{ value = component.annotation("cli", "option", "min_exclusive"), inclusive = false })
+                                minimum: if component.has_annotation(option, "min") {
+                                    .Some(.{ value = component.annotation(option, "min"), inclusive = true })
+                                } else if component.has_annotation(option, "min_exclusive") {
+                                    .Some(.{ value = component.annotation(option, "min_exclusive"), inclusive = false })
                                 } else {
                                     .None
                                 },
-                                maximum: if component.has_annotation("cli", "option", "max") {
-                                    .Some(.{ value = component.annotation("cli", "option", "max"), inclusive = true })
-                                } else if component.has_annotation("cli", "option", "max_exclusive") {
-                                    .Some(.{ value = component.annotation("cli", "option", "max_exclusive"), inclusive = false })
+                                maximum: if component.has_annotation(option, "max") {
+                                    .Some(.{ value = component.annotation(option, "max"), inclusive = true })
+                                } else if component.has_annotation(option, "max_exclusive") {
+                                    .Some(.{ value = component.annotation(option, "max_exclusive"), inclusive = false })
                                 } else {
                                     .None
                                 },
                             )?
                         }
-                        if component.has_annotation("cli", "option", "aliases") {
-                            if component.has_annotation("cli", "option", "consistent_aliases") {
-                                inline_consistent_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                        if component.has_annotation(option, "aliases") {
+                            if component.has_annotation(option, "consistent_aliases") {
+                                inline_consistent_aliases(&command, _field, component.annotation(option, "aliases"))?
                             } else {
-                                inline_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
+                                inline_aliases(&command, _field, component.annotation(option, "aliases"))?
                             }
                         }
                     }
                 }
-                if component.has_annotation("cli", "option", "conflicts") {
+                if component.has_annotation(option, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "option", "conflicts")) && component.annotation_name("cli", "option", "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "conflicts")) && component.annotation_name(option, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "option", "conflicts"),
+                        at: component.annotation_name(option, "conflicts"),
                     )
                 }
-                if component.has_annotation("cli", "option", "requires") {
+                if component.has_annotation(option, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "option", "requires")) && component.annotation_name("cli", "option", "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "requires")) && component.annotation_name(option, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "option", "requires"),
+                        at: component.annotation_name(option, "requires"),
                     )
-                    if component.has_annotation("cli", "option", "conflicts") {
+                    if component.has_annotation(option, "conflicts") {
                         component.require(
-                            component.annotation_name("cli", "option", "conflicts") != component.annotation_name("cli", "option", "requires"),
+                            component.annotation_name(option, "conflicts") != component.annotation_name(option, "requires"),
                             "contradictory CLI field relationships",
                             "a conflicting argument cannot also be required by this field",
-                            at: component.annotation_name("cli", "option", "requires"),
+                            at: component.annotation_name(option, "requires"),
                         )
                     }
                 }
-                if component.has_annotation("cli", "option", "together_with") {
+                if component.has_annotation(option, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "option", "together_with")) && component.annotation_name("cli", "option", "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "together_with")) && component.annotation_name(option, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "option", "together_with"),
+                        at: component.annotation_name(option, "together_with"),
                     )
-                    if component.has_annotation("cli", "option", "conflicts") {
+                    if component.has_annotation(option, "conflicts") {
                         component.require(
-                            component.annotation_name("cli", "option", "conflicts") != component.annotation_name("cli", "option", "together_with"),
+                            component.annotation_name(option, "conflicts") != component.annotation_name(option, "together_with"),
                             "contradictory CLI field relationships",
                             "a conflicting argument cannot also be required by this field",
-                            at: component.annotation_name("cli", "option", "together_with"),
+                            at: component.annotation_name(option, "together_with"),
                         )
                     }
                 }
-                if component.has_annotation("cli", "positional", "conflicts") {
+                if component.has_annotation(positional, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "positional", "conflicts")) && component.annotation_name("cli", "positional", "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "conflicts")) && component.annotation_name(positional, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "positional", "conflicts"),
+                        at: component.annotation_name(positional, "conflicts"),
                     )
                     component.require(
-                        component.annotation_count("cli", "positional") != 2,
+                        component.annotation_count(positional) != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
-                        at: component.annotation_name("cli", "positional", "conflicts"),
+                        at: component.annotation_name(positional, "conflicts"),
                     )
                 }
-                if component.has_annotation("cli", "positional", "requires") {
+                if component.has_annotation(positional, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "positional", "requires")) && component.annotation_name("cli", "positional", "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "requires")) && component.annotation_name(positional, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "positional", "requires"),
+                        at: component.annotation_name(positional, "requires"),
                     )
                     component.require(
-                        component.annotation_count("cli", "positional") != 2,
+                        component.annotation_count(positional) != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
-                        at: component.annotation_name("cli", "positional", "requires"),
+                        at: component.annotation_name(positional, "requires"),
                     )
-                    if component.has_annotation("cli", "positional", "conflicts") {
+                    if component.has_annotation(positional, "conflicts") {
                         component.require(
-                            component.annotation_name("cli", "positional", "conflicts") != component.annotation_name("cli", "positional", "requires"),
+                            component.annotation_name(positional, "conflicts") != component.annotation_name(positional, "requires"),
                             "contradictory CLI field relationships",
                             "a conflicting argument cannot also be required by this field",
-                            at: component.annotation_name("cli", "positional", "requires"),
+                            at: component.annotation_name(positional, "requires"),
                         )
                     }
                 }
-                if component.has_annotation("cli", "positional", "together_with") {
+                if component.has_annotation(positional, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name("cli", "positional", "together_with")) && component.annotation_name("cli", "positional", "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "together_with")) && component.annotation_name(positional, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
-                        at: component.annotation_name("cli", "positional", "together_with"),
+                        at: component.annotation_name(positional, "together_with"),
                     )
                     component.require(
-                        component.annotation_count("cli", "positional") != 2,
+                        component.annotation_count(positional) != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
-                        at: component.annotation_name("cli", "positional", "together_with"),
+                        at: component.annotation_name(positional, "together_with"),
                     )
-                    if component.has_annotation("cli", "positional", "conflicts") {
+                    if component.has_annotation(positional, "conflicts") {
                         component.require(
-                            component.annotation_name("cli", "positional", "conflicts") != component.annotation_name("cli", "positional", "together_with"),
+                            component.annotation_name(positional, "conflicts") != component.annotation_name(positional, "together_with"),
                             "contradictory CLI field relationships",
                             "a conflicting argument cannot also be required by this field",
-                            at: component.annotation_name("cli", "positional", "together_with"),
+                            at: component.annotation_name(positional, "together_with"),
                         )
                     }
                 }
                 inline_relationships(
                     &command,
                     component.name,
-                    conflicts: if component.has_annotation("cli", "option", "conflicts") {
-                        .Some(component.annotation_name("cli", "option", "conflicts"))
-                    } else if component.has_annotation("cli", "positional", "conflicts") {
-                        .Some(component.annotation_name("cli", "positional", "conflicts"))
+                    conflicts: if component.has_annotation(option, "conflicts") {
+                        .Some(component.annotation_name(option, "conflicts"))
+                    } else if component.has_annotation(positional, "conflicts") {
+                        .Some(component.annotation_name(positional, "conflicts"))
                     } else {
                         .None
                     },
-                    together: if component.has_annotation("cli", "option", "together_with") {
-                        .Some(component.annotation_name("cli", "option", "together_with"))
-                    } else if component.has_annotation("cli", "positional", "together_with") {
-                        .Some(component.annotation_name("cli", "positional", "together_with"))
+                    together: if component.has_annotation(option, "together_with") {
+                        .Some(component.annotation_name(option, "together_with"))
+                    } else if component.has_annotation(positional, "together_with") {
+                        .Some(component.annotation_name(positional, "together_with"))
                     } else {
                         .None
                     },
-                    requires: if component.has_annotation("cli", "option", "requires") {
-                        .Some(component.annotation_name("cli", "option", "requires"))
-                    } else if component.has_annotation("cli", "positional", "requires") {
-                        .Some(component.annotation_name("cli", "positional", "requires"))
+                    requires: if component.has_annotation(option, "requires") {
+                        .Some(component.annotation_name(option, "requires"))
+                    } else if component.has_annotation(positional, "requires") {
+                        .Some(component.annotation_name(positional, "requires"))
                     } else {
                         .None
                     },
@@ -1411,7 +1431,7 @@ template impl Arguments where reflect.target: struct {
             } else {
                 register_derived_argument[component.Type](&command, component.name, "--{component.kebab_name}", ordinal: count, documentation: component.documentation)?
             }
-            if !component.has_annotation("cli", "flatten") {
+            if !component.has_annotation(flatten) {
                 count += 1
             }
         }
@@ -1429,18 +1449,18 @@ template impl Arguments where reflect.target: struct {
         let decoded: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = if component.has_annotation("cli", "flatten") {
+                defer let field: component.Type = if component.has_annotation(flatten) {
                     &matches.inline_flattened()?
-                } else if component.has_annotation("cli", "subcommand") {
+                } else if component.has_annotation(subcommand) {
                     &matches.inline_command()?
-                } else if component.has_default || component.optional || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
-                    if component.has_annotation("cli", "positional") {
-                        if component.annotation_count("cli", "positional") == 2 {
-                            let names: [Str; 2] = component.annotation("cli", "positional")
+                } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
+                    if component.has_annotation(positional) {
+                        if component.annotation_count(positional) == 2 {
+                            let names: [Str; 2] = component.annotation(positional)
                             &matches.inline_pair(names)?
                         } else {
-                            let name: Str = if component.annotation_count("cli", "positional") == 1 {
-                                component.annotation("cli", "positional")
+                            let name: Str = if component.annotation_count(positional) == 1 {
+                                component.annotation(positional)
                             } else {
                                 component.name
                             }
@@ -1457,13 +1477,13 @@ template impl Arguments where reflect.target: struct {
                                     &matches.inline_text(name, positional: true)?
                                 }
                             } else {
-                                if component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
-                                    if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                if component.has_annotation(positional, "min") || component.has_annotation(positional, "min_exclusive") || component.has_annotation(positional, "max") || component.has_annotation(positional, "max_exclusive") {
+                                    if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
                                         &matches.inline_range_choice_value(name, positional: true)?
                                     } else {
                                         &matches.inline_range_value(name, positional: true)?
                                     }
-                                } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
                                     &matches.inline_choice_value(name, positional: true)?
                                 } else {
                                     &matches.inline_value(name, positional: true)?
@@ -1485,25 +1505,25 @@ template impl Arguments where reflect.target: struct {
                             &matches.inline_text(component.name)?
                         }
                     } else if component.has_default && !component.optional {
-                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                                 &matches.inline_range_choice_default(component.name)?
                             } else {
                                 &matches.inline_range_default(component.name)?
                             }
-                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
+                        } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                             &matches.inline_choice_default(component.name)?
                         } else {
                             &matches.inline_default(component.name)?
                         }
                     } else {
-                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                                 &matches.inline_range_choice_value(component.name)?
                             } else {
                                 &matches.inline_range_value(component.name)?
                             }
-                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
+                        } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                             &matches.inline_choice_value(component.name)?
                         } else {
                             &matches.inline_value(component.name)?
@@ -1519,7 +1539,7 @@ template impl Arguments where reflect.target: struct {
                     matches.finish()?
                 }
             },
-            first_annotation: ("cli", "subcommand"),
+            first_annotation: subcommand,
         )
         .Ok(decoded)
     }

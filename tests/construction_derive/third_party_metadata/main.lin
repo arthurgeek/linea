@@ -1,3 +1,5 @@
+import links
+
 trait Relationship {
     fn target() -> Str
 }
@@ -5,14 +7,14 @@ trait Relationship {
 template impl Relationship where reflect.target: struct {
     fn target() -> Str {
         for field in reflect.product.components {
-            if field.has_annotation("links", "reference", "target") {
+            if field.has_annotation(links.reference, "target") {
                 field.require(
-                    reflect.product.has_field(field.annotation_name("links", "reference", "target")) && field.annotation_name("links", "reference", "target") != field.name,
+                    reflect.product.has_field(field.annotation_name(links.reference, "target")) && field.annotation_name(links.reference, "target") != field.name,
                     "a link must name a different field",
                     "select an existing target",
-                    at: field.annotation_name("links", "reference", "target"),
+                    at: field.annotation_name(links.reference, "target"),
                 )
-                return field.annotation_name("links", "reference", "target")
+                return field.annotation_name(links.reference, "target")
             }
         }
         ""

@@ -1,3 +1,5 @@
+import links
+
 trait Link {
     fn linked() -> Bool
 }
@@ -5,9 +7,9 @@ trait Link {
 template impl Link where reflect.target: struct {
     fn linked() -> Bool {
         for field in reflect.product.components {
-            if field.has_annotation("links", "reference") {
+            if field.has_annotation(links.reference) {
                 field.require(
-                    field.has_annotation("links", "reference", "target"),
+                    field.has_annotation(links.reference, "target"),
                     "a reference needs a target",
                     "supply the target field name",
                 )

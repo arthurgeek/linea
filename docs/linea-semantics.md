@@ -4044,12 +4044,14 @@ type argument. Neither predicate compares the arguments of the named
 declaration. A product exposes
 `reflect.product.documentation` as its declaration's documentation.
 
-A site annotation has a namespace, a member name and positional or
-named expression arguments. A namespace and member are unique on their site;
-named argument keys are unique. A type-only product or component selects
-metadata with `has_annotation(namespace, member, key?)`,
-`annotation(namespace, member, key?)` or `annotation_count(namespace, member,
-key?)`. The selector strings are identifier spellings known to expansion.
+A site annotation names a module constant and supplies positional or named
+expression arguments. Qualify the constant through an import, its alias or
+the declaring module's own name. The resolved declaration is unique on its
+site and named argument keys are unique. A type-only product or component
+selects metadata with `has_annotation(declaration, key?)`,
+`annotation(declaration, key?)` or `annotation_count(declaration, key?)`.
+The selector names the same constant through normal name resolution. The
+optional key is a literal identifier spelling known to expansion.
 An absent key selects the
 annotation itself for presence and its positional argument for value access.
 Count is zero for no matching argument, one for a scalar expression and the
@@ -4166,8 +4168,8 @@ constructor checks apply, including type argument inference and visibility.
 An invalid selector or construction shape is [T-Reflection].
 
 A template explicitly selecting a struct product may supply a fourth named
-argument, `first_annotation: ("namespace", "member")`, with literal identifier
-spellings. The expansion
+argument, `first_annotation: declaration`, naming the annotation constant.
+The expansion
 materializes fields carrying that annotation first, preserving declaration order
 within both the selected and remaining groups. Each field's original ordinal,
 local binding identity and final constructor position are preserved. An invalid

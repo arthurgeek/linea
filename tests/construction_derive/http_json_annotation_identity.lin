@@ -1,0 +1,26 @@
+import std.http as web
+import std.json as wire
+import std.mem
+
+@derive(Release, web.Params, wire.Encode, wire.Decode[mem.SystemAllocator])
+struct Page {
+    @web.param(name: "page-size")
+    @wire.field(rename: "page_size", aliases: ["size"])
+    size: UInt16,
+}
+
+fn main() -> UInt8 {
+    defer let exchange = web.TestExchange.open()
+    defer let sent = exchange.request("GET", "/?page-size=15").unwrap()
+    defer let page: Page = web.Params.from_params(sent.request().query_params().unwrap()).unwrap()
+    defer var encoded = String.new()
+    wire.encode(&encoded, page).unwrap()
+    if encoded.view() != r#"{"page_size":15}"# {
+        return 1
+    }
+    defer let decoded = wire.decode[Page](r#"{"size":15}"#).unwrap()
+    if decoded.size != page.size {
+        return 2
+    }
+    0
+}

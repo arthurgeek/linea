@@ -1,3 +1,5 @@
+import std.cli
+
 @cli.about("No schema consumer.")
 struct Options {
     count: UInt64,

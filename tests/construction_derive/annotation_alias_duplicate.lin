@@ -1,0 +1,14 @@
+import std.json as first
+import std.json as second
+
+@derive(first.Encode)
+struct Record {
+    @first.field(rename: "id")
+    @second.field(rename: "other")
+    value: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { value = 1 }
+    0
+}

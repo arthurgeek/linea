@@ -1,0 +1,5 @@
+error[N-Undefined]: `unknown` is not declared in `http`
+ --> tests/construction_derive/annotation_unknown_member.lin:5:11
+  |
+5 |     @http.unknown(name: "id")
+  |           ^^^^^^^ no declaration of that name is in that module

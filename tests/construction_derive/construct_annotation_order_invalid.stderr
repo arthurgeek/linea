@@ -1,8 +1,8 @@
-error[T-Reflection]: write literal identifier names without escapes
+error[T-Reflection]: name a declared annotation constant
   --> tests/construction_derive/construct_annotation_order_invalid.lin:20:31
    |
 20 |             first_annotation: ("order", "invalid member"),
-   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ construction order selectors are compile-time names
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ an annotation selector needs a constant declaration
 error[T-Bound]: `Zero` requires `Self` to implement it, and `One` does not
   --> tests/construction_derive/construct_annotation_order_invalid.lin:29:22
    |

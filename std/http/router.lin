@@ -3,6 +3,8 @@ import std.fmt
 import std.mem
 import std.testing
 
+pub let route = HttpAnnotation {}
+
 use mem.Closure
 
 // A `Route` answers one request: it may change the application's state, and
@@ -175,16 +177,16 @@ template impl Routes where
             reflect.case => {
                 for endpoint in reflect.components {
                     endpoint.require(
-                        endpoint.annotation_count("http", "route") == 1,
+                        endpoint.annotation_count(route) == 1,
                         "a route needs one pattern",
                         "write @http.route with a method and path",
                     )
                     endpoint.require_unique(
-                        endpoint.annotation_name("http", "route"),
+                        endpoint.annotation_name(route),
                         "duplicate route pattern",
                         "choose a different method or path",
                     )
-                    Router.route(&routes, endpoint.annotation("http", "route"), copy(endpoint.of(self)))?
+                    Router.route(&routes, endpoint.annotation(route), copy(endpoint.of(self)))?
                 }
             },
         }
