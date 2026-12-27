@@ -1,0 +1,72 @@
+import std.http
+import std.json
+import std.openapi
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait Catalog {
+    @http.get(path: "/edition", header: "X-Edition")
+    fn edition(number: UInt64) -> UInt64
+
+    @http.get(path: r"/items/{id}", cookie: "theme")
+    fn item(id: UInt64, theme: Option[Str]) -> UInt64
+}
+
+struct Store {}
+
+impl Catalog for Store {
+    fn edition(number: UInt64) -> UInt64 {
+        number
+    }
+
+    fn item(id: UInt64, theme: Option[Str]) -> UInt64 {
+        id + copy(theme).unwrap_or("").length()
+    }
+}
+
+fn main() -> UInt8 {
+    let client: CatalogContract = http.Contract.contract()
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let edition = client.edition.request(origin, 42).unwrap()
+    defer let item = client.item.request(origin, (UInt64(7), Option.Some("a+b c"))).unwrap()
+    defer let absent = client.item.request(origin, (UInt64(7), Option.None)).unwrap()
+    if edition.header("x-edition").unwrap() != "42" || item.header("Cookie").unwrap() != "theme=a%2Bb%20c" || absent.header("Cookie").is_some() {
+        return 1
+    }
+    defer let target = client.item.target((UInt64(7), Option.Some("secret"))).unwrap()
+    if target.view() != "/items/7" || item.url() != "https://example.test/items/7" {
+        return 2
+    }
+    let api: CatalogApi[Store] = http.Api.contract()
+    defer var routes = api.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var first = exchange.request("GET", "/edition").unwrap()
+    &first.add_header("X-Edition", edition.header("X-Edition").unwrap()).unwrap()
+    defer var missing = exchange.request("GET", "/edition").unwrap()
+    defer var malformed = exchange.request("GET", "/edition").unwrap()
+    &malformed.add_header("X-Edition", "no").unwrap()
+    if &first.send(&routes).unwrap().text().unwrap() != "42" || !http.expect_handler_error(&missing.send(&routes), .BadRequest).is_ok() || !http.expect_handler_error(&malformed.send(&routes), .BadRequest).is_ok() {
+        return 3
+    }
+    defer var second = exchange.request("GET", "/items/7").unwrap()
+    &second.add_header("Cookie", item.header("Cookie").unwrap()).unwrap()
+    defer var plain = exchange.request("GET", "/items/7").unwrap()
+    if &second.send(&routes).unwrap().text().unwrap() != "12" || &plain.send(&routes).unwrap().text().unwrap() != "7" {
+        return 4
+    }
+    defer let spec = openapi.generate[CatalogDescribe](title: "Catalog", version: "1").unwrap()
+    defer let bytes = spec.json().unwrap()
+    defer let doc = json.parse(bytes.view()).unwrap()
+    let paths = doc.get("paths").unwrap()
+    let header = paths.get("/edition").unwrap().get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
+    let fields = paths.get(r"/items/{id}").unwrap().get("get").unwrap().get("parameters").unwrap()
+    let cookie = fields.at(1).unwrap()
+    if header.get("in").unwrap().as_str().unwrap() != "header" || header.get("name").unwrap().as_str().unwrap() != "X-Edition" || !header.get("required").unwrap().as_bool().unwrap() {
+        return 5
+    }
+    if fields.at(0).unwrap().get("in").unwrap().as_str().unwrap() != "path" || cookie.get("in").unwrap().as_str().unwrap() != "cookie" || cookie.get("name").unwrap().as_str().unwrap() != "theme" || cookie.get("required").unwrap().as_bool().unwrap() {
+        return 6
+    }
+    0
+}

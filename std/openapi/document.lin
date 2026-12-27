@@ -302,7 +302,7 @@ impl Document {
 
     pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
-        if transport.source != .Path && transport.source != .Query && transport.source != .PathQuery {
+        if !transport.source.has_named_parameter() && transport.source != .Path {
             return .Err(.InvalidState)
         }
         defer var bytes = String.new()
@@ -310,7 +310,7 @@ impl Document {
         I.describe_parameter(&encoder, &bytes)?
         &encoder.finish[mem.Oom]()?
         defer let input = json.parse(bytes.view())?
-        if transport.source == .PathQuery {
+        if transport.source.has_capture() && transport.source.has_named_parameter() {
             let schemas = input.elements() else {
                 return .Err(.InvalidState)
             }
@@ -511,34 +511,39 @@ fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, name: Str,
 
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: writer) {
     let transport = copy(operation.transport)
-    if transport.source == .Path || transport.source == .Query || transport.source == .PathQuery || transport.source == .PathBody {
+    if transport.source.has_capture() || transport.source.has_named_parameter() {
         &encoder.key(&writer, "parameters")?
         &encoder.begin_array(&writer)?
-        if transport.source != .Query {
+        if transport.source.has_capture() {
             let (_, capture) = transport.path.split_once(r"{") else {
                 return .Err(.InvalidState)
             }
             let (name, _) = capture.split_once(r"}") else {
                 return .Err(.InvalidState)
             }
-            let schema = if transport.source == .PathQuery || transport.source == .PathBody {
+            let schema = if transport.source != .Path {
                 operation.input.at(0).unwrap()
             } else {
                 borrow operation.input
             }
             parameter_entry(&encoder, &writer, name, "path", true, schema)?
         }
-        if transport.source == .Query || transport.source == .PathQuery {
-            let schema = if transport.source == .PathQuery {
+        if transport.source.has_named_parameter() {
+            let schema = if transport.source.has_capture() {
                 operation.input.at(1).unwrap()
             } else {
                 borrow operation.input
             }
-            parameter_entry(&encoder, &writer, copy(transport.query_name).unwrap(), "query", transport.required, schema)?
+            let (name, location) = match read transport.field {
+                Some(Header(name)) => (copy(name), "header"),
+                Some(Cookie(name)) => (copy(name), "cookie"),
+                None => (copy(transport.query_name).unwrap(), "query"),
+            }
+            parameter_entry(&encoder, &writer, name, location, transport.required, schema)?
         }
         &encoder.end_array(&writer)?
     }
-    if transport.source == .Body || transport.source == .PathBody {
+    if transport.source.has_body() {
         &encoder.key(&writer, "requestBody")?
         &encoder.begin_object(&writer)?
         &encoder.key(&writer, "required")?

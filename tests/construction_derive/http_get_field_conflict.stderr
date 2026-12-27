@@ -1,0 +1,5 @@
+error[T-Derive]: a GET argument cannot bind both a header and a cookie
+ --> tests/construction_derive/http_get_field_conflict.lin:6:8
+  |
+6 |     fn edition(number: UInt64) -> UInt64
+  |        ^^^^^^^ select one source

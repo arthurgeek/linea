@@ -1978,6 +1978,31 @@ factory passed to `http.serve` return `http.with_state(counter, router)`.
 Each handler owns its own state. Use shared storage when all connections
 need to see the same updates.
 
+For a GET, use `header` or `cookie` to name a value outside the URL.
+This contract binds the required edition number from an HTTP header and
+the optional theme from a cookie.
+
+```linea
+import std.http
+import std.openapi
+
+@derive(http.Api, openapi.Describe)
+pub trait Catalog {
+    @http.get(path: "/edition", header: "X-Edition")
+    fn edition(number: UInt64) -> UInt64
+
+    @http.get(path: r"/items/{id}", cookie: "theme")
+    fn item(id: UInt64, theme: Option[Str]) -> UInt64
+}
+```
+
+The generated client sends `X-Edition: 42` for `edition(42)`. A call with
+`(7, .Some("a+b c"))` for `item` sends `Cookie: theme=a%2Bb%20c`.
+The reverse URL is `/items/7` in either case. The client omits the cookie
+for `.None`. The server reports 400 for a missing or invalid edition.
+OpenAPI lists the sources as `header` and `cookie` and marks only the
+edition and path values as required.
+
 For a POST, PUT or PATCH with two arguments, the first matches the
 captured path segment and the second is the JSON body. In the meter
 example, `PATCH /scale/2` with the JSON number `1` multiplies the total

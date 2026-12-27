@@ -1205,6 +1205,11 @@ segment and the second names the query value. The generated client accepts
 a tuple in signature order. The router uses the ordinary parameter decoders
 and OpenAPI describes each parameter independently.
 
+On `@http.get`, `header: "X-Edition"` or `cookie: "theme"` binds the
+last argument to that field. With two arguments, the first names the
+path capture. Missing optional fields are omitted by the client. Cookie
+values use percent encoding. These fields stay out of reverse URLs.
+
 Use `@http.put` and `@http.patch` for a JSON body and `@http.delete` for
 a path value. The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to

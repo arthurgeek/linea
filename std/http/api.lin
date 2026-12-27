@@ -62,11 +62,14 @@ pub trait Procedure {
     fn status(failure: Self.Failure) -> Status where carries()
 }
 
-/// A literal GET, a typed path value, or a path value followed by a query.
+/// A GET may bind a named header or cookie, alone or after a path capture.
+/// Without either, a second argument is a query value.
 @annotation(component)
-pub fn get(path: Str, status: UInt16 = 200) {
+pub fn get(path: Str, status: UInt16 = 200, header: Str = "", cookie: Str = "") {
     let _ = borrow path
     let _ = borrow status
+    let _ = borrow header
+    let _ = borrow cookie
 }
 
 /// A GET with one named query parameter. The signature supplies the name.
@@ -202,31 +205,31 @@ impl[I, O] JsonTransform for ApiMethod[I, O] {
 // A trait's implementation supplies the handler directly. The endpoint owns
 // only the callable and finishes serialization before releasing its argument.
 @(copyable, derive(Release))
-struct PathQueryToJson[A, B, O] {
+struct PathParameterToJson[A, B, O] {
     handler: fn(key: A, filter: B) -> O where carries(key, filter),
-    query_name: Str,
-    success: Status,
+    operation: OperationInfo,
 }
 
-impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release] Endpoint[S, P] for PathQueryToJson[A, B, O] {
+impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release] Endpoint[S, P] for PathParameterToJson[A, B, O] {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
         let _ = borrow body
         defer let key: A = parameter_input(request, .None)?
-        defer let filter: B = parameter_input(request, .Some(copy(self.query_name)))?
+        defer let cookie = incoming_cookie(request, self.operation)?
+        defer let filter: B = operation_input(request, self.operation, borrow cookie)?
         defer let output = (self.handler)(key, filter)
-        output.respond(request, self.success)
+        output.respond(request, self.operation.success.as_status())
     }
 }
 
 pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release](inout router: ServiceRouter, info: OperationInfo, handler: fn(key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, info, handler) {
-    let name = copy(info.query_name) else {
+    if info.source != .PathQuery && info.source != .PathField {
         return .Err(.InvalidPattern)
     }
     defer let pattern = fmt.render_owned("GET {info.path}") else |failure| {
         return .Err(.Allocation(failure))
     }
-    Router.route(&router, pattern.view(), PathQueryToJson[A, B, O] { handler = copy(handler), query_name = name, success = info.success.as_status() })
+    Router.route(&router, pattern.view(), PathParameterToJson[A, B, O] { handler = copy(handler), operation = copy(info) })
 }
 
 pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + Release](inout router: ServiceRouter, info: OperationInfo, sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
@@ -240,6 +243,54 @@ pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Han
             defer let item = read_json_body[mem.SystemAllocator, B](request, &body)?
             defer let output = handler(key, item)
             output.respond(request, status)
+        },
+    )
+}
+
+// Hold decoded cookie storage across parsing, the handler call and response
+// serialization. The parsed value may itself borrow the decoded text.
+fn incoming_cookie[P: Allocator](request: Request[P], info: OperationInfo) -> Result[Option[String[mem.Handle[P]]], Error[P]] where carries(.Ok.Some: request) {
+    match read info.field {
+        Some(Cookie(name)) => .Ok(request.cookie(name)?),
+        _ => .Ok(.None),
+    }
+}
+
+fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[I, Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
+    let binding = copy(info.field) else {
+        return parameter_input(request, info.query_name)
+    }
+    let value: Option[Str] = match read binding {
+        Header(name) => request.header(name),
+        Cookie(_) => match read *cookie {
+            Some(text) => .Some(text.view()),
+            None => .None,
+        },
+    }
+    let text = value else {
+        let absent: Option[I] = ParamValue.missing()
+        let input = absent else {
+            return .Err(error(request, .BadRequest, "a required header or cookie is missing"))
+        }
+        return .Ok(input)
+    }
+    let parsed: I = ParamValue.from_param(text) else |_| {
+        return .Err(error(request, .BadRequest, "invalid header or cookie value"))
+    }
+    .Ok(parsed)
+}
+
+pub fn register_field[I: ParamValue + Release, O: ApiResponse + Release](inout router: ServiceRouter, sink operation: OperationInfo, sink handler: fn(input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    defer let pattern = operation_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            let _ = borrow state
+            let _ = borrow body
+            defer let cookie = incoming_cookie(request, operation)?
+            defer let input: I = operation_input(request, operation, borrow cookie)?
+            defer let output = handler(input)
+            output.respond(request, operation.success.as_status())
         },
     )
 }
@@ -363,6 +414,28 @@ pub enum InputSource {
     PathBody,
     Query,
     Body,
+    Field,
+    PathField,
+}
+
+impl InputSource {
+    pub fn has_capture(self: Self) -> Bool {
+        self == .Path || self == .PathQuery || self == .PathBody || self == .PathField
+    }
+
+    pub fn has_named_parameter(self: Self) -> Bool {
+        self == .Query || self == .PathQuery || self == .Field || self == .PathField
+    }
+
+    pub fn has_body(self: Self) -> Bool {
+        self == .Body || self == .PathBody
+    }
+}
+
+@(copyable, derive(Release))
+pub enum FieldBinding {
+    Header(Str),
+    Cookie(Str),
 }
 
 /// The public transport descriptor is independent of documentation formats.
@@ -373,13 +446,14 @@ pub struct OperationInfo {
     source: InputSource,
     path: Str,
     query_name: Option[Str],
+    field: Option[FieldBinding],
     required: Bool,
 }
 
 // Dynamic constructors use the router's grammar before a descriptor can
 // reach a request, a reverse target or a document.
 fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
-    if info.source == .Body || info.source == .PathBody {
+    if info.source.has_body() {
         if info.method != .Post && info.method != .Put && info.method != .Patch {
             return .Err(.InvalidPattern)
         }
@@ -392,12 +466,22 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
     }
     let parsed = parse_pattern(path, mem.system(), single_capture: true)?
     let count = capture_count(parsed.path)
-    if info.source == .Path || info.source == .PathQuery || info.source == .PathBody {
+    if info.source.has_capture() {
         if count != 1 || path.find(r"...}").is_some() {
             return .Err(.InvalidPattern)
         }
     } else if count != 0 {
         return .Err(.InvalidPattern)
+    }
+    if info.field.is_some() {
+        let valid = match read info.field {
+            Some(Header(name)) => is_token(name) && !is_framing_header(name) && !name.equals_ascii_folded("Cookie") && !name.equals_ascii_folded("Content-Type") && !name.equals_ascii_folded("Authorization") && !name.equals_ascii_folded("Accept"),
+            Some(Cookie(name)) => is_token(name),
+            None => false,
+        }
+        if !valid {
+            return .Err(.InvalidPattern)
+        }
     }
     if info.query_name.is_some() && copy(info.query_name).unwrap().length() == 0 {
         return .Err(.InvalidPattern)
@@ -427,7 +511,7 @@ fn empty_request(origin: Origin, info: OperationInfo, _input: ()) -> Result[Clie
 }
 
 pub fn bind_empty[O](path: Str, status: SuccessCode = SuccessCode(200)) -> ClientMethod[(), O] where carries(path) {
-    let info = OperationInfo { method = .Get, success = copy(status), source = .Empty, path = copy(path), query_name = .None, required = false }
+    let info = OperationInfo { method = .Get, success = copy(status), source = .Empty, path = copy(path), query_name = .None, field = .None, required = false }
     .{ info = copy(info), validation = validate_operation(info), reverse = literal_target[()], build = empty_request }
 }
 
@@ -457,9 +541,52 @@ pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O](path: Str, q
         },
         path = copy(path),
         query_name = copy(query_name),
+        field = .None,
         required = query_name.is_none() || absent.is_none(),
     }
     .{ info = copy(info), validation = validate_operation(info), reverse = get_target[I], build = get_request[I] }
+}
+
+fn with_field[I: ParamValue + ParamText + Equatable + Release](sink request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    defer let absent: Option[I] = ParamValue.missing()
+    if match read absent { Some(value) => value == input, None => false } {
+        return .Ok(request)
+    }
+    defer request.release()
+    defer let value = canonical_parameter(input)?
+    let binding = copy(info.field) else {
+        return .Err(.InvalidRequest)
+    }
+    match read binding {
+        Header(name) => {
+            if trim_optional_whitespace(value.view()) != value.view() {
+                return .Err(.InvalidRequest)
+            }
+            request.with_header(name, value.view())
+        },
+        Cookie(name) => request.with_header("Cookie", "{name}={percent_encoded(value.view())}"),
+    }
+}
+
+fn field_request[I: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    with_field(ClientRequest.new("GET", "{origin}{info.path}")?, info, input)
+}
+
+fn path_field_request[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    defer let target = scalar_target(info.path, input.0)?
+    with_field(ClientRequest.new("GET", "{origin}{target.view()}")?, info, input.1)
+}
+
+pub fn bind_field[I: ParamValue + ParamText + Equatable + Release, O](path: Str, field: FieldBinding, status: SuccessCode) -> ClientMethod[I, O] where carries(path, field) {
+    defer let absent: Option[I] = ParamValue.missing()
+    let info = OperationInfo { method = .Get, success = copy(status), source = .Field, path = copy(path), query_name = .None, field = .Some(copy(field)), required = absent.is_none() }
+    .{ info = copy(info), validation = validate_operation(info), reverse = literal_target[I], build = field_request[I] }
+}
+
+pub fn bind_path_field[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O](path: Str, field: FieldBinding, status: SuccessCode) -> ClientMethod[(A, B), O] where carries(path, field) {
+    defer let absent: Option[B] = ParamValue.missing()
+    let info = OperationInfo { method = .Get, success = copy(status), source = .PathField, path = copy(path), query_name = .None, field = .Some(copy(field)), required = absent.is_none() }
+    .{ info = copy(info), validation = validate_operation(info), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
 }
 
 fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
@@ -477,23 +604,24 @@ fn path_query_request[A: ParamValue + ParamText + Equatable + Release, B: ParamV
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O](path: Str, query_name: Str, status: SuccessCode = SuccessCode(200)) -> ClientMethod[(A, B), O] where carries(path, query_name) {
     defer let absent: Option[B] = ParamValue.missing()
-    let info = OperationInfo { method = .Get, success = copy(status), source = .PathQuery, path = copy(path), query_name = .Some(copy(query_name)), required = absent.is_none() }
+    let info = OperationInfo { method = .Get, success = copy(status), source = .PathQuery, path = copy(path), query_name = .Some(copy(query_name)), field = .None, required = absent.is_none() }
     .{ info = copy(info), validation = validate_operation(info), reverse = path_query_target[A, B], build = path_query_request[A, B] }
 }
 
-/// Update one resource selected by a path capture with a JSON entity.
-fn path_body_target[A: ParamValue + ParamText + Equatable + Release, B](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+/// The second argument of a header, cookie or body binding is private
+/// to the request. Reverse URLs only use the captured value.
+fn paired_path_target[A: ParamValue + ParamText + Equatable + Release, B](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
     scalar_target(info.path, input.0)
 }
 
 fn path_body_request[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let target = path_body_target(info, input)?
+    defer let target = paired_path_target(info, input)?
     ClientRequest.new(info.method.token(), "{origin}{target.view()}")?.with_json(input.1)
 }
 
 pub fn bind_path_body[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode, O](path: Str, status: SuccessCode = SuccessCode(200), verb: Method = .Post) -> ClientMethod[(A, B), O] where carries(path) {
-    let info = OperationInfo { method = verb, success = copy(status), source = .PathBody, path = copy(path), query_name = .None, required = true }
-    .{ info = copy(info), validation = validate_operation(info), reverse = path_body_target[A, B], build = path_body_request[A, B] }
+    let info = OperationInfo { method = verb, success = copy(status), source = .PathBody, path = copy(path), query_name = .None, field = .None, required = true }
+    .{ info = copy(info), validation = validate_operation(info), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
 }
 
 pub fn post_method[I: json_format.Encode, O](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
@@ -502,7 +630,7 @@ pub fn post_method[I: json_format.Encode, O](path: Str, handler: fn(input: I) ->
 }
 
 pub fn bind_post[I: json_format.Encode, O](path: Str, status: SuccessCode = SuccessCode(200), verb: Method = .Post) -> ClientMethod[I, O] where carries(path) {
-    let info = OperationInfo { method = verb, success = copy(status), source = .Body, path = copy(path), query_name = .None, required = true }
+    let info = OperationInfo { method = verb, success = copy(status), source = .Body, path = copy(path), query_name = .None, field = .None, required = true }
     .{ info = copy(info), validation = validate_operation(info), reverse = literal_target[I], build = post_request[I] }
 }
 
@@ -597,7 +725,16 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                 )
             }
             method.require(method.parameter_count == 1 || (method.has_annotation(get) && method.parameter_count <= 2) || (method.parameter_count == 2 && (method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch))), "this operation needs one parameter", "use one argument, an empty GET, or a path followed by a query or JSON body")
-            if method.has_annotation(get) && method.parameter_count == 0 {
+            if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
+                method.require(method.parameter_count != 0, "a named HTTP field needs an argument", "supply a value for the header or cookie")
+                method.require(!method.has_annotation(get, "header") || !method.has_annotation(get, "cookie"), "a GET argument cannot bind both a header and a cookie", "select one source")
+                if method.has_annotation(get, "header") {
+                    method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use a nonempty header name", minimum: 1, forbid: "\0 \t\r\n:")
+                } else {
+                    method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use a nonempty cookie name", minimum: 1, forbid: "\0 \t\r\n;=")
+                }
+            }
+            if method.has_annotation(get) && (method.parameter_count == 0 || (method.parameter_count == 1 && (method.has_annotation(get, "header") || method.has_annotation(get, "cookie")))) {
                 method.require_text(
                     method.annotation(get, "path"),
                     "a GET without arguments needs a literal path",
@@ -738,6 +875,17 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
             |method| {
                 let operation = if method.parameter_count == 0 {
                     bind_empty[method.Type](method.annotation(get, "path"), status: SuccessCode(method.annotation(get, "status")))
+                } else if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
+                    let field: FieldBinding = if method.has_annotation(get, "header") {
+                        .Header(method.annotation(get, "header"))
+                    } else {
+                        .Cookie(method.annotation(get, "cookie"))
+                    }
+                    if method.parameter_count == 2 {
+                        bind_path_field[method.Parameter[0], method.Parameter[1], method.Type](method.annotation(get, "path"), field, SuccessCode(method.annotation(get, "status")))
+                    } else {
+                        bind_field[method.Parameter[0], method.Type](method.annotation(get, "path"), field, SuccessCode(method.annotation(get, "status")))
+                    }
                 } else if method.has_annotation(get) && method.parameter_count == 2 {
                     var query_key: Str = ""
                     for parameter in method.parameters {
@@ -803,6 +951,8 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
                         register_path_query(&router, binding, method.implementation)?
                     } else if method.parameter_count == 2 {
                         register_path_body(&router, binding, method.implementation)?
+                    } else if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
+                        register_field(&router, binding, method.implementation)?
                     } else if method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) {
                         register_post(&router, binding.path, api_method(method.implementation), status: binding.success, verb: binding.method)?
                     } else {
