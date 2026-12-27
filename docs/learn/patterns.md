@@ -130,19 +130,28 @@ A handler that is a closure can keep state across connections, and
 
 ## Reading one input from a request
 
-An HTTP handler names each input as a parameter, and the router answers the
-request with the refusal when an input cannot be read. The [JSON echo
-server](../../examples/http-json-echo/main.lin) greets the name in its path:
+The [JSON echo server](../../examples/http-json-echo/main.lin) declares
+the path and its input together in the service trait. The router reads
+the name before calling the implementation and answers the request with
+the refusal if extraction fails.
 
 <!-- guide: excerpt examples/http-json-echo/main.lin -->
 ```linea
-// `http.Path[Str]` reads the route's only path value, `{name}`, which the
-// router has percent-decoded, and `.value` is the text.
-fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] {
-    ctx.logger.info("greeting", log.field("name", name.value))
-    // `http.json` encodes the greeting, escaping any quote in the name.
-    http.json(request, Greeting { hello = copy(name.value) })
-}
+    // `http.Path[Str]` reads the route's only path value, `{name}`, which the
+    // router has percent-decoded, and `.value` is the text.
+    @http.route(r"GET /greet/{name}")
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+```
+
+The implementation receives the decoded name and returns the greeting.
+
+<!-- guide: excerpt examples/http-json-echo/main.lin -->
+```linea
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        ctx.logger.info("greeting", log.field("name", name.value))
+        // `http.json` encodes the greeting, escaping any quote in the name.
+        http.json(request, Greeting { hello = copy(name.value) })
+    }
 ```
 
 `http.Path`, `http.Query`, `http.Json` and `http.Form` are the extractors the
