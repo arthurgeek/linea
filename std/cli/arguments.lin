@@ -1287,6 +1287,14 @@ template impl Arguments where reflect.target: struct {
                         "use Option for an optional positional",
                         at: component.default,
                     )
+                    if component.has_annotation(positional, "spelling") {
+                        component.require(
+                            component.annotation_count(positional, "spelling") > 0 && component.annotation_count(positional, "spelling") <= 2,
+                            "write a positional name as text or an all-or-nothing two-name list",
+                            "this positional group has unsupported cardinality",
+                            at: component.annotation(positional, "spelling"),
+                        )
+                    }
                     if component.annotation_count(positional) == 2 {
                         component.require(
                             component.optional,

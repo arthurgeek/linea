@@ -4472,6 +4472,21 @@ fn resolveInternal(
     // nothing, each by its keyword, with the help their report says instead.
     var undeclared_derive_targets: std.AutoHashMapUnmanaged(TokenId, []const u8) = .empty;
     defer undeclared_derive_targets.deinit(gpa);
+    // Read module constant annotations before initialisers, preserving the
+    // diagnostic order. Implementation members need their enclosing binders
+    // and are read after noteImplementations has indexed the expanded tree.
+    for (program.modules, 0..) |*m, i| {
+        if (resumed != null and m.library) continue;
+        try r.enter(.from(i));
+        for (m.decls.start..m.decls.end) |j| {
+            const d = DeclId.at(@intCast(j));
+            if (ast.declTag(d) == .constant and ast.memberOwner(d) == .none) {
+                r.generic = d;
+                defer r.generic = .none;
+                try r.useRef(ast.declReturnRef(d));
+            }
+        }
+    }
     // Resolve module constants once before any derive folds a metadata
     // value. Their scope is already complete, including qualified imports.
     // Function bodies still wait for the expanded program.
@@ -4482,7 +4497,7 @@ fn resolveInternal(
         for (m.decls.start..m.decls.end) |j| {
             const d = DeclId.at(@intCast(j));
             switch (ast.declTag(d)) {
-                .constant => try r.constantInitialiser(d),
+                .constant => if (ast.memberOwner(d) == .none) try r.constantInitialiser(d),
                 .struct_, .enum_, .newtype => {
                     const attached = ast.attachedDeriveTraitRange(d).len() != 0;
                     if (ast.declTag(d) == .newtype and !attached) continue;
@@ -4767,7 +4782,8 @@ fn resolveInternal(
             for (ast.declFields(d)) |f| try r.useRef(f.written);
             // A derived newtype's base was read before the derive expanded,
             // and a name it misses was reported then.
-            if (ast.declTag(d) != .newtype or ast.attachedDeriveTraitRange(d).len() == 0) try r.useRef(ast.declReturnRef(d));
+            const early_constant = d.index() < source_ast.declCount() and ast.declTag(d) == .constant and ast.memberOwner(d) == .none;
+            if (!early_constant and (ast.declTag(d) != .newtype or ast.attachedDeriveTraitRange(d).len() == 0)) try r.useRef(ast.declReturnRef(d));
             // What an implementation applied its head to. The arguments and
             // not the head itself: an implementation's parameters are written
             // there and nowhere else, so a head left unread leaves every one
@@ -4811,7 +4827,9 @@ fn resolveInternal(
         if (resumed != null and module.library) continue;
         try r.enter(.from(i));
         for (expanded.declsOf(.from(i))) |d| {
-            if (ast.declTag(d) == .traversal_) try r.constantInitialiser(d);
+            if (ast.declTag(d) == .traversal_ or (ast.declTag(d) == .constant and ast.memberOwner(d) != .none)) {
+                try r.constantInitialiser(d);
+            }
         }
     }
 
