@@ -8,6 +8,47 @@ const TokenId = @import("../lexer/token.zig").TokenId;
 const Sink = @import("../diagnostics/sink.zig").Sink;
 const Label = @import("../diagnostics/diagnostic.zig").Label;
 
+/// Reverse adjacency of structural names selected by a template. Edges are
+/// local to one product. Both searches include their starting field, so
+/// direct edges, cycles and longer paths have the same meaning.
+pub const FieldGraph = struct {
+    parents: std.AutoHashMapUnmanaged(TokenId, std.ArrayList(TokenId)) = .empty,
+
+    pub fn deinit(self: *FieldGraph, gpa: std.mem.Allocator) void {
+        var lists = self.parents.valueIterator();
+        while (lists.next()) |list| list.deinit(gpa);
+        self.parents.deinit(gpa);
+    }
+
+    pub fn add(self: *FieldGraph, gpa: std.mem.Allocator, source: TokenId, target: TokenId) !void {
+        const entry = try self.parents.getOrPut(gpa, target);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(gpa, source);
+    }
+
+    pub fn commonSource(self: *const FieldGraph, gpa: std.mem.Allocator, first: TokenId, second: TokenId) !bool {
+        if (first == second) return true;
+        if (!self.parents.contains(first) and !self.parents.contains(second)) return false;
+        var seen: std.AutoHashMapUnmanaged(TokenId, TokenId) = .empty;
+        defer seen.deinit(gpa);
+        var pending: std.ArrayList(TokenId) = .empty;
+        defer pending.deinit(gpa);
+        for ([_]TokenId{ first, second }) |start| {
+            try pending.append(gpa, start);
+            while (pending.pop()) |vertex| {
+                const visited = try seen.getOrPut(gpa, vertex);
+                if (visited.found_existing) {
+                    if (visited.value_ptr.* != start) return true;
+                    continue;
+                }
+                visited.value_ptr.* = start;
+                if (self.parents.get(vertex)) |parents| try pending.appendSlice(gpa, parents.items);
+            }
+        }
+        return false;
+    }
+};
+
 pub const Key = struct {
     target: node.DeclId,
     trait: node.DeclId,

@@ -15471,9 +15471,10 @@ const Resolver = struct {
             });
             return true;
         }
-        if (product and std.mem.eql(u8, name, "has_field")) {
+        const common_source = product and std.mem.eql(u8, name, "common_source");
+        if (common_source or (product and std.mem.eql(u8, name, "has_field"))) {
             const names = self.ast.callNames(id);
-            if (context.target_shape != .struct_ or call.args.len == 0 or call.args.len > 3 or self.ast.callMarked(id) or names[0] != .none) {
+            if (context.target_shape != .struct_ or call.args.len == 0 or call.args.len > 4 or self.ast.callMarked(id) or names[0] != .none) {
                 try self.reportReflection(id, "supply one reflected field name", "a product field lookup needs a name descriptor");
                 return true;
             }
@@ -15486,11 +15487,22 @@ const Resolver = struct {
                 try self.reportReflection(call.args[0], "write a component name or annotation name", "a product field lookup must be decidable during expansion");
                 return true;
             }
-            const check: MetadataPlan = .{ .expression = id, .kind = .product_has_field, .annotation = descriptors[0].annotation };
-            if (call.args.len > 1) {
-                const mode = if (names[1] == .none) "" else self.ast.tokenText(names[1]);
-                const reverse = std.mem.eql(u8, mode, "via") and call.args.len == 3 and names[2] != .none and std.mem.eql(u8, self.ast.tokenText(names[2]), "key");
-                if (!reverse and (!std.mem.eql(u8, mode, "without") or call.args.len != 2)) {
+            const check: MetadataPlan = .{
+                .expression = id,
+                .kind = if (common_source) .product_common_source else .product_has_field,
+                .annotation = descriptors[0].annotation,
+            };
+            const via = call.args.len >= 3 and names[1] != .none and names[2] != .none and
+                std.mem.eql(u8, self.ast.tokenText(names[1]), "via") and std.mem.eql(u8, self.ast.tokenText(names[2]), "key");
+            if (common_source) {
+                if (!via or (call.args.len == 4 and (names[3] == .none or !std.mem.eql(u8, self.ast.tokenText(names[3]), "symmetric") or self.annotationSelectorToken(call.args[3]) == null))) {
+                    try self.reportReflection(id, "supply via: annotation and key: name, with an optional symmetric: name", "a common source needs a field relation");
+                    return true;
+                }
+                if (!try self.resolveSelectors(call.args[1..3])) return true;
+            } else if (call.args.len > 1) {
+                const without = call.args.len == 2 and names[1] != .none and std.mem.eql(u8, self.ast.tokenText(names[1]), "without");
+                if (!without and !(via and call.args.len == 3)) {
                     try self.reportReflection(id, "use without: annotation or via: annotation, key: name", "invalid field lookup filter");
                     return true;
                 }
@@ -15893,7 +15905,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

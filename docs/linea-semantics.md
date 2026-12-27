@@ -4151,6 +4151,13 @@ whether the named argument on that field refers back to the current field.
 Each marker or key selector also accepts a nonempty array of alternatives.
 An exclusion rejects any matching marker. A reverse lookup succeeds for
 any matching marker and key. It does not consume the other field's metadata.
+A component can ask `reflect.product.common_source(name, via: marker,
+key: "link")` whether some field reaches both the current field and the
+named field. The selected structural names give directed links among the
+product's fields. Every field reaches itself. A `symmetric:` key makes
+links selected by that key bidirectional. The check follows each link at
+most once per search, including on cycles, and leaves consumption to the
+field that declares each link.
 The product itself may use `reflect.product.require` with a product
 annotation as the diagnostic anchor. Both the product and a component may
 use `require_text(value, message, label)` on an annotation argument.

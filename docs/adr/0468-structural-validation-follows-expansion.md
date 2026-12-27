@@ -71,6 +71,12 @@ to the field's own expansion. Text requirements can select one delimited
 span and restrict its boundaries or reject particular substrings. The
 library specifies these rules and their diagnostic text.
 
+A structural template can also select links between fields and ask
+whether two fields share a source. Links can be directed or symmetric.
+The query indexes incoming links once per reflected expression. Each
+search visits a field at most once per side and includes its start.
+The template decides which combinations are valid.
+
 ## Consequences
 
 The CLI library controls the static naming and relationship checks.
