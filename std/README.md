@@ -1142,9 +1142,14 @@ effective inclusive bounds and type witnesses. Each bound has a
 \`base_is[U]()\` queries distinguish a named wrapper from its underlying
 integer type. The textual expectation remains available for diagnostics.
 
-[Storage planning](../examples/storage_plan.lin) derives `http.Api` and
-`openapi.Describe` on a trait. Its typed companion exposes one client
-operation per method and builds a router from the same signatures. Use
+[Storage planning](../examples/storage_plan.lin) derives `http.Contract`,
+`http.Api` and `openapi.Describe` on a trait. `StorageContract` exposes
+one client operation per method. `StorageDescribe` generates the document
+from those operations. Both work without a server implementation.
+`StorageApi[Disk]` binds a concrete implementation to the same routes.
+Either `http.Api` or `openapi.Describe` also requests the shared contract
+automatically. A zero-argument `@http.get` uses a literal path and a unit
+client input. Its OpenAPI operation has no parameters or request body. Use
 `http.serve_api` with a `http.Docs` value to publish a rendered document.
 The optional `openapi.scalar` helper serves a caller-supplied local browser
 bundle at the default documentation paths. Applications can also supply

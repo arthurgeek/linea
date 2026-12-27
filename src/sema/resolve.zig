@@ -10415,6 +10415,13 @@ const Resolver = struct {
         };
     }
 
+    fn hasTemplateRequirement(ast: *const Ast, template: DeclId, kind: node.TemplateRequirement.Kind) bool {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == kind) return true;
+        }
+        return false;
+    }
+
     fn validateTemplateRequirements(self: *Resolver, template: DeclId) !void {
         const previous_generic = self.generic;
         defer self.generic = previous_generic;
@@ -10423,7 +10430,24 @@ const Resolver = struct {
         var seen_target = false;
         var seen_fallback = false;
         var seen_projection = false;
+        var seen_signature_only = false;
+        var seen_packed = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .packed_parameters) {
+                if (seen_packed or !hasTemplateRequirement(self.ast, template, .project)) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.parameters: packed` once with `reflect.project`", "packing applies to a signature projection");
+                }
+                seen_packed = true;
+                continue;
+            }
+            if (requirement.kind == .signature_only) {
+                const shape = StructuralTemplateKey.forTemplate(self.ast, .none, template).shape;
+                if (seen_signature_only or shape != .trait_) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.implementation: none` once on a trait template", "only a trait companion can omit its implementation");
+                }
+                seen_signature_only = true;
+                continue;
+            }
             if (requirement.kind == .project) {
                 const binding = self.namedHere(requirement.projection);
                 const shape = StructuralTemplateKey.forTemplate(self.ast, .none, template).shape;
@@ -11715,6 +11739,100 @@ const Resolver = struct {
         }
     }
 
+    const CompanionRequest = struct {
+        origin: node.DeriveTraitId,
+        trait: DeclId,
+        implicit: bool = false,
+    };
+
+    fn companionDependency(self: *const Resolver, projection: reflection.MetadataPlan) bool {
+        return projection.kind == .projected and projection.product and projection.signature_only and
+            self.ast.declTypeParams(projection.type_head).len == 0;
+    }
+
+    // Expand each signature-only dependency before its consumers. The
+    // original derive supplies the diagnostic location for implicit entries.
+    // Explicit duplicates still go through ordinary duplicate checking.
+    fn companionRequests(self: *Resolver, plans: *const TemplatePlans, range: node.DeriveTraitRange, ordered: *std.ArrayList(CompanionRequest)) !void {
+        const Node = struct {
+            request: CompanionRequest,
+            pending: usize = 0,
+            consumers: std.ArrayList(usize) = .empty,
+        };
+        var nodes: std.ArrayList(Node) = .empty;
+        defer {
+            for (nodes.items) |*item| item.consumers.deinit(self.gpa);
+            nodes.deinit(self.gpa);
+        }
+        var index: std.AutoHashMapUnmanaged(DeclId, usize) = .empty;
+        defer index.deinit(self.gpa);
+        for (range.start..range.end) |i| {
+            const origin = node.DeriveTraitId.at(@intCast(i));
+            const entry = self.ast.deriveTrait(origin);
+            const trait = self.declReachedBy(entry.ref.name);
+            if (trait != .none and entry.clause.kind == .inferred and entry.ref.args.len() == 0) {
+                const slot = try index.getOrPut(self.gpa, trait);
+                if (!slot.found_existing) slot.value_ptr.* = nodes.items.len;
+            }
+            try nodes.append(self.gpa, .{ .request = .{ .origin = origin, .trait = trait } });
+        }
+        var at: usize = 0;
+        while (at < nodes.items.len) : (at += 1) {
+            const request = nodes.items[at].request;
+            const entry = self.ast.deriveTrait(request.origin);
+            if (request.trait == .none or entry.clause.kind != .inferred or entry.ref.args.len() != 0) continue;
+            const plan = switch (plans.select(request.trait, .trait_)) {
+                .plan => |item| item,
+                else => continue,
+            };
+            if (!plan.valid) continue;
+            for (plan.reflection_members) |reflected| {
+                for (reflected.metadata) |projection| {
+                    if (!self.companionDependency(projection)) continue;
+                    const trait = projection.type_head;
+                    const slot = try index.getOrPut(self.gpa, trait);
+                    if (!slot.found_existing) {
+                        slot.value_ptr.* = nodes.items.len;
+                        try nodes.append(self.gpa, .{ .request = .{ .origin = request.origin, .trait = trait, .implicit = true } });
+                    }
+                    try nodes.items[slot.value_ptr.*].consumers.append(self.gpa, at);
+                    nodes.items[at].pending += 1;
+                }
+            }
+        }
+        var ready: std.ArrayList(usize) = .empty;
+        defer ready.deinit(self.gpa);
+        for (nodes.items, 0..) |item, i| {
+            if (item.pending == 0) try ready.append(self.gpa, i);
+        }
+        at = 0;
+        while (at < ready.items.len) : (at += 1) {
+            const item = nodes.items[ready.items[at]];
+            try ordered.append(self.gpa, item.request);
+            for (item.consumers.items) |dependent| {
+                nodes.items[dependent].pending -= 1;
+                if (nodes.items[dependent].pending == 0) try ready.append(self.gpa, dependent);
+            }
+        }
+        if (ready.items.len != nodes.items.len) {
+            for (nodes.items) |item| {
+                if (item.pending == 0) continue;
+                const token_at = self.ast.deriveTrait(item.request.origin).ref.name;
+                try self.sink.addError(.t_derive, self.ast.fileOf(token_at), self.ast.tokenSpan(token_at), "remove a companion projection", "these companion templates depend on each other");
+                break;
+            }
+        }
+    }
+
+    fn missingCompanion(self: *const Resolver, plan: *const TemplatePlan, generated: *const std.AutoHashMapUnmanaged(DeclId, void)) bool {
+        for (plan.reflection_members) |reflected| {
+            for (reflected.metadata) |projection| {
+                if (self.companionDependency(projection) and !generated.contains(projection.type_head)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Expands every derive request the program writes into generated
     /// declarations. A resumed run expands only the application's requests,
     /// after the library's generated declarations `resumed` already holds,
@@ -11883,8 +12001,16 @@ const Resolver = struct {
             var clause_item = TokenId.none;
             var clause_valid = true;
 
-            for (trait_range.start..trait_range.end) |trait_index| {
-                const derive_trait = node.DeriveTraitId.at(@intCast(trait_index));
+            var companions: std.ArrayList(CompanionRequest) = .empty;
+            defer companions.deinit(self.gpa);
+            var generated_companions: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
+            defer generated_companions.deinit(self.gpa);
+            const plan_companions = target_tag == .trait_ and !recovered;
+            if (plan_companions) try self.companionRequests(&template_plans, trait_range, &companions);
+            const count = if (plan_companions) companions.items.len else trait_range.len();
+            for (0..count) |request_index| {
+                const companion = if (plan_companions) companions.items[request_index] else null;
+                const derive_trait = if (companion) |item| item.origin else node.DeriveTraitId.at(@intCast(trait_range.start + request_index));
                 const entry = self.program.ast.deriveTrait(derive_trait);
                 const clause = entry.clause;
                 if (before_recovered_entry) |kept| self.sink.restore(kept);
@@ -11899,7 +12025,7 @@ const Resolver = struct {
                         (!application or try self.applicationNamesTarget(target, clause));
                 }
                 if (!clause_valid) continue;
-                const trait = self.declReachedBy(entry.ref.name);
+                const trait = if (companion) |item| item.trait else self.declReachedBy(entry.ref.name);
                 if (trait == .none) continue;
                 if (application) {
                     var names_parameter = false;
@@ -11929,6 +12055,7 @@ const Resolver = struct {
                     .absent => continue,
                 };
                 if (!template_plan.valid) continue;
+                if (plan_companions and self.missingCompanion(template_plan, &generated_companions)) continue;
                 if (entry.ref.args.len() != self.program.ast.declTypeParams(trait).len) {
                     try self.refuseUnsupportedDeriveEntry(entry.ref.name, "supply exactly the type arguments the trait declares");
                     continue;
@@ -12489,7 +12616,12 @@ const Resolver = struct {
                     try text.append(self.gpa, '\n');
                 }
                 if (imports.items.len > 0) try text.append(self.gpa, '\n');
+                const independent = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .signature_only);
                 if (target_tag == .trait_) {
+                    // Reading a signature is a use even when the companion
+                    // has no implementation constraint naming the trait.
+                    const key = hereKey(module, self.ast.tokenName(self.ast.declName(target)));
+                    if (self.here_named.get(key)) |binding| self.bindings.items[binding.index()].used = true;
                     const target_name = self.ast.tokenText(self.ast.declName(target));
                     const derived_name = self.ast.tokenText(self.ast.declName(trait));
                     const visibility: []const u8 = switch (self.ast.declVisibility(target)) {
@@ -12497,23 +12629,33 @@ const Resolver = struct {
                         .internal_ => "internal ",
                         else => "",
                     };
-                    try text.print(self.gpa, "{s}struct {s}{s}[phantom LineaImplementation: {s}] {{\n", .{ visibility, target_name, derived_name, target_name });
+                    try text.print(self.gpa, "{s}struct {s}{s}", .{ visibility, target_name, derived_name });
+                    if (!independent) try text.print(self.gpa, "[phantom LineaImplementation: {s}]", .{target_name});
+                    try text.appendSlice(self.gpa, " {\n");
                     for (self.ast.templateRequirements(template_plan.template)) |requirement| {
                         if (requirement.kind != .project) continue;
                         const projection = self.ast.tokenText(requirement.projection);
+                        const pack = hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
                         for (self.ast.declFields(target)) |field| {
                             try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
                             if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
                             try text.print(self.gpa, "{s}[", .{projection});
-                            for (self.ast.declParams(field.signature)) |parameter| {
-                                try text.print(self.gpa, "{s}, ", .{self.ast.writtenText(parameter.written)});
+                            const parameters = self.ast.declParams(field.signature);
+                            const tuple = pack and parameters.len != 1;
+                            if (tuple) try text.append(self.gpa, '(');
+                            for (parameters, 0..) |parameter, position| {
+                                if (position != 0) try text.appendSlice(self.gpa, ", ");
+                                try text.appendSlice(self.gpa, self.ast.writtenText(parameter.written));
                             }
+                            if (tuple) try text.append(self.gpa, ')');
+                            if (tuple or parameters.len != 0) try text.appendSlice(self.gpa, ", ");
                             const result = if (field.written.at == .none) "()" else self.ast.writtenText(field.written);
                             try text.print(self.gpa, "{s}],\n", .{result});
                         }
                     }
                     try text.appendSlice(self.gpa, "}\n");
-                    try text.print(self.gpa, "impl[LineaImplementation: {s}]", .{target_name});
+                    try text.appendSlice(self.gpa, "impl");
+                    if (!independent) try text.print(self.gpa, "[LineaImplementation: {s}]", .{target_name});
                 } else try text.appendSlice(self.gpa, "impl");
                 if (!application) try self.appendAttachedParameters(&text, target, &replacements);
                 // The binders follow the type's own parameters in the
@@ -12531,7 +12673,7 @@ const Resolver = struct {
                     try text.append(self.gpa, '[');
                     try text.appendSlice(self.gpa, template_arguments[0]);
                     try text.append(self.gpa, ']');
-                } else {
+                } else if (companion == null or !companion.?.implicit) {
                     try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
                 }
                 // The last trait of an item with a clause ends where the
@@ -12540,7 +12682,8 @@ const Resolver = struct {
                 try text.appendSlice(self.gpa, " for ");
                 switch (clause.kind) {
                     .inferred, .refused => if (target_tag == .trait_) {
-                        try text.print(self.gpa, "{s}{s}[LineaImplementation]", .{ self.ast.tokenText(self.ast.declName(target)), self.ast.tokenText(self.ast.declName(trait)) });
+                        try text.print(self.gpa, "{s}{s}", .{ self.ast.tokenText(self.ast.declName(target)), self.ast.tokenText(self.ast.declName(trait)) });
+                        if (!independent) try text.appendSlice(self.gpa, "[LineaImplementation]");
                     } else try self.appendAttachedTarget(&text, target, &replacements, derived_predicates.items),
                     .environment => {
                         var written_predicates: std.ArrayList(u8) = .empty;
@@ -12599,6 +12742,12 @@ const Resolver = struct {
                         checked_option_qualifier,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
+                            representable = false;
+                            break;
+                        },
+                        error.MissingParameter => {
+                            const name = rejection.?.field;
+                            try self.sink.addError(.t_reflection, self.ast.fileOf(name), self.ast.tokenSpan(name), "select a parameter present in this signature", "the reflected parameter index is out of range");
                             representable = false;
                             break;
                         },
@@ -12722,6 +12871,7 @@ const Resolver = struct {
                     continue;
                 };
 
+                if (plan_companions) try generated_companions.put(self.gpa, trait, {});
                 plans.appendAssumeCapacity(.{
                     .derive_trait = derive_trait,
                     .trait_token = entry.ref.name,
@@ -15559,20 +15709,28 @@ const Resolver = struct {
         else
             false;
         if (!product and !component) return false;
-        if (component and std.mem.eql(u8, name, "projected")) {
+        if ((component or product) and std.mem.eql(u8, name, "projected")) {
             if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[0]) != .name_ref or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none)
             {
                 try self.reportReflection(id, "supply the deriving trait and a companion value", "a projection selects a field of another trait companion");
                 return true;
             }
-            context.component_receiver = true;
-            try self.expr(receiver);
-            context.component_receiver = false;
+            if (component) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+            }
             const trait = try self.implTraitToken(self.ast.exprMain(call.args[0]));
             if (trait == .none) return true;
+            const projected = self.templates.get(.{ .trait = trait, .shape = .trait_ });
+            const independent = if (projected) |template| hasTemplateRequirement(self.ast, template, .signature_only) else false;
+            if (!independent and hasTemplateRequirement(self.ast, context.template, .signature_only)) {
+                try self.reportReflection(id, "project a signature-only companion", "this template has no implementation to supply");
+                return true;
+            }
             try self.expr(call.args[1]);
-            try context.metadata.append(self.gpa, .{ .expression = id, .kind = .projected, .type_head = trait });
+            try context.metadata.append(self.gpa, .{ .expression = id, .kind = .projected, .type_head = trait, .signature_only = independent, .product = product });
             return true;
         }
         if (component and (std.mem.eql(u8, name, "type_head_is") or std.mem.eql(u8, name, "argument_head_is"))) {
@@ -16031,7 +16189,7 @@ const Resolver = struct {
                 .parameter_count
             else if (std.mem.eql(u8, name, "parameter_name") and context.target_shape == .trait_)
                 .parameter_name
-            else if (std.mem.eql(u8, name, "implementation") and context.target_shape == .trait_)
+            else if (std.mem.eql(u8, name, "implementation") and context.target_shape == .trait_ and !hasTemplateRequirement(self.ast, context.template, .signature_only))
                 .component_implementation
             else if (std.mem.eql(u8, name, "ordinal"))
                 .component_ordinal
@@ -16130,7 +16288,13 @@ const Resolver = struct {
         const context = self.template_validation.?.reflection;
         const descriptor = context.active_loop.?;
         if (context.recipe_floor == null and !descriptor.typeOnly()) return false;
-        if (base.args.len() != 0 or ref.name == .none or !std.mem.eql(u8, self.ast.tokenText(ref.name), "Type") or ref.args.len() != 0) {
+        const parameter = context.target_shape == .trait_ and ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
+        const args = self.ast.typeArgs(ref.args);
+        const index = if (parameter and args.len == 1 and args[0].kind == .length_argument and self.ast.exprTag(args[0].length) == .int_literal)
+            reflection.decimalOrdinal(self.ast, args[0].length)
+        else
+            null;
+        if (base.args.len() != 0 or ref.name == .none or (index == null and (!std.mem.eql(u8, self.ast.tokenText(ref.name), "Type") or args.len != 0))) {
             context.valid = false;
             try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", switch (descriptor.kind) {
                 .product_components => "this is not a product component type",
@@ -16141,7 +16305,16 @@ const Resolver = struct {
         }
         self.bindings.items[descriptor.binder.index()].used = true;
         self.reached(base.name, descriptor.binder);
-        try context.component_types.append(self.gpa, .{ .tokens = .{ .start = ref.at, .end = TokenId.at(ref.name.index() + 1) }, .selection_base = context.selection_bases.contains(ref.at) });
+        var end = ref.name.index() + 1;
+        if (index != null) {
+            const span = self.ast.writtenWholeSpan(ref);
+            while (end < self.ast.tokenCount() and self.ast.tokenSpan(TokenId.at(end)).start < span.end) end += 1;
+        }
+        try context.component_types.append(self.gpa, .{
+            .tokens = .{ .start = ref.at, .end = TokenId.at(end) },
+            .selection_base = context.selection_bases.contains(ref.at),
+            .parameter = index,
+        });
         return true;
     }
 

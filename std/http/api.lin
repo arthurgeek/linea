@@ -14,7 +14,7 @@ pub trait Procedure {
     fn status(failure: Self.Failure) -> Status where carries()
 }
 
-/// One typed path value, decoded by the existing Path extractor.
+/// A literal GET with no input or a GET with one typed path value.
 @annotation(component)
 pub fn get(path: Str) {
     let _ = borrow path
@@ -161,6 +161,27 @@ impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for ParameterTo
     }
 }
 
+@(copyable, derive(Release))
+struct EmptyToJson[O] {
+    handler: fn() -> O where carries(),
+}
+
+impl[S, P: Allocator, O: json_format.Encode + Release] Endpoint[S, P] for EmptyToJson[O] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        defer let value = (self.handler)()
+        json(request, value)
+    }
+}
+
+pub fn register_empty[O: json_format.Encode + Release](inout router: ServiceRouter, path: Str, handler: fn() -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
+    defer let pattern = fmt.render_owned("GET {path}") else |failure| {
+        return .Err(.Allocation(failure))
+    }
+    Router.route(&router, pattern.view(), EmptyToJson[O] { handler = copy(handler) })
+}
+
 pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, path: Str, transform: F, query_name: Option[Str] = .None) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: json_format.Encode + Release, carries(), retains(router: router, transform, query_name) {
     defer let pattern = fmt.render_owned("GET {path}") else |failure| {
         return .Err(.Allocation(failure))
@@ -188,10 +209,19 @@ impl ClientResult for Str {
     type Value = String[mem.SystemAllocator]
 }
 
+@(copyable, derive(Release, Equatable))
+pub enum InputSource {
+    Empty,
+    Path,
+    Query,
+    Body,
+}
+
 /// The public transport descriptor is independent of documentation formats.
 @(copyable, derive(Release))
 pub struct OperationInfo {
     method: Method,
+    source: InputSource,
     path: Str,
     query_name: Option[Str],
     required: Bool,
@@ -206,7 +236,7 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
     }
     let parsed = parse_pattern(path, mem.system())?
     let count = capture_count(parsed.path)
-    if info.method == .Get && info.query_name.is_none() {
+    if info.source == .Path {
         if count != 1 || path.find(r"...}").is_some() {
             return .Err(.InvalidPattern)
         }
@@ -225,7 +255,24 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
 struct ClientMethod[I, phantom O] {
     info: OperationInfo,
     validation: Result[(), RouteError],
+    reverse: fn(path: Str, query_name: Option[Str], input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
     build: fn(origin: Origin, path: Str, query_name: Option[Str], input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries(),
+}
+
+fn literal_target[I](path: Str, _query_name: Option[Str], _input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    let target = fmt.render_owned("{path}") else |_| {
+        return .Err(.Allocation)
+    }
+    .Ok(target)
+}
+
+fn empty_request(origin: Origin, path: Str, _query_name: Option[Str], _input: ()) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    ClientRequest.new("GET", "{origin}{path}")
+}
+
+pub fn bind_empty[O](path: Str) -> ClientMethod[(), O] where carries(path) {
+    let info = OperationInfo { method = .Get, source = .Empty, path = copy(path), query_name = .None, required = false }
+    .{ info = copy(info), validation = validate_operation(info), reverse = literal_target[()], build = empty_request }
 }
 
 fn get_request[I: ParamValue + ParamText + Equatable + Release](origin: Origin, path: Str, query_name: Option[Str], input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
@@ -240,15 +287,33 @@ fn post_request[I: json_format.Encode](origin: Origin, path: Str, query_name: Op
 
 pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O](path: Str, handler: fn(input: I) -> O where carries(input), query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
     let _ = borrow handler
+    bind_get[I, O](path, query_name)
+}
+
+pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O](path: Str, query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
     defer let absent: Option[I] = ParamValue.missing()
-    let info = OperationInfo { method = .Get, path = copy(path), query_name = copy(query_name), required = query_name.is_none() || absent.is_none() }
-    .{ info = copy(info), validation = validate_operation(info), build = get_request[I] }
+    let info = OperationInfo {
+        method = .Get,
+        source = if query_name.is_none() {
+            .Path
+        } else {
+            .Query
+        },
+        path = copy(path),
+        query_name = copy(query_name),
+        required = query_name.is_none() || absent.is_none(),
+    }
+    .{ info = copy(info), validation = validate_operation(info), reverse = get_target[I], build = get_request[I] }
 }
 
 pub fn post_method[I: json_format.Encode, O](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
     let _ = borrow handler
-    let info = OperationInfo { method = .Post, path = copy(path), query_name = .None, required = true }
-    .{ info = copy(info), validation = validate_operation(info), build = post_request[I] }
+    bind_post[I, O](path)
+}
+
+pub fn bind_post[I: json_format.Encode, O](path: Str) -> ClientMethod[I, O] where carries(path) {
+    let info = OperationInfo { method = .Post, source = .Body, path = copy(path), query_name = .None, required = true }
+    .{ info = copy(info), validation = validate_operation(info), reverse = literal_target[I], build = post_request[I] }
 }
 
 impl[I, O] ClientMethod[I, O] {
@@ -265,18 +330,12 @@ impl[I, O] ClientMethod[I, O] {
     }
 }
 
-impl[I: ParamValue + ParamText + Equatable + Release, O] ClientMethod[I, O] {
+impl[I, O] ClientMethod[I, O] {
     pub fn target(self: Self, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
         if self.validation.is_err() {
             return .Err(.InvalidRequest)
         }
-        if self.info.method == .Post {
-            let literal = fmt.render_owned("{self.info.path}") else |_| {
-                return .Err(.Allocation)
-            }
-            return .Ok(literal)
-        }
-        get_target(self.info.path, self.info.query_name, input)
+        (self.reverse)(self.info.path, self.info.query_name, input)
     }
 }
 
@@ -289,7 +348,12 @@ impl[I, O: ClientResult] ClientMethod[I, O] {
     }
 }
 
-template impl Api where reflect.target: trait, reflect.project: ClientMethod {
+/// A client's typed operations depend only on the published signatures.
+pub trait Contract {
+    fn contract() -> Self
+}
+
+template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: packed {
     fn contract() -> Self {
         for method in reflect.product.components {
             method.require(
@@ -297,8 +361,18 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
                 "an operation needs exactly one HTTP binding",
                 "choose get, query or post",
             )
-            method.require(method.parameter_count == 1, "this operation needs one parameter", "declare a single path value or JSON body")
-            if method.has_annotation(get) {
+            method.require(method.parameter_count == 1 || (method.has_annotation(get) && method.parameter_count == 0), "this operation needs one parameter", "declare one path, query or body value, or a GET without arguments")
+            if method.has_annotation(get) && method.parameter_count == 0 {
+                method.require_text(
+                    method.annotation(get, "path"),
+                    "a GET without arguments needs a literal path",
+                    "use an absolute path without captures or a query string",
+                    prefix: "/",
+                    forbid: r"{} ?#",
+                    reject_parts: ["//", "\0"],
+                )
+                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read")
+            } else if method.has_annotation(get) {
                 method.require_text(
                     method.annotation(get, "path"),
                     "a GET operation needs one path parameter matching its method argument",
@@ -336,13 +410,29 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
         reflect.construct(
             reflect.product,
             |method| {
-                let operation = if method.has_annotation(get) {
-                    get_method(method.annotation(get, "path"), method.implementation)
+                let operation = if method.parameter_count == 0 {
+                    bind_empty[method.Type](method.annotation(get, "path"))
+                } else if method.has_annotation(get) {
+                    bind_get[method.Parameter[0], method.Type](method.annotation(get, "path"))
                 } else if method.has_annotation(query) {
-                    get_method(method.annotation(query, "path"), method.implementation, query_name: .Some(method.parameter_name))
+                    bind_get[method.Parameter[0], method.Type](method.annotation(query, "path"), query_name: .Some(method.parameter_name))
                 } else {
-                    post_method(method.annotation(post, "path"), method.implementation)
+                    bind_post[method.Parameter[0], method.Type](method.annotation(post, "path"))
                 }
+                operation
+            },
+            {},
+        )
+    }
+}
+
+template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: packed {
+    fn contract() -> Self {
+        let bindings = reflect.product.projected(Contract, Contract.contract())
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let operation = copy(method.projected(Contract, borrow bindings))
                 operation
             },
             {},
@@ -355,7 +445,9 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
             reflect.case => {
                 for method in reflect.components {
                     let binding = method.of(self).descriptor()?
-                    if method.has_annotation(post) {
+                    if method.parameter_count == 0 {
+                        register_empty(&router, binding.path, method.implementation)?
+                    } else if method.has_annotation(post) {
                         register_post(&router, binding.path, api_method(method.implementation))?
                     } else {
                         register_get(&router, binding.path, api_method(method.implementation), query_name: binding.query_name)?

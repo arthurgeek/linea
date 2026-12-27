@@ -1,0 +1,66 @@
+@copyable
+struct Signature[I, phantom O] {
+    input: I,
+}
+
+trait Inspect {
+    fn inspect() -> Self
+}
+
+template impl Inspect where
+    reflect.target: trait,
+    reflect.implementation: none,
+    reflect.project: Signature,
+    reflect.parameters: packed,
+{
+    fn inspect() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let entry = if method.parameter_count == 0 {
+                    Signature[(), method.Type] { input = () }
+                } else {
+                    let first: method.Parameter[0] = 7
+                    let second: method.Parameter[1] = "blue"
+                    Signature[(method.Parameter[0], method.Parameter[1]), method.Type] { input = (first, second) }
+                }
+                entry
+            },
+            {},
+        )
+    }
+}
+
+trait Count {
+    fn count(self: Self) -> UInt64
+}
+
+template impl Count where reflect.target: trait, reflect.implementation: none {
+    fn count(self: Self) -> UInt64 {
+        let _ = borrow self
+        let fields = reflect.product.projected(Inspect, Inspect.inspect())
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            let _entry = copy(method.projected(Inspect, borrow fields))
+            total += method.parameter_count
+        }
+        total
+    }
+}
+
+@derive(Count)
+trait Search {
+    fn ready() -> Bool
+
+    fn find(id: UInt64, color: Str) -> Str
+}
+
+fn main() -> UInt8 {
+    let inspect: SearchInspect = Inspect.inspect()
+    let (id, color) = copy(inspect.find.input)
+    let count: SearchCount = .{}
+    if id != 7 || color != "blue" || count.count() != 2 {
+        return 1
+    }
+    0
+}

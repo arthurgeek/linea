@@ -24,6 +24,7 @@ pub const RenderError = std.mem.Allocator.Error || error{
     MissingAnnotationValue,
     ComponentRequirementFailed,
     PayloadCaseValue,
+    MissingParameter,
 };
 
 pub const ReflectedCasePlan = struct {
@@ -135,6 +136,7 @@ pub const MetadataPlan = struct {
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
     type_head: DeclId = .none,
+    signature_only: bool = false,
     uniqueness: struct {
         group: token.TokenId = .none,
         prefix: ExprId = .none,
@@ -559,7 +561,11 @@ pub const ConstructionPlan = struct {
     first_annotation: ?AnnotationSelector = null,
 };
 
-pub const ComponentTypePlan = struct { tokens: token.TokenRange, selection_base: bool = false };
+pub const ComponentTypePlan = struct {
+    tokens: token.TokenRange,
+    selection_base: bool = false,
+    parameter: ?u32 = null,
+};
 
 pub const LocalRename = struct {
     at: token.TokenId,
@@ -942,7 +948,15 @@ const Renderer = struct {
                     const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
                     const plan = self.plan.component_types[operation.index];
                     if (plan.selection_base) try self.append("(");
-                    try self.appendCopied(self.component_types.text[at], state);
+                    if (plan.parameter) |index| {
+                        const field = try self.componentField(state);
+                        const parameters = self.ast.declParams(field.signature);
+                        if (index >= parameters.len) {
+                            self.rejection.* = .{ .field = field.name, .message = .none, .label = .none };
+                            return error.MissingParameter;
+                        }
+                        try self.appendCopied(self.ast.writtenText(parameters[index].written), state);
+                    } else try self.appendCopied(self.component_types.text[at], state);
                     if (plan.selection_base) try self.append(")");
                 },
                 .local => try self.renderLocal(self.plan.locals[operation.index], state),
@@ -1933,14 +1947,20 @@ const Renderer = struct {
                 try self.append("\"");
             },
             .projected => {
-                const subject = self.ast.exprSpan(self.ast.call(plan.expression).args[1]);
+                const value = self.ast.call(plan.expression).args[1];
+                const subject = self.ast.exprSpan(value);
                 try self.append("{ let projected: ");
+                if (self.ast.exprTag(self.ast.withoutGroups(value)) == .borrow) try self.append("borrow ");
                 try self.append(self.ast.tokenText(self.ast.declName(self.target)));
                 try self.append(self.ast.tokenText(self.ast.declName(plan.type_head)));
-                try self.append("[LineaImplementation] = ");
+                if (!plan.signature_only) try self.append("[LineaImplementation]");
+                try self.append(" = ");
                 try self.renderRange(subject.start, subject.end, state);
-                try self.append("; projected.");
-                try self.append(self.ast.tokenText((try self.componentField(state)).name));
+                try self.append("; projected");
+                if (!plan.product) {
+                    try self.append(".");
+                    try self.append(self.ast.tokenText((try self.componentField(state)).name));
+                }
                 try self.append(" }");
             },
             .component_implementation => {

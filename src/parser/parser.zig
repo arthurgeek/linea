@@ -5264,6 +5264,10 @@ const Parser = struct {
                 .target
             else if (std.mem.eql(u8, selector_text, "project"))
                 .project
+            else if (std.mem.eql(u8, selector_text, "implementation"))
+                .signature_only
+            else if (std.mem.eql(u8, selector_text, "parameters"))
+                .packed_parameters
             else blk: {
                 try self.reportAt(.s_name, selector, "expected `components`, `supertraits`, or `target`", "a template requirement names structural evidence");
                 break :blk .components;
@@ -5283,6 +5287,18 @@ const Parser = struct {
                     }
                 },
                 .project => projection = try self.expectName(.s_name, "expected a type name", "name a generic type for the projected signatures"),
+                .signature_only => {
+                    const mode = self.cursor.current();
+                    if (self.cursor.eat(.identifier) == null or !std.mem.eql(u8, self.cursor.textOf(mode), "none")) {
+                        try self.reportAt(.s_name, mode, "expected `none`", "a signature-only companion has no implementation parameter");
+                    }
+                },
+                .packed_parameters => {
+                    const mode = self.cursor.current();
+                    if (self.cursor.eat(.identifier) == null or !std.mem.eql(u8, self.cursor.textOf(mode), "packed")) {
+                        try self.reportAt(.s_name, mode, "expected `packed`", "pack the projected parameters into one type argument");
+                    }
+                },
                 .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),
                 .target => {
                     const shape = self.cursor.current();

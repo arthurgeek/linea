@@ -4,7 +4,7 @@ import std.html
 import std.json
 import std.mem
 
-pub use http.Api
+pub use http.Contract
 pub use http.post
 
 /// Use a local Scalar browser bundle. The configured paths are escaped
@@ -103,9 +103,17 @@ impl Document {
         &self.add_operation[O](name, description, transport, input)
     }
 
+    pub fn empty[O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+        let transport = method.descriptor()?
+        if transport.source != .Empty {
+            return .Err(.InvalidState)
+        }
+        &self.add_operation[O](name, description, transport, json.Value.null())
+    }
+
     pub fn parameter[I: http.ParamSchema, O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
-        if transport.method != .Get {
+        if transport.source != .Path && transport.source != .Query {
             return .Err(.InvalidState)
         }
         defer var bytes = String.new()
@@ -240,7 +248,7 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation) -> Result[(), Error] where carries(.Err: writer) {
     let query_name = copy(operation.transport.query_name)
     let path = copy(operation.transport.path)
-    if operation.transport.method == .Get {
+    if operation.transport.source == .Path || operation.transport.source == .Query {
         let name = if query_name.is_some() {
             copy(query_name).unwrap()
         } else {
@@ -268,7 +276,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         &encoder.value(&writer, operation.input)?
         &encoder.end_object(&writer)?
         &encoder.end_array(&writer)?
-    } else {
+    } else if operation.transport.source == .Body {
         &encoder.key(&writer, "requestBody")?
         &encoder.begin_object(&writer)?
         &encoder.key(&writer, "required")?
@@ -287,13 +295,16 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     .Ok(())
 }
 
-template impl Describe where reflect.target: trait {
+template impl Describe where reflect.target: trait, reflect.implementation: none {
     fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
+        let bindings = reflect.product.projected(Contract, Contract.contract())
         for method in reflect.product.components {
-            if method.has_annotation(post) {
-                &document.operation(method.name, method.documentation, method.projected(Api, Api.contract()))?
+            if method.parameter_count == 0 {
+                &document.empty(method.name, method.documentation, method.projected(Contract, borrow bindings))?
+            } else if method.has_annotation(post) {
+                &document.operation(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else {
-                &document.parameter(method.name, method.documentation, method.projected(Api, Api.contract()))?
+                &document.parameter(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             }
         }
         .Ok(())

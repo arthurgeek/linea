@@ -742,6 +742,8 @@ pub const TemplateRequirement = struct {
         components,
         discardable,
         derived_supertraits,
+        signature_only,
+        packed_parameters,
         project,
         target,
     };

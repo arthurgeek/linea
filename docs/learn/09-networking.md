@@ -1907,11 +1907,14 @@ export](../../examples/calendar-export/main.lin) does this.
 [Storage planning](../../examples/storage_plan.lin) uses one trait to describe
 a service that stores data in 4096-byte chunks. The operation names become
 the names a client calls and the operation IDs in the OpenAPI document.
-The methods of `Disk` implement the calculations.
+The methods of `Disk` implement the calculations. A client can use
+`StorageContract` and a documentation tool can use `StorageDescribe`
+with just the trait and its types. Only the server needs the implementation
+when it builds `StorageApi[Disk]`.
 
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea
-@derive(http.Api, openapi.Describe)
+@derive(http.Contract, http.Api, openapi.Describe)
 pub trait Storage {
     /// Capacity in bytes for a fixed number of chunks.
     @http.get(path: r"/chunks/{count}/capacity")
@@ -1942,7 +1945,7 @@ on `/chunks` share one path entry.
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea
 fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.Error] {
-    defer let spec = openapi.generate[StorageDescribe[Disk]](title: "Storage planning", version: "1.0.0")?
+    defer let spec = openapi.generate[StorageDescribe](title: "Storage planning", version: "1.0.0")?
     if yaml {
         return spec.yaml()
     }
@@ -1978,7 +1981,7 @@ through the router and checks the result.
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea
 test "the typed client targets the same query as the router" {
-    let api: StorageApi[Disk] = http.Api.contract()
+    let api: StorageContract = http.Contract.contract()
     defer let target = api.required.target(UInt64(4097)).unwrap()
     testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
     defer let spec = document().unwrap()

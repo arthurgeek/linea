@@ -3877,6 +3877,10 @@ with the source trait's visibility and a phantom parameter constrained by
 Its name is the concatenation of the two declaration names. A conflicting name
 is [N-Duplicate]. The companion contains no value of the implementation type.
 A trait derive must supply the template trait's own arguments as usual.
+A trait template may state `reflect.implementation: none` once to generate
+the companion without the phantom implementation parameter. In this case
+`CatalogInspect` requires only the signatures of `Catalog` and the template
+cannot use `component.implementation`.
 A trait template can state `reflect.project: Descriptor` to give the
 companion a field for each signature. The named struct belongs to the
 template's module. For a method `fn lookup(id: Id) -> Entry`, its field
@@ -3888,8 +3892,21 @@ and bounds. The template can construct this companion with
 projected field in declaration order. A method descriptor can also select
 `method.projected(Other, expression)` from a companion generated for
 `Other` on the same trait. The expression is checked against that companion
-with the same implementation parameter, and the selected field retains
-its declared type.
+with the same implementation parameter when one is required. A template
+without an implementation parameter can only project a companion that also
+omits it. `reflect.product.projected(Other, expression)` checks and returns
+the whole companion, so a template can bind it once before traversing the
+methods. A written `borrow` supplies a loan of the companion. The selected
+field retains its declared type.
+When a template projects a whole signature-only companion for a trait
+without type arguments, that companion is also derived. The dependency
+is shared across projections and an explicit request for the same companion.
+Diagnostics for an implicit dependency point at the requesting derive.
+With `reflect.parameters: packed`, a signature projection supplies two
+type arguments. The first is unit for no parameters, the written type
+for one parameter or the tuple of parameter types in declaration order
+for several. The second is the result type. Packing requires
+`reflect.project` and may be stated once.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function
@@ -4030,7 +4047,10 @@ associated types and projections. The descriptor's `name`, `ordinal`,
 is the written result type. `component.implementation` denotes the selected
 member of the companion's implementing type. A call or a conversion to a
 callable is checked against that signature, including its ownership contract.
-`component.parameter_count` counts the written parameters. For a unary
+`component.parameter_count` counts the written parameters.
+`component.Parameter[0]` names the first parameter's written type. The
+index is a zero-based decimal literal. An index outside a selected
+signature's parameters is [T-Reflection] at that signature. For a unary
 signature `component.parameter_name` is the declared parameter's name.
 A `require_text` check using `one_span` can supply `span_name` to compare
 the enclosed spelling against a literal, a reflected component name or a

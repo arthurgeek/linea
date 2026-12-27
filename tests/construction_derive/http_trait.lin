@@ -6,6 +6,9 @@ use http.Api
 
 @derive(http.Api, openapi.Describe)
 pub trait ArtifactCatalog {
+    @http.get(path: "/health")
+    fn health() -> Bool
+
     @http.get(path: r"/artifacts/{artifact_id}/checksum")
     fn checksum(artifact_id: Str) -> Str
 
@@ -22,6 +25,10 @@ pub trait ArtifactCatalog {
 struct Catalog {}
 
 impl ArtifactCatalog for Catalog {
+    fn health() -> Bool {
+        true
+    }
+
     fn checksum(artifact_id: Str) -> Str {
         let _ = borrow artifact_id
         "abc"
@@ -42,7 +49,7 @@ impl ArtifactCatalog for Catalog {
 
 // These calls also check the client-side ownership of a borrowed server result.
 fn _lookup(inout client: http.Client, origin: http.Origin, name: Str) -> UInt8 {
-    let service: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    let service: ArtifactCatalogContract = http.Contract.contract()
     defer let result = service.checksum.send(&client, origin, name, max_bytes: 128)
     if result.is_err() {
         return 1
@@ -52,13 +59,17 @@ fn _lookup(inout client: http.Client, origin: http.Origin, name: Str) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    defer let schema = openapi.generate[ArtifactCatalogDescribe[Catalog]](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
-    if schema.operations.length() != 4 || schema.operations[0].name != "checksum" {
+    defer let schema = openapi.generate[ArtifactCatalogDescribe](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
+    if schema.operations.length() != 5 || schema.operations[0].name != "health" {
         return 14
     }
     defer let document = schema.json().unwrap()
     defer let spec = json.parse(document.view()).unwrap()
     let paths = spec.get("paths").unwrap()
+    let health = paths.get("/health").unwrap().get("get").unwrap()
+    if health.get("parameters").is_some() || health.get("requestBody").is_some() || health.get("responses").is_none() {
+        return 15
+    }
     let operation = paths.get(r"/artifacts/{artifact_id}/size").unwrap().get("get").unwrap()
     if operation.get("operationId").unwrap().as_str().unwrap() != "size_bytes" {
         return 4
@@ -68,8 +79,12 @@ fn main() -> UInt8 {
     if parameter.get("in").unwrap().as_str().unwrap() != "query" || parameter.get("name").unwrap().as_str().unwrap() != "term" || collection.get("post").is_none() {
         return 10
     }
-    let service: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    let service: ArtifactCatalogContract = http.Contract.contract()
     let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let health_request = service.health.request(origin, ()).unwrap()
+    if health_request.url() != "https://example.test/health" || health_request.method() != "GET" {
+        return 16
+    }
     defer let request = service.size_bytes.request(origin, "a/b ?").unwrap()
     if request.url() != "https://example.test/artifacts/a%2Fb%20%3F/size" {
         return 6
@@ -86,8 +101,14 @@ fn main() -> UInt8 {
     if create.method() != "POST" || create.url() != "https://example.test/artifacts" {
         return 8
     }
-    defer var router = service.router().unwrap()
+    let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
+    defer let health_path = service.health.target(()).unwrap()
+    defer var ping = exchange.request("GET", health_path.view()).unwrap()
+    if &ping.send(&router).unwrap().text().unwrap() != "true" {
+        return 17
+    }
     openapi.publish(&router, document.view()).unwrap()
     defer var docs = exchange.request("GET", "/openapi.json").unwrap()
     let served = &docs.send(&router).unwrap()
