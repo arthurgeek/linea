@@ -320,7 +320,10 @@ impl[T] ArgumentMatches[T] {
         .Ok(value)
     }
 
-    fn inline_required[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, positional: Bool = false) -> Result[F, CliError] where carries(.Err: self, name) {
+    // Required and defaulted scalar fields use the same witness, ordered
+    // validation and commit. A defaulted option reads its stored typed
+    // default only when the caller did not supply the field.
+    fn inline_required[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str, positional: Bool = false, defaulted: Bool = false) -> Result[F, CliError] where carries(.Err: self, name) {
         self.admit_inline()?
         let kind = if positional {
             FieldKind.Positional
@@ -330,6 +333,11 @@ impl[T] ArgumentMatches[T] {
         let pending = &self.pending_deferred(name, kind, mem.type_identity[F](), policy: V.kind())?
         defer let value = if positional {
             (*self.matches).get_positional[F](name)?
+        } else if defaulted {
+            let stored = self.matches.typed_option_value[F](name)? else {
+                return .Err(.InvalidValue("defaulted option has no stored value"))
+            }
+            stored
         } else {
             (*self.matches).get[F](name)?
         }
@@ -355,32 +363,20 @@ impl[T] ArgumentMatches[T] {
         &self.inline_checked_value[F, RangeChoiceCheck](name, positional)
     }
 
-    fn inline_checked_default[F: ArgumentValue, V: InlineCheck[F]](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        self.admit_inline()?
-        let pending = &self.pending_deferred(name, .Option, mem.type_identity[F](), policy: V.kind())?
-        defer let value = self.matches.typed_option_value[F](name)? else {
-            return .Err(.InvalidValue("defaulted option has no stored value"))
-        }
-        self.validate_deferred[F, V](pending, value, name, .Option)?
-        &self.commit_deferred(pending)
-        self.decoded += 1
-        .Ok(value)
-    }
-
     pub fn inline_default[F: ArgumentValue](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        &self.inline_checked_default[F, PlainCheck](name)
+        &self.inline_required[F, PlainCheck](name, defaulted: true)
     }
 
     pub fn inline_choice_default[F: ArgumentValue + Choice + Equatable](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        &self.inline_checked_default[F, ChoiceCheck](name)
+        &self.inline_required[F, ChoiceCheck](name, defaulted: true)
     }
 
     pub fn inline_range_default[F: ArgumentValue + RangeValue](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        &self.inline_checked_default[F, RangeCheck](name)
+        &self.inline_required[F, RangeCheck](name, defaulted: true)
     }
 
     pub fn inline_range_choice_default[F: ArgumentValue + RangeValue + Choice](inout self: Self, name: Str) -> Result[F, CliError] where carries(.Err: self, name) {
-        &self.inline_checked_default[F, RangeChoiceCheck](name)
+        &self.inline_required[F, RangeChoiceCheck](name, defaulted: true)
     }
 
     pub fn inline_pair[F: InlinePositionalPair](inout self: Self, names: [Str; 2]) -> Result[F, CliError] where carries(.Err: self, names) {
