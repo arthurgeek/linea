@@ -13383,6 +13383,7 @@ fn checkCompletionOffers(
     passed_over: *std.EnumMap(Property, u32),
     display_path: []const u8,
     program: *const Program,
+    expanded: *const Ast,
     res: *const Resolution,
     typing: *const Typing,
     dots: *u32,
@@ -13432,7 +13433,7 @@ fn checkCompletionOffers(
         try res.visibleIn(gpa, sc, &visible);
         reachable.clearRetainingCapacity();
         for (visible.items) |b| {
-            const name = lsp_completion.nameOf(ast, res, b) orelse continue;
+            const name = lsp_completion.nameOf(expanded, res, b) orelse continue;
             try reachable.put(gpa, name, {});
         }
 
@@ -13440,6 +13441,7 @@ fn checkCompletionOffers(
         const offered = try lsp_completion.atOffset(
             gpa,
             program,
+            expanded,
             res,
             typing,
             &index,
@@ -13478,7 +13480,7 @@ fn checkCompletionOffers(
 
         for (visible.items) |p| {
             if (res.kindOf(p) != .parameter) continue;
-            const name = lsp_completion.nameOf(ast, res, p) orelse continue;
+            const name = lsp_completion.nameOf(expanded, res, p) orelse continue;
             const found = for (offered) |item| {
                 if (std.mem.eql(u8, item.label, name)) break true;
             } else false;
@@ -13526,6 +13528,7 @@ fn checkCompletionOffers(
         const offered = try lsp_completion.atOffset(
             gpa,
             program,
+            expanded,
             res,
             typing,
             &index,
@@ -13559,7 +13562,7 @@ fn checkCompletionOffers(
             const named = res.throughAlias(qualifier);
             const representation_sealed = named != resolve_mod.BindingId.none and
                 res.kindOf(named) == .declared_type and
-                typecheck_mod.representationSealed(ast, program, res.declaredBy(named), res.moduleOfFile(file));
+                typecheck_mod.representationSealed(expanded, program, res.declaredBy(named), res.moduleOfFile(file));
             for (holds.items) |written| switch (written) {
                 .member => |m| {
                     // What may stand here, which is not everything the
@@ -13568,7 +13571,7 @@ fn checkCompletionOffers(
                     // the server offers by, so this holds it to a rule rather
                     // than to a second reading of one.
                     if (!resolve_mod.standsWhereAValueBelongs(res.kindOf(m))) continue;
-                    const name = lsp_completion.nameOf(ast, res, m) orelse continue;
+                    const name = lsp_completion.nameOf(expanded, res, m) orelse continue;
                     try reachable.put(gpa, name, {});
                 },
                 .variant => |v| try (if (representation_sealed) &sealed else &reachable).put(gpa, ast.tokenText(v), {}),
@@ -13706,7 +13709,7 @@ test "integer property completion oracle checks intrinsic and declared namespace
         var properties: std.EnumMap(Property, u32) = .{};
         var passed_over: std.EnumMap(Property, u32) = .{};
         var dots: u32 = 0;
-        try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, &dots);
+        try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &dots);
         try testing.expectEqual(case.dots, dots);
         try testing.expectEqual(@as(usize, 0), failures.items.len);
     }
@@ -24296,6 +24299,7 @@ fn checkCase(
             &w.passed_over,
             display_path,
             &program,
+            &settled.expanded.ast,
             res,
             typing,
             &w.dots,

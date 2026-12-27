@@ -238,6 +238,7 @@ pub fn forPosition(
         .items = try atOffset(
             gpa,
             &checked.program,
+            &checked.semantics.expanded.ast,
             &checked.semantics.res,
             &checked.semantics.typing,
             &checked.cursors,
@@ -332,7 +333,8 @@ fn annotationCompletions(
 /// converting each of its points would read the file again for every one.
 pub fn atOffset(
     gpa: std.mem.Allocator,
-    program: *const program_mod.Program,
+    source: *const program_mod.Program,
+    expanded: *const Ast,
     res: *const Resolution,
     typing: *const Typing,
     cursors: *const positions.Index,
@@ -342,6 +344,13 @@ pub fn atOffset(
     from: ?Workspace,
     snippets: Snippets,
 ) ![]const Item {
+    // Cursor positions and module imports belong to the source. Bindings and
+    // receiver types may also name declarations appended during expansion.
+    // Use the same tree as the resolver for those IDs, retaining the authored
+    // module ranges so generated members never become cursor positions.
+    var view = source.*;
+    view.ast = expanded.*;
+    const program = &view;
     const ast = &program.ast;
     if (insideText(ast, file, offset)) return &.{};
     const in = res.moduleOfFile(file);
@@ -2398,6 +2407,7 @@ fn offeredReading(
     return atOffset(
         gpa,
         &checked.program,
+        &checked.semantics.expanded.ast,
         &checked.semantics.res,
         &checked.semantics.typing,
         &checked.cursors,
@@ -2481,6 +2491,29 @@ test "a point in a body is offered what the chain makes visible there" {
     try testing.expect(holds(in_main, "total"));
     try testing.expect(!holds(in_main, "a"));
     try testing.expect(!holds(in_main, "b"));
+}
+
+test "completion offers a generated companion beside authored declarations" {
+    const text =
+        \\trait Describe { fn name(self: Self) -> Str }
+        \\template impl Describe where reflect.target: trait {
+        \\    fn name(self: Self) -> Str { let _ = borrow self; "service" }
+        \\}
+        \\@derive(Describe)
+        \\trait Service { fn number() -> UInt8 }
+        \\struct Local {}
+        \\impl Service for Local { fn number() -> UInt8 { 1 } }
+        \\fn main() -> UInt8 {
+        \\    let service: ServiceDescribe[Local] = .{}
+        \\    if service.name() == "service" { 0 } else { 1 }
+        \\}
+    ;
+    const gpa = testing.allocator;
+    try expectChecks(gpa, text);
+    const labels = try offeredAt(gpa, text, std.mem.indexOf(u8, text, "service.name").?);
+    defer releaseAll(gpa, labels);
+    try testing.expect(holds(labels, "ServiceDescribe"));
+    try testing.expect(holds(labels, "Local"));
 }
 
 test "a length parameter in the editor is completed in its function" {
@@ -4102,7 +4135,7 @@ test "qualified completion preserves export order across modules sharing a leaf"
     defer checked.deinit();
 
     for (0..2) |_| {
-        const items = try atOffset(gpa, &checked.program, &checked.semantics.res, &checked.semantics.typing, &checked.cursors, checked.program.primaryFile(), @intCast(std.mem.indexOf(u8, text, "same").? + 2), .@"utf-16", .{ .query = query, .program = entry }, .unsupported);
+        const items = try atOffset(gpa, &checked.program, &checked.semantics.expanded.ast, &checked.semantics.res, &checked.semantics.typing, &checked.cursors, checked.program.primaryFile(), @intCast(std.mem.indexOf(u8, text, "same").? + 2), .@"utf-16", .{ .query = query, .program = entry }, .unsupported);
         defer free(gpa, items);
         try testing.expectEqual(@as(usize, 4), items.len);
         const labels = [_][]const u8{ "alpha", "same", "same", "zeta" };
@@ -4146,6 +4179,7 @@ test "a name nobody imported is called what it is called, and inserts what compi
     const items = try atOffset(
         gpa,
         &checked.program,
+        &checked.semantics.expanded.ast,
         &checked.semantics.res,
         &checked.semantics.typing,
         &checked.cursors,
@@ -4232,6 +4266,7 @@ test "a nested module completion carries a root-relative sibling import" {
     const items = try atOffset(
         gpa,
         &checked.program,
+        &checked.semantics.expanded.ast,
         &checked.semantics.res,
         &checked.semantics.typing,
         &checked.cursors,
@@ -4306,6 +4341,7 @@ test "a module a sibling file imported is offered here with the import this file
     const items = try atOffset(
         gpa,
         &checked.program,
+        &checked.semantics.expanded.ast,
         &checked.semantics.res,
         &checked.semantics.typing,
         &checked.cursors,
