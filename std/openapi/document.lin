@@ -1,8 +1,10 @@
+import std.collections
 import std.http
 import std.json
 import std.mem
 
 pub use http.Api
+pub use http.post
 
 /// Serve a local Scalar browser bundle alongside the default specification.
 /// The bundle is supplied by the application and served from the same origin.
@@ -28,6 +30,7 @@ pub enum Error {
     Encoding(@from json.EncodeError[mem.Oom]),
     Allocation(@from mem.Oom),
     Parsing(@from json.ParseError),
+    Route(@from http.RouteError),
     InvalidState,
 }
 
@@ -41,12 +44,21 @@ pub struct Operation {
     output: json.Value[mem.SystemAllocator],
 }
 
+@(copyable, derive(Release))
+struct PathGroup {
+    first: UInt64,
+    second: Option[UInt64],
+}
+
 @derive(Release)
 pub struct Document {
     title: Str,
     version: Str,
     description: Str,
     operations: Vec[Operation, mem.SystemAllocator],
+    names: collections.Map[Str, (), mem.SystemAllocator],
+    shapes: collections.Map[String[mem.SystemAllocator], UInt64, mem.SystemAllocator],
+    paths: Vec[PathGroup, mem.SystemAllocator],
 }
 
 /// An independently derived consumer of the HTTP companion.
@@ -68,7 +80,7 @@ fn wire_schema[T: json.Schema](direction: json.SchemaDirection) -> Result[json.V
 
 impl Document {
     pub fn new(title: Str, version: Str, description: Str = "") -> Self where carries(title, version, description) {
-        .{ title = copy(title), version = copy(version), description = copy(description), operations = Vec.new() }
+        .{ title = copy(title), version = copy(version), description = copy(description), operations = Vec.new(), names = collections.Map.new(), shapes = collections.Map.new(), paths = Vec.new() }
     }
 
     pub fn add[T: Describe](inout self: Self) -> Result[(), Error] where carries(), retains(self: self) {
@@ -76,18 +88,66 @@ impl Document {
     }
 
     pub fn operation[I: json.Schema, O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
-        let transport = method.descriptor()
-        for read existing in self.operations {
-            if existing.name == name || (existing.transport.path == transport.path && existing.transport.method == transport.method) {
+        let transport = method.descriptor()?
+        if transport.method != .Post {
+            return .Err(.InvalidState)
+        }
+        let input = wire_schema[I](.Input)?
+        &self.add_operation[O](name, description, transport, input)
+    }
+
+    pub fn parameter[I: http.ParamSchema, O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+        let transport = method.descriptor()?
+        if transport.method != .Get {
+            return .Err(.InvalidState)
+        }
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        I.describe_parameter(&encoder, &bytes)?
+        &encoder.finish[mem.Oom]()?
+        let input = json.parse(bytes.view())?
+        &self.add_operation[O](name, description, transport, input)
+    }
+
+    fn add_operation[O: json.Schema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input) {
+        defer input.release()
+        if self.names.get(name).is_some() {
+            return .Err(.InvalidState)
+        }
+        defer let shape = http.route_shape(transport.path)?
+        let index = self.operations.length()
+        let found = self.shapes.get(shape.view())
+        let group = if found.is_some() {
+            let slot = *found.unwrap()
+            let previous = borrow self.operations[self.paths[slot].first]
+            if previous.transport.path != transport.path || previous.transport.method == transport.method || self.paths[slot].second.is_some() {
                 return .Err(.InvalidState)
             }
+            slot
+        } else {
+            self.paths.length()
         }
-        defer let input = wire_schema[I](.Input)?
-        let output = wire_schema[O](.Output)?
+        defer let output = wire_schema[O](.Output)?
+        &self.operations.reserve(1)?
+        if group == self.paths.length() {
+            &self.paths.reserve(1)?
+        }
+        &self.names.insert(copy(name), ()).settled()?.release()
+        if group == self.paths.length() {
+            let inserted = &self.shapes.insert(shape, group).settled() else |reason| {
+                &self.names.remove(name).release()
+                return .Err(.Allocation(reason))
+            }
+            inserted.release()
+            &self.paths.push(PathGroup { first = index, second = .None }).settled()?
+        } else {
+            shape.release()
+            self.paths[group].second = .Some(index)
+        }
         &self.operations.push(Operation {
             name = copy(name),
             description = copy(description),
-            transport,
+            transport = copy(transport),
             input,
             output,
         }).settled()?
@@ -119,43 +179,37 @@ impl Document {
         &encoder.end_object(&output)?
         &encoder.key(&output, "paths")?
         &encoder.begin_object(&output)?
-        for index in UInt64(0)..self.operations.length() {
-            let path = copy(self.operations[index].transport.path)
-            var seen = false
-            for previous in UInt64(0)..index {
-                if self.operations[previous].transport.path == path {
-                    seen = true
-                }
+        for read group in self.paths {
+            &encoder.key(&output, self.operations[group.first].transport.path)?
+            &encoder.begin_object(&output)?
+            write_operation(&encoder, &output, self.operations[group.first])?
+            if group.second.is_some() {
+                write_operation(&encoder, &output, self.operations[copy(group.second).unwrap()])?
             }
-            if !seen {
-                &encoder.key(&output, path)?
-                &encoder.begin_object(&output)?
-                for item in index..self.operations.length() {
-                    let operation = borrow self.operations[item]
-                    if operation.transport.path == path {
-                        let method = if operation.transport.method == .Get {
-                            "get"
-                        } else {
-                            "post"
-                        }
-                        &encoder.key(&output, method)?
-                        &encoder.begin_object(&output)?
-                        member(&encoder, &output, "operationId", operation.name)?
-                        if operation.description.length() != 0 {
-                            member(&encoder, &output, "description", operation.description)?
-                        }
-                        describe(&encoder, &output, *operation)?
-                        &encoder.end_object(&output)?
-                    }
-                }
-                &encoder.end_object(&output)?
-            }
+            &encoder.end_object(&output)?
         }
         &encoder.end_object(&output)?
         &encoder.end_object(&output)?
         &encoder.finish[mem.Oom]()?
         .Ok(output)
     }
+}
+
+fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation) -> Result[(), Error] where carries(.Err: output) {
+    let method = if operation.transport.method == .Get {
+        "get"
+    } else {
+        "post"
+    }
+    &encoder.key(&output, method)?
+    &encoder.begin_object(&output)?
+    member(&encoder, &output, "operationId", operation.name)?
+    if operation.description.length() != 0 {
+        member(&encoder, &output, "description", operation.description)?
+    }
+    describe(&encoder, &output, operation)?
+    &encoder.end_object(&output)?
+    .Ok(())
 }
 
 fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: Str) -> Result[(), Error] where carries(.Err: writer) {
@@ -202,7 +256,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         member(&encoder, &writer, "name", name)?
         member(&encoder, &writer, "in", location)?
         &encoder.key(&writer, "required")?
-        &encoder.boolean(&writer, true)?
+        &encoder.boolean(&writer, operation.transport.required)?
         &encoder.key(&writer, "schema")?
         &encoder.value(&writer, operation.input)?
         &encoder.end_object(&writer)?
@@ -229,7 +283,11 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
 template impl Describe where reflect.target: trait {
     fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
         for method in reflect.product.components {
-            &document.operation(method.name, method.documentation, method.projected(Api, Api.contract()))?
+            if method.has_annotation(post) {
+                &document.operation(method.name, method.documentation, method.projected(Api, Api.contract()))?
+            } else {
+                &document.parameter(method.name, method.documentation, method.projected(Api, Api.contract()))?
+            }
         }
         .Ok(())
     }

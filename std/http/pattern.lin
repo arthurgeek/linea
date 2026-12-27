@@ -92,6 +92,33 @@ fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, Ro
     .Ok(.{ method = copy(parts.method), path })
 }
 
+/// The shape used by the route trie, with capture names removed. The
+/// caller supplies an absolute path and compares methods independently.
+pub fn route_shape(path: Str) -> Result[String[mem.SystemAllocator], RouteError] where carries() {
+    let parsed = parse_pattern(path, mem.system())?
+    if parsed.method.is_some() {
+        return .Err(.InvalidPattern)
+    }
+    defer var identity = String.new()
+    var start: UInt64 = 0
+    loop {
+        let end = segment_end(parsed.path, start)
+        let part = parsed.path.slice(start, end).unwrap()
+        let segment = segment_of(part).unwrap()
+        &identity.append("/")?
+        match segment {
+            Literal(value) => &identity.append(value)?,
+            Parameter(_) => &identity.append(r"{}")?,
+            Remainder(_) => &identity.append(r"{...}")?,
+        }
+        if end == parsed.path.length() {
+            break
+        }
+        start = end + 1
+    }
+    .Ok(identity)
+}
+
 test "each derived route prefix admits the same method in the router" {
     for prefix in route_prefixes {
         let pattern = parse_pattern(prefix, mem.system())

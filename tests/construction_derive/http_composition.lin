@@ -1,0 +1,111 @@
+import std.http
+import std.openapi
+import std.json
+import std.fmt
+import std.text as strings
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait First {
+    @http.get(path: r"/products/{id}")
+    fn details(id: UInt64) -> UInt64
+}
+
+@derive(http.Api, openapi.Describe)
+trait Second {
+    @http.get(path: r"/products/{name}")
+    fn lookup(name: Str) -> UInt64
+}
+
+// A JSON object is a single textual value in a query.
+@(copyable, derive(Release, Equatable, json.Schema))
+struct Code {
+    value: UInt64,
+}
+
+impl http.ParamValue for Code {
+    fn from_param(text: Str) -> Result[Code, strings.ParseError] where carries(.Ok: text) {
+        .Ok(.{ value = text.parse[UInt64]()? })
+    }
+
+    fn missing() -> Option[Code] {
+        .None
+    }
+}
+
+impl fmt.CanonicalText for Code {
+    fn write_canonical[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        fmt.CanonicalText.write_canonical(self.value, &w)
+    }
+}
+
+@derive(http.Api, openapi.Describe)
+trait Search {
+    @http.query(path: "/search")
+    fn search(code: Option[Code]) -> UInt64
+}
+
+struct Catalog {}
+
+impl Search for Catalog {
+    fn search(code: Option[Code]) -> UInt64 {
+        if code.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+impl First for Catalog {
+    fn details(id: UInt64) -> UInt64 {
+        id
+    }
+}
+
+impl Second for Catalog {
+    fn lookup(name: Str) -> UInt64 {
+        name.length()
+    }
+}
+
+fn main() -> UInt8 {
+    defer var document = openapi.generate[FirstDescribe[Catalog]](title: "Products", version: "1").unwrap()
+    defer let result = &document.add[SecondDescribe[Catalog]]()
+    if result.is_ok() || document.operations.length() != 1 {
+        return 1
+    }
+    let bad = http.get_method(r"/products/item{id}", Catalog.details)
+    defer let bad_target = bad.target(UInt64(1))
+    if bad.descriptor().is_ok() || bad_target.is_ok() {
+        return 2
+    }
+    let post = http.post_method(r"/products/{id}", Catalog.details)
+    defer let post_target = post.target(UInt64(1))
+    if post.descriptor().is_ok() || post_target.is_ok() {
+        return 3
+    }
+    &document.add[SearchDescribe[Catalog]]().unwrap()
+    let service: SearchApi[Catalog] = http.Api.contract()
+    defer let absent = service.search.target(.None).unwrap()
+    defer let supplied = service.search.target(.Some(Code { value = 7 })).unwrap()
+    if absent.view() != "/search" || supplied.view() != "/search?code=7" {
+        return 4
+    }
+    defer var router = service.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var empty = exchange.request("GET", absent.view()).unwrap()
+    if &empty.send(&router).unwrap().text().unwrap() != "0" {
+        return 6
+    }
+    defer var present = exchange.request("GET", supplied.view()).unwrap()
+    if &present.send(&router).unwrap().text().unwrap() != "1" {
+        return 7
+    }
+    let operation = borrow document.operations[1]
+    if operation.transport.required || operation.input.get("type").unwrap().as_str().unwrap() != "string" {
+        return 5
+    }
+    0
+}

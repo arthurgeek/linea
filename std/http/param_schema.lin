@@ -1,0 +1,37 @@
+import std.json as json_format
+import std.text as strings
+
+/// Describe the wire value used in a path or query, independently of
+/// the domain type's JSON codec. An explicit implementation can describe
+/// a custom spelling, such as a hexadecimal identifier.
+pub trait ParamSchema {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+default impl[T: ParamValue] ParamSchema for T {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        let bounds = strings.refinement[T]() else {
+            return json_format.schema_describe[Str, W](&encoder, &writer, .Input)
+        }
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "integer")?
+        &encoder.key(&writer, "minimum")?
+        json_format.schema_bound(&encoder, &writer, bounds.lower)?
+        &encoder.key(&writer, "maximum")?
+        json_format.schema_bound(&encoder, &writer, bounds.upper)?
+        &encoder.end_object(&writer)
+    }
+}
+
+impl[T: Integer + ParamValue] ParamSchema for T {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[T, W](&encoder, &writer, .Input)
+    }
+}
+
+impl[T: ParamValue + ParamSchema] ParamSchema for Option[T] {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        T.describe_parameter(&encoder, &writer)
+    }
+}

@@ -1148,7 +1148,11 @@ operation per method and builds a router from the same signatures. Use
 `http.serve_api` with a `http.Docs` value to publish a rendered document.
 The optional `openapi.scalar` helper serves a caller-supplied local browser
 bundle at the default documentation paths. Applications can also supply
-custom HTML and JavaScript through `http.UiAssets`.
+custom HTML and JavaScript through `http.UiAssets`. A query parameter
+whose `http.ParamValue.missing()` supplies a value is optional. Use
+`http.ParamSchema` for a custom textual spelling. The corresponding JSON
+body continues to use `json.Schema`. Composition rejects duplicate
+operation names and paths differing only in capture names.
 
 A service can derive `http.Api` on a record of typed operations. Implement
 `http.Procedure` with input, output and failure types, a domain operation

@@ -194,17 +194,41 @@ pub struct OperationInfo {
     method: Method,
     path: Str,
     query_name: Option[Str],
+    required: Bool,
+}
+
+// Dynamic constructors use the router's grammar before a descriptor can
+// reach a request, a reverse target or a document.
+fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
+    let path = copy(info.path)
+    if !path.starts_with("/") || path.find(" ").is_some() || path.find("?").is_some() || path.find("#").is_some() || path.find("\0").is_some() {
+        return .Err(.InvalidPattern)
+    }
+    let parsed = parse_pattern(path, mem.system())?
+    let count = capture_count(parsed.path)
+    if info.method == .Get && info.query_name.is_none() {
+        if count != 1 || path.find(r"...}").is_some() {
+            return .Err(.InvalidPattern)
+        }
+    } else if count != 0 {
+        return .Err(.InvalidPattern)
+    }
+    if info.query_name.is_some() && copy(info.query_name).unwrap().length() == 0 {
+        return .Err(.InvalidPattern)
+    }
+    .Ok(())
 }
 
 /// A projected operation has the original input and output types. The
 /// request builder is selected once from the method's transport annotation.
-@(copyable, derive(Release))
-pub struct ClientMethod[I, phantom O] {
+@(opaque, copyable, derive(Release))
+struct ClientMethod[I, phantom O] {
     info: OperationInfo,
+    validation: Result[(), RouteError],
     build: fn(origin: Origin, path: Str, query_name: Option[Str], input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries(),
 }
 
-fn get_request[I: ParamValue + fmt.CanonicalText + Equatable + Release](origin: Origin, path: Str, query_name: Option[Str], input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+fn get_request[I: ParamValue + ParamText + Equatable + Release](origin: Origin, path: Str, query_name: Option[Str], input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
     defer let target = get_target(path, query_name, input)?
     ClientRequest.new("GET", "{origin}{target.view()}")
 }
@@ -214,29 +238,39 @@ fn post_request[I: json_format.Encode](origin: Origin, path: Str, query_name: Op
     ClientRequest.new("POST", "{origin}{path}")?.with_json(input)
 }
 
-pub fn get_method[I: ParamValue + fmt.CanonicalText + Equatable + Release, O](path: Str, handler: fn(input: I) -> O where carries(input), query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
+pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O](path: Str, handler: fn(input: I) -> O where carries(input), query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
     let _ = borrow handler
-    .{ info = .{ method = .Get, path = copy(path), query_name = copy(query_name) }, build = get_request[I] }
+    defer let absent: Option[I] = ParamValue.missing()
+    let info = OperationInfo { method = .Get, path = copy(path), query_name = copy(query_name), required = query_name.is_none() || absent.is_none() }
+    .{ info = copy(info), validation = validate_operation(info), build = get_request[I] }
 }
 
 pub fn post_method[I: json_format.Encode, O](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
     let _ = borrow handler
-    .{ info = .{ method = .Post, path = copy(path), query_name = .None }, build = post_request[I] }
+    let info = OperationInfo { method = .Post, path = copy(path), query_name = .None, required = true }
+    .{ info = copy(info), validation = validate_operation(info), build = post_request[I] }
 }
 
 impl[I, O] ClientMethod[I, O] {
-    pub fn descriptor(self: Self) -> OperationInfo where carries(self) {
-        copy(self.info)
+    pub fn descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self) {
+        copy(self.validation)?
+        .Ok(copy(self.info))
     }
 
     pub fn request(self: Self, origin: Origin, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+        if self.validation.is_err() {
+            return .Err(.InvalidRequest)
+        }
         (self.build)(origin, self.info.path, self.info.query_name, input)
     }
 }
 
-impl[I: ParamValue + fmt.CanonicalText + Equatable + Release, O] ClientMethod[I, O] {
+impl[I: ParamValue + ParamText + Equatable + Release, O] ClientMethod[I, O] {
     pub fn target(self: Self, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
-        if self.info.query_name.is_none() && self.info.path.find(r"{").is_none() {
+        if self.validation.is_err() {
+            return .Err(.InvalidRequest)
+        }
+        if self.info.method == .Post {
             let literal = fmt.render_owned("{self.info.path}") else |_| {
                 return .Err(.Allocation)
             }
@@ -257,25 +291,6 @@ impl[I, O: ClientResult] ClientMethod[I, O] {
 
 template impl Api where reflect.target: trait, reflect.project: ClientMethod {
     fn contract() -> Self {
-        reflect.construct(
-            reflect.product,
-            |method| {
-                let operation = if method.has_annotation(get) {
-                    get_method(method.annotation(get, "path"), method.implementation)
-                } else if method.has_annotation(query) {
-                    get_method(method.annotation(query, "path"), method.implementation, query_name: .Some(method.parameter_name))
-                } else {
-                    post_method(method.annotation(post, "path"), method.implementation)
-                }
-                operation
-            },
-            {},
-        )
-    }
-
-    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
-        let _ = borrow self
-        defer var router = Router.new()
         for method in reflect.product.components {
             method.require(
                 (method.has_annotation(get) && !method.has_annotation(query) && !method.has_annotation(post)) || (method.has_annotation(query) && !method.has_annotation(get) && !method.has_annotation(post)) || (method.has_annotation(post) && !method.has_annotation(get) && !method.has_annotation(query)),
@@ -296,7 +311,6 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
                     reject_parts: ["//", r"...}"],
                 )
                 method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
-                register_get(&router, method.annotation(get, "path"), api_method(method.implementation))?
             } else if method.has_annotation(query) {
                 method.require_text(
                     method.annotation(query, "path"),
@@ -307,7 +321,6 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
                     reject_parts: ["//", "\0"],
                 )
                 method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
-                register_get(&router, method.annotation(query, "path"), api_method(method.implementation), query_name: .Some(method.parameter_name))?
             } else {
                 method.require_text(
                     method.annotation(post, "path"),
@@ -318,14 +331,43 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod {
                     reject_parts: ["//", "\0"],
                 )
                 method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
-                register_post(&router, method.annotation(post, "path"), api_method(method.implementation))?
             }
+        }
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let operation = if method.has_annotation(get) {
+                    get_method(method.annotation(get, "path"), method.implementation)
+                } else if method.has_annotation(query) {
+                    get_method(method.annotation(query, "path"), method.implementation, query_name: .Some(method.parameter_name))
+                } else {
+                    post_method(method.annotation(post, "path"), method.implementation)
+                }
+                operation
+            },
+            {},
+        )
+    }
+
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+        defer var router = Router.new()
+        match read self {
+            reflect.case => {
+                for method in reflect.components {
+                    let binding = method.of(self).descriptor()?
+                    if method.has_annotation(post) {
+                        register_post(&router, binding.path, api_method(method.implementation))?
+                    } else {
+                        register_get(&router, binding.path, api_method(method.implementation), query_name: binding.query_name)?
+                    }
+                }
+            },
         }
         .Ok(router)
     }
 }
 
-impl[A: Procedure] Operation for Get[A] where A.Input: ParamValue + fmt.CanonicalText + Equatable + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+impl[A: Procedure] Operation for Get[A] where A.Input: ParamValue + ParamText + Equatable + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
     fn at(path: Str) -> Self where carries(path) {
         .{ path = copy(path) }
     }
@@ -408,9 +450,30 @@ fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.
     }
 }
 
-fn canonical_parameter[I: ParamValue + fmt.CanonicalText + Equatable + Release](input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+/// Write a transport spelling. An absent optional query is omitted by
+/// the binding, and a present value uses the inner spelling.
+pub trait ParamText {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] where carries(.Err: writer)
+}
+
+default impl[T: fmt.CanonicalText] ParamText for T {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] {
+        fmt.CanonicalText.write_canonical(self, &writer)
+    }
+}
+
+impl[T: ParamText] ParamText for Option[T] {
+    fn write_param[W: Writer](self: Self, inout writer: W) -> Result[(), W.Error] {
+        match read self {
+            Some(value) => ParamText.write_param(value, &writer),
+            None => .Ok(()),
+        }
+    }
+}
+
+fn canonical_parameter[I: ParamValue + ParamText + Equatable + Release](input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
     defer var value = String.new()
-    if fmt.CanonicalText.write_canonical(input, &value).is_err() {
+    if ParamText.write_param(input, &value).is_err() {
         return .Err(.Allocation)
     }
     // The canonical spelling must survive the same parser used by the
@@ -427,9 +490,20 @@ fn canonical_parameter[I: ParamValue + fmt.CanonicalText + Equatable + Release](
     .Ok(value)
 }
 
-fn get_target[I: ParamValue + fmt.CanonicalText + Equatable + Release](path: Str, query_name: Option[Str], input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+fn get_target[I: ParamValue + ParamText + Equatable + Release](path: Str, query_name: Option[Str], input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
     let name = copy(query_name) else {
         return scalar_target(path, input)
+    }
+    defer let missing: Option[I] = ParamValue.missing()
+    let omit = match read missing {
+        Some(value) => value == input,
+        None => false,
+    }
+    if omit {
+        let target = fmt.render_owned("{path}") else |_| {
+            return .Err(.Allocation)
+        }
+        return .Ok(target)
     }
     defer let value = canonical_parameter(input)?
     let rendered = fmt.render_owned("{path}?{percent_encoded(name)}={percent_encoded(value.view())}") else |_| {
@@ -439,7 +513,7 @@ fn get_target[I: ParamValue + fmt.CanonicalText + Equatable + Release](path: Str
 }
 
 /// Render and escape one captured segment, preserving the static path.
-fn scalar_target[I: ParamValue + fmt.CanonicalText + Equatable + Release](path: Str, input: I) -> Result[String[mem.SystemAllocator], ClientError] {
+fn scalar_target[I: ParamValue + ParamText + Equatable + Release](path: Str, input: I) -> Result[String[mem.SystemAllocator], ClientError] {
     let (prefix, rest) = path.split_once(r"{") else {
         return .Err(.InvalidRequest)
     }
@@ -459,7 +533,7 @@ fn scalar_target[I: ParamValue + fmt.CanonicalText + Equatable + Release](path: 
     .Ok(rendered)
 }
 
-impl[A: Procedure] Get[A] where A.Input: ParamValue + fmt.CanonicalText + Equatable + Release, A.Output: json_format.Decode[mem.SystemAllocator] {
+impl[A: Procedure] Get[A] where A.Input: ParamValue + ParamText + Equatable + Release, A.Output: json_format.Decode[mem.SystemAllocator] {
     pub fn target(self: Self, input: A.Input) -> Result[String[mem.SystemAllocator], ClientError] {
         scalar_target(self.path, input)
     }
