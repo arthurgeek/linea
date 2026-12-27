@@ -11,10 +11,12 @@ alias HealthCheck = fn(request: http.Request, inout body: http.RequestBody) -> R
 struct Service {
     @http.route(pattern: "GET /health")
     check: HealthCheck,
+    @http.route(pattern: r"GET /{folder}/{file}/{tail...}")
+    nested: HealthCheck,
 }
 
 fn main() -> UInt8 {
-    let service = Service { check = health }
+    let service = Service { check = health, nested = health }
     defer var router = http.Routes.router(service).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/health").unwrap()

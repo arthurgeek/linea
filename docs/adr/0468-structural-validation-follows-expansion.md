@@ -71,8 +71,11 @@ ownership contracts. No annotation grants authority or waives a type check.
 A template can look up a structural field with alternative marker and key
 selectors. A reverse lookup only inspects that field. It leaves consumption
 to the field's own expansion. Text requirements can select one delimited
-span and restrict its boundaries or reject particular substrings. The
-library specifies these rules and their diagnostic text.
+span and restrict its boundaries or reject particular substrings. A
+template can also require unique delimited names in separated text, with
+a suffix allowed only at the end of the last name. One pass checks the
+items and indexes the names. The library supplies the delimiters, separator,
+suffix and diagnostics.
 
 A structural template can also select links between fields and ask
 whether two fields share a source. Links can be directed or symmetric.

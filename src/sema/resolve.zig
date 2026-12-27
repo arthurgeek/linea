@@ -15803,7 +15803,7 @@ const Resolver = struct {
                         continue;
                     }
                     if (self.ast.exprTag(value) == .str_literal) {
-                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else null;
+                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else if (std.mem.eql(u8, key, "final_suffix")) &check.text.final_suffix else null;
                         if (slot != null and slot.?.* == .none) {
                             slot.?.* = value;
                             continue;
@@ -15817,7 +15817,9 @@ const Resolver = struct {
                             }
                         }
                     } else if (self.ast.exprTag(value) == .array_literal) {
-                        if (std.mem.eql(u8, key, "one_span") and check.text.span == .none and self.delimiterPair(value)) {
+                        const unique = std.mem.eql(u8, key, "unique_spans");
+                        if ((unique or std.mem.eql(u8, key, "one_span")) and check.text.span == .none and self.delimiterPair(value)) {
+                            check.text.unique_spans = unique;
                             check.text.span = value;
                             continue;
                         }
@@ -15837,6 +15839,18 @@ const Resolver = struct {
                     }
                 }
                 try self.reportReflection(call.args[index], "supply text or length restrictions once", "invalid text restriction");
+                return true;
+            }
+            if (check.text.unique_spans and check.text.separator == .none) {
+                try self.reportReflection(id, "supply separated_by", "unique spans need a separator");
+                return true;
+            }
+            if (check.text.final_suffix != .none and !check.text.unique_spans) {
+                try self.reportReflection(check.text.final_suffix, "supply unique_spans", "a final suffix needs unique spans");
+                return true;
+            }
+            if (check.text.span_name != .none and check.text.unique_spans) {
+                try self.reportReflection(check.text.span_name, "supply one_span", "a span name selects one span");
                 return true;
             }
             if (check.text.span_name != .none and check.text.span == .none) {

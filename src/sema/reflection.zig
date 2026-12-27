@@ -156,6 +156,8 @@ pub const MetadataPlan = struct {
         reject: ExprId = .none,
         reject_parts: ExprId = .none,
         span: ExprId = .none,
+        unique_spans: bool = false,
+        final_suffix: ExprId = .none,
         separator: ExprId = .none,
         span_name: ExprId = .none,
         minimum: ?u32 = null,
@@ -1487,6 +1489,26 @@ const Renderer = struct {
         }
     }
 
+    /// Each separated item is plain text or a complete delimited name.
+    /// Names borrow the folded text and share one index for this value.
+    fn uniqueSpans(gpa: std.mem.Allocator, text: []const u8, first: []const u8, last: []const u8, separator: []const u8, suffix: []const u8) RenderError!bool {
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(gpa);
+        var items = std.mem.splitSequence(u8, text, separator);
+        while (items.next()) |item| {
+            if (std.mem.indexOf(u8, item, first) == null and std.mem.indexOf(u8, item, last) == null) continue;
+            if (item.len < first.len + last.len or !std.mem.startsWith(u8, item, first) or !std.mem.endsWith(u8, item, last)) return false;
+            var name = item[first.len .. item.len - last.len];
+            if (suffix.len != 0 and std.mem.endsWith(u8, name, suffix)) {
+                if (items.peek() != null) return false;
+                name = name[0 .. name.len - suffix.len];
+            }
+            if (name.len == 0 or std.mem.indexOf(u8, name, first) != null or std.mem.indexOf(u8, name, last) != null) return false;
+            if ((try names.getOrPut(gpa, name)).found_existing) return false;
+        }
+        return true;
+    }
+
     /// Validate a single nonempty delimited value. With a separator it
     /// must occupy a whole item, including at the start or end of the text.
     fn matchesSpan(self: *Renderer, plan: MetadataPlan, text: []const u8, state: RenderState) RenderError!bool {
@@ -1497,6 +1519,15 @@ const Renderer = struct {
         defer last.deinit(self.gpa);
         if (!try self.ast.literalText(self.gpa, &first, parts[0]) or !try self.ast.literalText(self.gpa, &last, parts[1])) return false;
         if (first.items.len == 0 or last.items.len == 0) return false;
+        var separator: std.ArrayList(u8) = .empty;
+        defer separator.deinit(self.gpa);
+        if (plan.text.separator != .none and (!try self.ast.literalText(self.gpa, &separator, plan.text.separator) or separator.items.len == 0)) return false;
+        if (plan.text.unique_spans) {
+            var suffix: std.ArrayList(u8) = .empty;
+            defer suffix.deinit(self.gpa);
+            if (plan.text.final_suffix != .none and (!try self.ast.literalText(self.gpa, &suffix, plan.text.final_suffix) or suffix.items.len == 0)) return false;
+            return uniqueSpans(self.gpa, text, first.items, last.items, separator.items, suffix.items);
+        }
         const start = std.mem.indexOf(u8, text, first.items) orelse return false;
         const body = start + first.items.len;
         const end = std.mem.indexOfPos(u8, text, body, last.items) orelse return false;
@@ -1511,9 +1542,6 @@ const Renderer = struct {
             if (!std.mem.eql(u8, key, text[body..end])) return false;
         }
         if (plan.text.separator == .none) return true;
-        var separator: std.ArrayList(u8) = .empty;
-        defer separator.deinit(self.gpa);
-        if (!try self.ast.literalText(self.gpa, &separator, plan.text.separator) or separator.items.len == 0) return false;
         if (start != 0 and !std.mem.endsWith(u8, text[0..start], separator.items)) return false;
         if (tail.len != 0 and !std.mem.startsWith(u8, tail, separator.items)) return false;
         return std.mem.indexOf(u8, text[body..end], separator.items) == null;
@@ -2570,4 +2598,14 @@ pub fn renderMember(
     errdefer gpa.free(origins);
     const wraps = try renderer.wraps.toOwnedSlice(gpa);
     return .{ .text = text, .origins = origins, .wraps = wraps };
+}
+
+test "unique spans compare names within separated text and reserve the final suffix" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "literal", "a.<one>.<two>", "<one>.<two!>", "a.<one>." }) |text| {
+        try std.testing.expect(try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!"));
+    }
+    for ([_][]const u8{ "<a>.<a>", "<a>.<a!>", "<a!>.b", "a.<!>", "<>", "<x", "x>", "pre<x>", "<x>post", "<<x>>" }) |text| {
+        try std.testing.expect(!try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!"));
+    }
 }

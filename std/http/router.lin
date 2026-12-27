@@ -191,7 +191,10 @@ template impl Routes where
                         "invalid route pattern",
                         "use an optional supported method and an absolute path with a final remainder only",
                         prefix: route_prefixes,
-                        reject_parts: ["//", r"{}", r"{...}", r"...}/"],
+                        reject_parts: ["//"],
+                        unique_spans: [r"{", r"}"],
+                        separated_by: "/",
+                        final_suffix: "...",
                     )
                     endpoint.require_unique(
                         endpoint.annotation(route, "pattern"),
@@ -228,7 +231,10 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
                         "invalid route pattern",
                         "use an optional supported method and an absolute path with a final remainder only",
                         prefix: route_prefixes,
-                        reject_parts: ["//", r"{}", r"{...}", r"...}/"],
+                        reject_parts: ["//"],
+                        unique_spans: [r"{", r"}"],
+                        separated_by: "/",
+                        final_suffix: "...",
                     )
                     endpoint.require_unique(
                         endpoint.annotation(route, "pattern"),
@@ -257,7 +263,10 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
                 "invalid route pattern",
                 "use an optional supported method and an absolute path with a final remainder only",
                 prefix: route_prefixes,
-                reject_parts: ["//", r"{}", r"{...}", r"...}/"],
+                reject_parts: ["//"],
+                unique_spans: [r"{", r"}"],
+                separated_by: "/",
+                final_suffix: "...",
             )
             endpoint.require_unique(
                 endpoint.annotation(route, "pattern"),

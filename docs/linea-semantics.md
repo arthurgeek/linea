@@ -4215,6 +4215,12 @@ scalar count, forbidden bytes, rejected spellings and tuple element projection.
 nonempty literal delimiters and requires exactly one nonempty span without
 stray or nested delimiters. With `separated_by` the span must be a whole
 item in the separated text, and its contents cannot include the separator.
+Alternatively, `unique_spans` takes a delimiter pair and requires
+`separated_by`. Each item may be plain text without delimiters or a
+single nonempty delimited name. Names must be distinct within the value.
+A `final_suffix` is permitted at the end of the last item's name only.
+The suffix is excluded from the name when testing for emptiness and
+duplicates. `span_name` applies only to `one_span`.
 
 A product template can use `reflect.product.exclude_bounds(marker, key?)`
 to omit its structural component requirements for fields selected by an

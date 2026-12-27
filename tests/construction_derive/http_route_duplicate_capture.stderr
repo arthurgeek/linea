@@ -1,0 +1,5 @@
+error[T-Derive]: invalid route pattern
+ --> tests/construction_derive/http_route_duplicate_capture.lin:7:26
+  |
+7 |     @http.route(pattern: r"GET /{folder}/{folder...}")
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use an optional supported method and an absolute path with a final remainder only
