@@ -4077,8 +4077,12 @@ label)`. The first argument selects the component's name, an annotation name
 or an annotation argument containing literal names. A list contributes each
 name separately. The template member shares one set across its selected
 branches and fields. An already selected spelling fails with [T-Derive] at
-the later occurrence. The other arguments supply the diagnostic text. No
-runtime name set is constructed.
+the later occurrence. The other arguments supply the diagnostic text. The
+message or label may include `{name}` in a raw literal to identify the repeated spelling.
+An optional `group:` identifier string selects an independent set.
+A literal `prefix:` is prepended to each name, including one selected by
+`component.kebab_name`. An `element:` integer selects a zero-based tuple
+position from each supplied element. No runtime name set is constructed.
 
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor

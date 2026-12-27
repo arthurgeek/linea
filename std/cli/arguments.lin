@@ -1164,6 +1164,11 @@ template impl Arguments where reflect.target: struct {
                     component.documentation
                 }
                 if component.has_annotation("cli", "positional") {
+                    if component.annotation_count("cli", "positional") == 0 {
+                        component.require_unique(component.name, r"positional '{name}' is already declared", "choose a unique CLI positional name")
+                    } else {
+                        component.require_unique(component.annotation("cli", "positional"), r"positional '{name}' is already declared", "choose a unique CLI positional name")
+                    }
                     if component.annotation_count("cli", "positional") == 2 {
                         let names: [Str; 2] = component.annotation("cli", "positional")
                         inline_pair[component.Type](&command, names, about)?
@@ -1206,11 +1211,20 @@ template impl Arguments where reflect.target: struct {
                     }
                 } else {
                     let long: Str = if component.has_annotation("cli", "option", "long") {
+                        component.require_unique(component.annotation("cli", "option", "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
                         component.annotation("cli", "option", "long")
                     } else if component.annotation_count("cli", "option") == 1 {
+                        component.require_unique(component.annotation("cli", "option"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
                         component.annotation("cli", "option")
                     } else {
+                        component.require_unique(component.kebab_name, r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", prefix: "--")
                         "--{component.kebab_name}"
+                    }
+                    if component.has_annotation("cli", "option", "short") {
+                        component.require_unique(component.annotation("cli", "option", "short"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                    }
+                    if component.has_annotation("cli", "option", "aliases") {
+                        component.require_unique(component.annotation("cli", "option", "aliases"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", element: 0)
                     }
                     let short: Option[Str] = if component.has_annotation("cli", "option", "short") {
                         .Some(component.annotation("cli", "option", "short"))

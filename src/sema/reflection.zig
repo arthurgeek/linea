@@ -121,6 +121,7 @@ pub const Rejection = struct {
     value: ExprId = .none,
     message: ExprId,
     label: ExprId,
+    duplicate: ?[]const u8 = null,
 };
 
 pub const MetadataPlan = struct {
@@ -129,6 +130,12 @@ pub const MetadataPlan = struct {
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
     type_head: DeclId = .none,
+    uniqueness: struct {
+        group: token.TokenId = .none,
+        prefix: ExprId = .none,
+        element: ?u32 = null,
+        kebab: bool = false,
+    } = .{},
     // The descriptors belonging to a component requirement immediately
     // precede it in the member's metadata run.
     requirement_start: u32 = 0,
@@ -338,9 +345,9 @@ fn descriptorKind(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan.Kind
     return (descriptorFor(id, metadata) orelse return null).kind;
 }
 
-/// A display annotation refers to an existing positional payload by decimal
-/// ordinal only. It is never an expression evaluated in the variant's scope.
-pub fn displayOrdinal(ast: *const Ast, id: ExprId) ?u32 {
+/// Read a positional selector as a decimal ordinal. This is a literal
+/// selector, never an expression evaluated in the target's scope.
+pub fn decimalOrdinal(ast: *const Ast, id: ExprId) ?u32 {
     if (ast.exprTag(id) != .int_literal) return null;
     const spelling = ast.tokenText(ast.exprMain(id));
     if (spelling.len == 0) return null;
@@ -1242,11 +1249,28 @@ const Renderer = struct {
         const value = if (plan.annotation.namespace == .none) ExprId.none else annotationValue(self.ast, field.annotations, plan.annotation);
         if (value == .none and plan.annotation.namespace != .none) return error.MissingAnnotationValue;
         const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
-        for (values) |item| {
+        for (values) |entry| {
+            const item = if (plan.uniqueness.element) |index| selected: {
+                if (entry == .none or self.ast.exprTag(entry) != .tuple_literal) return error.MissingAnnotationValue;
+                const elements = self.ast.call(entry).args;
+                if (index >= elements.len) return error.MissingAnnotationValue;
+                break :selected elements[index];
+            } else entry;
             var name: std.ArrayList(u8) = .empty;
             defer name.deinit(self.gpa);
+            // Group identifiers cannot contain NUL, so the separator also
+            // distinguishes keys whose *values* contain a NUL.
+            try name.appendSlice(self.gpa, selectorText(self.ast, plan.uniqueness.group));
+            try name.append(self.gpa, 0);
+            const spelling = name.items.len;
+            if (plan.uniqueness.prefix != .none and !try self.ast.literalText(self.gpa, &name, plan.uniqueness.prefix)) return error.MissingAnnotationValue;
             if (item == .none) {
-                try name.appendSlice(self.gpa, self.ast.tokenText(field.name));
+                const raw = self.ast.tokenText(field.name);
+                if (plan.uniqueness.kebab) {
+                    for (raw) |byte| try name.append(self.gpa, name_case.kebabByte(byte));
+                } else {
+                    try name.appendSlice(self.gpa, raw);
+                }
             } else if (self.ast.exprTag(item) == .name_ref) {
                 try name.appendSlice(self.gpa, self.ast.tokenText(self.ast.exprMain(item)));
             } else if (self.ast.exprTag(item) != .str_literal or !try self.ast.literalText(self.gpa, &name, item)) {
@@ -1254,7 +1278,13 @@ const Renderer = struct {
             }
             if (self.unique_names.contains(name.items)) {
                 const args = self.ast.call(plan.expression).args;
-                self.rejection.* = .{ .field = field.name, .value = item, .message = args[1], .label = args[2] };
+                self.rejection.* = .{
+                    .field = field.name,
+                    .value = item,
+                    .message = args[1],
+                    .label = args[2],
+                    .duplicate = try self.gpa.dupe(u8, name.items[spelling..]),
+                };
                 return error.ComponentRequirementFailed;
             }
             const owned = try name.toOwnedSlice(self.gpa);
@@ -1438,13 +1468,13 @@ const Renderer = struct {
         // emit arbitrary expressions or a dangling generated binder.
         for (pieces, 0..) |piece, i| {
             if (i % 2 == 0) continue;
-            const ordinal = displayOrdinal(self.ast, piece) orelse return self.append("\"\"");
+            const ordinal = decimalOrdinal(self.ast, piece) orelse return self.append("\"\"");
             if (ordinal >= try self.componentCount(case)) return self.append("\"\"");
         }
         var copied = span.start;
         for (pieces, 0..) |piece, i| {
             if (i % 2 == 0) continue;
-            const ordinal = displayOrdinal(self.ast, piece).?;
+            const ordinal = decimalOrdinal(self.ast, piece).?;
             const hole = self.ast.exprSpan(piece);
             const component: ComponentOrdinal = @enumFromInt(ordinal);
             try self.append(source[copied..hole.start]);

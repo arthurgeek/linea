@@ -19,6 +19,12 @@ name, an annotation name or an annotation argument supplying literal
 names. A list contributes its elements in order. Compare decoded spellings
 in a set local to one expanded template member. Selected branches contribute
 their names. A collision reports the library's diagnostic at the later name.
+A raw diagnostic message or label can include `{name}` to show the repeated spelling.
+A named group separates independent sets. A prefix and a tuple element
+selector let a template compare transformed names and projected values
+with direct names. The argument template uses these operations for
+long and short switches, aliases, and positional names within one record.
+The existing traversal still compares names across flattened records.
 
 The JSON codecs check member names, and decoding also checks alias names.
 Decoding settles the selected member through the existing object decoder.

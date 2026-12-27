@@ -369,15 +369,11 @@ const Validator = struct {
             try self.at(at_token, "CLI switch spelling is reserved", "this spelling belongs to generated help or completion");
             return;
         }
+        if (!self.aggregate) return;
         const entry = try self.switches.getOrPut(self.scratch, spelling);
         const current = self.origin(at_token);
         if (entry.found_existing) {
-            if (self.aggregate) {
-                try self.namedCollision(entry.value_ptr.*, current, "switch", spelling);
-            } else {
-                try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI switch spelling", "switch '{s}' is already declared", .{spelling});
-                self.valid = false;
-            }
+            try self.namedCollision(entry.value_ptr.*, current, "switch", spelling);
         } else entry.value_ptr.* = current;
     }
 
@@ -417,18 +413,16 @@ const Validator = struct {
             try self.at(at_token, "invalid CLI positional name", "a positional name is nonempty text");
             return;
         }
+        // Local uniqueness is checked by the template. This traversal
+        // only compares the names contributed by distinct nested groups.
+        if (!self.aggregate) return;
         const entry = try self.positionals.getOrPut(self.scratch, spelling);
         const current = self.origin(at_token);
         if (entry.found_existing) {
-            if (self.aggregate) {
-                try self.namedCollision(entry.value_ptr.*, current, "positional", spelling);
-            } else {
-                try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(at_token), self.ast.tokenSpan(at_token), "choose a unique CLI positional name", "positional '{s}' is already declared", .{spelling});
-                self.valid = false;
-            }
+            try self.namedCollision(entry.value_ptr.*, current, "positional", spelling);
         } else {
             entry.value_ptr.* = current;
-            if (self.aggregate) try self.leafIdentity(spelling, at_token);
+            try self.leafIdentity(spelling, at_token);
         }
     }
 

@@ -10067,7 +10067,7 @@ const Resolver = struct {
                 }
                 for (self.ast.interpolation(expression).pieces, 0..) |piece, index| {
                     if (index % 2 == 0 or self.ast.exprTag(piece) == .err) continue;
-                    const ordinal = reflection.displayOrdinal(self.ast, piece) orelse {
+                    const ordinal = reflection.decimalOrdinal(self.ast, piece) orelse {
                         try self.sink.addError(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "this display placeholder is not a payload ordinal", "use a zero-based decimal payload ordinal, such as `{0}`");
                         continue;
                     };
@@ -12588,14 +12588,23 @@ const Resolver = struct {
                         },
                         error.ComponentRequirementFailed => {
                             const failure = rejection.?;
+                            defer if (failure.duplicate) |name| self.gpa.free(name);
                             var message: std.ArrayList(u8) = .empty;
                             var label: std.ArrayList(u8) = .empty;
                             _ = try self.ast.literalText(self.sink.arena, &message, failure.message);
                             _ = try self.ast.literalText(self.sink.arena, &label, failure.label);
+                            const title = if (failure.duplicate) |name|
+                                try std.mem.replaceOwned(u8, self.sink.arena, message.items, "{name}", name)
+                            else
+                                message.items;
+                            const detail = if (failure.duplicate) |name|
+                                try std.mem.replaceOwned(u8, self.sink.arena, label.items, "{name}", name)
+                            else
+                                label.items;
                             if (failure.value != .none) {
-                                try self.sink.addError(.t_derive, self.ast.fileOfExpr(failure.value), self.ast.exprSpan(failure.value), message.items, label.items);
+                                try self.sink.addError(.t_derive, self.ast.fileOfExpr(failure.value), self.ast.exprSpan(failure.value), title, detail);
                             } else {
-                                try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), message.items, label.items);
+                                try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), title, detail);
                             }
                             representable = false;
                             break;
@@ -15386,30 +15395,52 @@ const Resolver = struct {
             return true;
         }
         if (component and std.mem.eql(u8, name, "require_unique")) {
-            if (context.target_shape != .struct_ or call.args.len != 3 or self.ast.callMarked(id) or
+            if (context.target_shape != .struct_ or call.args.len < 3 or call.args.len > 6 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
             {
                 try self.reportReflection(id, "write `component.require_unique(name, message, label)` with two literal strings", "a uniqueness check needs a name and diagnostic text");
                 return true;
             }
-            for (self.ast.callNames(id)) |arg| if (arg != .none) {
-                try self.reportReflection(id, "pass the uniqueness check arguments positionally", "a uniqueness check has no named arguments");
+            var check: MetadataPlan = .{ .expression = id, .kind = .component_unique };
+            for (self.ast.callNames(id), 0..) |arg, index| {
+                if (index < 3 and arg == .none) continue;
+                if (index >= 3 and arg != .none) {
+                    const key = self.ast.tokenText(arg);
+                    const value = call.args[index];
+                    if (std.mem.eql(u8, key, "group") and check.uniqueness.group == .none) {
+                        if (self.annotationSelectorToken(value)) |group| {
+                            check.uniqueness.group = group;
+                            continue;
+                        }
+                    } else if (std.mem.eql(u8, key, "prefix") and check.uniqueness.prefix == .none and self.ast.exprTag(value) == .str_literal) {
+                        check.uniqueness.prefix = value;
+                        continue;
+                    } else if (std.mem.eql(u8, key, "element") and check.uniqueness.element == null and self.ast.exprTag(value) == .int_literal) {
+                        if (reflection.decimalOrdinal(self.ast, value)) |ordinal| {
+                            check.uniqueness.element = ordinal;
+                            continue;
+                        }
+                    }
+                }
+                try self.reportReflection(call.args[index], "use positional name, message and label, then optional group, prefix or element", "invalid or repeated uniqueness option");
                 return true;
-            };
+            }
             const start = self.reflectionMetadataCount();
             try self.expr(call.args[0]);
             const descriptors = context.metadata.items[start..];
             if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
-                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name))
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name and descriptors[0].kind != .component_kebab_name))
             {
                 try self.reportReflection(call.args[0], "select a field name or an annotation argument", "a uniqueness check needs a name descriptor");
                 return true;
             }
-            try context.metadata.append(self.gpa, .{
-                .expression = id,
-                .kind = .component_unique,
-                .annotation = descriptors[0].annotation,
-            });
+            check.annotation = descriptors[0].annotation;
+            check.uniqueness.kebab = descriptors[0].kind == .component_kebab_name;
+            if (check.uniqueness.element != null and descriptors[0].kind != .component_annotation) {
+                try self.reportReflection(call.args[0], "select an annotation argument with tuple elements", "a tuple projection needs a value selector");
+                return true;
+            }
+            try context.metadata.append(self.gpa, check);
             return true;
         }
         if (component and std.mem.eql(u8, name, "require")) {
