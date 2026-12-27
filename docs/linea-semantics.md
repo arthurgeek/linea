@@ -1959,6 +1959,8 @@ they are the traits and types most programs write in signatures and bounds:
 | `Equivalent` | `std.cmp` | equality that is reflexive, symmetric and transitive |
 | `Ordered` | `std.cmp` | a total order consistent with that equality |
 | `From` | `std.convert` | a total conversion defined on its destination |
+| `from` | `std.convert` | payload annotation requesting a conversion from its field type |
+| `display` | `std.fmt` | variant annotation selecting a format for derived display |
 | `Into` | `std.convert` | the same conversion called on its source |
 | `TryFrom` | `std.convert` | a conversion that returns `None` when the value does not fit |
 | `TryInto` | `std.convert` | the same conversion called on its source |
@@ -3788,6 +3790,13 @@ the rules of ordinary implementations: two that are one implementation are
 request for every application does with a request, or a written
 implementation, for one.
 
+A library can declare variant annotations with `@annotation(variant)`.
+Within a variant's interpolated format the holes designate payload positions.
+The consuming template selects the declaration and supplies the matched
+subject. A payload marker declared with `@annotation(payload, derive: Trait)`
+requests the named trait with the type of the variant's single payload
+as its argument. The marker's module supplies the trait identity.
+
 An enum variant may carry `@display("…")` immediately before its name.
 The enum must derive the standard library's `Display` trait, and each
 variant has at most one annotation. Its format is a quoted string or an
@@ -3798,7 +3807,7 @@ field of that variant, so a missing ordinal or an arbitrary expression is
 with no holes. The existing structural requirement that every component
 implements `Display` applies to annotated variants too; any additional
 format requirement is checked as an ordinary interpolation. An annotation
-without an applicable `Display` derive is [T-Derive] at the annotation.
+without an applicable consuming derive is [T-Reflection] at the annotation.
 The derived member observes the variant's payload through its ordinary
 read pattern, renders the message through the supplied writer and preserves
 the writer's failure. Variants without an annotation retain structural
@@ -4022,9 +4031,9 @@ respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
 `component.name` and `component.ordinal` are a `Str` and `UInt64`. The
 `component.kebab_name` descriptor is its name with ASCII letters lowercased
 and underscores replaced by hyphens. Inside an
-active case, `reflect.case.has_display` is a `Bool` descriptor that says
-whether the selected enum variant carries a display annotation.
-`reflect.case.display(subject)` expands to the annotation's literal or
+active case, `reflect.case.has_annotation(marker)` is a `Bool` descriptor that
+says whether the selected enum variant carries the declared annotation.
+`reflect.case.interpolate(subject, marker)` expands to the annotation's literal or
 ordinary interpolation using the selected case's bound payload places.
 It takes the active named subject outside a component loop or recipe.
 An unannotated case yields empty text. The operation is an ordinary value
@@ -4035,7 +4044,7 @@ the decimal spelling of their ordinal. A component descriptor also exposes
 `variant.documentation` as a `Str`. These denote the text of the consecutive
 `///` comment tokens immediately preceding the name, stripped of their marker
 and one optional separating space, joined with a newline. Whitespace between
-tokens does not change that association. A display annotation before an enum variant allows an immediately preceding
+tokens does not change that association. An annotation before an enum variant allows an immediately preceding
 documentation comment to describe the variant as well. Any other token
 interrupts the association. An undocumented name or positional component
 yields the empty string.

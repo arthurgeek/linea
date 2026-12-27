@@ -164,8 +164,8 @@ pub const MetadataPlan = struct {
     requirement_end: u32 = 0,
 
     pub const Kind = enum {
-        case_has_display,
-        case_display,
+        case_has_annotation,
+        case_interpolate,
         case_name,
         case_lower_name,
         case_documentation,
@@ -207,6 +207,7 @@ pub const MetadataPlan = struct {
 pub fn selectorText(ast: *const Ast, literal: token.TokenId) []const u8 {
     if (literal == .none) return "";
     const raw = ast.tokenText(literal);
+    if (ast.tokenTag(literal) == .identifier) return raw;
     std.debug.assert(raw.len >= 2);
     return raw[1 .. raw.len - 1];
 }
@@ -401,10 +402,10 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
             return switch (kind) {
-                .components_named, .case_has_display, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
+                .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
                 .component_name, .component_annotation_name => .name,
-                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -1651,8 +1652,9 @@ const Renderer = struct {
                 try self.appendMetadataText(plan.kind, state);
                 try self.append(")");
             },
-            .components_named, .case_has_display => try self.appendMetadataText(plan.kind, state),
-            .case_display => try self.renderDisplay(plan.subject, state),
+            .components_named => try self.appendMetadataText(plan.kind, state),
+            .case_has_annotation => try self.append(if (try self.caseHasAnnotation(plan, state)) "true" else "false"),
+            .case_interpolate => try self.renderInterpolation(plan, state),
             .component_include => {
                 try self.schemas.include(self.schema_key, (try self.componentField(state)).name, (try self.componentInfo(state)).decl);
                 try self.append("{}");
@@ -1727,27 +1729,15 @@ const Renderer = struct {
         }
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
-            .case_has_display => try self.append(if (self.displayExpression(case) != .none) "true" else "false"),
-            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
+            .case_has_annotation => return error.UnsupportedReflectionTarget,
+            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
             .case_documentation => {
                 if (self.ast.declTag(self.target) != .enum_) return error.UnsupportedReflectionTarget;
                 const variant = self.ast.declVariants(self.target)[ordinalIndex(case)];
-                var documentation_at = variant.name;
-                if (variant.display_marker != .none and self.ast.documentationBefore(variant.name).len() == 0) {
-                    var index = variant.display_marker.index();
-                    // The marker follows `@`; the cursor may have skipped
-                    // trivia between them. Documentation belongs to the
-                    // declaration even when that declaration is annotated.
-                    while (index > self.ast.partOf(variant.display_marker).token_start) {
-                        index -= 1;
-                        const candidate = token.TokenId.at(index);
-                        if (self.ast.tokenTag(candidate).isTrivia()) continue;
-                        if (self.ast.tokenTag(candidate) == .at_sign) documentation_at = candidate;
-                        break;
-                    }
-                }
+                const annotations = self.ast.siteAnnotations(variant.annotations);
+                const documentation_at = if (annotations.len == 0) variant.name else annotations[0].tokens.start;
                 try self.appendDocumentation(documentation_at);
             },
             .case_ordinal => try self.appendOrdinal(ordinalIndex(case)),
@@ -1780,22 +1770,29 @@ const Renderer = struct {
         }
     }
 
-    fn displayExpression(self: *const Renderer, case: CaseOrdinal) ExprId {
-        if (self.ast.declTag(self.target) != .enum_) return .none;
-        return self.ast.declVariants(self.target)[ordinalIndex(case)].display;
+    fn caseAnnotations(self: *const Renderer, state: RenderState) node.AnnotationRange {
+        if (self.ast.declTag(self.target) != .enum_ or state.case == null) return .empty;
+        return self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].annotations;
+    }
+
+    fn caseHasAnnotation(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!bool {
+        const range = self.caseAnnotations(state);
+        _ = try self.observe(range, plan.annotation, false);
+        return annotationPresent(self.ast, self.annotation_ids, range, plan.annotation);
     }
 
     /// Copy the user's literal, replacing each admitted ordinal with the
     /// already bound payload place. Escapes and format specs remain the
     /// ordinary interpolation syntax and are checked by the normal checker.
-    fn renderDisplay(self: *Renderer, subject: BindingId, state: RenderState) RenderError!void {
+    fn renderInterpolation(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
-        const expression = self.displayExpression(case);
+        const subject = plan.subject;
+        const expression = try self.observe(self.caseAnnotations(state), plan.annotation, true);
         if (expression == .none) return self.append("\"\"");
         const span = self.ast.exprSpan(expression);
         const source = self.ast.partOf(self.ast.exprMain(expression)).source;
         if (self.ast.exprTag(expression) == .str_literal) return self.append(source[span.start..span.end]);
-        if (self.ast.exprTag(expression) != .interp) return self.append("\"\"");
+        if (self.ast.exprTag(expression) != .interp) return self.copiedMetadataExpression(expression, state);
         const pieces = self.ast.interpolation(expression).pieces;
         // A malformed annotation is already diagnosed at its source. Do not
         // emit arbitrary expressions or a dangling generated binder.
@@ -1940,11 +1937,11 @@ const Renderer = struct {
                     return switch (plan.kind) {
                         .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
                         .components_named => @intFromBool(self.componentsNamed()),
-                        .case_has_display => @intFromBool(self.displayExpression(state.case orelse return error.UnsupportedReflectionTarget) != .none),
+                        .case_has_annotation => @intFromBool(try self.caseHasAnnotation(plan, state)),
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                        .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
+                        .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
                     };
                 }
                 unreachable;

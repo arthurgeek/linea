@@ -271,7 +271,7 @@ fn annotationCompletions(
         errdefer {
             free(gpa, offered.items);
         }
-        if (site.name == .none or offset <= ast.tokenSpan(site.name).end) {
+        if (site_target != .variant and site.name == .none or site.name != .none and offset <= ast.tokenSpan(site.name).end) {
             const module = res.writtenAt(site.namespace);
             if (module == .none or res.kindOf(module) != .module) return null;
             const writing = res.moduleOfFile(ast.fileOf(site.namespace));
@@ -294,7 +294,7 @@ fn annotationCompletions(
                 try offered.append(gpa, .{ .label = label, .kind = .Function, .detail = detail });
             }
         } else {
-            const binding = res.writtenAt(site.name);
+            const binding = res.writtenAt(if (site.name == .none) site.namespace else site.name);
             if (binding == .none or res.kindOf(binding) != .function) return null;
             const declaration = res.declaredBy(binding);
             if (ast.annotationTarget(declaration) == null) return null;
@@ -349,6 +349,9 @@ pub fn atOffset(
     if (annotation_owner != .none and (ast.declTag(annotation_owner) == .struct_ or ast.declTag(annotation_owner) == .enum_)) {
         const target: node.AnnotationTarget = if (ast.declTag(annotation_owner) == .enum_) .sum else .product;
         if (try annotationCompletions(gpa, program, res, target, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
+        for (ast.declVariants(annotation_owner)) |variant| {
+            if (try annotationCompletions(gpa, program, res, .variant, variant.annotations, offset)) |items| return items;
+        }
         for (ast.declFields(annotation_owner)) |field| {
             if (try annotationCompletions(gpa, program, res, .field, field.annotations, offset)) |items| return items;
         }

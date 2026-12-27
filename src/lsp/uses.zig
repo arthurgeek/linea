@@ -65,7 +65,7 @@ const SourceNameUses = struct {
     fn noteAnnotationArguments(self: *SourceNameUses, gpa: std.mem.Allocator, ast: *const Ast, res: *const Resolution, range: node.AnnotationRange) !void {
         const reflection = @import("../sema/reflection.zig");
         for (ast.siteAnnotations(range)) |site| {
-            const binding = res.writtenAt(site.name);
+            const binding = res.writtenAt(if (site.name == .none) site.namespace else site.name);
             if (binding == .none or res.kindOf(binding) != .function) continue;
             const declaration = res.declaredBy(binding);
             if (ast.annotationTarget(declaration) == null) continue;
@@ -88,8 +88,9 @@ const SourceNameUses = struct {
                 try result.note(gpa, field.name, field.name);
                 try result.noteAnnotationArguments(gpa, ast, res, field.annotations);
             }
-            for (ast.declVariants(node.DeclId.at(@intCast(index)))) |variant| {
+            for (ast.declVariants(declaration)) |variant| {
                 try result.note(gpa, variant.name, variant.name);
+                try result.noteAnnotationArguments(gpa, ast, res, variant.annotations);
             }
         }
         // Constructor expressions have callable types. Their selected enum is

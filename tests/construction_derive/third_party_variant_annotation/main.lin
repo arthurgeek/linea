@@ -1,0 +1,23 @@
+import markers
+
+use markers.Description
+
+@derive(Description)
+enum Event {
+    @markers.label(text: "Count {0}")
+    Ready(UInt64),
+    @markers.label("Missing")
+    Missing,
+}
+
+fn main() -> UInt8 {
+    let event: Event = .Ready(42)
+    defer let text = event.describe()
+    let missing: Event = .Missing
+    defer let description = missing.describe()
+    if text.view() == "Count 42" && description.view() == "Missing" {
+        0
+    } else {
+        1
+    }
+}

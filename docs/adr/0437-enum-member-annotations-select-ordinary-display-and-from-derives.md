@@ -2,6 +2,9 @@
 
 Status: Accepted — 2026-12-20.
 
+The marker declarations and their consuming operations now use the generic
+annotation mechanism described in ADR 0468.
+
 Extends [0113](0113-structural-derivation-is-library-defined-source.md),
 [0145](0145-closed-attributes-attach-ordinary-derive-requests.md),
 [0209](0209-a-from-derive-converts-the-variant-the-source-names.md),
@@ -28,8 +31,8 @@ ordinal against the annotated variant. Non-displayable components continue to
 be refused by the existing structural requirement. Additional format
 requirements are checked in the generated member as for any interpolation.
 
-Structural reflection exposes `reflect.case.has_display` on an active case and
-`reflect.case.display(subject)` for the active reflected subject. The latter
+Structural reflection exposes `reflect.case.has_annotation(display)` on an active case and
+`reflect.case.interpolate(subject, display)` for the active reflected subject. The latter
 expands to ordinary literal or interpolation syntax whose payload selectors
 are the hygienic pattern bindings that reflection already creates. The
 standard-library Display template renders this value through the caller's

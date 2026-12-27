@@ -1118,6 +1118,7 @@ const Parser = struct {
                 var kind: node.AttributeItemKind = .unknown;
                 var traits = node.DeriveTraitRange.empty;
                 var annotation_target: ?node.AnnotationTarget = null;
+                var annotation_derive: TokenId = .none;
                 if (self.cursor.eat(.keyword_opaque) != null) {
                     kind = .opaque_;
                     if (result.sealed) try self.reportAt(.s_entry, item_at, "an attribute is written once", "remove the repeated `opaque`");
@@ -1155,9 +1156,18 @@ const Parser = struct {
                             annotation_target = std.meta.stringToEnum(node.AnnotationTarget, self.cursor.textOf(target));
                             _ = self.cursor.advance();
                         }
+                        if (self.cursor.eat(.comma) != null) {
+                            if (self.cursor.eat(.keyword_derive) == null or self.cursor.eat(.colon) == null) {
+                                try self.reportAt(.s_entry, self.cursor.current(), "expected a derive request", "write derive: followed by a trait");
+                            }
+                            annotation_derive = try self.expectName(.s_entry, "expected a trait name", "name the trait requested by the payload");
+                        }
+                        if ((annotation_target == .payload) != (annotation_derive != .none)) {
+                            try self.reportAt(.s_entry, item_at, "a payload schema names a derive request", "write annotation(payload, derive: Trait)");
+                        }
                         if (self.cursor.eat(.r_paren) == null) try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "close the annotation target");
                     }
-                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "write annotation(field), annotation(product), annotation(sum) or annotation(both)");
+                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "choose a field, product, sum, both or payload annotation schema");
                 } else if (self.cursor.eat(.keyword_derive) != null) {
                     kind = .derive;
                     const binders_open = if (self.cursor.at(.l_bracket)) self.cursor.current() else TokenId.none;
@@ -1190,6 +1200,7 @@ const Parser = struct {
                 try self.builder.addAttributeItem(.{
                     .kind = kind,
                     .annotation_target = annotation_target,
+                    .annotation_derive = annotation_derive,
                     .name = item_at,
                     .tokens = .{ .start = item_at, .end = self.cursor.current() },
                     .derive_traits = traits,
@@ -1239,8 +1250,10 @@ const Parser = struct {
     fn parseSiteAnnotation(self: *Parser) std.mem.Allocator.Error!void {
         const at = self.cursor.advance();
         const namespace = self.cursor.advance();
-        _ = self.cursor.advance(); // .
-        const name = try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace");
+        const name = if (self.cursor.eat(.dot) != null)
+            try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace")
+        else
+            TokenId.none;
         const first: u32 = @intCast(self.builder.annotation_arguments.items.len);
         if (self.cursor.eat(.l_paren) != null) {
             var naming = false;
@@ -3246,19 +3259,12 @@ const Parser = struct {
             while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
                 const before = self.cursor.current();
 
-                var display: ExprId = .none;
-                var display_marker: TokenId = .none;
-                while (self.atMemberAnnotation("display")) {
-                    _ = self.cursor.advance();
-                    const marker = self.cursor.advance();
-                    const duplicate = display_marker != .none;
-                    if (duplicate) try self.reportAt(.s_enum, marker, "duplicate display annotation", "a variant has one display format");
-                    const value = try self.parseVariantDisplay();
-                    if (!duplicate) {
-                        display = value;
-                        display_marker = marker;
-                    }
+                const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+                while (self.cursor.at(.at_sign) and self.cursor.peekAt(1) == .identifier) {
+                    try self.parseSiteAnnotation();
                 }
+                const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
+                const annotations: node.AnnotationRange = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end };
                 if (try self.stepOverTypeIntruders(.s_enum, "an enum lists its variants, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
@@ -3267,7 +3273,7 @@ const Parser = struct {
                 const vname = try self.expectName(.s_enum, "expected a variant name", "a variant is a name");
                 if (vname != .none) {
                     const fields = try self.parsePayload();
-                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields, .display = display, .display_marker = display_marker });
+                    if (self.cursor.tags[vname.index()] == .identifier) try self.builder.addVariant(.{ .name = vname, .fields = fields, .annotations = annotations });
                 }
 
                 // A trailing comma is allowed: a variant list is edited a line
@@ -3300,30 +3306,6 @@ const Parser = struct {
         });
     }
 
-    fn atMemberAnnotation(self: *const Parser, name: []const u8) bool {
-        if (!self.cursor.at(.at_sign) or self.cursor.peekAt(1) != .identifier) return false;
-        const marker = self.cursor.ahead(1) orelse return false;
-        return std.mem.eql(u8, self.cursor.textOf(marker), name);
-    }
-
-    fn parseVariantDisplay(self: *Parser) std.mem.Allocator.Error!ExprId {
-        if (!self.cursor.at(.l_paren)) {
-            try self.reportAt(.s_enum, self.cursor.current(), "expected `(` after display", "write @display with a quoted format");
-            return .none;
-        }
-        if (self.cursor.peekAt(1) != .string_literal and self.cursor.peekAt(1) != .str_open) {
-            try self.reportAt(.s_enum, self.cursor.current(), "expected a quoted display format", "write a string literal");
-            self.skipBalanced();
-            return .none;
-        }
-        _ = self.cursor.advance();
-        const value = try self.parsePrimary();
-        if (self.cursor.eat(.r_paren) == null) {
-            try self.reportAt(.s_enum, self.cursor.current(), "expected `)`", "the display annotation takes one format");
-        }
-        return value;
-    }
-
     /// What a variant carries, as a run of fields.
     ///
     /// Spelled like a call because a variant is constructed like one, and a
@@ -3336,10 +3318,14 @@ const Parser = struct {
         while (!self.cursor.atEnd() and !self.cursor.at(.r_paren)) {
             const before = self.cursor.current();
 
-            var from_marker: TokenId = .none;
-            if (self.atMemberAnnotation("from")) {
-                _ = self.cursor.advance();
-                from_marker = self.cursor.advance();
+            var payload_marker: TokenId = .none;
+            var marker_namespace: TokenId = .none;
+            if (self.cursor.eat(.at_sign) != null) {
+                payload_marker = try self.expectName(.s_enum, "expected a payload annotation", "name an annotation declared for a payload");
+                if (self.cursor.eat(.dot) != null) {
+                    marker_namespace = payload_marker;
+                    payload_marker = try self.expectName(.s_enum, "expected a payload annotation", "name the annotation after its module");
+                }
             }
             const ty = self.cursor.current();
             if (self.startsWrittenType()) {
@@ -3349,15 +3335,16 @@ const Parser = struct {
                 try self.builder.addField(.{
                     .written = written,
                     .type_end = self.justPassed(),
-                    .from_marker = from_marker,
+                    .payload_marker = payload_marker,
+                    .marker_namespace = marker_namespace,
                 });
-                if (from_marker != .none) {
+                if (payload_marker != .none) {
                     const arg = self.builder.typeRefMark();
                     try self.builder.addTypeRef(written);
                     try self.builder.addDeriveTrait(.{
-                        .ref = .{ .name = from_marker, .args = .{ .start = arg, .end = self.builder.typeRefMark() } },
-                        .tokens = self.rangeFrom(from_marker),
-                        .from_marker = true,
+                        .ref = .{ .name = payload_marker, .args = .{ .start = arg, .end = self.builder.typeRefMark() } },
+                        .tokens = self.rangeFrom(payload_marker),
+                        .payload_marker = true,
                     });
                 }
             } else {
@@ -13324,13 +13311,14 @@ test "enum member annotations retain display formats and explicit conversion arg
     const variants = ast.declVariants(d);
     try testing.expectEqual(@as(usize, 2), variants.len);
     const field = ast.variantFields(variants[0])[0];
-    try testing.expectEqualStrings("from", ast.tokenText(field.from_marker));
-    try testing.expect(variants[1].display != .none);
-    try testing.expectEqualStrings("display", ast.tokenText(variants[1].display_marker));
+    try testing.expectEqualStrings("from", ast.tokenText(field.payload_marker));
+    const annotation = ast.siteAnnotations(variants[1].annotations)[0];
+    try testing.expectEqualStrings("display", ast.tokenText(annotation.namespace));
+    try testing.expect(ast.annotationArguments(annotation)[0].value != .none);
     const traits = ast.attachedDeriveTraits(d);
     try testing.expectEqual(@as(usize, 2), traits.len);
-    try testing.expect(!traits[0].from_marker);
-    try testing.expect(traits[1].from_marker);
+    try testing.expect(!traits[0].payload_marker);
+    try testing.expect(traits[1].payload_marker);
     try testing.expectEqualDeep(field.written, ast.typeArgs(traits[1].ref.args)[0]);
 }
 

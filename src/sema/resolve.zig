@@ -2714,16 +2714,6 @@ pub fn preludeDeclIn(ast: *const Ast, prelude: []const DeclId, name: []const u8)
     return null;
 }
 
-/// Identity of the standard structural Display trait. Name equality alone
-/// cannot distinguish an application trait that happens to use the name.
-pub fn isStandardDisplay(program: *const Program, trait: DeclId) bool {
-    if (trait == .none or program.ast.declTag(trait) != .trait_) return false;
-    const module = program.moduleOf(trait);
-    return program.get(module).library and
-        std.mem.eql(u8, program.modulePath(module), "std.fmt") and
-        std.mem.eql(u8, program.ast.tokenText(program.ast.declName(trait)), "Display");
-}
-
 test "a prelude declaration is found by its name among the prelude's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4485,7 +4475,6 @@ fn resolveInternal(
     // Resolve module constants once before any derive folds a metadata
     // value. Their scope is already complete, including qualified imports.
     // Function bodies still wait for the expanded program.
-    const from_marker_binding = r.fromMarkerBinding();
     for (program.modules, 0..) |*m, i| {
         // A resumed run read the library's headers with the library.
         if (resumed != null and m.library) continue;
@@ -4529,10 +4518,12 @@ fn resolveInternal(
                         }
                         try r.resolveAnnotationValues(ast.declAnnotationRange(d), if (ast.declTag(d) == .enum_) .sum else .product);
                         for (ast.declVariants(d)) |variant| {
+                            try r.resolveAnnotationValues(variant.annotations, .variant);
+                            try r.checkCaseInterpolation(variant);
                             const fields = ast.variantFields(variant);
                             for (fields) |field| {
                                 try r.useRef(field.written);
-                                if (field.from_marker != .none) try r.resolveFromMarker(field.from_marker, fields.len, from_marker_binding);
+                                if (field.payload_marker != .none) try r.resolvePayloadMarker(field, fields.len);
                             }
                         }
                         try r.reportUnusedTypeParams(d);
@@ -4575,7 +4566,7 @@ fn resolveInternal(
                             }
                             // A marker's source type and canonical trait were resolved
                             // with the payload above, in the same generic environment.
-                            if (!trait.from_marker) {
+                            if (!trait.payload_marker) {
                                 _ = try r.implTraitRef(trait.ref);
                                 for (ast.typeArgs(trait.ref.args)) |arg| try r.useRef(arg);
                             }
@@ -4627,8 +4618,6 @@ fn resolveInternal(
     }
     if (undeclared_derive_targets.count() != 0) try r.reviseUndeclaredDeriveTargets(&undeclared_derive_targets);
     try r.checkDeriveTemplates(if (resumed) |input| input.prefix.result.expanded.source.ast.declCount() else 0);
-
-    try r.checkDisplayAnnotations(if (resumed) |input| input.prefix.result.expanded.source.ast.declCount() else 0);
 
     // What the tables sized by the syntax covered before expansion: the
     // source program, or the library's expansion a resumed run continues.
@@ -9844,22 +9833,36 @@ const Resolver = struct {
         return self.traitRefReaching(ref, false);
     }
 
-    /// A payload opts into the same conversion trait that `?` consults. A
-    /// module-local trait named From cannot change the marker's meaning.
-    fn fromMarkerBinding(self: *const Resolver) BindingId {
-        const trait = self.libraryTrait("convert", "From") orelse return .none;
-        const binding = self.reachable_at.get(hereKey(self.program.moduleOf(trait), self.ast.tokenName(self.ast.declName(trait)))) orelse unreachable;
-        std.debug.assert(self.bindings.items[binding.index()].decl == trait);
-        return binding;
-    }
-
-    fn resolveFromMarker(self: *Resolver, marker: TokenId, fields: usize, binding: BindingId) !void {
-        if (fields != 1) {
-            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "`@from` requires a variant with exactly one payload field", "write a conversion implementation explicitly when other payload fields require context");
+    /// A payload marker requests a trait with the payload type as its
+    /// argument. The schema's module resolves the trait, even when the
+    /// application shadows its spelling.
+    fn resolvePayloadMarker(self: *Resolver, field: node.Field, fields: usize) !void {
+        const marker = field.payload_marker;
+        const declaration = if (field.marker_namespace != .none)
+            try self.resolveAnnotationDeclaration(field.marker_namespace, marker)
+        else declared: {
+            const binding = self.namedHere(marker);
+            if (binding != .none and self.isAnnotation(binding)) {
+                self.bindings.items[binding.index()].used = true;
+                break :declared self.bindings.items[binding.index()].decl;
+            }
+            break :declared preludeDeclIn(self.ast, self.prelude_decls, self.ast.tokenText(marker)) orelse .none;
+        };
+        if (declaration == .none or self.ast.annotationTarget(declaration) != .payload) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "this name does not declare a payload annotation", "use an annotation with a payload derive request");
             return;
         }
-        if (binding == .none) {
-            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "`@from` requires the standard library's From trait", "load the standard library to derive its From trait");
+        if (fields != 1) {
+            try self.sink.addErrorFmt(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "write a conversion implementation explicitly when other payload fields require context", "`@{s}` requires a variant with exactly one payload field", .{self.ast.tokenText(marker)});
+            return;
+        }
+        const schema = self.ast.annotationSchema(declaration).?;
+        const target = schema.annotation_derive;
+        if (target == .none) return;
+        const module = self.program.moduleOf(declaration);
+        const binding = self.reachable_at.get(hereKey(module, self.ast.tokenName(target))) orelse .none;
+        if (binding == .none or self.kindOf(binding) != .trait) {
+            try self.sink.addError(.t_derive, self.ast.fileOf(marker), self.ast.tokenSpan(marker), "this payload annotation does not name a trait", "declare a trait with one type parameter in the schema's module");
             return;
         }
         self.bindings.items[binding.index()].used = true;
@@ -10036,32 +10039,21 @@ const Resolver = struct {
     /// Variant display annotations are consumed only by the standard
     /// structural Display implementation. Their holes are payload ordinals,
     /// not unrestricted expressions in declaration scope.
-    fn checkDisplayAnnotations(self: *Resolver, first: usize) !void {
-        for (first..self.ast.declCount()) |i| {
-            const d = DeclId.at(@intCast(i));
-            if (self.ast.declTag(d) != .enum_) continue;
-            var derived_display = false;
-            const range = self.ast.attachedDeriveTraitRange(d);
-            for (self.ast.derive_traits[range.start..range.end]) |entry| {
-                const trait = self.declReachedBy(entry.ref.name);
-                if (isStandardDisplay(self.program, trait)) derived_display = true;
-            }
-            for (self.ast.declVariants(d)) |variant| {
-                if (variant.display_marker == .none) continue;
-                if (!derived_display) try self.sink.addError(.t_derive, self.ast.fileOf(variant.display_marker), self.ast.tokenSpan(variant.display_marker), "this display annotation has no derived Display implementation", "derive the standard library's `Display` trait on the enum");
-                const expression = variant.display;
-                if (expression == .none or self.ast.exprTag(expression) == .err or self.ast.exprTag(expression) == .str_literal) continue;
-                if (self.ast.exprTag(expression) != .interp) {
-                    try self.sink.addError(.t_derive, self.ast.fileOfExpr(expression), self.ast.exprSpan(expression), "this display annotation is not a string literal", "write a string literal with optional payload placeholders");
-                    continue;
-                }
+    fn checkCaseInterpolation(self: *Resolver, variant: node.Variant) !void {
+        for (self.ast.siteAnnotations(variant.annotations)) |site| {
+            const declaration = self.annotation_ids.get(site.namespace) orelse continue;
+            if (self.ast.annotationTarget(declaration) != .variant) continue;
+            const name = self.ast.tokenText(self.ast.declName(declaration));
+            for (self.ast.annotationArguments(site)) |arg| {
+                const expression = arg.value;
+                if (expression == .none or self.ast.exprTag(expression) != .interp) continue;
                 for (self.ast.interpolation(expression).pieces, 0..) |piece, index| {
                     if (index % 2 == 0 or self.ast.exprTag(piece) == .err) continue;
                     const ordinal = reflection.decimalOrdinal(self.ast, piece) orelse {
-                        try self.sink.addError(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "this display placeholder is not a payload ordinal", "use a zero-based decimal payload ordinal, such as `{0}`");
+                        try self.sink.addErrorFmt(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "use a zero-based decimal payload ordinal, such as `{0}`", "this {s} placeholder is not a payload ordinal", .{name});
                         continue;
                     };
-                    if (ordinal >= self.ast.variantFields(variant).len) try self.sink.addError(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "this display placeholder is outside the variant payload", "name a position carried by this variant");
+                    if (ordinal >= self.ast.variantFields(variant).len) try self.sink.addErrorFmt(.t_derive, self.ast.fileOfExpr(piece), self.ast.exprSpan(piece), "name a position carried by this variant", "this {s} placeholder is outside the variant payload", .{name});
                 }
             }
         }
@@ -10993,7 +10985,7 @@ const Resolver = struct {
         const ast = &self.program.ast;
         const arguments = ast.typeArgs(entry.ref.args);
         const start = arguments[index].at;
-        if (entry.from_marker) return .{ .start = start, .end = entry.tokens.end };
+        if (entry.payload_marker) return .{ .start = start, .end = entry.tokens.end };
         var end = if (index + 1 < arguments.len) arguments[index + 1].at.index() else entry.tokens.end.index();
         while (end > start.index() and ast.tokenTag(TokenId.at(end - 1)).isTrivia()) end -= 1;
         if (end > start.index()) end -= 1;
@@ -11640,6 +11632,7 @@ const Resolver = struct {
     fn hasUnsettledSiteMetadata(self: *const Resolver, target: DeclId) bool {
         if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) return false;
         if (self.ast.declAnnotationRange(target).len() != 0) return true;
+        for (self.ast.declVariants(target)) |variant| if (variant.annotations.len() != 0) return true;
         for (self.ast.declFields(target)) |field| {
             if (field.default_value != .none or field.annotations.len() != 0) return true;
         }
@@ -11669,6 +11662,7 @@ const Resolver = struct {
     fn reportUnconsumedSiteMetadata(self: *Resolver, target: DeclId, consumer: reflection.SiteConsumer) !void {
         if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) return;
         try self.reportUnconsumedAnnotations(self.ast.declAnnotationRange(target), consumer);
+        for (self.ast.declVariants(target)) |variant| try self.reportUnconsumedAnnotations(variant.annotations, consumer);
         for (self.ast.declFields(target)) |field| {
             try self.reportUnconsumedAnnotations(field.annotations, consumer);
             if (field.default_value != .none and !consumer.defaults.contains(field.default_value)) {
@@ -11902,7 +11896,7 @@ const Resolver = struct {
                 }
                 // An argument list the parser found unclosed ends the entry
                 // before its bracket, so there is no complete entry to copy.
-                if (!entry.from_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
+                if (!entry.payload_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
                     self.program.ast.tokenTag(TokenId.at(entry.tokens.end.index() - 1)) != .r_bracket) readable = false;
                 if (!readable) continue;
                 const consumer = if (self.hasUnsettledSiteMetadata(target)) tracked: {
@@ -12453,7 +12447,7 @@ const Resolver = struct {
                     try text.append(self.gpa, '.');
                 }
                 try text.appendSlice(self.gpa, self.program.ast.tokenText(self.program.ast.declName(trait)));
-                if (entry.from_marker) {
+                if (entry.payload_marker) {
                     try text.append(self.gpa, '[');
                     try text.appendSlice(self.gpa, template_arguments[0]);
                     try text.append(self.gpa, ']');
@@ -15308,16 +15302,39 @@ const Resolver = struct {
         defer annotations.deinit(self.gpa);
         for (self.ast.annotations[range.start..range.end]) |annotation| {
             if (annotation.namespace == .none) continue;
-            const declaration = try self.resolveAnnotationDeclaration(annotation.namespace, annotation.name);
+            const declaration = if (annotation.name == .none and target == .variant) declared: {
+                const binding = self.namedHere(annotation.namespace);
+                if (binding == .none) {
+                    const schema = preludeDeclIn(self.ast, self.prelude_decls, self.ast.tokenText(annotation.namespace)) orelse .none;
+                    if (schema != .none and self.ast.annotationTarget(schema) == .variant) {
+                        const key = hereKey(self.program.moduleOf(schema), self.ast.tokenName(self.ast.declName(schema)));
+                        if (self.reachable_at.get(key)) |entry| self.reached(annotation.namespace, entry);
+                        break :declared schema;
+                    }
+                }
+                if (!self.isAnnotation(binding)) {
+                    try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.namespace), self.ast.tokenSpan(annotation.namespace), "name an annotation schema", "this variant annotation is not declared");
+                    continue;
+                }
+                self.bindings.items[binding.index()].used = true;
+                self.reached(annotation.namespace, binding);
+                break :declared self.bindings.items[binding.index()].decl;
+            } else try self.resolveAnnotationDeclaration(annotation.namespace, annotation.name);
             if (declaration == .none) continue;
             try self.annotation_ids.put(self.gpa, annotation.namespace, declaration);
             const entered = try annotations.getOrPut(self.gpa, declaration);
             if (entered.found_existing) {
-                try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
+                if (target == .variant) {
+                    const name = self.ast.declName(declaration);
+                    const label = try std.fmt.allocPrint(self.sink.arena, "a variant has one {s} format", .{self.ast.tokenText(name)});
+                    try self.sink.addErrorFmt(.s_enum, self.ast.fileOf(annotation.namespace), self.ast.tokenSpan(annotation.namespace), label, "duplicate {s} annotation", .{self.ast.tokenText(name)});
+                } else {
+                    try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
+                }
             }
             if (self.ast.annotationTarget(declaration)) |permitted| {
                 if (!permitted.permits(target)) {
-                    try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.name), self.ast.rangeSpan(annotation.tokens), "this annotation is not allowed here", "use the target declared by its schema");
+                    try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is not allowed here", "use the target declared by its schema");
                 }
                 const params = self.ast.declParams(declaration);
                 const supplied = try self.gpa.alloc(bool, params.len);
@@ -15331,6 +15348,7 @@ const Resolver = struct {
                     };
                     if (supplied[index]) try self.reportReflection(arg.value, "supply each annotation parameter once", "this annotation argument is repeated");
                     supplied[index] = true;
+                    if (target == .variant and self.ast.exprTag(arg.value) == .interp) continue;
                     if (self.ast.exprTag(arg.value) == .name_ref and
                         reflection.inferredArgument(self.ast, declaration, params[index].written) and
                         self.lookupName(self.ast.tokenName(self.ast.exprMain(arg.value))) == null) continue;
@@ -15742,8 +15760,6 @@ const Resolver = struct {
                     .case_lower_name
                 else if (static_case and std.mem.eql(u8, name, "documentation"))
                     .case_documentation
-                else if (!static_case and std.mem.eql(u8, name, "has_display"))
-                    .case_has_display
                 else if (std.mem.eql(u8, name, "ordinal"))
                     .case_ordinal
                 else if (std.mem.eql(u8, name, "components_named"))
@@ -15818,7 +15834,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;
@@ -15901,27 +15917,45 @@ const Resolver = struct {
             !(held.kind == .parameter and held.parameter_owner == .closure);
     }
 
-    fn reflectionDisplay(self: *Resolver, id: ExprId) !bool {
+    fn reflectionCaseAnnotation(self: *Resolver, id: ExprId) !bool {
         const call = self.ast.call(id);
-        const receiver = self.fieldOver(call.callee, "display") orelse return false;
+        const interpolate = self.fieldOver(call.callee, "interpolate");
+        const receiver = interpolate orelse self.fieldOver(call.callee, "has_annotation") orelse return false;
         if (!self.isReflectedCase(receiver)) return false;
         const validation = self.template_validation orelse {
-            try self.reportReflection(id, "use the display template within a structural template", "no reflected case is active");
+            try self.reportReflection(id, "use variant metadata within a structural template", "no reflected case is active");
             return true;
         };
         const context = validation.reflection;
-        for (call.args) |arg| try self.expr(arg);
-        if (call.args.len != 1 or context.active_case_depth == 0 or context.active_loop != null or context.recipe_floor != null) {
-            try self.reportReflection(id, "pass the active reflected subject outside a component loop or recipe", "the case display needs exactly one active reflected subject");
+        const expected: usize = if (interpolate != null) 2 else 1;
+        if (call.args.len != expected or context.active_case_depth == 0 or context.active_loop != null or context.recipe_floor != null) {
+            try self.reportReflection(id, "select a variant annotation in an active case", "the case annotation needs an active subject and a declared selector");
             return true;
         }
-        const subject = call.args[0];
-        const binding = self.targets.items[subject.index()];
-        if (std.mem.indexOfScalar(BindingId, context.active_subjects.items, binding) == null) {
-            try self.reportReflection(subject, "name the subject matched by the active `reflect.case`", "this is not an active reflected subject");
+        const declaration = try self.annotationDeclaration(call.args[expected - 1]);
+        if (declaration == .none) return true;
+        if (self.ast.annotationTarget(declaration) != .variant) {
+            try self.reportReflection(id, "select an annotation for variants", "the annotation has a different target");
             return true;
         }
-        try context.metadata.append(self.gpa, .{ .expression = id, .kind = .case_display, .subject = binding });
+        var plan: MetadataPlan = .{ .expression = id, .kind = .case_has_annotation, .annotation = .{ .declaration = declaration } };
+        if (interpolate != null) {
+            if (self.ast.declParams(declaration).len != 1) {
+                try self.reportReflection(id, "declare a single format parameter", "case interpolation selects one format");
+                return true;
+            }
+            const subject = call.args[0];
+            try self.expr(subject);
+            const binding = self.targets.items[subject.index()];
+            if (std.mem.indexOfScalar(BindingId, context.active_subjects.items, binding) == null) {
+                try self.reportReflection(subject, "name the subject matched by the active `reflect.case`", "this is not an active reflected subject");
+                return true;
+            }
+            plan.kind = .case_interpolate;
+            plan.subject = binding;
+            plan.annotation.key = self.ast.declParams(declaration)[0].name;
+        }
+        try context.metadata.append(self.gpa, plan);
         return true;
     }
 
@@ -17506,7 +17540,7 @@ const Resolver = struct {
             // something callable is a question about the symbol it found, and
             // the checker asks it.
             .call => {
-                if (try self.reflectionDisplay(id)) return;
+                if (try self.reflectionCaseAnnotation(id)) return;
                 if (try self.reflectionAnnotation(id)) return;
                 if (try self.reflectionConstruction(id)) return;
                 if (try self.reflectionOrdinal(id)) return;

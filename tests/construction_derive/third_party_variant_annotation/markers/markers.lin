@@ -1,0 +1,22 @@
+@annotation(variant)
+pub fn label(text: Str) {
+    let _ = borrow text
+}
+
+pub trait Description {
+    fn describe(self: Self) -> String
+}
+
+template impl Description where reflect.target: enum {
+    fn describe(self: Self) -> String {
+        match read self {
+            reflect.case => if reflect.case.has_annotation(label) {
+                var output = String.new()
+                Display.fmt(reflect.case.interpolate(self, label), &output).unwrap()
+                output
+            } else {
+                String.new()
+            },
+        }
+    }
+}

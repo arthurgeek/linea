@@ -19348,13 +19348,14 @@ const Checker = struct {
             if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) continue;
             self.current = self.program.moduleOf(target);
             try self.checkAnnotationRange(self.ast.declAnnotationRange(target));
+            for (self.ast.declVariants(target)) |variant| try self.checkAnnotationRange(variant.annotations);
             for (self.ast.declFields(target)) |field| try self.checkAnnotationRange(field.annotations);
         }
     }
 
     fn checkAnnotationRange(self: *Checker, range: node.AnnotationRange) !void {
         for (self.ast.siteAnnotations(range)) |site| {
-            const binding = self.res.writtenAt(site.name);
+            const binding = self.res.writtenAt(if (site.name == .none) site.namespace else site.name);
             if (binding == .none or self.res.kindOf(binding) != .function) continue;
             const declaration = self.res.declaredBy(binding);
             if (self.ast.annotationTarget(declaration) == null) continue;
@@ -19366,6 +19367,7 @@ const Checker = struct {
                 if (argument.value == .none) continue;
                 const index = reflection.parameterIndex(self.ast, declaration, argument, ordinal) orelse continue;
                 supplied[index] = true;
+
                 var written = params[index].written;
                 var ty = try self.parameterType(declaration, index);
                 if (self.optionalAnnotationParameter(ty)) {
@@ -19373,6 +19375,12 @@ const Checker = struct {
                     ty = self.builder.argsOf(instance)[0];
                     const arguments = self.ast.typeArgs(written.args);
                     if (arguments.len == 1) written = arguments[0];
+                }
+                if (self.ast.annotationTarget(declaration) == .variant and self.ast.exprTag(argument.value) == .interp) {
+                    if (self.str_decl == null or self.builder.view().declOfType(ty) != self.str_decl) {
+                        try self.sink.addError(.t_reflection, self.ast.fileOfExpr(argument.value), self.ast.exprSpan(argument.value), "declare a Str parameter for the format", "an interpolated case annotation requires a text parameter");
+                    }
+                    continue;
                 }
                 if (self.builder.get(ty) == .array and self.ast.exprTag(argument.value) == .array_literal) {
                     const array = self.builder.get(ty).array;
@@ -19395,7 +19403,7 @@ const Checker = struct {
             }
             for (params, supplied, 0..) |param, provided, index| {
                 if (provided or param.default != .none or self.optionalAnnotationParameter(try self.parameterType(declaration, index))) continue;
-                try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(site.name), self.ast.rangeSpan(site.tokens), "supply the required argument", "missing annotation argument `{s}`", .{self.ast.tokenText(param.name)});
+                try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(site.namespace), self.ast.rangeSpan(site.tokens), "supply the required argument", "missing annotation argument `{s}`", .{self.ast.tokenText(param.name)});
             }
         }
     }

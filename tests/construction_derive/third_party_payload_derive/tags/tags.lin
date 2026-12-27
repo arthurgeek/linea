@@ -1,0 +1,12 @@
+pub trait Wrap[T] {
+    fn wrap(sink value: T) -> Self where carries(value)
+}
+
+template impl[T] Wrap[T] where reflect.target: enum {
+    fn wrap(sink value: T) -> Self {
+        reflect.wrap(value)
+    }
+}
+
+@annotation(payload, derive: Wrap)
+pub fn inject() {}

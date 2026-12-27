@@ -6,6 +6,10 @@ pub trait From[T] {
     fn from(sink source: T) -> Self where carries(source)
 }
 
+/// Ask for a conversion from the annotated variant's sole payload.
+@annotation(payload, derive: From)
+pub fn from() {}
+
 // A derived conversion wraps the source in the one variant of an enum whose
 // only field has the source's type. `@derive(From[io.IoError])` on an enum with
 // an `Io(io.IoError)` variant writes `impl From[io.IoError] for` the enum with

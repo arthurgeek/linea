@@ -75,7 +75,6 @@ pub const Notes = struct {
     /// marker comments without copying regions that could restore omitted
     /// requests. Normal formatting uses an empty mask and respects hatches.
     omit_derive_traits: []const bool = &.{},
-    omit_variant_display: bool = false,
     omit_site_metadata: bool = false,
 
     /// Every note absent, which is what plain formatting asks for.
@@ -1289,6 +1288,10 @@ const Printer = struct {
             const target = item.annotation_target orelse return;
             try self.write("(");
             try self.write(@tagName(target));
+            if (item.annotation_derive != .none) {
+                try self.write(", derive: ");
+                try self.write(self.ast.tokenText(item.annotation_derive));
+            }
             try self.write(")");
             return;
         }
@@ -1450,7 +1453,7 @@ const Printer = struct {
 
         const variants = self.ast.declVariants(d);
         const annotated = for (variants) |v| {
-            if (v.display != .none and !self.notes.omit_variant_display) break true;
+            if (v.annotations.len() != 0 and !self.notes.omit_site_metadata) break true;
         } else false;
         const l = try self.openList(self.ast.declTokens(d), variants.len, "{", "}", " ", annotated);
         const derive_range = self.ast.attachedDeriveTraitRange(d);
@@ -1459,18 +1462,7 @@ const Printer = struct {
             // A variant carries no expression, so nothing else flushes ahead
             // of it: without this a comment above one is written after it and
             // comes to describe the variant below.
-            if (v.display != .none) {
-                try self.flushCommentsBefore(v.display_marker);
-                if (!self.alreadyCopied(v.display_marker) and !self.notes.omit_variant_display) {
-                    try self.write("@display(");
-                    try self.writeExpr(v.display);
-                    const open = self.firstAt(v.display_marker, .l_paren);
-                    const closer = TokenId.at(self.significantEnd(self.bracketRange(open)) - 1);
-                    try self.flushCommentsBefore(closer);
-                    try self.write(")");
-                    try self.endLine(self.bracketRange(open));
-                }
-            }
+            for (self.ast.siteAnnotations(v.annotations)) |annotation| try self.writeSiteAnnotation(annotation);
             try self.flushCommentsBefore(v.name);
             if (self.alreadyCopied(v.name)) continue;
             try self.write(self.ast.tokenText(v.name));
@@ -1481,10 +1473,18 @@ const Printer = struct {
                 const open = self.firstAt(v.name, .l_paren);
                 const pl = try self.openList(self.bracketRange(open), carried.len, "(", ")", "", false);
                 for (carried, 0..) |f, j| {
-                    if (f.from_marker != .none) {
-                        while (derive_index < derive_range.end and self.ast.derive_traits[derive_index].ref.name != f.from_marker) : (derive_index += 1) {}
-                        try self.flushCommentsBefore(f.from_marker);
-                        if (!self.alreadyCopied(f.from_marker) and self.keepsDeriveTrait(derive_index)) try self.write("@from ");
+                    if (f.payload_marker != .none) {
+                        while (derive_index < derive_range.end and self.ast.derive_traits[derive_index].ref.name != f.payload_marker) : (derive_index += 1) {}
+                        try self.flushCommentsBefore(f.payload_marker);
+                        if (!self.alreadyCopied(f.payload_marker) and self.keepsDeriveTrait(derive_index)) {
+                            try self.write("@");
+                            if (f.marker_namespace != .none) {
+                                try self.write(self.ast.tokenText(f.marker_namespace));
+                                try self.write(".");
+                            }
+                            try self.write(self.ast.tokenText(f.payload_marker));
+                            try self.write(" ");
+                        }
                     }
                     try self.flushCommentsBefore(f.written.at);
                     if (self.alreadyCopied(f.written.at)) continue;

@@ -18,11 +18,17 @@ pub trait Display {
 // `, y: `. An arm yields the text after the last component, which the write
 // after the `match` writes; a case with no components yields its name, so
 // formatting it is a single write.
+/// A format for the selected variant. Each placeholder is a payload ordinal.
+@annotation(variant)
+pub fn display(message: Str) {
+    let _ = borrow message
+}
+
 template impl Display where reflect.components: Display {
     fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
         let text_after = match read self {
-            reflect.case => if reflect.case.has_display {
-                return Display.fmt(reflect.case.display(self), &w)
+            reflect.case => if reflect.case.has_annotation(display) {
+                return Display.fmt(reflect.case.interpolate(self, display), &w)
             } else {
                 for component in reflect.components {
                     if component.ordinal != 0 && reflect.case.components_named {

@@ -13800,13 +13800,13 @@ fn settledRefsWritten(ast: *const Ast, program: *const Program, in_library: []co
                     if (ownSettledRef(ast, in_library, f.written)) n += 1;
                 }
             }
-            // A from marker makes a synthetic derive entry whose argument
+            // A payload marker makes a synthetic derive entry whose argument
             // copies the payload's written head into type_refs. Its nested
             // arguments already share the original field's rows. Remove
             // only the copied head from the flat census: the source wrote
             // the payload once, and all its original references still count.
             for (ast.attachedDeriveTraits(d)) |entry| {
-                if (!entry.from_marker) continue;
+                if (!entry.payload_marker) continue;
                 for (ast.typeArgs(entry.ref.args)) |argument| {
                     if (ownSettledRef(ast, in_library, argument)) n -= 1;
                 }
@@ -14276,7 +14276,7 @@ fn checkSettledRefs(
             var clause_keyword = TokenId.none;
             for (ast.attachedDeriveTraits(d)) |entry| {
                 // A from marker reuses a payload already visited above.
-                if (entry.from_marker) continue;
+                if (entry.payload_marker) continue;
                 for (ast.typeArgs(entry.ref.args)) |argument| {
                     try heldToWhatSettles(gpa, &work, ast, program, typing, in_library, d, argument);
                 }
@@ -16067,9 +16067,6 @@ const StructuralTemplateExtents = struct {
         for (ast.annotation_arguments) |argument| {
             if (argument.value != .none) count += 1;
         }
-        for (ast.variants) |variant| {
-            if (variant.display != .none) count += 1;
-        }
         const items = try gpa.alloc(token.TokenRange, count);
         errdefer gpa.free(items);
         var at: usize = 0;
@@ -16087,11 +16084,6 @@ const StructuralTemplateExtents = struct {
         for (ast.annotation_arguments) |argument| {
             if (argument.value == .none) continue;
             items[at] = ast.exprTokens(argument.value);
-            at += 1;
-        }
-        for (ast.variants) |variant| {
-            if (variant.display == .none) continue;
-            items[at] = ast.exprTokens(variant.display);
             at += 1;
         }
         std.debug.assert(at == items.len);

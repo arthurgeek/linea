@@ -767,9 +767,13 @@ pub const Ast = struct {
     }
 
     pub fn annotationTarget(self: *const Ast, id: DeclId) ?node.AnnotationTarget {
+        return (self.annotationSchema(id) orelse return null).annotation_target;
+    }
+
+    pub fn annotationSchema(self: *const Ast, id: DeclId) ?node.AttributeItem {
         for (self.declAttributeGroups(id)) |group| {
             for (self.attributeItems(group)) |item| {
-                if (item.kind == .annotation) return item.annotation_target;
+                if (item.kind == .annotation) return item;
             }
         }
         return null;

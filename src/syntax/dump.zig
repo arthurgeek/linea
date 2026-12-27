@@ -170,10 +170,8 @@ fn dumpDecl(
     }
 
     for (ast.declVariants(id)) |v| {
-        if (v.display != .none) {
-            try indent(w, depth + 1);
-            try w.writeAll("@display\n");
-            try dumpExpr(w, ast, offsets, v.display, depth + 2);
+        for (ast.siteAnnotations(v.annotations)) |annotation| {
+            try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         }
         try indent(w, depth + 1);
         // The payload appears only where one was written, so an enum that
@@ -185,7 +183,11 @@ fn dumpDecl(
             try w.print("variant \"{s}\" :", .{ast.tokenText(v.name)});
             for (carried) |f| {
                 try w.writeByte(' ');
-                if (f.from_marker != .none) try w.writeAll("@from ");
+                if (f.payload_marker != .none) {
+                    try w.writeAll("@");
+                    if (f.marker_namespace != .none) try w.print("{s}.", .{ast.tokenText(f.marker_namespace)});
+                    try w.print("{s} ", .{ast.tokenText(f.payload_marker)});
+                }
                 try dumpWrittenType(w, ast, f.written);
             }
             try w.writeAll("\n");

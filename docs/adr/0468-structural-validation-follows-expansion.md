@@ -40,6 +40,12 @@ The checker proves discardability under the derive's environment, prefers
 declared evidence and checks the selected alternative as an ordinary call.
 The Release template supplies its own discard operation through this rule.
 
+Variant markers select their declarations through ordinary annotation
+resolution. A template can consume a variant format against its active
+payload. A payload marker names the trait to derive in the declaring
+module, with the sole payload type as its argument. The formatting and
+conversion libraries provide the corresponding schemas for the prelude.
+
 Record metadata use as expansion visits a selected branch. Track annotation
 sites, selected arguments and defaults independently. The union of the
 observations of all derives accounts for a product's metadata.

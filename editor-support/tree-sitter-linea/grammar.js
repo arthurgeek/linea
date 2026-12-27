@@ -118,7 +118,7 @@ module.exports = grammar({
 
     _attribute_item: $ => choice($.policy_attribute, $.derive_attribute),
 
-    annotation_attribute: $ => seq('annotation', '(', choice('field', 'product', 'sum', 'both'), ')'),
+    annotation_attribute: $ => seq('annotation', '(', choice('field', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
 
     policy_attribute: _ => choice('opaque', 'linear', 'copyable', 'carrier', 'unshareable', 'shareable'),
 
@@ -293,12 +293,12 @@ module.exports = grammar({
     variant_list: $ => seq('{', commaSep($.variant), '}'),
 
     variant: $ => seq(
-      repeat(seq('@', 'display', '(', alias(choice($._quoted_string, $._raw_string), $.string_literal), ')')),
+      repeat(seq('@', $.identifier, optional(seq('.', $.identifier)), optional(seq('(', commaSep($.annotation_argument), ')')))),
       field('name', alias($.identifier, $.type_identifier)),
       optional(seq('(', commaSep($._variant_payload), ')')),
     ),
 
-    _variant_payload: $ => seq(optional(seq('@', 'from')), $._type),
+    _variant_payload: $ => seq(optional(seq('@', $.identifier, optional(seq('.', $.identifier)))), $._type),
 
     struct_declaration: $ => seq(
       repeat($.attribute),

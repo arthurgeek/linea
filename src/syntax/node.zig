@@ -595,7 +595,8 @@ pub const DeriveTrait = struct {
     tokens: TokenRange,
     /// What the item writes after its traits, shared by every trait it names.
     clause: DeriveClause = .{},
-    from_marker: bool = false,
+    /// A payload schema requests the trait with the field type as its argument.
+    payload_marker: bool = false,
 };
 
 /// The clause a `derive(...)` item writes after its traits, which decides the
@@ -652,15 +653,18 @@ pub const AnnotationTarget = enum {
     field,
     product,
     sum,
+    variant,
+    payload,
     both,
 
     pub fn permits(self: AnnotationTarget, site: AnnotationTarget) bool {
-        return self == site or (self == .both and site != .sum);
+        return self == site or (self == .both and (site == .product or site == .field));
     }
 };
 
 pub const AttributeItem = struct {
     annotation_target: ?AnnotationTarget = null,
+    annotation_derive: TokenId = .none,
     kind: AttributeItemKind,
     name: TokenId,
     tokens: TokenRange,
@@ -1012,7 +1016,8 @@ pub const AnnotationArgumentRange = struct {
 
 pub const Field = struct {
     name: TokenId = .none,
-    from_marker: TokenId = .none,
+    payload_marker: TokenId = .none,
+    marker_namespace: TokenId = .none,
     annotations: AnnotationRange = .empty,
     default_value: ExprId = .none,
     /// Which type the name names is a question about names, so the parser
@@ -1037,8 +1042,7 @@ pub const Field = struct {
 /// One alternative of an enum.
 pub const Variant = struct {
     name: TokenId,
-    display: ExprId = .none,
-    display_marker: TokenId = .none,
+    annotations: AnnotationRange = .empty,
     /// What it carries. Empty where it carries nothing.
     fields: FieldRange = .{ .start = 0, .end = 0 },
 };

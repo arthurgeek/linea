@@ -60,6 +60,7 @@ pub use tuple.Tuple8
 // their modules.
 pub use text.Str
 pub use fmt.Display
+pub use fmt.display
 pub use fmt.Debug
 
 // A parameter defaulted to `caller` has type Location, and `panic(message, at)`
@@ -80,6 +81,7 @@ pub use cmp.Ordered
 // From and Into convert a value totally; TryFrom and TryInto convert it when
 // it fits.
 pub use convert.From
+pub use convert.from
 pub use convert.Into
 pub use convert.TryFrom
 pub use convert.TryInto
