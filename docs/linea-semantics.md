@@ -3901,12 +3901,21 @@ field retains its declared type.
 When a template projects a whole signature-only companion for a trait
 without type arguments, that companion is also derived. The dependency
 is shared across projections and an explicit request for the same companion.
+The consumer may take its own type arguments. Its implicit dependency has
+an independent, empty argument list. Dependencies are followed transitively.
 Diagnostics for an implicit dependency point at the requesting derive.
 With `reflect.parameters: packed`, a signature projection supplies two
 type arguments. The first is unit for no parameters, the written type
 for one parameter or the tuple of parameter types in declaration order
 for several. The second is the result type. Packing requires
 `reflect.project` and may be stated once.
+
+Inside a trait product traversal, `for parameter in method.parameters`
+walks the method's declared parameters in source order. A method with no
+parameters contributes no iterations. Each parameter supplies `name`,
+zero-based `ordinal`, written `Type` and `convention` (the string `read`,
+`sink` or `inout`). These describe the signature and do not bind a value
+of the parameter's type. The enclosing method remains the diagnostic site.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function
@@ -4231,6 +4240,8 @@ A prefix restriction accepts a nonempty constant string or an array of
 nonempty constant strings. The selected value must start with at least one
 listed prefix. Optional literal restrictions specify minimum or maximum
 scalar count, forbidden bytes, rejected spellings and tuple element projection.
+With a prefix restriction, `forbid` checks the text following the longest
+matching prefix. Without one it checks the entire value.
 `reject_parts` rejects any listed substring. `one_span` takes a pair of
 nonempty literal delimiters and requires exactly one nonempty span without
 stray or nested delimiters. With `separated_by` the span must be a whole

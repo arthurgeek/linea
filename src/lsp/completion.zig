@@ -934,6 +934,7 @@ const ReflectionCompletionContext = struct {
     static_case_binder: bool = false,
     component_binder: bool = false,
     product_binder: bool = false,
+    parameter_binder: bool = false,
     recipe_binder: bool = false,
     in_components: bool = false,
 };
@@ -969,7 +970,10 @@ fn reflectionCompletionContext(
             },
             .for_, .for_read, .for_inout => {
                 const loop = ast.call(expression);
-                const traversal = reflection.componentTraversal(ast, loop.callee) orelse continue;
+                const traversal = reflection.componentTraversal(ast, loop.callee) orelse blk: {
+                    if (reflection.selectedField(ast, loop.callee, "parameters") == null) continue;
+                    break :blk reflection.ComponentTraversal{ .kind = .parameters, .reversed = false };
+                };
                 if (!spanContains(ast.exprSpan(loop.args[1]), offset)) continue;
                 const is_receiver = receiver_binding != .none and res.targetOf(loop.args[0]) == receiver_binding;
                 if (traversal.kind == .sum_cases) {
@@ -979,6 +983,7 @@ fn reflectionCompletionContext(
                     answer.in_components = true;
                     if (is_receiver) {
                         answer.component_binder = true;
+                        answer.parameter_binder = traversal.kind == .parameters;
                         answer.product_binder = traversal.kind == .product;
                     }
                 }
@@ -1028,7 +1033,7 @@ fn appendReflectionSelections(
         if (!context.in_template) return true;
         if (!context.in_components) {
             try appendReflectionItem(gpa, offered, "construct", .Function);
-            if (!context.static_case and (context.target_shape == null or context.target_shape.? == .struct_)) try appendReflectionItem(gpa, offered, "product", .Field);
+            if (!context.static_case and (context.target_shape == null or (context.target_shape.? == .struct_ or context.target_shape.? == .trait_))) try appendReflectionItem(gpa, offered, "product", .Field);
             if (context.target_shape == .newtype and !context.active_case and !context.static_case) try appendReflectionItem(gpa, offered, "checked_newtype", .Field);
             if (context.target_shape == .enum_ and !context.active_case and !context.static_case) try appendReflectionItem(gpa, offered, "sum", .Field);
         }
@@ -1053,7 +1058,7 @@ fn appendReflectionSelections(
     }
 
     if (reflectionSelectionNamed(ast, root, "product")) {
-        if (context.in_template and context.target_shape == .struct_ and !context.active_case and !context.static_case and !context.in_components) {
+        if (context.in_template and (context.target_shape == .struct_ or context.target_shape == .trait_) and !context.active_case and !context.static_case and !context.in_components) {
             try appendReflectionItem(gpa, offered, "components", .Field);
         }
         return true;
@@ -1061,6 +1066,7 @@ fn appendReflectionSelections(
 
     if (reflection.componentTraversal(ast, root)) |traversal| {
         const valid_case = switch (traversal.kind) {
+            .parameters => false,
             .product => context.target_shape == .struct_ and !context.active_case and !context.static_case,
             .sum_cases => context.target_shape == .enum_ and !context.active_case and !context.static_case,
             .components => context.active_case or context.static_case,
@@ -1093,13 +1099,24 @@ fn appendReflectionSelections(
         try appendReflectionItem(gpa, offered, "value", .Field);
         return true;
     }
-    const product_binder = context.product_binder and context.target_shape == .struct_ and !context.active_case;
+    if (context.in_template and context.target_shape == .trait_ and context.parameter_binder) {
+        try appendReflectionItem(gpa, offered, "convention", .Field);
+        try appendReflectionItem(gpa, offered, "name", .Field);
+        try appendReflectionItem(gpa, offered, "ordinal", .Field);
+        return true;
+    }
+    const product_binder = context.product_binder and (context.target_shape == .struct_ or context.target_shape == .trait_) and !context.active_case;
     const observed_binder = context.component_binder and !context.product_binder and context.active_case;
     const static_binder = context.component_binder and !context.product_binder and context.static_case and !context.active_case;
     if (context.in_template and (context.recipe_binder or product_binder or observed_binder or static_binder)) {
         try appendReflectionItem(gpa, offered, "name", .Field);
         try appendReflectionItem(gpa, offered, "documentation", .Field);
         try appendReflectionItem(gpa, offered, "ordinal", .Field);
+        if (product_binder and context.target_shape == .trait_) {
+            try appendReflectionItem(gpa, offered, "parameters", .Field);
+            try appendReflectionItem(gpa, offered, "parameter_count", .Field);
+            try appendReflectionItem(gpa, offered, "parameter_name", .Field);
+        }
         if (observed_binder) try appendReflectionItem(gpa, offered, "of", .Method);
         return true;
     }
@@ -1422,7 +1439,8 @@ fn componentTypeSelectionAt(
     }
     const context = reflectionCompletionContext(program, res, cursors, file, offset, binding);
     return context.in_template and (context.recipe_binder or
-        (context.product_binder and context.target_shape == .struct_ and !context.active_case) or
+        (context.target_shape == .trait_ and context.parameter_binder) or
+        (context.product_binder and (context.target_shape == .struct_ or context.target_shape == .trait_) and !context.active_case) or
         (context.component_binder and !context.product_binder and context.static_case and !context.active_case));
 }
 
@@ -2704,6 +2722,41 @@ test "construction completion distinguishes recipes from observed components" {
     try testing.expect(holds(fields, "name"));
     try testing.expect(holds(fields, "ordinal"));
     try testing.expect(!holds(fields, "of"));
+}
+
+test "method parameter traversal exposes signature metadata" {
+    const gpa = testing.allocator;
+    const source =
+        \\trait Count { fn count() -> UInt64 }
+        \\template impl Count where reflect.target: trait, reflect.implementation: none {
+        \\    fn count() -> UInt64 {
+        \\        var total = UInt64(0)
+        \\        for method in reflect.product.components {
+        \\            for parameter in method.parameters {
+        \\                let _typed: Option[parameter.Type] = .None
+        \\                total += parameter.ordinal
+        \\            }
+        \\        }
+        \\        total
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    const method = std.mem.indexOf(u8, source, "method.parameters").? + "method.".len;
+    const methods = try offeredAt(gpa, source, method);
+    defer releaseAll(gpa, methods);
+    try testing.expect(holds(methods, "parameters"));
+    const parameter = std.mem.indexOf(u8, source, "parameter.ordinal").? + "parameter.".len;
+    const parameters = try offeredAt(gpa, source, parameter);
+    defer releaseAll(gpa, parameters);
+    try testing.expect(holds(parameters, "name"));
+    try testing.expect(holds(parameters, "ordinal"));
+    try testing.expect(holds(parameters, "convention"));
+    try testing.expect(!holds(parameters, "of"));
+    const type_at = std.mem.indexOf(u8, source, "parameter.Type").? + "parameter.".len;
+    const type_labels = try offeredAt(gpa, source, type_at);
+    defer releaseAll(gpa, type_labels);
+    try testing.expect(holds(type_labels, "Type"));
 }
 
 test "product traversal completion distinguishes type-only metadata from observed values" {

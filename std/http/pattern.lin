@@ -72,7 +72,7 @@ pub let route_prefixes: [Str; 8] = ["/", "GET /", "HEAD /", "POST /", "PUT /", "
 // `{name...}`, and only the last may be `{name...}`. Only the last segment
 // may be empty, which a path ending in `/` makes. No name is repeated; the
 // names are checked in one pass through a map sized by the pattern.
-fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, RouteError] where carries(.Ok: pattern) {
+fn parse_pattern[A: Allocator](pattern: Str, allocator: A, single_capture: Bool = false) -> Result[Pattern, RouteError] where carries(.Ok: pattern) {
     let parts = match pattern.split_once(" ") {
         Some((method_name, path)) => {
             let method = method_of(method_name)
@@ -83,11 +83,11 @@ fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, Ro
         },
         None => Pattern { method = .None, path = copy(pattern) },
     }
-    if !parts.path.starts_with("/") {
+    if !parts.path.starts_with("/") || parts.path.find(" ").is_some() {
         return .Err(.InvalidPattern)
     }
     let path = parts.path.slice(1, parts.path.length()).unwrap()
-    let checked = check_segments(path, allocator)
+    let checked = check_segments(path, allocator, single_capture)
     checked?
     .Ok(.{ method = copy(parts.method), path })
 }
@@ -142,7 +142,7 @@ test "a pattern splits into its method and path" {
 }
 
 test "a malformed pattern is refused" {
-    for pattern in ["", "items", "BREW /x", "get /x", "/a//b", "//", r"/{}", r"/{...}", r"/a{b}", r"/{a}}", r"/{rest...}/b", r"/{rest...}/", r"/{a}/{a}", r"/{a}/{a...}"] {
+    for pattern in ["", "items", "BREW /x", "get /x", "/items list", "GET /items list", "/a//b", "//", r"/{}", r"/{...}", r"/a{b}", r"/{a}}", r"/{rest...}/b", r"/{rest...}/", r"/{a}/{a}", r"/{a}/{a...}"] {
         testing.assert_eq(parse_pattern(pattern, mem.system()), .Err(.InvalidPattern), pattern)?
     }
     .Ok(())
@@ -150,8 +150,9 @@ test "a malformed pattern is refused" {
 
 // Refuse a path whose segments are not a pattern's: one that is not the last
 // is empty, or one is not a literal, `{name}` or a last `{name...}`.
-fn check_segments[A: Allocator](path: Str, allocator: A) -> Result[(), RouteError] {
+fn check_segments[A: Allocator](path: Str, allocator: A, single_capture: Bool) -> Result[(), RouteError] {
     var names: collections.Map[Str, (), A] = collections.Map.new_in(allocator)
+    var captured = false
     var start: UInt64 = 0
     var outcome: Result[(), RouteError] = .Ok(())
     while outcome.is_ok() {
@@ -162,7 +163,7 @@ fn check_segments[A: Allocator](path: Str, allocator: A) -> Result[(), RouteErro
             Some(segment) => if text.length() == 0 && !last {
                 .Err(.InvalidPattern)
             } else {
-                check_segment(&names, segment, last)
+                check_segment(&names, segment, last, single_capture, &captured)
             },
             None => .Err(.InvalidPattern),
         }
@@ -177,7 +178,7 @@ fn check_segments[A: Allocator](path: Str, allocator: A) -> Result[(), RouteErro
 
 // Refuse a `{name...}` that is not last, and a name used before. `last` says
 // whether the segment ends the path.
-fn check_segment[A: Allocator](inout names: collections.Map[Str, (), A], segment: Segment, last: Bool) -> Result[(), RouteError] where retains(names: segment) {
+fn check_segment[A: Allocator](inout names: collections.Map[Str, (), A], segment: Segment, last: Bool, single_capture: Bool, inout captured: Bool) -> Result[(), RouteError] where retains(names: segment) {
     let name = match copy(segment) {
         Literal(_) => return .Ok(()),
         Parameter(name) => name,
@@ -187,6 +188,15 @@ fn check_segment[A: Allocator](inout names: collections.Map[Str, (), A], segment
             }
             name
         },
+    }
+    // A unary operation cannot have duplicate names. Refuse the second
+    // capture directly, without allocating a name index for the first.
+    if single_capture {
+        if captured {
+            return .Err(.InvalidPattern)
+        }
+        captured = true
+        return .Ok(())
     }
     let replaced = &names.insert(name, ()).settled()?
     if replaced.is_some() {

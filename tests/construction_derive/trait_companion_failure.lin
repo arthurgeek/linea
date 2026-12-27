@@ -1,0 +1,33 @@
+trait Signature {
+    fn signature() -> Self
+}
+
+template impl Signature where reflect.target: trait, reflect.implementation: none {
+    fn signature() -> Self {
+        for method in reflect.product.components {
+            method.require(method.parameter_count == 1, "a signature needs an argument", "supply a key")
+        }
+        .{}
+    }
+}
+
+trait Consumer[T] {
+    fn consume(value: T) -> Self
+}
+
+template impl[T] Consumer[T] where reflect.target: trait, reflect.implementation: none {
+    fn consume(value: T) -> Self {
+        let _ = borrow value
+        let _signature = reflect.product.projected(Signature, Signature.signature())
+        .{}
+    }
+}
+
+@derive(Consumer[UInt64])
+pub trait Catalog {
+    fn lookup() -> Str
+}
+
+fn main() -> UInt8 {
+    0
+}

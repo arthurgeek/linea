@@ -135,6 +135,25 @@ test "an attribute value cannot end its quotes" {
 type LocalPath = Str
 
 impl LocalPath {
+    /// Require the browser to keep every path segment. A URL parser
+    /// removes one or two dots even when either dot is percent-encoded.
+    pub fn parse_stable(path: Str) -> Option[Self] where carries(path) {
+        let local = LocalPath.parse(path)?
+        for segment in path.split("/").unwrap() {
+            let rest = if segment.starts_with(".") {
+                segment.slice(1, segment.length()).unwrap()
+            } else if segment.starts_with("%2e") || segment.starts_with("%2E") {
+                segment.slice(3, segment.length()).unwrap()
+            } else {
+                continue
+            }
+            if rest == "" || rest == "." || rest == "%2e" || rest == "%2E" {
+                return .None
+            }
+        }
+        .Some(local)
+    }
+
     pub fn parse(path: Str) -> Option[Self] where carries(path) {
         if !path.starts_with("/") || path.starts_with("//") {
             return .None

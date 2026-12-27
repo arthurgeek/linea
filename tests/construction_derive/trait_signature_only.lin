@@ -31,24 +31,47 @@ template impl Inspect where
     }
 }
 
-trait Count {
-    fn count(self: Self) -> UInt64
+trait Access {
+    fn access() -> Self
+
+    fn total(self: Self) -> UInt64
 }
 
-template impl Count where reflect.target: trait, reflect.implementation: none {
-    fn count(self: Self) -> UInt64 {
+template impl Access where reflect.target: trait, reflect.implementation: none {
+    fn access() -> Self {
+        .{}
+    }
+
+    fn total(self: Self) -> UInt64 {
         let _ = borrow self
         let fields = reflect.product.projected(Inspect, Inspect.inspect())
         var total = UInt64(0)
         for method in reflect.product.components {
             let _entry = copy(method.projected(Inspect, borrow fields))
-            total += method.parameter_count
+            for parameter in method.parameters {
+                let _typed: Option[parameter.Type] = .None
+                if parameter.convention == "read" && (parameter.name == "id" && parameter.ordinal == 0 || parameter.name == "color" && parameter.ordinal == 1) {
+                    total += 1
+                }
+            }
         }
         total
     }
 }
 
-@derive(Count)
+trait Count[T] {
+    fn count(self: Self, _value: T) -> UInt64
+}
+
+template impl[T] Count[T] where reflect.target: trait, reflect.implementation: none {
+    fn count(self: Self, _value: T) -> UInt64 {
+        let _ = borrow self
+        let access = reflect.product.projected(Access, Access.access())
+        access.total()
+    }
+}
+
+@derive(Count[UInt64])
 trait Search {
     fn ready() -> Bool
 
@@ -59,7 +82,7 @@ fn main() -> UInt8 {
     let inspect: SearchInspect = Inspect.inspect()
     let (id, color) = copy(inspect.find.input)
     let count: SearchCount = .{}
-    if id != 7 || color != "blue" || count.count() != 2 {
+    if id != 7 || color != "blue" || count.count(UInt64(1)) != 2 {
         return 1
     }
     0

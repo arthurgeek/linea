@@ -1,0 +1,30 @@
+trait First {
+    fn first() -> Self
+}
+
+trait Second {
+    fn second() -> Self
+}
+
+template impl First where reflect.target: trait, reflect.implementation: none {
+    fn first() -> Self {
+        let _other = reflect.product.projected(Second, Second.second())
+        .{}
+    }
+}
+
+template impl Second where reflect.target: trait, reflect.implementation: none {
+    fn second() -> Self {
+        let _other = reflect.product.projected(First, First.first())
+        .{}
+    }
+}
+
+@derive(First)
+pub trait Search {
+    fn key() -> Str
+}
+
+fn main() -> UInt8 {
+    0
+}

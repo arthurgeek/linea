@@ -1,6 +1,7 @@
 import std.net
 import std.mem
 import std.testing
+import std.html as markup
 
 /// A supplied page or a renderer that receives the actual published URLs.
 @(copyable, derive(Release))
@@ -35,9 +36,21 @@ impl Docs {
 
     /// Publish only after every claim, rendering and allocation succeeds.
     pub fn install[S, P: Allocator](self: Self, inout router: Router[S, P]) -> Result[(), RouteError] where carries(), retains(router: router, self) {
+        let before = router.checkpoint()
+        let result = self.publish(&router)
+        if result.is_err() {
+            if self.ui.is_some() {
+                let paths = [copy(self.spec_path), copy(self.path), copy(self.ui).unwrap().script_path]
+                &router.rollback_literals(before, paths.as_slice())
+            } else {
+                &router.rollback_literals(before, [copy(self.spec_path)].as_slice())
+            }
+        }
+        result
+    }
+
+    fn publish[S, P: Allocator](self: Self, inout router: Router[S, P]) -> Result[(), RouteError] where carries(), retains(router: router, self) {
         let spec = &router.claim_asset(self.spec_path)?
-        let start = router.handlers.length()
-        let paths = router.paths.length()
         let ui = copy(self.ui) else {
             let index = &router.add_handler(spec.path, .Static(.{ bytes = .Borrowed(copy(self.document)), media_type = "application/json" }))?
             &router.nodes[spec.node].exact.register(spec.method, index)
@@ -48,12 +61,7 @@ impl Docs {
         if spec.node == page.node || spec.node == script.node || page.node == script.node {
             return .Err(.Duplicate)
         }
-        let installed = &router.stage_assets(self, ui, spec, page, script) else |reason| {
-            &router.handlers.truncate(start)
-            &router.patterns.truncate(start)
-            let _ = &router.paths.truncate(paths)
-            return .Err(reason)
-        }
+        let installed = &router.stage_assets(self, ui, spec, page, script)?
         let (spec_index, page_index, script_index) = installed
         &router.nodes[spec.node].exact.register(spec.method, spec_index)
         &router.nodes[page.node].exact.register(page.method, page_index)
@@ -88,7 +96,7 @@ impl StaticContent {
 
 impl[S, P: Allocator] Router[S, P] {
     fn claim_asset(inout self: Self, path: Str) -> Result[Slot, RouteError] where carries(.Ok: path), retains(self: self) {
-        if path.find(r"{").is_some() || path.find(r"}").is_some() || path.find(" ").is_some() || path.find("?").is_some() || path.find("#").is_some() || path.find("\0").is_some() {
+        if markup.LocalPath.parse_stable(path).is_none() || path.find(r"{").is_some() || path.find(r"}").is_some() || path.find("?").is_some() || path.find("#").is_some() {
             return .Err(.InvalidPattern)
         }
         defer let pattern = String.from_parts(["GET ", copy(path)].as_slice())?
@@ -122,15 +130,34 @@ pub fn serve_api[A: Api + Discardable](address: net.Address, docs: Option[Docs] 
     listen_and_serve(address, make)
 }
 
+test "documentation paths stay on the original origin and retain their segments" {
+    for path in ["/\\example.net/asset.js", "//example.net/x", "/a/../b", "/a/./b", "/a/%2e%2E/b", "/a/.%2e/b", "/a/%2E./b", "/%2e", "/a/\t/b"] {
+        defer var router = Router.new()
+        let ui = UiAssets { page = .Html("page"), script = "bundle", script_path = copy(path) }
+        testing.assert_eq(Docs.new("spec", ui: .Some(ui)).install(&router), .Err(.InvalidPattern), path)?
+        testing.assert_eq(Docs.new("spec", spec_path: path).install(&router), .Err(.InvalidPattern), path)?
+        testing.assert_eq(Docs.new("spec", path: path, ui: .Some(UiAssets { page = .Html("page"), script = "bundle", script_path = "/assets/ui.js" })).install(&router), .Err(.InvalidPattern), path)?
+        testing.assert_eq(router.handlers.length(), UInt64(0), "an unsafe document route was published")?
+    }
+    .Ok(())
+}
+
 test "a documentation conflict publishes none of the new routes" {
     for conflict in ["/docs", "/docs/ui.js"] {
         defer var router = Router.new()
         defer let pattern = String.from_parts(["GET ", conflict].as_slice()).unwrap()
         &router.route_raw(pattern.view(), first_handler).unwrap()
         let assets = UiAssets { page = .Html("page"), script = "bundle", script_path = "/docs/ui.js" }
+        &router.route_raw(r"GET /{id}", first_handler).unwrap()
+        &router.route_raw(r"GET /files/{rest...}", first_handler).unwrap()
+        let before = router.checkpoint()
+        let prior = router.walk(.Get, "openapi.json")
         let docs = Docs.new("spec", ui: .Some(assets))
         testing.assert_eq(docs.install(&router), .Err(.Duplicate), "the conflict was accepted")?
-        testing.assert_eq(router.handlers.length(), UInt64(1), "the failed installation retained a handler")?
+        testing.assert_eq(router.handlers.length(), before.handlers, "the failed installation retained a handler")?
+        testing.assert_eq(router.nodes.length(), before.nodes, "the failed installation retained trie nodes")?
+        testing.assert_eq(router.walk(.Get, "openapi.json"), prior, "rollback changed parameter matching")?
+        testing.assert_eq(router.walk(.Get, "files/a/b").found, Found.Route(2), "rollback lost the remainder route")?
         &router.route_raw("GET /openapi.json", first_handler).unwrap()
     }
     .Ok(())
@@ -155,7 +182,7 @@ test "an allocation refusal never exposes part of a documentation set" {
             defer var router = Router.new_in(allocator)
             let ui = UiAssets { page = .Html("page"), script = "bundle", script_path = "/docs/ui.js" }
             let result = Docs.new("spec", ui: .Some(ui)).install(&router)
-            if result.is_err() && router.handlers.length() != 0 {
+            if result.is_err() && (router.handlers.length() != 0 || router.nodes.length() != 0 || router.paths.length() != 0 || router.patterns.length() != 0) {
                 return .Err(.Duplicate)
             }
             result

@@ -24,7 +24,8 @@ parameter and cannot select an implementation member. A client can
 therefore use the interface in a package that contains no server.
 Whole-product projections of such companions request the corresponding
 unparameterized derive once, even when two consumers share it. The
-requesting derive supplies the source location. Binding the product
+requesting derive supplies the source location. A consumer may have its
+own type arguments. Its dependencies receive independent argument lists. Binding the product
 before the method traversal lets every projection borrow the same value.
 
 A library can also project a signature into a named field with
@@ -35,7 +36,9 @@ The optional `reflect.parameters: packed` form projects the input as
 one type, using unit, a single parameter type or a tuple. This lets
 the same descriptor represent operations of different arities.
 
-A type-only product traversal visits signatures. A template can select
+A type-only product traversal visits signatures. A nested walk over
+`method.parameters` visits every declared parameter in order, including
+the written type and passing convention. A template can select
 the implementation member, read its result type and consume method
 metadata. Method annotations use the existing typed annotation rules.
 The new `method` target accepts only signatures and `component` accepts

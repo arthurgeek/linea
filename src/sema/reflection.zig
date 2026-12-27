@@ -40,7 +40,7 @@ pub const ComponentTraversal = struct {
     reversed: bool,
     kind: Kind,
 
-    pub const Kind = enum { components, product, sum_cases };
+    pub const Kind = enum { components, product, sum_cases, parameters };
 };
 
 pub fn selectedField(ast: *const Ast, id: ExprId, name: []const u8) ?ExprId {
@@ -71,10 +71,10 @@ pub const ComponentLoopPlan = struct {
     reversed: bool,
     kind: Kind = .active_components,
 
-    pub const Kind = enum { active_components, product_components, static_cases, static_components };
+    pub const Kind = enum { active_components, product_components, static_cases, static_components, method_parameters };
 
     pub fn typeOnly(self: ComponentLoopPlan) bool {
-        return self.kind == .product_components or self.kind == .static_components;
+        return self.kind == .product_components or self.kind == .static_components or self.kind == .method_parameters;
     }
 };
 
@@ -189,6 +189,7 @@ pub const MetadataPlan = struct {
         projected,
         parameter_count,
         parameter_name,
+        parameter_convention,
         component_requirement,
         require_text,
         component_matches_literal,
@@ -393,7 +394,7 @@ fn descriptorCategory(kind: MetadataPlan.Kind) ?Decidable {
     return switch (kind) {
         .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
         .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
-        .component_name, .parameter_name, .component_annotation_name, .case_name, .case_lower_name => .name,
+        .component_name, .parameter_name, .parameter_convention, .component_annotation_name, .case_name, .case_lower_name => .name,
         .projected, .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
     };
 }
@@ -683,6 +684,12 @@ const BindingKey = struct {
 const RenderState = struct {
     case: ?CaseOrdinal = null,
     component: ?ComponentOrdinal = null,
+    parameter: ?u32 = null,
+
+    fn ordinal(self: RenderState) RenderError!usize {
+        if (self.parameter) |index| return index;
+        return ordinalIndex(self.component orelse return error.ComponentPlaceOutsideLoop);
+    }
 };
 
 fn ordinalIndex(ordinal: anytype) usize {
@@ -948,7 +955,7 @@ const Renderer = struct {
                     const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
                     const plan = self.plan.component_types[operation.index];
                     if (plan.selection_base) try self.append("(");
-                    if (plan.parameter) |index| {
+                    if (state.parameter orelse plan.parameter) |index| {
                         const field = try self.componentField(state);
                         const parameters = self.ast.declParams(field.signature);
                         if (index >= parameters.len) {
@@ -1182,6 +1189,7 @@ const Renderer = struct {
 
     fn renderLoop(self: *Renderer, plan: ComponentLoopPlan, state: RenderState) RenderError!void {
         const static_cases = plan.kind == .static_cases;
+        const parameters = plan.kind == .method_parameters;
         const case: ?CaseOrdinal = switch (plan.kind) {
             .static_cases => blk: {
                 if (self.ast.declTag(self.target) != .enum_ or state.case != null) return error.UnsupportedReflectionTarget;
@@ -1194,17 +1202,22 @@ const Renderer = struct {
                 }
                 break :blk @enumFromInt(0);
             },
-            .active_components, .static_components => state.case orelse return error.ComponentPlaceOutsideLoop,
+            .active_components, .static_components, .method_parameters => state.case orelse return error.ComponentPlaceOutsideLoop,
         };
-        std.debug.assert(state.component == null);
+        std.debug.assert((state.component != null) == parameters);
         const body = self.ast.exprSpan(plan.body);
-        const count = if (static_cases) try self.caseCount() else try self.componentCount(case.?);
+        const count = if (static_cases) try self.caseCount() else if (parameters)
+            self.ast.declParams((try self.componentField(state)).signature).len
+        else
+            try self.componentCount(case.?);
         const loop_origin = try self.beginOrigin(plan.body, state);
         try self.append("{\n");
         for (0..count) |step| {
             const index = if (plan.reversed) count - 1 - step else step;
             const child_state: RenderState = if (static_cases)
                 .{ .case = @enumFromInt(index) }
+            else if (parameters)
+                .{ .case = case, .component = state.component, .parameter = @intCast(index) }
             else
                 .{ .case = case, .component = @enumFromInt(index) };
             const child_origin = try self.beginOrigin(plan.body, child_state);
@@ -1389,11 +1402,11 @@ const Renderer = struct {
         return value;
     }
 
-    fn parameterName(self: *const Renderer, state: RenderState) RenderError![]const u8 {
+    fn parameterText(self: *const Renderer, state: RenderState, kind: MetadataPlan.Kind) RenderError![]const u8 {
         const signature = (try self.componentField(state)).signature;
         const params = self.ast.declParams(signature);
-        if (params.len != 1) return error.UnsupportedReflectionTarget;
-        return self.ast.tokenText(params[0].name);
+        const index = state.parameter orelse if (params.len == 1) 0 else return error.UnsupportedReflectionTarget;
+        return if (kind == .parameter_convention) @tagName(params[index].convention) else self.ast.tokenText(params[index].name);
     }
 
     fn nameOperand(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
@@ -1412,7 +1425,7 @@ const Renderer = struct {
     }
 
     fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
-        if (plan.kind == .parameter_name) return self.parameterName(state);
+        if (plan.kind == .parameter_name or plan.kind == .parameter_convention) return self.parameterText(state, plan.kind);
         const field = try self.componentField(state);
         if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
         const value = try self.observeName(field.annotations, plan.annotation);
@@ -1577,22 +1590,27 @@ const Renderer = struct {
         if (count < (plan.text.minimum orelse 0) or count > (plan.text.maximum orelse std.math.maxInt(u32))) return false;
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.gpa);
+        var prefix_len: usize = 0;
         if (plan.text.prefix != .none) {
             const prefixes = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.prefix);
             if (prefixes == .string) {
                 if (!std.mem.startsWith(u8, text, prefixes.string)) return false;
+                prefix_len = prefixes.string.len;
             } else {
                 if (prefixes != .aggregate) return false;
                 const list = self.folded.pool.get(prefixes.aggregate);
                 if (list != .array) return false;
                 for (list.array) |item| {
                     const prefix = self.folded.pool.get(item);
-                    if (prefix == .string and std.mem.startsWith(u8, text, prefix.string)) break;
-                } else return false;
+                    if (prefix == .string and std.mem.startsWith(u8, text, prefix.string)) {
+                        prefix_len = @max(prefix_len, prefix.string.len);
+                    }
+                }
+                if (prefix_len == 0) return false;
             }
         }
         if (plan.text.forbid != .none) {
-            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
+            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text[prefix_len..], scratch.items) != null) return false;
         }
         if (plan.text.span != .none and !try self.matchesSpan(plan, text, state)) return false;
         if (plan.text.reject_parts != .none) {
@@ -1941,9 +1959,9 @@ const Renderer = struct {
                 try self.appendOrdinal(self.ast.declParams(signature).len);
                 try self.append(")");
             },
-            .parameter_name => {
+            .parameter_name, .parameter_convention => {
                 try self.append("\"");
-                try self.append(try self.parameterName(state));
+                try self.append(try self.parameterText(state, plan.kind));
                 try self.append("\"");
             },
             .projected => {
@@ -2047,7 +2065,7 @@ const Renderer = struct {
         }
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
-            .projected, .parameter_count, .parameter_name, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
+            .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
             .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
@@ -2084,7 +2102,7 @@ const Renderer = struct {
                     try self.appendDocumentation(first);
                 }
             },
-            .component_ordinal => try self.appendOrdinal(ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop)),
+            .component_ordinal => try self.appendOrdinal(try state.ordinal()),
         }
     }
 
@@ -2257,8 +2275,8 @@ const Renderer = struct {
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
                         .parameter_count => self.ast.declParams((try self.componentField(state)).signature).len,
-                        .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                        .projected, .parameter_name, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
+                        .component_ordinal => try state.ordinal(),
+                        .projected, .parameter_name, .parameter_convention, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
                     };
                 }
                 unreachable;

@@ -176,6 +176,17 @@ struct Slot {
     method: Option[Method],
 }
 
+// A group stages handlers and literal paths before publishing any method
+// table entries. Only the first newly attached edge on each path needs
+// removing. Its descendants are all in the node suffix being released.
+@copyable
+struct RouteCheckpoint {
+    nodes: UInt64,
+    handlers: UInt64,
+    patterns: UInt64,
+    paths: UInt64,
+}
+
 // The public template names this specialization through its own module.
 pub alias ServiceRouter = Router[(), mem.SystemAllocator]
 
@@ -206,6 +217,7 @@ template impl Routes where
                         "invalid route pattern",
                         "use an optional supported method and an absolute path with a final remainder only",
                         prefix: route_prefixes,
+                        forbid: " ",
                         reject_parts: ["//"],
                         unique_spans: [r"{", r"}"],
                         separated_by: "/",
@@ -246,6 +258,7 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
                         "invalid route pattern",
                         "use an optional supported method and an absolute path with a final remainder only",
                         prefix: route_prefixes,
+                        forbid: " ",
                         reject_parts: ["//"],
                         unique_spans: [r"{", r"}"],
                         separated_by: "/",
@@ -278,6 +291,7 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
                 "invalid route pattern",
                 "use an optional supported method and an absolute path with a final remainder only",
                 prefix: route_prefixes,
+                forbid: " ",
                 reject_parts: ["//"],
                 unique_spans: [r"{", r"}"],
                 separated_by: "/",
@@ -454,6 +468,37 @@ impl[S, P: Allocator] Router[S, P] {
         )
         testing.assert(checked.is_ok(), "registering routes was reported as failing")?
         .Ok(())
+    }
+
+    fn checkpoint(self: Self) -> RouteCheckpoint {
+        .{ nodes = self.nodes.length(), handlers = self.handlers.length(), patterns = self.patterns.length(), paths = self.paths.length() }
+    }
+
+    fn rollback_literals(inout self: Self, before: RouteCheckpoint, paths: mem.Slice[Str]) {
+        if before.nodes != 0 {
+            for path in copy(paths) {
+                if !path.starts_with("/") {
+                    continue
+                }
+                let segments = path.slice(1, path.length()).unwrap()
+                var node = UInt64(0)
+                for segment in segments.split("/").unwrap() {
+                    let child = self.nodes[node].literals.get(segment) else {
+                        break
+                    }
+                    let next = *child
+                    if next >= before.nodes {
+                        &self.nodes[node].literals.remove(segment).release()
+                        break
+                    }
+                    node = next
+                }
+            }
+        }
+        &self.nodes.truncate(before.nodes)
+        &self.handlers.truncate(before.handlers)
+        &self.patterns.truncate(before.patterns)
+        let _ = &self.paths.truncate(before.paths)
     }
 
     // `claim` finds the node `pattern` ends at, adding the nodes it lacks, and

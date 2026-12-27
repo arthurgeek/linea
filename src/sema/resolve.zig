@@ -11743,6 +11743,18 @@ const Resolver = struct {
         origin: node.DeriveTraitId,
         trait: DeclId,
         implicit: bool = false,
+
+        // The origin owns the diagnostic location. The projected trait has
+        // its own argument list, empty for an implicit signature companion.
+        fn entry(self: CompanionRequest, ast: *const Ast) node.DeriveTrait {
+            const written = ast.deriveTrait(self.origin);
+            if (!self.implicit) return written;
+            const name = written.ref.name;
+            return .{
+                .ref = .{ .name = name },
+                .tokens = .{ .start = name, .end = TokenId.at(name.index() + 1) },
+            };
+        }
     };
 
     fn companionDependency(self: *const Resolver, projection: reflection.MetadataPlan) bool {
@@ -11779,8 +11791,8 @@ const Resolver = struct {
         var at: usize = 0;
         while (at < nodes.items.len) : (at += 1) {
             const request = nodes.items[at].request;
-            const entry = self.ast.deriveTrait(request.origin);
-            if (request.trait == .none or entry.clause.kind != .inferred or entry.ref.args.len() != 0) continue;
+            const entry = request.entry(self.ast);
+            if (request.trait == .none or entry.clause.kind != .inferred) continue;
             const plan = switch (plans.select(request.trait, .trait_)) {
                 .plan => |item| item,
                 else => continue,
@@ -12006,12 +12018,14 @@ const Resolver = struct {
             var generated_companions: std.AutoHashMapUnmanaged(DeclId, void) = .empty;
             defer generated_companions.deinit(self.gpa);
             const plan_companions = target_tag == .trait_ and !recovered;
+            const companion_diagnostics = self.sink.list.items.len;
             if (plan_companions) try self.companionRequests(&template_plans, trait_range, &companions);
             const count = if (plan_companions) companions.items.len else trait_range.len();
             for (0..count) |request_index| {
                 const companion = if (plan_companions) companions.items[request_index] else null;
+                const implicit = companion != null and companion.?.implicit;
                 const derive_trait = if (companion) |item| item.origin else node.DeriveTraitId.at(@intCast(trait_range.start + request_index));
-                const entry = self.program.ast.deriveTrait(derive_trait);
+                const entry = if (companion) |item| item.entry(self.ast) else self.program.ast.deriveTrait(derive_trait);
                 const clause = entry.clause;
                 if (before_recovered_entry) |kept| self.sink.restore(kept);
                 before_recovered_entry = if (recovered) self.sink.checkpoint() else null;
@@ -12055,7 +12069,12 @@ const Resolver = struct {
                     .absent => continue,
                 };
                 if (!template_plan.valid) continue;
-                if (plan_companions and self.missingCompanion(template_plan, &generated_companions)) continue;
+                if (plan_companions and self.missingCompanion(template_plan, &generated_companions)) {
+                    if (self.sink.list.items.len == companion_diagnostics) {
+                        try self.sink.addError(.t_derive, self.ast.fileOf(entry.ref.name), self.ast.tokenSpan(entry.ref.name), "provide a derivable signature companion", "a required companion could not be generated");
+                    }
+                    continue;
+                }
                 if (entry.ref.args.len() != self.program.ast.declTypeParams(trait).len) {
                     try self.refuseUnsupportedDeriveEntry(entry.ref.name, "supply exactly the type arguments the trait declares");
                     continue;
@@ -12068,7 +12087,7 @@ const Resolver = struct {
                 }
                 // An argument list the parser found unclosed ends the entry
                 // before its bracket, so there is no complete entry to copy.
-                if (!entry.payload_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
+                if (!implicit and !entry.payload_marker and self.program.ast.tokenTag(TokenId.at(entry.ref.name.index() + 1)) == .l_bracket and
                     self.program.ast.tokenTag(TokenId.at(entry.tokens.end.index() - 1)) != .r_bracket) readable = false;
                 if (!readable) continue;
                 const consumer = if (self.hasUnsettledSiteMetadata(target)) tracked: {
@@ -12673,7 +12692,7 @@ const Resolver = struct {
                     try text.append(self.gpa, '[');
                     try text.appendSlice(self.gpa, template_arguments[0]);
                     try text.append(self.gpa, ']');
-                } else if (companion == null or !companion.?.implicit) {
+                } else if (!implicit) {
                     try self.appendSourceBetweenReplacingBindings(&text, entry.ref.name, entry.tokens.end, &replacements);
                 }
                 // The last trait of an item with a clause ends where the
@@ -15705,7 +15724,7 @@ const Resolver = struct {
         const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
         const product = self.isReflectionField(receiver, "product") or sum;
         const component = if (context.active_loop) |loop|
-            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_)
+            loop.kind != .method_parameters and self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_)
         else
             false;
         if (!product and !component) return false;
@@ -16177,7 +16196,12 @@ const Resolver = struct {
             const active_loop = context.active_loop orelse return false;
             if (self.ast.exprTag(receiver) != .name_ref) return false;
             if (self.ast.tokenName(self.ast.exprMain(receiver)) != self.bindings.items[active_loop.binder.index()].name) return false;
-            const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "name"))
+            const kind: MetadataPlan.Kind = if (active_loop.kind == .method_parameters) blk: {
+                if (std.mem.eql(u8, name, "name")) break :blk .parameter_name;
+                if (std.mem.eql(u8, name, "ordinal")) break :blk .component_ordinal;
+                if (std.mem.eql(u8, name, "convention")) break :blk .parameter_convention;
+                return false;
+            } else if (std.mem.eql(u8, name, "name"))
                 .component_name
             else if (std.mem.eql(u8, name, "kebab_name"))
                 .component_kebab_name
@@ -16238,7 +16262,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .projected, .parameter_count, .parameter_name, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;
@@ -16288,7 +16312,7 @@ const Resolver = struct {
         const context = self.template_validation.?.reflection;
         const descriptor = context.active_loop.?;
         if (context.recipe_floor == null and !descriptor.typeOnly()) return false;
-        const parameter = context.target_shape == .trait_ and ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
+        const parameter = descriptor.kind != .method_parameters and context.target_shape == .trait_ and ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
         const args = self.ast.typeArgs(ref.args);
         const index = if (parameter and args.len == 1 and args[0].kind == .length_argument and self.ast.exprTag(args[0].length) == .int_literal)
             reflection.decimalOrdinal(self.ast, args[0].length)
@@ -18024,7 +18048,18 @@ const Resolver = struct {
             // place.
             .for_, .for_read, .for_inout => {
                 const f = self.ast.call(id);
-                const reflected = reflection.componentTraversal(self.ast, f.callee);
+                const reflected = reflection.componentTraversal(self.ast, f.callee) orelse blk: {
+                    const validation = self.template_validation orelse break :blk null;
+                    const context = validation.reflection;
+                    const loop = context.active_loop orelse break :blk null;
+                    if (context.target_shape != .trait_ or loop.kind != .product_components) break :blk null;
+                    const method = reflection.selectedField(self.ast, f.callee, "parameters") orelse break :blk null;
+                    if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
+                    context.component_receiver = true;
+                    defer context.component_receiver = false;
+                    try self.expr(method);
+                    break :blk reflection.ComponentTraversal{ .reversed = false, .kind = .parameters };
+                };
 
                 // A walk lending its places writably writes through what it
                 // walks, so the value after `in` is marked the way `&p` marks
@@ -18066,8 +18101,11 @@ const Resolver = struct {
                     const validation = self.template_validation;
                     const valid_context = if (validation) |checked| valid: {
                         const context = checked.reflection;
-                        if (context.active_loop != null or self.ast.exprTag(id) != .for_) break :valid false;
+                        if (self.ast.exprTag(id) != .for_) break :valid false;
+                        if (traversal.kind == .parameters) break :valid context.active_loop != null;
+                        if (context.active_loop != null) break :valid false;
                         break :valid switch (traversal.kind) {
+                            .parameters => unreachable,
                             .product, .sum_cases => context.active_case_depth == 0 and context.static_case == null,
                             .components => context.active_case_depth != 0 or context.static_case != null,
                         };
@@ -18076,11 +18114,13 @@ const Resolver = struct {
                         try self.reportReflection(
                             f.callee,
                             switch (traversal.kind) {
+                                .parameters => "walk method parameters in a trait product",
                                 .product => "walk product components outside reflected cases and component loops",
                                 .sum_cases => "walk sum cases outside reflected cases and component loops",
                                 .components => "walk components once inside an active `reflect.case`",
                             },
                             switch (traversal.kind) {
+                                .parameters => "this parameter traversal needs a method descriptor",
                                 .product => "this product traversal has no valid lexical template context",
                                 .sum_cases => "this sum traversal has no valid lexical template context",
                                 .components => "this reflected component loop has no valid lexical case",
@@ -18103,6 +18143,7 @@ const Resolver = struct {
                         .body = f.args[1],
                         .reversed = traversal.reversed,
                         .kind = switch (traversal.kind) {
+                            .parameters => .method_parameters,
                             .product => .product_components,
                             .sum_cases => .static_cases,
                             .components => if (context.static_case != null) .static_components else .active_components,
