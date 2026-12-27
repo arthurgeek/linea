@@ -258,12 +258,14 @@ fn dumpDecl(
             },
             .discardable => try w.print("where reflect.discardable : {s}", .{ast.tokenText(requirement.fallback)}),
             .derived_supertraits => try w.writeAll("where reflect.supertraits : derived"),
+            .project => try w.print("where reflect.project : {s}", .{ast.tokenText(requirement.projection)}),
             .target => try w.print("where reflect.target : {s}", .{requirement.target_shape.spelling()}),
         }
         try w.writeAll("\n");
     }
 
     for (ast.declFields(id)) |f| {
+        if (f.signature != .none) continue;
         for (ast.siteAnnotations(f.annotations)) |annotation| try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         try indent(w, depth + 1);
         try w.print("field \"{s}\" : ", .{ast.tokenText(f.name)});

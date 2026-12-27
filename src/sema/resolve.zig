@@ -10422,7 +10422,22 @@ const Resolver = struct {
 
         var seen_target = false;
         var seen_fallback = false;
+        var seen_projection = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .project) {
+                const binding = self.namedHere(requirement.projection);
+                const shape = StructuralTemplateKey.forTemplate(self.ast, .none, template).shape;
+                if (seen_projection or shape != .trait_ or binding == .none or self.kindOf(binding) != .declared_type or
+                    self.ast.declTag(self.bindings.items[binding.index()].decl) != .struct_)
+                {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "name one struct in this module on a trait template", "a projection constructs the companion's fields");
+                } else {
+                    self.reached(requirement.projection, binding);
+                    self.bindings.items[binding.index()].used = true;
+                }
+                seen_projection = true;
+                continue;
+            }
             if (requirement.kind == .discardable) {
                 const binding = self.namedHere(requirement.fallback);
                 if (seen_fallback or binding == .none or self.kindOf(binding) != .function) {
@@ -11961,9 +11976,13 @@ const Resolver = struct {
                 // reported there; its constructions would be the same mistake
                 // said a second time.
                 if (shape_matches) {
+                    var projects = false;
+                    for (self.ast.templateRequirements(template_plan.template)) |requirement| {
+                        if (requirement.kind == .project) projects = true;
+                    }
                     for (template_plan.reflection_members) |reflected_member| {
                         for (reflected_member.constructions) |construction| {
-                            if (!construction.selector.admits(target_tag)) {
+                            if (!construction.selector.admits(target_tag) or (target_tag == .trait_ and !projects)) {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
                                 shape_matches = false;
                                 break;
@@ -12478,7 +12497,22 @@ const Resolver = struct {
                         .internal_ => "internal ",
                         else => "",
                     };
-                    try text.print(self.gpa, "{s}struct {s}{s}[phantom LineaImplementation: {s}] {{}}\n", .{ visibility, target_name, derived_name, target_name });
+                    try text.print(self.gpa, "{s}struct {s}{s}[phantom LineaImplementation: {s}] {{\n", .{ visibility, target_name, derived_name, target_name });
+                    for (self.ast.templateRequirements(template_plan.template)) |requirement| {
+                        if (requirement.kind != .project) continue;
+                        const projection = self.ast.tokenText(requirement.projection);
+                        for (self.ast.declFields(target)) |field| {
+                            try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
+                            if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
+                            try text.print(self.gpa, "{s}[", .{projection});
+                            for (self.ast.declParams(field.signature)) |parameter| {
+                                try text.print(self.gpa, "{s}, ", .{self.ast.writtenText(parameter.written)});
+                            }
+                            const result = if (field.written.at == .none) "()" else self.ast.writtenText(field.written);
+                            try text.print(self.gpa, "{s}],\n", .{result});
+                        }
+                    }
+                    try text.appendSlice(self.gpa, "}\n");
                     try text.print(self.gpa, "impl[LineaImplementation: {s}]", .{target_name});
                 } else try text.appendSlice(self.gpa, "impl");
                 if (!application) try self.appendAttachedParameters(&text, target, &replacements);
@@ -15525,6 +15559,22 @@ const Resolver = struct {
         else
             false;
         if (!product and !component) return false;
+        if (component and std.mem.eql(u8, name, "projected")) {
+            if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[0]) != .name_ref or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none)
+            {
+                try self.reportReflection(id, "supply the deriving trait and a companion value", "a projection selects a field of another trait companion");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            const trait = try self.implTraitToken(self.ast.exprMain(call.args[0]));
+            if (trait == .none) return true;
+            try self.expr(call.args[1]);
+            try context.metadata.append(self.gpa, .{ .expression = id, .kind = .projected, .type_head = trait });
+            return true;
+        }
         if (component and (std.mem.eql(u8, name, "type_head_is") or std.mem.eql(u8, name, "argument_head_is"))) {
             if (context.target_shape != .struct_ or call.args.len != 1 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none) {
                 try self.reportReflection(id, "supply one nominal type name", "a type head comparison takes one positional argument");
@@ -16016,7 +16066,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .parameter_count, .parameter_name, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .projected, .parameter_count, .parameter_name, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

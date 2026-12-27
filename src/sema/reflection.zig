@@ -182,6 +182,7 @@ pub const MetadataPlan = struct {
         component_documentation,
         component_ordinal,
         component_implementation,
+        projected,
         parameter_count,
         parameter_name,
         component_requirement,
@@ -422,7 +423,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
                 .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
                 .component_name, .parameter_name, .component_annotation_name, .case_name, .case_lower_name => .name,
-                .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+                .projected, .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -534,7 +535,7 @@ pub const ConstructionSelector = enum {
 
     pub fn admits(self: ConstructionSelector, target: node.Decl.Tag) bool {
         return switch (self) {
-            .product => target == .struct_,
+            .product => target == .struct_ or target == .trait_,
             .case => target == .struct_ or target == .enum_,
             .checked_newtype => target == .newtype,
             .empty_case => target == .enum_,
@@ -1241,7 +1242,7 @@ const Renderer = struct {
         const start = self.ast.tokenSpan(tokens.start).end;
         const end = self.ast.exprSpan(block.tail).start;
         const count = try self.componentCount(case);
-        const struct_target = self.ast.declTag(self.target) == .struct_;
+        const struct_target = self.ast.declTag(self.target) == .struct_ or self.ast.declTag(self.target) == .trait_;
         const positional = self.isTuple();
         var closing = tokens.end.index();
         while (closing > tokens.start.index() and self.ast.tokenTag(token.TokenId.at(closing - 1)).isTrivia()) closing -= 1;
@@ -1895,6 +1896,17 @@ const Renderer = struct {
                 try self.append(try self.parameterName(state));
                 try self.append("\"");
             },
+            .projected => {
+                const subject = self.ast.exprSpan(self.ast.call(plan.expression).args[1]);
+                try self.append("{ let projected: ");
+                try self.append(self.ast.tokenText(self.ast.declName(self.target)));
+                try self.append(self.ast.tokenText(self.ast.declName(plan.type_head)));
+                try self.append("[LineaImplementation] = ");
+                try self.renderRange(subject.start, subject.end, state);
+                try self.append("; projected.");
+                try self.append(self.ast.tokenText((try self.componentField(state)).name));
+                try self.append(" }");
+            },
             .component_implementation => {
                 try self.append("LineaImplementation.");
                 try self.append(self.ast.tokenText((try self.componentField(state)).name));
@@ -1979,7 +1991,7 @@ const Renderer = struct {
         }
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
-            .parameter_count, .parameter_name, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
+            .projected, .parameter_count, .parameter_name, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
             .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
@@ -2190,7 +2202,7 @@ const Renderer = struct {
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
                         .parameter_count => self.ast.declParams((try self.componentField(state)).signature).len,
                         .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                        .parameter_name, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
+                        .projected, .parameter_name, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
                     };
                 }
                 unreachable;

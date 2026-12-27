@@ -3877,6 +3877,19 @@ with the source trait's visibility and a phantom parameter constrained by
 Its name is the concatenation of the two declaration names. A conflicting name
 is [N-Duplicate]. The companion contains no value of the implementation type.
 A trait derive must supply the template trait's own arguments as usual.
+A trait template can state `reflect.project: Descriptor` to give the
+companion a field for each signature. The named struct belongs to the
+template's module. For a method `fn lookup(id: Id) -> Entry`, its field
+is `lookup: Descriptor[Id, Entry]`. The field type uses the declared
+parameter types in order followed by the return type, or unit for a
+method returning nothing. The ordinary checker enforces arity, visibility
+and bounds. The template can construct this companion with
+`reflect.construct(reflect.product, ...)`; the recipe produces each
+projected field in declaration order. A method descriptor can also select
+`method.projected(Other, expression)` from a companion generated for
+`Other` on the same trait. The expression is checked against that companion
+with the same implementation parameter, and the selected field retains
+its declared type.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function

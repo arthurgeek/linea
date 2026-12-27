@@ -35299,7 +35299,7 @@ const Checker = struct {
                     .components => try self.validateTemplateRequirement(template, requirement, row),
                     .discardable => try self.validateDiscardableFallback(template, requirement),
                     .derived_supertraits => try self.validateDerivedSupertraitRequirement(template, requirement),
-                    .target => true,
+                    .project, .target => true,
                 };
                 template_valid = requirement_valid and template_valid;
             }

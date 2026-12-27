@@ -1624,6 +1624,10 @@ const Printer = struct {
                     try self.write(self.ast.tokenText(requirement.fallback));
                 },
                 .derived_supertraits => try self.write("reflect.supertraits: derived"),
+                .project => {
+                    try self.write("reflect.project: ");
+                    try self.write(self.ast.tokenText(requirement.projection));
+                },
                 .target => {
                     try self.write("reflect.target: ");
                     try self.write(requirement.target_shape.spelling());

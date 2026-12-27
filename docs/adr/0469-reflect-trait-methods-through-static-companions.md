@@ -18,6 +18,11 @@ phantom implementation parameter. The companion takes the visibility of
 the source trait. The compiler checks name collisions, constraints and
 generated code through the usual declaration and implementation checks.
 
+A library can also project a signature into a named field with
+`reflect.project: Descriptor`. This maps the parameter types and result
+to a library-defined struct. A normal construction recipe initializes the
+fields, so a typed client can expose operations under their original names.
+
 A type-only product traversal visits signatures. A template can select
 the implementation member, read its result type and consume method
 metadata. Method annotations use the existing typed annotation rules.

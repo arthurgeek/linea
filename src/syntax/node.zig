@@ -736,11 +736,13 @@ pub const TemplateRequirement = struct {
     bounds: BoundRange = BoundRange.empty,
     target_shape: TargetShape = .struct_,
     fallback: TokenId = .none,
+    projection: TokenId = .none,
 
     pub const Kind = enum {
         components,
         discardable,
         derived_supertraits,
+        project,
         target,
     };
 

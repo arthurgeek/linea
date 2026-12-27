@@ -5262,6 +5262,8 @@ const Parser = struct {
                 .derived_supertraits
             else if (std.mem.eql(u8, selector_text, "target"))
                 .target
+            else if (std.mem.eql(u8, selector_text, "project"))
+                .project
             else blk: {
                 try self.reportAt(.s_name, selector, "expected `components`, `supertraits`, or `target`", "a template requirement names structural evidence");
                 break :blk .components;
@@ -5270,6 +5272,7 @@ const Parser = struct {
             var bounds = node.BoundRange.empty;
             var target_shape: node.TemplateRequirement.TargetShape = .struct_;
             var fallback: TokenId = .none;
+            var projection: TokenId = .none;
             if (self.cursor.eat(.colon) != null) switch (kind) {
                 .components => {
                     const bound_start = self.builder.boundMark();
@@ -5279,6 +5282,7 @@ const Parser = struct {
                         bounds = try self.parseBoundList(bound_start);
                     }
                 },
+                .project => projection = try self.expectName(.s_name, "expected a type name", "name a generic type for the projected signatures"),
                 .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),
                 .target => {
                     const shape = self.cursor.current();
@@ -5319,6 +5323,7 @@ const Parser = struct {
                 .bounds = bounds,
                 .target_shape = target_shape,
                 .fallback = fallback,
+                .projection = projection,
             });
 
             if (self.cursor.eat(.comma) == null) break;
