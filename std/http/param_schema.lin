@@ -47,3 +47,14 @@ impl[T: ParamValue + ParamSchema] ParamSchema for Option[T] {
         T.describe_parameter(&encoder, &writer)
     }
 }
+
+// Keep the path and query descriptions in signature order, with the
+// optional query's required flag supplied by the operation descriptor.
+impl[A: ParamSchema, B: ParamSchema] ParamSchema for (A, B) {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        &encoder.begin_array(&writer)?
+        A.describe_parameter(&encoder, &writer)?
+        B.describe_parameter(&encoder, &writer)?
+        &encoder.end_array(&writer)
+    }
+}

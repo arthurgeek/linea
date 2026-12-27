@@ -6398,6 +6398,7 @@ const ReflectionContext = struct {
     active_case_depth: u32 = 0,
     static_case: ?BindingId = null,
     active_loop: ?ComponentLoopPlan = null,
+    enclosing_method: BindingId = .none,
     runtime_loop_depth: u32 = 0,
     component_receiver: bool = false,
     valid: bool = true,
@@ -15724,7 +15725,11 @@ const Resolver = struct {
         const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
         const product = self.isReflectionField(receiver, "product") or sum;
         const component = if (context.active_loop) |loop|
-            loop.kind != .method_parameters and self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_)
+            self.ast.exprTag(receiver) == .name_ref and
+                (if (loop.kind == .method_parameters)
+                    self.isEnclosingMethodName(self.ast.exprMain(receiver))
+                else
+                    self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_))
         else
             false;
         if (!product and !component) return false;
@@ -16281,6 +16286,14 @@ const Resolver = struct {
 
     // Identifies a selected component descriptor by its lexical binding. The
     // spelling of a shadowing ordinary value does not grant reflection.
+    fn isEnclosingMethodName(self: *const Resolver, name: TokenId) bool {
+        const validation = self.template_validation orelse return false;
+        const method = validation.reflection.enclosing_method;
+        if (method == .none or name == .none) return false;
+        const local = self.local_of.get(self.ast.tokenName(name)) orelse return false;
+        return self.visible.items[local] == method;
+    }
+
     fn isReflectedComponentName(self: *const Resolver, name: TokenId) bool {
         const validation = self.template_validation orelse return false;
         const descriptor = validation.reflection.active_loop orelse return false;
@@ -16727,7 +16740,7 @@ const Resolver = struct {
         try self.noteTemplateClosureValue(id);
         if (self.template_validation) |validation| {
             if (validation.reflection.active_loop) |active_loop| {
-                if (b == active_loop.binder and !validation.reflection.component_receiver) {
+                if ((b == active_loop.binder or b == validation.reflection.enclosing_method) and !validation.reflection.component_receiver) {
                     try self.reportReflection(id, switch (active_loop.kind) {
                         .product_components => "use product metadata `name`, `ordinal` or written `Type`",
                         .static_components => "use static case component metadata `name`, `ordinal` or written `Type`",
@@ -18052,7 +18065,7 @@ const Resolver = struct {
                     const validation = self.template_validation orelse break :blk null;
                     const context = validation.reflection;
                     const loop = context.active_loop orelse break :blk null;
-                    if (context.target_shape != .trait_ or loop.kind != .product_components) break :blk null;
+                    if (context.target_shape != .trait_ or (loop.kind != .product_components and context.recipe_floor == null) or loop.kind == .method_parameters) break :blk null;
                     const method = reflection.selectedField(self.ast, f.callee, "parameters") orelse break :blk null;
                     if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
                     context.component_receiver = true;
@@ -18152,6 +18165,8 @@ const Resolver = struct {
                     try context.loops.append(self.gpa, plan);
                     const previous_loop = context.active_loop;
                     const previous_case = context.static_case;
+                    const previous_method = context.enclosing_method;
+                    if (plan.kind == .method_parameters) context.enclosing_method = previous_loop.?.binder;
                     const previous_runtime_depth = context.runtime_loop_depth;
                     context.runtime_loop_depth = 0;
                     if (plan.kind == .static_cases) {
@@ -18162,6 +18177,7 @@ const Resolver = struct {
                     defer {
                         context.active_loop = previous_loop;
                         context.static_case = previous_case;
+                        context.enclosing_method = previous_method;
                         context.runtime_loop_depth = previous_runtime_depth;
                     }
                     try self.expr(f.args[1]);

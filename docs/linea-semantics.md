@@ -3910,12 +3910,14 @@ for one parameter or the tuple of parameter types in declaration order
 for several. The second is the result type. Packing requires
 `reflect.project` and may be stated once.
 
-Inside a trait product traversal, `for parameter in method.parameters`
+Inside a trait product traversal or construction recipe,
+`for parameter in method.parameters`
 walks the method's declared parameters in source order. A method with no
 parameters contributes no iterations. Each parameter supplies `name`,
 zero-based `ordinal`, written `Type` and `convention` (the string `read`,
 `sink` or `inout`). These describe the signature and do not bind a value
-of the parameter's type. The enclosing method remains the diagnostic site.
+of the parameter's type. The enclosing method remains the diagnostic site
+and may anchor a requirement using the parameter's name.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function

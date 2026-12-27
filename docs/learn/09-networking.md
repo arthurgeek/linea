@@ -1935,6 +1935,14 @@ The router reads `count` from the path, `bytes` from the query string and
 the method argument. The router checks the `ChunkCount` refinement before
 calling `capacity`. A count of zero gives a 400 response.
 
+A GET with two arguments uses the first for the captured path segment and
+the second for a query parameter named after the argument. For example,
+`fn size(id: UInt64, unit: Option[Str]) -> UInt64` on `/items/{id}/size`
+accepts both `/items/7/size` and `/items/7/size?unit=bytes`. The client's
+`size.target((UInt64(7), Option.None))` omits the query. The OpenAPI
+operation lists the required integer path value and optional string query
+separately.
+
 OpenAPI describes the operations in a form that tools can read. The document
 gives the path parameter its inclusive bounds of 1 and 1000000. The JSON
 schemas use the names the codecs read and write. The request uses

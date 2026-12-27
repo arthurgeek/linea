@@ -222,14 +222,22 @@ impl Document {
 
     pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
-        if transport.source != .Path && transport.source != .Query {
+        if transport.source != .Path && transport.source != .Query && transport.source != .PathQuery {
             return .Err(.InvalidState)
         }
         defer var bytes = String.new()
         var encoder = json.Encoder.new()
         I.describe_parameter(&encoder, &bytes)?
         &encoder.finish[mem.Oom]()?
-        let input = json.parse(bytes.view())?
+        defer let input = json.parse(bytes.view())?
+        if transport.source == .PathQuery {
+            let schemas = input.elements() else {
+                return .Err(.InvalidState)
+            }
+            if schemas.length() != 2 {
+                return .Err(.InvalidState)
+            }
+        }
         &self.add_operation[O](name, description, transport, input)
     }
 
@@ -369,36 +377,45 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
     .Ok(())
 }
 
+fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, name: Str, location: Str, required: Bool, schema: borrow json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "name", name)?
+    member(&encoder, &writer, "in", location)?
+    &encoder.key(&writer, "required")?
+    &encoder.boolean(&writer, required)?
+    &encoder.key(&writer, "schema")?
+    &encoder.value(&writer, *schema)?
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation) -> Result[(), Error] where carries(.Err: writer) {
-    let query_name = copy(operation.transport.query_name)
-    let path = copy(operation.transport.path)
-    if operation.transport.source == .Path || operation.transport.source == .Query {
-        let name = if query_name.is_some() {
-            copy(query_name).unwrap()
-        } else {
-            let (_, capture) = path.split_once(r"{") else {
+    let transport = copy(operation.transport)
+    if transport.source == .Path || transport.source == .Query || transport.source == .PathQuery {
+        &encoder.key(&writer, "parameters")?
+        &encoder.begin_array(&writer)?
+        if transport.source != .Query {
+            let (_, capture) = transport.path.split_once(r"{") else {
                 return .Err(.InvalidState)
             }
             let (name, _) = capture.split_once(r"}") else {
                 return .Err(.InvalidState)
             }
-            name
+            let schema = if transport.source == .PathQuery {
+                operation.input.at(0).unwrap()
+            } else {
+                borrow operation.input
+            }
+            parameter_entry(&encoder, &writer, name, "path", true, schema)?
         }
-        let location = if query_name.is_some() {
-            "query"
-        } else {
-            "path"
+        if transport.source != .Path {
+            let schema = if transport.source == .PathQuery {
+                operation.input.at(1).unwrap()
+            } else {
+                borrow operation.input
+            }
+            parameter_entry(&encoder, &writer, copy(transport.query_name).unwrap(), "query", transport.required, schema)?
         }
-        &encoder.key(&writer, "parameters")?
-        &encoder.begin_array(&writer)?
-        &encoder.begin_object(&writer)?
-        member(&encoder, &writer, "name", name)?
-        member(&encoder, &writer, "in", location)?
-        &encoder.key(&writer, "required")?
-        &encoder.boolean(&writer, operation.transport.required)?
-        &encoder.key(&writer, "schema")?
-        &encoder.value(&writer, operation.input)?
-        &encoder.end_object(&writer)?
         &encoder.end_array(&writer)?
     } else if operation.transport.source == .Body {
         &encoder.key(&writer, "requestBody")?

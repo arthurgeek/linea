@@ -1167,6 +1167,11 @@ checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and
 uses `S: json.Schema` for both the canonical name and any input aliases.
 The codec remains responsible for enforcing the published constraints.
 
+For a two-argument `@http.get`, the first argument names the captured
+segment and the second names the query value. The generated client accepts
+a tuple in signature order. The router uses the ordinary parameter decoders
+and OpenAPI describes each parameter independently.
+
 Use `@http.put` and `@http.patch` for a JSON body and `@http.delete` for
 a path value. The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to

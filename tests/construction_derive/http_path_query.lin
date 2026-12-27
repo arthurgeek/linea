@@ -1,0 +1,58 @@
+import std.http
+import std.openapi
+import std.json
+
+use http.Api
+
+@derive(http.Api, openapi.Describe)
+trait Catalog {
+    @http.get(path: r"/items/{id}/size")
+    fn size(id: UInt64, unit: Option[Str]) -> UInt64
+}
+
+struct Store {}
+
+impl Catalog for Store {
+    fn size(id: UInt64, unit: Option[Str]) -> UInt64 {
+        id + copy(unit).unwrap_or("").length()
+    }
+}
+
+fn main() -> UInt8 {
+    let client: CatalogContract = http.Contract.contract()
+    defer let present = client.size.target((UInt64(7), Option.Some("a+b c"))).unwrap()
+    defer let absent = client.size.target((UInt64(7), Option.None)).unwrap()
+    if present.view() != "/items/7/size?unit=a%2Bb%20c" || absent.view() != "/items/7/size" {
+        return 1
+    }
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let request = client.size.request(origin, (UInt64(7), Option.Some("a+b c"))).unwrap()
+    if request.url() != "https://example.test/items/7/size?unit=a%2Bb%20c" {
+        return 2
+    }
+    let api: CatalogApi[Store] = http.Api.contract()
+    defer var routes = api.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var with_query = exchange.request("GET", present.view()).unwrap()
+    defer var plain = exchange.request("GET", absent.view()).unwrap()
+    if &with_query.send(&routes).unwrap().text().unwrap() != "12" || &plain.send(&routes).unwrap().text().unwrap() != "7" {
+        return 3
+    }
+    defer var repeated = exchange.request("GET", "/items/7/size?unit=a&unit=b").unwrap()
+    if !http.expect_handler_error(&repeated.send(&routes), .BadRequest).is_ok() {
+        return 4
+    }
+    defer let spec = openapi.generate[CatalogDescribe](title: "Catalog", version: "1").unwrap()
+    defer let bytes = spec.json().unwrap()
+    defer let root = json.parse(bytes.view()).unwrap()
+    let parameters = root.get("paths").unwrap().get(r"/items/{id}/size").unwrap().get("get").unwrap().get("parameters").unwrap()
+    let path = parameters.at(0).unwrap()
+    let query = parameters.at(1).unwrap()
+    if path.get("name").unwrap().as_str().unwrap() != "id" || !path.get("required").unwrap().as_bool().unwrap() || path.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "integer" {
+        return 5
+    }
+    if query.get("name").unwrap().as_str().unwrap() != "unit" || query.get("required").unwrap().as_bool().unwrap() || query.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 6
+    }
+    0
+}
