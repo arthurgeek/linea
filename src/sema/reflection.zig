@@ -157,6 +157,7 @@ pub const MetadataPlan = struct {
         reject_parts: ExprId = .none,
         span: ExprId = .none,
         separator: ExprId = .none,
+        span_name: ExprId = .none,
         minimum: ?u32 = null,
         maximum: ?u32 = null,
         element: ?u32 = null,
@@ -180,6 +181,9 @@ pub const MetadataPlan = struct {
         component_camel_name,
         component_documentation,
         component_ordinal,
+        component_implementation,
+        parameter_count,
+        parameter_name,
         component_requirement,
         require_text,
         component_matches_literal,
@@ -316,7 +320,7 @@ pub fn collectMetadataExpressions(
                 if (value != .none) try out.put(gpa, value, {});
             },
             .component_default, .component_annotation => {
-                if (ast.declTag(target) != .struct_) continue;
+                if (ast.declTag(target) != .struct_ and ast.declTag(target) != .trait_) continue;
                 for (ast.declFields(target)) |field| {
                     const value = if (metadata.kind == .component_default) field.default_value else annotationValue(ast, annotation_ids, field.annotations, metadata.annotation);
                     if (value != .none) try out.put(gpa, value, {});
@@ -416,9 +420,9 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             descriptors.* += 1;
             return switch (kind) {
                 .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
-                .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
-                .component_name, .component_annotation_name, .case_name, .case_lower_name => .name,
-                .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+                .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
+                .component_name, .parameter_name, .component_annotation_name, .case_name, .case_lower_name => .name,
+                .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -760,7 +764,7 @@ const Renderer = struct {
 
     fn caseCount(self: *const Renderer) RenderError!usize {
         return switch (self.ast.declTag(self.target)) {
-            .struct_, .newtype => 1,
+            .struct_, .newtype, .trait_ => 1,
             .enum_ => self.ast.declVariants(self.target).len,
             else => error.UnsupportedReflectionTarget,
         };
@@ -768,7 +772,7 @@ const Renderer = struct {
 
     fn componentCount(self: *const Renderer, case: CaseOrdinal) RenderError!usize {
         return switch (self.ast.declTag(self.target)) {
-            .struct_ => self.ast.declFields(self.target).len,
+            .struct_, .trait_ => self.ast.declFields(self.target).len,
             .newtype => 1,
             .enum_ => self.ast.variantFields(self.ast.declVariants(self.target)[ordinalIndex(case)]).len,
             else => error.UnsupportedReflectionTarget,
@@ -1027,7 +1031,7 @@ const Renderer = struct {
 
     fn fieldsOfCase(self: *const Renderer, case: CaseOrdinal) []const node.Field {
         return switch (self.ast.declTag(self.target)) {
-            .struct_ => self.ast.declFields(self.target),
+            .struct_, .trait_ => self.ast.declFields(self.target),
             .enum_ => self.ast.variantFields(self.ast.declVariants(self.target)[ordinalIndex(case)]),
             .newtype => &.{},
             else => unreachable,
@@ -1043,7 +1047,7 @@ const Renderer = struct {
     /// Ordinary struct fields are named. Tuple components, variant payloads
     /// and newtype bases are positional.
     fn componentsNamed(self: *const Renderer) bool {
-        return self.ast.declTag(self.target) == .struct_ and !self.isTuple();
+        return self.ast.declTag(self.target) == .trait_ or (self.ast.declTag(self.target) == .struct_ and !self.isTuple());
     }
 
     fn caseName(self: *const Renderer, case: CaseOrdinal) []const u8 {
@@ -1159,7 +1163,10 @@ const Renderer = struct {
                 break :blk null;
             },
             .product_components => blk: {
-                if (self.ast.declTag(self.target) != .struct_) return error.UnsupportedReflectionTarget;
+                switch (self.ast.declTag(self.target)) {
+                    .struct_, .newtype, .trait_ => {},
+                    else => return error.UnsupportedReflectionTarget,
+                }
                 break :blk @enumFromInt(0);
             },
             .active_components, .static_components => state.case orelse return error.ComponentPlaceOutsideLoop,
@@ -1357,6 +1364,13 @@ const Renderer = struct {
         return value;
     }
 
+    fn parameterName(self: *const Renderer, state: RenderState) RenderError![]const u8 {
+        const signature = (try self.componentField(state)).signature;
+        const params = self.ast.declParams(signature);
+        if (params.len != 1) return error.UnsupportedReflectionTarget;
+        return self.ast.tokenText(params[0].name);
+    }
+
     fn nameOperand(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
         const operand = self.ast.withoutGroups(id);
         if (descriptorFor(operand, metadata)) |plan| {
@@ -1373,6 +1387,7 @@ const Renderer = struct {
     }
 
     fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
+        if (plan.kind == .parameter_name) return self.parameterName(state);
         const field = try self.componentField(state);
         if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
         const value = try self.observeName(field.annotations, plan.annotation);
@@ -1473,7 +1488,7 @@ const Renderer = struct {
 
     /// Validate a single nonempty delimited value. With a separator it
     /// must occupy a whole item, including at the start or end of the text.
-    fn matchesSpan(self: *Renderer, plan: MetadataPlan, text: []const u8) RenderError!bool {
+    fn matchesSpan(self: *Renderer, plan: MetadataPlan, text: []const u8, state: RenderState) RenderError!bool {
         const parts = self.ast.call(plan.text.span).args;
         var first: std.ArrayList(u8) = .empty;
         defer first.deinit(self.gpa);
@@ -1488,6 +1503,12 @@ const Renderer = struct {
         if (end == body or std.mem.indexOf(u8, text[0..start], last.items) != null) return false;
         if (std.mem.indexOf(u8, text[body..end], first.items) != null) return false;
         if (std.mem.indexOf(u8, tail, first.items) != null or std.mem.indexOf(u8, tail, last.items) != null) return false;
+        if (plan.text.span_name != .none) {
+            var spelling: std.ArrayList(u8) = .empty;
+            defer spelling.deinit(self.gpa);
+            const key = try self.nameOperand(plan.text.span_name, self.plan.metadata, state, &spelling);
+            if (!std.mem.eql(u8, key, text[body..end])) return false;
+        }
         if (plan.text.separator == .none) return true;
         var separator: std.ArrayList(u8) = .empty;
         defer separator.deinit(self.gpa);
@@ -1497,7 +1518,7 @@ const Renderer = struct {
         return std.mem.indexOf(u8, text[body..end], separator.items) == null;
     }
 
-    fn textMatches(self: *Renderer, plan: MetadataPlan, value: ExprId) RenderError!bool {
+    fn textMatches(self: *Renderer, plan: MetadataPlan, value: ExprId, state: RenderState) RenderError!bool {
         const folded = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, value);
         if (folded != .string) return false;
         const text = folded.string;
@@ -1522,7 +1543,7 @@ const Renderer = struct {
         if (plan.text.forbid != .none) {
             if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
         }
-        if (plan.text.span != .none and !try self.matchesSpan(plan, text)) return false;
+        if (plan.text.span != .none and !try self.matchesSpan(plan, text, state)) return false;
         if (plan.text.reject_parts != .none) {
             for (self.ast.call(plan.text.reject_parts).args) |literal| {
                 scratch.clearRetainingCapacity();
@@ -1556,7 +1577,7 @@ const Renderer = struct {
                 if (self.ast.exprTag(entry) != .tuple_literal or index >= self.ast.call(entry).args.len) return error.MissingAnnotationValue;
                 break :selected self.ast.call(entry).args[index];
             } else entry;
-            if (try self.textMatches(plan, item)) continue;
+            if (try self.textMatches(plan, item, state)) continue;
             const args = self.ast.call(plan.expression).args;
             self.rejection.* = .{ .field = .none, .value = item, .message = args[1], .label = args[2] };
             return error.ComponentRequirementFailed;
@@ -1863,6 +1884,21 @@ const Renderer = struct {
                 try self.append(")");
             },
             .components_named => try self.appendMetadataText(plan.kind, state),
+            .parameter_count => {
+                const signature = (try self.componentField(state)).signature;
+                try self.append("UInt64(");
+                try self.appendOrdinal(self.ast.declParams(signature).len);
+                try self.append(")");
+            },
+            .parameter_name => {
+                try self.append("\"");
+                try self.append(try self.parameterName(state));
+                try self.append("\"");
+            },
+            .component_implementation => {
+                try self.append("LineaImplementation.");
+                try self.append(self.ast.tokenText((try self.componentField(state)).name));
+            },
             .case_has_annotation => try self.append(if (try self.caseHasAnnotation(plan, state)) "true" else "false"),
             .case_interpolate => try self.renderInterpolation(plan, state),
             .component_include => {
@@ -1943,7 +1979,7 @@ const Renderer = struct {
         }
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
-            .case_has_annotation => return error.UnsupportedReflectionTarget,
+            .parameter_count, .parameter_name, .component_implementation, .case_has_annotation => return error.UnsupportedReflectionTarget,
             .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
@@ -2152,8 +2188,9 @@ const Renderer = struct {
                         .case_has_annotation => @intFromBool(try self.caseHasAnnotation(plan, state)),
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
+                        .parameter_count => self.ast.declParams((try self.componentField(state)).signature).len,
                         .component_ordinal => ordinalIndex(state.component orelse return error.ComponentPlaceOutsideLoop),
-                        .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
+                        .parameter_name, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
                     };
                 }
                 unreachable;

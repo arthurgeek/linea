@@ -656,9 +656,12 @@ pub const AnnotationTarget = enum {
     variant,
     payload,
     both,
+    method,
+    component,
 
     pub fn permits(self: AnnotationTarget, site: AnnotationTarget) bool {
-        return self == site or (self == .both and (site == .product or site == .field));
+        return self == site or (self == .both and (site == .product or site == .field)) or
+            (self == .component and (site == .field or site == .method));
     }
 };
 
@@ -745,12 +748,14 @@ pub const TemplateRequirement = struct {
         struct_,
         enum_,
         newtype,
+        trait_,
 
         pub fn declaration(self: TargetShape) Decl.Tag {
             return switch (self) {
                 .struct_ => .struct_,
                 .enum_ => .enum_,
                 .newtype => .newtype,
+                .trait_ => .trait_,
             };
         }
 
@@ -759,6 +764,7 @@ pub const TemplateRequirement = struct {
                 .struct_ => "struct",
                 .enum_ => "enum",
                 .newtype => "type",
+                .trait_ => "trait",
             };
         }
     };
@@ -1015,6 +1021,8 @@ pub const AnnotationArgumentRange = struct {
 };
 
 pub const Field = struct {
+    /// A trait product projects the signature, not a stored field.
+    signature: DeclId = .none,
     name: TokenId = .none,
     payload_marker: TokenId = .none,
     marker_namespace: TokenId = .none,

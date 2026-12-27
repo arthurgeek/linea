@@ -920,7 +920,7 @@ const Parser = struct {
             else if (self.cursor.at(.keyword_extern))
                 try self.parseExtern()
             else if (self.cursor.at(.keyword_trait))
-                try self.parseTrait()
+                try self.parseTrait(attributes.derive_traits.len() != 0)
             else if (self.cursor.at(.keyword_import))
                 try self.parseImport()
             else if (self.cursor.at(.keyword_use))
@@ -948,7 +948,16 @@ const Parser = struct {
                 if (attributes.annotation != .none and self.builder.decls.items(.tag)[d.index()] != .function) {
                     try self.reportAt(.s_entry, attributes.annotation, "an annotation schema declares a function signature", "place this attribute before a function");
                 }
-                if (attributes.recognized and !type_target) {
+                const trait_derive = self.builder.decls.items(.tag)[d.index()] == .trait_ and attributes.derive_traits.len() != 0;
+                if (trait_derive) {
+                    for (self.builder.attribute_groups.items[attributes.groups.start..attributes.groups.end]) |group| {
+                        for (self.builder.attribute_items.items[group.items.start..group.items.end]) |item| {
+                            if (item.kind != .derive) try self.reportAt(.s_entry, item.name, "a trait accepts only structural derivation", "place representation and ownership attributes on a type");
+                        }
+                    }
+                    self.builder.markAttachedDeriveTraits(d, attributes.derive_traits);
+                }
+                if (attributes.recognized and !type_target and !trait_derive) {
                     try self.reportAt(.s_entry, attributes.first, "attributes attach only to a type declaration", "place them before a struct, enum, or newtype");
                 }
                 if (attributes.carrier != .none and self.builder.decls.items(.tag)[d.index()] == .newtype) {
@@ -2694,7 +2703,7 @@ const Parser = struct {
     /// Its signatures are owned by it, exactly as an `impl`'s members are owned
     /// by the type they belong to -- so a trait's namespace is the mechanism a
     /// type's already is, and nothing downstream needs a case for it.
-    fn parseTrait(self: *Parser) std.mem.Allocator.Error!node.DeclId {
+    fn parseTrait(self: *Parser, derived: bool) std.mem.Allocator.Error!node.DeclId {
         const start = self.cursor.current();
         _ = self.cursor.advance();
 
@@ -2724,8 +2733,12 @@ const Parser = struct {
             return self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
         }
 
+        const first = self.builder.fieldMark();
         while (!self.cursor.atEnd() and !self.cursor.at(.r_brace)) {
             const before = self.cursor.current();
+            const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+            while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+            const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
             const at = self.cursor.current();
 
             // A test may sit in a trait, beside the provided operation it
@@ -2791,6 +2804,23 @@ const Parser = struct {
                 null;
 
             if (declared) |d| {
+                if (self.builder.decls.items(.tag)[d.index()] == .function and !at_test_name and (derived or annotation_end != annotation_start)) {
+                    const annotations: node.AnnotationRange = .{ .start = annotation_start, .end = annotation_end };
+                    self.builder.decls.items(.annotations)[d.index()] = annotations;
+                    const result = self.builder.decls.items(.returns)[d.index()];
+                    const where_at_member = self.builder.decls.items(.where_at)[d.index()];
+                    var end = if (where_at_member == .none) self.builder.decls.items(.token_range)[d.index()].end.index() else where_at_member.index();
+                    while (end > result.at.index() and (self.cursor.tags[end - 1].isTrivia() or self.cursor.tags[end - 1] == .semicolon)) end -= 1;
+                    try self.builder.addField(.{
+                        .signature = d,
+                        .name = self.builder.decls.items(.name)[d.index()],
+                        .annotations = annotations,
+                        .written = result,
+                        .type_end = TokenId.at(end - 1),
+                    });
+                } else if (annotation_start != annotation_end) {
+                    try self.reportAt(.s_entry, before, "method annotations belong on signatures", "place the annotation before a function signature");
+                }
                 // No visibility of its own. Every signature is reachable
                 // wherever the trait is -- a trait with a requirement nobody
                 // outside could see would be one nobody outside could
@@ -2824,7 +2854,9 @@ const Parser = struct {
         if (self.cursor.eat(.r_brace) == null) {
             try self.reportAt(.s_brace, self.cursor.current(), "expected `}`", "this trait is never closed");
         }
-        return self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
+        const trait = try self.traitDecl(start, name, type_params, bounds, where_at, where_predicates);
+        self.builder.decls.items(.fields)[trait.index()] = .{ .start = first, .end = self.builder.fieldMark() };
+        return trait;
     }
 
     /// Whether a member begins with `type`.
@@ -5254,6 +5286,8 @@ const Parser = struct {
                         target_shape = .struct_;
                     } else if (self.cursor.eat(.keyword_enum) != null) {
                         target_shape = .enum_;
+                    } else if (self.cursor.eat(.keyword_trait) != null) {
+                        target_shape = .trait_;
                     } else if (self.cursor.at(.identifier) and std.mem.eql(u8, self.cursor.textOf(shape), token.contextual_words.declared_type)) {
                         _ = self.cursor.advance();
                         target_shape = .newtype;

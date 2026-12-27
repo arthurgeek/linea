@@ -873,7 +873,8 @@ pub const ExpandedProgram = struct {
                 (!implementation.recovered and source.attachedDeriveTraitRange(implementation.target).len() == 0) or
                 (source.declTag(implementation.target) != .struct_ and
                     source.declTag(implementation.target) != .enum_ and
-                    source.declTag(implementation.target) != .newtype) or
+                    source.declTag(implementation.target) != .newtype and
+                    source.declTag(implementation.target) != .trait_) or
                 implementation.template.index() >= source.declCount() or
                 source.declTag(implementation.template) != .template_impl)
             {
@@ -906,7 +907,7 @@ pub const ExpandedProgram = struct {
             }
             const template_requirements = source.template_requirements[template_requirement_range.start..template_requirement_range.end];
             const case_count: u32 = switch (source.declTag(implementation.target)) {
-                .struct_, .newtype => 1,
+                .struct_, .newtype, .trait_ => 1,
                 .enum_ => std.math.cast(u32, source.declVariants(implementation.target).len) orelse
                     return error.InvalidComponentRequirement,
                 else => unreachable,
@@ -915,7 +916,7 @@ pub const ExpandedProgram = struct {
             var row_index = implementation.requirements.start;
             for (0..case_count) |case_index| {
                 const component_count: u32 = switch (source.declTag(implementation.target)) {
-                    .struct_ => std.math.cast(u32, source.declFields(implementation.target).len) orelse
+                    .struct_, .trait_ => std.math.cast(u32, source.declFields(implementation.target).len) orelse
                         return error.InvalidComponentRequirement,
                     .newtype => 1,
                     .enum_ => std.math.cast(
@@ -1327,7 +1328,7 @@ pub const ExpandedProgram = struct {
         if (target == .none) return null;
         const ast = &self.source.ast;
         switch (ast.declTag(target)) {
-            .struct_ => {
+            .struct_, .trait_ => {
                 const fields = ast.declFields(target);
                 if (component >= fields.len) return null;
                 return .{ .target = target, .ordinal = component, .at = fields[component].name, .named = true };

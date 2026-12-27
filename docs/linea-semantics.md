@@ -3679,9 +3679,9 @@ Every component must implement each listed trait at its written arguments. An
 empty product and an uninhabited enum satisfy the requirement vacuously.
 Repeated requirements retain source order and imply only their named traits.
 
-A template may also state one `reflect.target: struct`, `reflect.target: enum`
-or `reflect.target: type` requirement. It selects the target declaration kind;
-`type` means a newtype. Repeated or malformed shape requirements are
+A template may also state one `reflect.target: struct`, `reflect.target: enum`,
+`reflect.target: type` or `reflect.target: trait` requirement. It selects the
+target declaration kind. `type` means a newtype. Repeated or malformed shape requirements are
 [T-Template]. A target of the wrong kind is [T-Derive] for that entry, before
 its generated bodies are checked. The requirement grants no construction
 privilege.
@@ -3869,6 +3869,15 @@ predicates form the ordinary normalized written constraint environment. A
 missing template, ineligible target or unsupported trait application is
 refused here for the affected trait entry only.
 
+A non-generic trait may request a template explicitly selecting
+`reflect.target: trait` through an inferred attached derive. If `Catalog`
+derives `Inspect`, the expansion declares `CatalogInspect[Implementation]`
+with the source trait's visibility and a phantom parameter constrained by
+`Catalog`. The generated implementation of `Inspect` is for this companion.
+Its name is the concatenation of the two declaration names. A conflicting name
+is [N-Duplicate]. The companion contains no value of the implementation type.
+A trait derive must supply the template trait's own arguments as usual.
+
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function
 into it. A foreign trait is reached through an ordinary generated import; a
@@ -3994,12 +4003,28 @@ spelling.
 
 A type-only product loop iterates over exactly `reflect.product.components` or
 `reflect.product.components.reversed` in a template declaring
-`reflect.target: struct`, outside any active reflected case or component
-recipe. It reads the struct's declaration-ordered fields without a subject
-value. Its descriptor has no `of` operation. The descriptor's
+`reflect.target: struct` or `reflect.target: type`, outside any active reflected
+case or component recipe. It reads the struct's declaration-ordered fields or
+the newtype's single positional base at ordinal zero without a subject value. Its descriptor has no `of` operation. The descriptor's
 `component.Type` denotes the substituted written field type and is valid in
 type positions without arguments, as in a construction recipe. There is no
 active case metadata in a type-only product loop.
+
+In a template declaring `reflect.target: trait` the same product loop visits
+the trait's function signatures in declaration order. It excludes tests,
+associated types and projections. The descriptor's `name`, `ordinal`,
+`documentation` and annotation selectors refer to that method. Its `Type`
+is the written result type. `component.implementation` denotes the selected
+member of the companion's implementing type. A call or a conversion to a
+callable is checked against that signature, including its ownership contract.
+`component.parameter_count` counts the written parameters. For a unary
+signature `component.parameter_name` is the declared parameter's name.
+A `require_text` check using `one_span` can supply `span_name` to compare
+the enclosed spelling against a literal, a reflected component name or a
+unary parameter name.
+A schema may select `@annotation(method)` for a trait method or
+`@annotation(component)` for a field or method. An annotation on a method
+must be consumed by an applicable derive as for a field.
 
 A type-only sum loop iterates over `reflect.sum.cases` or
 `reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,

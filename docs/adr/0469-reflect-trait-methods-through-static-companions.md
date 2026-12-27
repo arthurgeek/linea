@@ -1,0 +1,34 @@
+# 469. Reflect trait methods through static companions
+
+Accepted. Extends 0424 and 0468.
+
+## Context
+
+A library can already derive from fields and enum cases. An interface with
+several callable operations otherwise needs a second record that repeats
+signatures, ownership contracts and member names. The trait itself cannot
+be the receiver of an ordinary implementation because it is a constraint.
+
+## Decision
+
+An inferred derive on a non-generic trait selects a template with
+`reflect.target: trait`. Deriving `Inspect` on `Catalog` produces the
+ordinary empty type `CatalogInspect[Implementation: Catalog]` with a
+phantom implementation parameter. The companion takes the visibility of
+the source trait. The compiler checks name collisions, constraints and
+generated code through the usual declaration and implementation checks.
+
+A type-only product traversal visits signatures. A template can select
+the implementation member, read its result type and consume method
+metadata. Method annotations use the existing typed annotation rules.
+The new `method` target accepts only signatures and `component` accepts
+fields and methods. A product traversal on a newtype similarly exposes its
+single base type without constructing a value.
+
+## Alternatives
+
+A blanket implementation for every implementer would overlap when a type
+implements more than one interface. A dynamic service table would require
+runtime storage and lose the concrete callable's ownership contract. The
+companion preserves the interface identity in the statically checked key
+and lets the library decide which adapters to build.

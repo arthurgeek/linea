@@ -44,6 +44,7 @@ module.exports = grammar({
     [$._result_type, $._expression, $.literal_type],
     [$.callable_type],
     [$.contract_clause],
+    [$._attribute_item, $.trait_declaration],
     [$.call_expression, $.instantiation_expression],
     // `f[()]` holds a type argument or an index, as the compiler reads it both
     // ways until resolution says what `f` names.
@@ -100,7 +101,7 @@ module.exports = grammar({
 
     visibility: _ => choice('pub', 'internal'),
 
-    // Attributes precede ordinary visibility and attach only to nominal types.
+    // Attributes precede ordinary visibility on types and trait declarations.
     attribute: $ => choice(seq('@', choice($._attribute_item, $.attribute_group)), $.site_annotation),
 
     site_annotation: $ => seq(
@@ -118,7 +119,7 @@ module.exports = grammar({
 
     _attribute_item: $ => choice($.policy_attribute, $.derive_attribute),
 
-    annotation_attribute: $ => seq('annotation', '(', choice('field', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
+    annotation_attribute: $ => seq('annotation', '(', choice('field', 'method', 'component', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
 
     policy_attribute: _ => choice('opaque', 'linear', 'copyable', 'carrier', 'unshareable', 'shareable'),
 
@@ -432,7 +433,7 @@ module.exports = grammar({
         seq(
           field('target', alias('target', $.identifier)),
           ':',
-          field('shape', choice('struct', 'enum', 'type')),
+          field('shape', choice('struct', 'enum', 'type', 'trait')),
         ),
         seq(
           field('components', alias('components', $.identifier)),
@@ -504,6 +505,7 @@ module.exports = grammar({
     // trait provides to every type implementing it. A test sits beside the
     // operation it tests and is a member of nothing.
     trait_declaration: $ => seq(
+      repeat(seq('@', choice($.derive_attribute, seq('(', commaSep1($.derive_attribute), ')')))),
       ...modifiers($),
       'trait',
       field('name', alias($.identifier, $.type_identifier)),
@@ -515,7 +517,7 @@ module.exports = grammar({
       optional(seq(':', sep1($.bound, '+'))),
       optional($.where_clause),
       '{',
-      repeat(choice($.signature, $.provided_operation, $.projection_signature, $.associated_type, $.test_declaration, $.benchmark_declaration)),
+      repeat(choice(seq(repeat($.site_annotation), choice($.signature, $.provided_operation)), $.projection_signature, $.associated_type, $.test_declaration, $.benchmark_declaration)),
       '}',
     ),
 

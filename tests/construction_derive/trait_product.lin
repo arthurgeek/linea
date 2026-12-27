@@ -1,0 +1,41 @@
+trait Inspect {
+    fn value(self: Self) -> UInt64
+}
+
+template impl Inspect where reflect.target: trait {
+    fn value(self: Self) -> UInt64 {
+        let _ = borrow self
+        var result = UInt64(0)
+        for operation in reflect.product.components {
+            result += operation.implementation()
+        }
+        result
+    }
+}
+
+@derive(Inspect)
+trait Catalog {
+    fn size() -> UInt64
+
+    fn count() -> UInt64
+}
+
+struct Storage {}
+
+impl Catalog for Storage {
+    fn size() -> UInt64 {
+        3
+    }
+
+    fn count() -> UInt64 {
+        2
+    }
+}
+
+fn main() -> UInt8 {
+    let value: CatalogInspect[Storage] = .{}
+    if value.value() != 5 {
+        return 1
+    }
+    0
+}

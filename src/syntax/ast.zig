@@ -744,7 +744,7 @@ pub const Ast = struct {
     }
 
     pub fn attachedDeriveTraitRange(self: *const Ast, id: DeclId) node.DeriveTraitRange {
-        return if (self.declTag(id) == .struct_ or self.declTag(id) == .enum_ or self.declTag(id) == .newtype)
+        return if (self.declTag(id) == .struct_ or self.declTag(id) == .enum_ or self.declTag(id) == .newtype or self.declTag(id) == .trait_)
             self.deriveTraitRange(id)
         else
             .empty;

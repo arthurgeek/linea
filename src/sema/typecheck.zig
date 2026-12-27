@@ -19310,7 +19310,7 @@ const Checker = struct {
         defer self.current = previous;
         for (0..self.ast.declCount()) |i| {
             const target = DeclId.at(@intCast(i));
-            if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) continue;
+            if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_ and self.ast.declTag(target) != .trait_) continue;
             self.current = self.program.moduleOf(target);
             try self.checkAnnotationRange(self.ast.declAnnotationRange(target));
             for (self.ast.declVariants(target)) |variant| try self.checkAnnotationRange(variant.annotations);
@@ -35918,7 +35918,7 @@ const Checker = struct {
         const component_index: usize = @intCast(@intFromEnum(row.component));
         const module = self.program.moduleOf(descriptor.target);
         return switch (self.ast.declTag(descriptor.target)) {
-            .struct_ => try self.typeOfRefAt(module, descriptor.target, self.ast.declFields(descriptor.target)[component_index].written, .field),
+            .struct_, .trait_ => try self.typeOfRefAt(module, descriptor.target, self.ast.declFields(descriptor.target)[component_index].written, .field),
             .enum_ => try self.typeOfRefOf(module, descriptor.target, self.ast.variantFields(
                 self.ast.declVariants(descriptor.target)[@intFromEnum(row.case)],
             )[component_index].written),

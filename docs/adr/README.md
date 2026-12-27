@@ -273,7 +273,7 @@ true of a different implementation.
 | [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
 | [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
 | [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
-| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422; extended by 0468 |
+| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422; extended by 0468 and 0469 |
 | [0425](0425-type-only-sum-cases-expand-without-a-subject.md) | Type-only sum cases expand without a subject | Accepted; extends 0142 and 0419; extended by 0428 and 0430 |
 | [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431; extended by 0437; extended by 0443 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
@@ -453,7 +453,8 @@ ones most likely to be superseded as the compiler grows.
 | [0465](0465-unique-reflected-names.md) | Unique reflected names | Accepted; extends 0464 |
 | [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450; extended by 0468 |
 | [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443; extended by 0468 |
-| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424, 0463, 0466 and 0467 and supersedes the enum mapping restriction in 0141 |
+| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424, 0463, 0466 and 0467 and supersedes the enum mapping restriction in 0141; extended by 0469 |
+| [0469](0469-reflect-trait-methods-through-static-companions.md) | Reflect trait methods through static companions | Accepted. Extends 0424 and 0468 |
 
 ## Open questions
 
