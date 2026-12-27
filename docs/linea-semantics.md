@@ -4071,6 +4071,8 @@ expression against `T`. An omitted optional parameter has no selected value.
 An array with a symbolic length can take its length from a literal. A
 parameter depending on the annotated field's type is checked in the
 generated consuming operation, which supplies the context for its values.
+A dependent array or tuple literal must still have its declared shape.
+Check the closed parts of its type even if the template only tests presence.
 The target restriction and argument list are checked at the site. The
 schema function is never called by the annotation. An omitted
 argument with a default can be read by its parameter name. Presence and
@@ -4092,7 +4094,8 @@ Count is zero for no matching argument, one for a scalar expression and the
 element count for an array or tuple literal. Value access to absent metadata
 is refused. `component.annotation_name` instead reads a name or string,
 including a bare name that has no lexical binding. A value selector still
-requires a lexically resolved value. Each site and each supplied argument
+requires a lexically resolved value. For a typed annotation, checking
+presence alone cannot establish a structural use of an unbound name. Each site and each supplied argument
 must be selected by an applicable derive or construction order selector.
 Only the branches actually expanded count. An unkeyed presence check
 acknowledges the site. A keyed check selects only that argument. Reading

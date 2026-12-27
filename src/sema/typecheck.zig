@@ -19382,30 +19382,75 @@ const Checker = struct {
                     }
                     continue;
                 }
-                if (self.builder.get(ty) == .array and self.ast.exprTag(argument.value) == .array_literal) {
-                    const array = self.builder.get(ty).array;
-                    if (self.builder.arrayCount(array.length) == null and !self.mentionsAnyParameter(array.element)) {
-                        ty = try self.builder.arrayOf(array.element, @intCast(self.ast.call(argument.value).args.len));
-                    }
-                }
-                if (self.mentionsAnyParameter(ty)) {
-                    // The consuming member specializes the dependent expression
-                    // against its actual field type, including contextual literals.
-                    continue;
-                }
                 const want: Expected = .{
                     .ty = ty,
                     .at = self.locOfWritten(written),
                     .source = .{ .written = .{ .reference = written, .within = declaration } },
                     .reason = .annotation,
                 };
-                _ = try self.check(argument.value, want);
+                try self.checkAnnotationArgument(declaration, argument.value, want);
             }
             for (params, supplied, 0..) |param, provided, index| {
                 if (provided or param.default != .none or self.optionalAnnotationParameter(try self.parameterType(declaration, index))) continue;
                 try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(site.namespace), self.ast.rangeSpan(site.tokens), "supply the required argument", "missing annotation argument `{s}`", .{self.ast.tokenText(param.name)});
             }
         }
+    }
+
+    /// A field-dependent argument can leave a type or length open until
+    /// the generated member is checked. The enclosing shape and all closed
+    /// components are already known, even for a presence-only consumer.
+    fn checkAnnotationArgument(self: *Checker, declaration: DeclId, id: ExprId, expected: Expected) std.mem.Allocator.Error!void {
+        var want = expected;
+        if (self.builder.get(want.ty) == .array and self.ast.exprTag(id) == .array_literal) {
+            const array = self.builder.get(want.ty).array;
+            const entries = self.ast.call(id).args;
+            if (self.builder.arrayCount(array.length) == null) {
+                want = want.withType(try self.builder.arrayOf(array.element, @intCast(entries.len)));
+            }
+            if (self.mentionsAnyParameter(array.element)) {
+                if (self.builder.arrayCount(array.length)) |count| {
+                    if (entries.len != count) {
+                        try self.sink.addErrorFmt(.t_mismatch, self.ast.fileOfExpr(id), self.ast.exprSpan(id), "match the declared array length", "expected {d} annotation elements, found {d}", .{ count, entries.len });
+                        return;
+                    }
+                }
+                for (entries) |entry| try self.checkAnnotationArgument(declaration, entry, want.withType(array.element));
+                return;
+            }
+        }
+        if (!self.mentionsAnyParameter(want.ty)) {
+            _ = try self.check(id, want);
+            return;
+        }
+        if (self.builder.get(want.ty) == .parameter) return;
+        if (self.builder.instanceOf(want.ty)) |instance| {
+            if (self.builder.isTupleDecl(instance.decl) and self.ast.exprTag(id) == .tuple_literal) {
+                const entries = self.ast.call(id).args;
+                const components = self.builder.argsOf(instance);
+                if (entries.len == components.len) {
+                    // Checking an entry can add instances and move this slice.
+                    var types: [node.max_tuple_arity]TypeId = undefined;
+                    @memcpy(types[0..components.len], components);
+                    for (entries, types[0..entries.len]) |entry, ty| try self.checkAnnotationArgument(declaration, entry, want.withType(ty));
+                    return;
+                }
+            }
+        }
+        // An expression that already has a type can supply the parameters
+        // through ordinary argument inference. Compare the whole resulting
+        // type so a constant cannot conceal an incompatible closed component.
+        const actual = try self.check(id, null);
+        if (actual == .poison or actual == .never) return;
+        const parameters = try self.gpa.alloc(TypeId, self.ast.declTypeParams(declaration).len);
+        defer self.gpa.free(parameters);
+        @memset(parameters, .poison);
+        var clash: ?Clash = null;
+        if (try self.settle(want.ty, actual, declaration, parameters, &clash)) {
+            const resolved = try self.builder.substitute(want.ty, declaration.index(), parameters);
+            if (try self.meet(actual, resolved, self.literalSite(id))) return;
+        }
+        _ = try self.reportMismatch(id, actual, want, "use the shape declared by this annotation");
     }
 
     fn optionalAnnotationParameter(self: *Checker, ty: TypeId) bool {

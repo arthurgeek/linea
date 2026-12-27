@@ -1,0 +1,29 @@
+import tags
+
+trait Flag {
+    fn any() -> Bool
+}
+
+template impl Flag where reflect.target: struct {
+    fn any() -> Bool {
+        for field in reflect.product.components {
+            if field.has_annotation(tags.mark, "data") {
+                return true
+            }
+        }
+        false
+    }
+}
+
+@derive(Flag)
+struct Record {
+    @tags.mark(data: nobody)
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Record.any() {
+        return 0
+    }
+    1
+}

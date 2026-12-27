@@ -1,0 +1,32 @@
+error[T-Mismatch]: expected `[(Str, T); n]`, found `Bool`
+  --> tests/construction_derive/annotation_dependent_shape/main.lin:22:22
+   |
+22 |     @tags.mark(data: true)
+   |                      ^^^^ use the shape declared by this annotation
+  ::: tests/construction_derive/annotation_dependent_shape/tags/tags.lin
+2  | pub fn mark[T, let n: UInt64](data: [(Str, T); n]) {
+   |                                     ------------- expected because of this annotation
+error[T-Mismatch]: expected `(Str, T)`, found `Bool`
+  --> tests/construction_derive/annotation_dependent_shape/main.lin:24:23
+   |
+24 |     @tags.mark(data: [false])
+   |                       ^^^^^ use the shape declared by this annotation
+  ::: tests/construction_derive/annotation_dependent_shape/tags/tags.lin
+2  | pub fn mark[T, let n: UInt64](data: [(Str, T); n]) {
+   |                                     ------------- expected because of this annotation
+error[T-Mismatch]: expected `Str`, found `Bool`
+  --> tests/construction_derive/annotation_dependent_shape/main.lin:26:24
+   |
+26 |     @tags.mark(data: [(true, false)])
+   |                        ^^^^ expected `Str`, found `Bool`
+  ::: tests/construction_derive/annotation_dependent_shape/tags/tags.lin
+2  | pub fn mark[T, let n: UInt64](data: [(Str, T); n]) {
+   |                                     ------------- expected because of this annotation
+error[T-Mismatch]: expected `[(Str, T); n]`, found `[(Bool, Bool); 1]`
+  --> tests/construction_derive/annotation_dependent_shape/main.lin:28:22
+   |
+28 |     @tags.mark(data: invalid)
+   |                      ^^^^^^^ use the shape declared by this annotation
+  ::: tests/construction_derive/annotation_dependent_shape/tags/tags.lin
+2  | pub fn mark[T, let n: UInt64](data: [(Str, T); n]) {
+   |                                     ------------- expected because of this annotation

@@ -11651,7 +11651,19 @@ const Resolver = struct {
                 continue;
             }
             for (self.ast.annotationArguments(site)) |argument| {
-                if (argument.value == .none or consumer.arguments.contains(argument.value)) continue;
+                if (argument.value == .none) continue;
+                if (consumer.arguments.contains(argument.value)) {
+                    // A bare name without a binding may be a structural
+                    // reference. Presence alone does not establish that use.
+                    if (self.ast.annotationTarget(declaration) != null and
+                        self.ast.exprTag(argument.value) == .name_ref and
+                        self.targets.items[argument.value.index()] == .none and
+                        !consumer.names.contains(argument.value))
+                    {
+                        try self.reportReflection(argument.value, "supply a declared value or select a structural name", "unresolved annotation argument");
+                    }
+                    continue;
+                }
                 const at = if (argument.name != .none) argument.name else self.ast.exprTokens(argument.value).start;
                 try self.sink.addError(.t_reflection, self.ast.fileOf(at), self.ast.tokenSpan(at), "use an argument understood by the consuming template", "this annotation argument has no consumer");
             }

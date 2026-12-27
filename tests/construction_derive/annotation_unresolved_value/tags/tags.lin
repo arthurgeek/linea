@@ -1,0 +1,4 @@
+@annotation(field)
+pub fn mark[T](data: T) {
+    let _ = borrow data
+}

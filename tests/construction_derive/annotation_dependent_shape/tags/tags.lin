@@ -1,0 +1,4 @@
+@annotation(field)
+pub fn mark[T, let n: UInt64](data: [(Str, T); n]) {
+    let _ = borrow data
+}

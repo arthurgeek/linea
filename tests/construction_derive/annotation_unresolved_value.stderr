@@ -1,0 +1,5 @@
+error[T-Reflection]: supply a declared value or select a structural name
+  --> tests/construction_derive/annotation_unresolved_value/main.lin:20:22
+   |
+20 |     @tags.mark(data: nobody)
+   |                      ^^^^^^ unresolved annotation argument

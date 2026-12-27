@@ -239,12 +239,14 @@ pub const SiteConsumer = struct {
     rejected: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     sites: std.AutoHashMapUnmanaged(token.TokenId, void) = .empty,
     arguments: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    names: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     defaults: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
 
     pub fn deinit(self: *SiteConsumer, gpa: std.mem.Allocator) void {
         self.rejected.deinit(gpa);
         self.sites.deinit(gpa);
         self.arguments.deinit(gpa);
+        self.names.deinit(gpa);
         self.defaults.deinit(gpa);
     }
 };
@@ -1329,10 +1331,18 @@ const Renderer = struct {
 
     /// A descriptor name is either a field's declared spelling or an
     /// annotation argument written as a name or a string literal.
+    fn observeName(self: *Renderer, range: node.AnnotationRange, selector: AnnotationSelector) RenderError!ExprId {
+        const value = try self.observe(range, selector, true);
+        if (value != .none and self.ast.exprTag(value) == .name_ref) {
+            if (self.consumer) |consumer| try consumer.names.put(self.gpa, value, {});
+        }
+        return value;
+    }
+
     fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
         const field = try self.componentField(state);
         if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
-        const value = try self.observe(field.annotations, plan.annotation, true);
+        const value = try self.observeName(field.annotations, plan.annotation);
         if (value == .none) return error.MissingAnnotationValue;
         if (self.ast.exprTag(value) == .name_ref) return self.ast.tokenText(self.ast.exprMain(value));
         if (self.ast.exprTag(value) != .str_literal or !try self.ast.literalText(self.gpa, scratch, value)) return error.MissingAnnotationValue;
@@ -1472,7 +1482,12 @@ const Renderer = struct {
             if (!try self.ast.literalText(self.gpa, &text, plan.uniqueness.fixed)) return error.MissingAnnotationValue;
             return self.addName(plan, field, .none, text.items);
         }
-        const value = if (plan.annotation.declaration == .none) ExprId.none else try self.observe(field.annotations, plan.annotation, true);
+        const value = if (plan.annotation.declaration == .none)
+            ExprId.none
+        else if (plan.uniqueness.transform == .component_annotation_name)
+            try self.observeName(field.annotations, plan.annotation)
+        else
+            try self.observe(field.annotations, plan.annotation, true);
         if (value == .none and plan.annotation.declaration != .none) return error.MissingAnnotationValue;
         const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
         for (values) |entry| {
@@ -1767,7 +1782,7 @@ const Renderer = struct {
             .component_default => try self.copiedMetadataExpression(try self.selectedValue(state, plan.annotation), state),
             .component_annotation => try self.copiedMetadataExpression(try self.observe((try self.componentField(state)).annotations, plan.annotation, true), state),
             .component_annotation_name => {
-                const value = try self.observe((try self.componentField(state)).annotations, plan.annotation, true);
+                const value = try self.observeName((try self.componentField(state)).annotations, plan.annotation);
                 if (value == .none) return error.MissingAnnotationValue;
                 switch (self.ast.exprTag(value)) {
                     .name_ref => {
