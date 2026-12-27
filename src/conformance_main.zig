@@ -14253,6 +14253,9 @@ fn checkSettledRefs(
                 try heldToWhatSettles(gpa, &work, ast, program, typing, in_library, d, p.written);
             }
             for (ast.declFields(d)) |f| {
+                // A reflected method points to the signature's return type.
+                // The signature declaration owns that type and its arguments.
+                if (f.signature != .none) continue;
                 try heldToWhatSettles(gpa, &work, ast, program, typing, in_library, d, f.written);
             }
             for (ast.declVariants(d)) |v| {
@@ -24914,6 +24917,43 @@ test "recovery answers retain results rather than compilation regions" {
     }
     // Four small label/rule lists need less than one MiB of retained storage.
     try testing.expect(counted.took < 1 << 20);
+}
+
+test "a reflected method visits its written return type once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\import std.mem
+        \\trait Describe { fn name() -> Str }
+        \\template impl Describe where reflect.target: trait {
+        \\    fn name() -> Str { "service" }
+        \\}
+        \\@derive(Describe)
+        \\trait Service {
+        \\    fn data() -> Option[String[mem.SystemAllocator]]
+        \\}
+        \\struct Local {}
+        \\impl Service for Local {
+        \\    fn data() -> Option[String[mem.SystemAllocator]] { .None }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let _: ServiceDescribe[Local] = .{}
+        \\    0
+        \\}
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(u32, 2), written);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
 }
 
 test "callable signatures receive every settled-reference oracle visit" {
