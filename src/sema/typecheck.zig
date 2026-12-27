@@ -19460,7 +19460,11 @@ const Checker = struct {
         const settled = try self.settle(want.ty, actual, declaration, parameters, &clash);
         const resolved = try self.builder.substitute(want.ty, declaration.index(), parameters);
         if (settled and try self.meet(actual, resolved, self.literalSite(id))) return;
-        _ = try self.reportMismatch(id, actual, want.withType(resolved), "use the shape declared by this annotation");
+        // An unrelated shape mismatch must name the declaration, even when
+        // the failed match tentatively filled a parameter. Only a conflict
+        // with a previously settled argument needs the concrete expectation.
+        const expectation = if (clash != null) want.withType(resolved) else want;
+        _ = try self.reportMismatch(id, actual, expectation, "use the shape declared by this annotation");
     }
 
     fn optionalAnnotationParameter(self: *Checker, ty: TypeId) bool {
