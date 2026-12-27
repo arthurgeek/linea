@@ -1,0 +1,12 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option("--title", min: 1)
+    title: Option[String],
+}
+
+fn main() -> UInt8 {
+    defer let _options = Options { title = .None }
+    0
+}

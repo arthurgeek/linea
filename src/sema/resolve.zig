@@ -10938,53 +10938,43 @@ const Resolver = struct {
         return null;
     }
 
-    const ReflectedTypeInfo = struct {
-        shape: reflection.FieldShape = .unknown,
-        decl: DeclId = .none,
-    };
-
-    /// Read the same alias applications as coherence, including parameters
-    /// substituted into an Option's component. The structural CLI only
-    /// classifies a single layer of optionality.
-    fn reflectedTypeInfo(self: *const Resolver, written: node.TypeRef, reading: Reading, optional: bool, links: u32) ReflectedTypeInfo {
+    /// Follow the same alias applications as coherence, including substitutions
+    /// into a unary type argument. Inspect only one level of type arguments.
+    fn reflectedTypeInfo(self: *const Resolver, written: node.TypeRef, reading: Reading, nested: bool, links: u32) reflection.FieldInfo {
         const ast = self.ast;
         const held_type = ast.withoutTypeGroups(written);
         if (parameterReading(ast, reading, held_type)) |parameter|
-            return self.reflectedTypeInfo(parameter.written, parameter.reading, optional, links);
+            return self.reflectedTypeInfo(parameter.written, parameter.reading, nested, links);
         if (aliasUsed(ast, Coherence{ .res = self }, &reading, held_type)) |alias| {
             // A longer chain is refused by the ordinary answer-depth rule.
             if (links == 0) return .{};
-            return self.reflectedTypeInfo(ast.declReturnRef(alias), aliasReading(ast, alias, held_type, &reading), optional, links - 1);
+            return self.reflectedTypeInfo(ast.declReturnRef(alias), aliasReading(ast, alias, held_type, &reading), nested, links - 1);
         }
         const binding = self.writtenBinding(held_type.name);
         if (binding == .none) return .{};
         const held = self.bindings.items[binding.index()];
         if (held.kind == .builtin_type) return .{ .shape = if (held.builtin == .bool_) .boolean else .ordinary };
         if (held.kind != .declared_type or held.decl == .none) return .{};
+        const arguments = ast.typeArgs(held_type.args);
+        const argument: reflection.FieldInfo = if (!nested and arguments.len == 1)
+            self.reflectedTypeInfo(arguments[0], reading, true, links)
+        else
+            .{};
+        var info: reflection.FieldInfo = .{
+            .decl = held.decl,
+            .argument_decl = argument.decl,
+            .shape = .ordinary,
+        };
         if (preludeDeclIn(ast, self.prelude_decls, "Option") == @as(?DeclId, held.decl)) {
-            const arguments = ast.typeArgs(held_type.args);
-            const shape: reflection.FieldShape = if (!optional and arguments.len == 1) switch (self.reflectedTypeInfo(arguments[0], reading, true, links).shape) {
-                .owned_text => .optional_text,
-                .native_path => .optional_native_path,
-                .payloadless_enum => .optional_choice,
-                else => .optional,
-            } else .optional;
-            return .{ .shape = shape, .decl = held.decl };
+            info.shape = if (argument.shape == .payloadless_enum) .optional_choice else .optional;
+            return info;
         }
-        const module = self.program.moduleOf(held.decl);
-        if (self.program.get(module).library and
-            std.mem.eql(u8, self.program.modulePath(module), "std.text") and
-            std.mem.eql(u8, ast.tokenText(ast.declName(held.decl)), "String"))
-            return .{ .shape = .owned_text, .decl = held.decl };
-        if (self.program.get(module).library and
-            std.mem.eql(u8, self.program.modulePath(module), "std.fs") and
-            std.mem.eql(u8, ast.tokenText(ast.declName(held.decl)), "OwnedPath"))
-            return .{ .shape = .native_path, .decl = held.decl };
-        if (ast.declTag(held.decl) != .enum_) return .{ .shape = .ordinary, .decl = held.decl };
+        if (ast.declTag(held.decl) != .enum_) return info;
         for (ast.declVariants(held.decl)) |variant| {
-            if (ast.variantFields(variant).len != 0) return .{ .shape = .ordinary, .decl = held.decl };
+            if (ast.variantFields(variant).len != 0) return info;
         }
-        return .{ .shape = .payloadless_enum, .decl = held.decl };
+        info.shape = .payloadless_enum;
+        return info;
     }
 
     fn appendSourceRangeReplacingBindings(
@@ -12128,7 +12118,7 @@ const Resolver = struct {
                 for (template_plan.reflection_members) |reflected_member| {
                     if (reflected_member.component_types.len != 0) needs_component_types = true;
                     for (reflected_member.metadata) |metadata| {
-                        if (metadata.kind == .component_payloadless_enum or metadata.kind == .component_optional or metadata.kind == .component_boolean or metadata.kind == .component_owned_text or metadata.kind == .component_native_path) needs_component_shapes = true;
+                        if (metadata.kind == .component_payloadless_enum or metadata.kind == .component_optional or metadata.kind == .component_boolean or metadata.kind == .component_type_head or metadata.kind == .component_argument_head) needs_component_shapes = true;
                     }
                     for (reflected_member.constructions) |construction| {
                         if (construction.selector == .checked_newtype) checked_newtype = true;
@@ -12276,9 +12266,9 @@ const Resolver = struct {
                         return err;
                     };
                 };
-                const component_shapes = try self.gpa.alloc(reflection.FieldShape, if (needs_component_shapes) component_fields.items.len else 0);
+                const component_shapes = try self.gpa.alloc(reflection.FieldInfo, if (needs_component_shapes) component_fields.items.len else 0);
                 defer self.gpa.free(component_shapes);
-                for (component_shapes, component_fields.items[0..component_shapes.len]) |*shape, field| shape.* = self.reflectedFieldShape(field);
+                for (component_shapes, component_fields.items[0..component_shapes.len]) |*shape, field| shape.* = self.reflectedTypeInfo(field.written, .{}, false, max_answer_links);
 
                 var metadata_expressions: std.ArrayList(reflection.CopiedMetadataExpression) = .empty;
                 defer {
@@ -12551,6 +12541,7 @@ const Resolver = struct {
                     .application => try self.appendSourceRangeReplacingBindings(&text, clause_body, &replacements),
                 }
                 try text.appendSlice(self.gpa, " {\n");
+                var rejection: ?reflection.Rejection = null;
                 for (template_plan.members, template_plan.free_references, template_plan.reflection_members) |member_plan, free_references, *reflection_plan| {
                     const template_member = member_plan.member;
                     const rendered_references = try self.gpa.alloc(reflection.FreeReference, free_references.len);
@@ -12588,9 +12579,20 @@ const Resolver = struct {
                         .{ .offsets = component_offsets.items, .text = component_type_text.items },
                         metadata_expressions.items,
                         component_shapes,
+                        &rejection,
                         checked_option_qualifier,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
+                            representable = false;
+                            break;
+                        },
+                        error.ComponentRequirementFailed => {
+                            const failure = rejection.?;
+                            var message: std.ArrayList(u8) = .empty;
+                            var label: std.ArrayList(u8) = .empty;
+                            _ = try self.ast.literalText(self.sink.arena, &message, failure.message);
+                            _ = try self.ast.literalText(self.sink.arena, &label, failure.label);
+                            try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), message.items, label.items);
                             representable = false;
                             break;
                         },
@@ -12643,6 +12645,7 @@ const Resolver = struct {
                     if (!representable) break;
                     try text.append(self.gpa, '\n');
                 }
+                if (rejection != null) continue;
                 if (!representable) {
                     try self.refuseUnsupportedDeriveEntry(entry.ref.name, if (missing_metadata) "a selected metadata expression has no declared value" else "the generated implementation exceeds compiler representation limits");
                     continue;
@@ -15335,6 +15338,57 @@ const Resolver = struct {
         else
             false;
         if (!product and !component) return false;
+        if (component and (std.mem.eql(u8, name, "type_head_is") or std.mem.eql(u8, name, "argument_head_is"))) {
+            if (context.target_shape != .struct_ or call.args.len != 1 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none) {
+                try self.reportReflection(id, "supply one nominal type name", "a type head comparison takes one positional argument");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            const arg = call.args[0];
+            try self.expr(arg);
+            const binding = self.throughAlias(self.targets.items[arg.index()]);
+            if (binding == .none or self.bindings.items[binding.index()].kind != .declared_type) {
+                try self.reportReflection(arg, "name a declared type or an alias of one", "a type head comparison requires a nominal declaration");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = if (std.mem.eql(u8, name, "type_head_is")) .component_type_head else .component_argument_head,
+                .type_head = self.bindings.items[binding.index()].decl,
+            });
+            return true;
+        }
+        if (component and std.mem.eql(u8, name, "require")) {
+            if (context.target_shape != .struct_ or call.args.len != 3 or self.ast.callMarked(id) or
+                self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
+            {
+                try self.reportReflection(id, "write `component.require(condition, message, label)` with two literal strings", "a field requirement needs a static condition and diagnostic text");
+                return true;
+            }
+            for (self.ast.callNames(id)) |argument_name| if (argument_name != .none) {
+                try self.reportReflection(id, "pass the field requirement arguments positionally", "a field requirement has no named arguments");
+                return true;
+            };
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const end = self.reflectionMetadataCount();
+            if (!reflection.decidesCondition(self.ast, call.args[0], context.metadata.items[start..end])) {
+                try self.reportReflection(call.args[0], "use a condition decided by structural metadata", "a field requirement must be decidable during expansion");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = .component_requirement,
+                .requirement_start = start,
+                .requirement_end = end,
+            });
+            return true;
+        }
         const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "has_annotation"))
             if (product) .product_has_annotation else .component_has_annotation
         else if (std.mem.eql(u8, name, "annotation"))
@@ -15439,15 +15493,11 @@ const Resolver = struct {
                 .component_payloadless_enum
             else if (std.mem.eql(u8, name, "boolean"))
                 .component_boolean
-            else if (std.mem.eql(u8, name, "owned_text"))
-                .component_owned_text
-            else if (std.mem.eql(u8, name, "native_path"))
-                .component_native_path
             else if (std.mem.eql(u8, name, "optional"))
                 .component_optional
             else
                 return false;
-            if ((kind == .component_has_default or kind == .component_default or kind == .component_payloadless_enum or kind == .component_optional or kind == .component_boolean or kind == .component_owned_text or kind == .component_native_path) and context.target_shape != .struct_) {
+            if ((kind == .component_has_default or kind == .component_default or kind == .component_payloadless_enum or kind == .component_optional or kind == .component_boolean) and context.target_shape != .struct_) {
                 try self.reportReflection(id, "read field defaults in a structural product", "this descriptor has no product field default");
                 return true;
             }
@@ -15480,7 +15530,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_display, .component_default, .component_annotation, .component_annotation_name, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_owned_text, .component_native_path => return,
+                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

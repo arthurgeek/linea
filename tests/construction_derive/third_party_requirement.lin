@@ -1,0 +1,29 @@
+trait Link {
+    fn linked() -> Bool
+}
+
+template impl Link where reflect.target: struct {
+    fn linked() -> Bool {
+        for field in reflect.product.components {
+            if field.has_annotation("links", "reference") {
+                field.require(
+                    field.has_annotation("links", "reference", "target"),
+                    "a reference needs a target",
+                    "supply the target field name",
+                )
+            }
+        }
+        true
+    }
+}
+
+@derive(Link)
+struct Record {
+    @links.reference
+    parent: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { parent = 0 }
+    0
+}

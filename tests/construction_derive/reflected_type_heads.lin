@@ -1,0 +1,39 @@
+struct Payload {}
+
+struct Wrapper[T] {
+    value: T,
+}
+
+alias Wrapped[T] = Wrapper[T]
+alias Item = Payload
+
+trait Count {
+    fn count() -> UInt64
+}
+
+template impl Count where reflect.target: struct {
+    fn count() -> UInt64 {
+        var total = UInt64(0)
+        for field in reflect.product.components {
+            if field.type_head_is(Wrapper) && field.argument_head_is(Payload) {
+                total += 1
+            }
+        }
+        total
+    }
+}
+
+@derive(Count)
+struct Record {
+    direct: Wrapper[Payload],
+    aliased: Wrapped[Item],
+    different: Option[Payload],
+    plain: Payload,
+}
+
+fn main() -> UInt8 {
+    if Record.count() == 2 {
+        return 0
+    }
+    1
+}

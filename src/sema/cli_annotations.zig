@@ -19,7 +19,6 @@ const FieldOptions = struct {
     kind: ?Kind = null,
     subcommand: bool = false,
     flatten: bool = false,
-    other_metadata: bool = false,
     long: ExprId = .none,
     short: ExprId = .none,
     aliases: ExprId = .none,
@@ -159,7 +158,6 @@ const Validator = struct {
                 if (annotation.arguments.len() != 0) try self.at(annotation.name, "a subcommand annotation has no values", "declare the command enum or Option of it as the field type");
                 continue;
             }
-            options.other_metadata = true;
             if (std.mem.eql(u8, member, "choice")) options.choice = true;
             if (std.mem.eql(u8, member, "option")) try self.selectKind(&options, .option, annotation.namespace) else if (std.mem.eql(u8, member, "positional")) try self.selectKind(&options, .positional, annotation.namespace) else if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "choice"))
                 try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, flatten, about or choice");
@@ -467,7 +465,7 @@ const Validator = struct {
     }
 
     fn optionalShape(shape: FieldShape) bool {
-        return shape == .optional or shape == .optional_text or shape == .optional_choice or shape == .optional_native_path;
+        return shape == .optional or shape == .optional_choice;
     }
 
     fn noneDefault(self: *Validator, value: ExprId) bool {
@@ -536,18 +534,13 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
         const options = try validator.readField(field, shape) orelse continue;
         if (field.name == .none) continue;
         if (options.flatten) {
-            if (options.subcommand or options.other_metadata)
-                try validator.at(field.name, "a flattened CLI field cannot combine other field metadata", "declare metadata on the argument record's own fields");
             if (field.default_value != .none)
                 try validator.atValue(field.default_value, "a flattened CLI field has no default", "declare defaults on the flattened record's fields");
-            if (Validator.optionalShape(shape))
-                try validator.at(field.name, "a flattened CLI field is a required argument record", "put optionality on the record's leaf fields");
             continue;
         }
         if (options.subcommand) {
             if (subcommand_seen) try validator.at(field.name, "a CLI record declares more than one subcommand group", "choose one command field");
             subcommand_seen = true;
-            if (options.other_metadata) try validator.at(field.name, "subcommands cannot combine option or positional metadata", "put options and positionals on the command case's argument record");
             if (field.default_value != .none and !(Validator.optionalShape(shape) and validator.noneDefault(field.default_value)))
                 try validator.atValue(field.default_value, "a subcommand field has no typed default", "use Option to allow omission");
             continue;
@@ -558,18 +551,6 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
         try validator.validateRelationships(field, options);
         if (Validator.optionalShape(shape) and field.default_value != .none and !validator.noneDefault(field.default_value))
             try validator.atValue(field.default_value, "an optional CLI field defaults to None", "use a required field with a typed default for another value");
-        if (shape == .native_path or shape == .optional_native_path) {
-            if (options.aliases != .none or options.minimum != .none or options.maximum != .none or options.choice)
-                try validator.at(field.name, "native path arguments cannot have numeric bounds, fixed aliases or choices", "use a parsed value type for typed constraints");
-            if (shape == .native_path and field.default_value != .none)
-                try validator.atValue(field.default_value, "native path arguments have no owned default", "use an optional path and choose a default at the application boundary");
-        }
-        if (shape == .owned_text or shape == .optional_text) {
-            if (options.aliases != .none or options.minimum != .none or options.maximum != .none or options.choice)
-                try validator.at(field.name, "owned text arguments cannot have numeric bounds, fixed aliases or choices", "use a parsed value type for typed constraints");
-            if (shape == .owned_text and field.default_value != .none)
-                _ = try validator.text(field.default_value);
-        }
         if (shape == .boolean and (options.kind orelse .option) == .option) {
             if (field.default_value != .none and (ast.exprTag(field.default_value) != .bool_literal or !std.mem.eql(u8, ast.tokenText(ast.exprMain(field.default_value)), "false")))
                 try validator.atValue(field.default_value, "a CLI switch defaults to false", "use a valued option for other defaults");

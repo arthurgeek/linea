@@ -1,0 +1,5 @@
+error[T-Derive]: a reference needs a target
+  --> tests/construction_derive/third_party_requirement.lin:23:5
+   |
+23 |     parent: UInt64,
+   |     ^^^^^^ supply the target field name

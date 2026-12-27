@@ -4034,11 +4034,14 @@ yields the empty string.
 Type-only product components and product construction recipes expose
 `component.has_default` as a Bool and `component.default` as the field's
 written expression. The latter requires a declared default. They expose
-`component.optional`, `component.boolean`, `component.owned_text`,
-`component.native_path` and
-`component.payloadless_enum` for the corresponding resolved structural
-shapes, including canonical String, OwnedPath and an Option of either or a
-payload-free enum where appropriate. A product exposes
+`component.optional`, `component.boolean` and `component.payloadless_enum`
+for the corresponding resolved structural shapes. A field can compare its
+nominal type declaration with `component.type_head_is(Type)`, and the sole
+type argument's declaration with `component.argument_head_is(Type)`. These
+predicates follow aliases and apply substitutions before comparing declaration
+identities. The second predicate is false for a field without exactly one
+type argument. Neither predicate compares the arguments of the named
+declaration. A product exposes
 `reflect.product.documentation` as its declaration's documentation.
 
 A site annotation has a namespace, a member name and positional or
@@ -4055,6 +4058,13 @@ is refused. `component.annotation_name` instead reads a name or string,
 including a bare name that has no lexical binding. A value selector still
 requires a lexically resolved value. Each site and each supplied argument
 must be selected by an applicable derive or construction order selector.
+
+Within a structural product component loop, `component.require(condition,
+message, label)` evaluates a descriptor condition using the same rules as a
+statically selected branch. The last two arguments are literal strings.
+When the condition is false, the derive fails with [T-Derive] at the field
+name and reports the template's message and label. A satisfied requirement
+expands to unit and has no runtime validation work.
 
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor

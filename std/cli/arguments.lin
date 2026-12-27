@@ -1,4 +1,5 @@
 import std.fmt
+import std.fs
 import std.env
 import std.io
 import std.mem
@@ -1092,14 +1093,67 @@ template impl Arguments where reflect.target: struct {
         var count = UInt64(0)
         for component in reflect.product.components {
             if component.has_annotation("cli", "flatten") {
+                component.require(
+                    !component.has_annotation("cli", "subcommand") && !component.has_annotation("cli", "option") && !component.has_annotation("cli", "positional") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "about"),
+                    "a flattened CLI field cannot combine other field metadata",
+                    "declare metadata on the argument record's own fields",
+                )
+                component.require(
+                    !component.optional,
+                    "a flattened CLI field is a required argument record",
+                    "put optionality on the record's leaf fields",
+                )
                 let fields = register_flattened_arguments[component.Type](&command)?
                 if fields > UInt64.max - count {
                     return .Err(.InvalidValue("flattened argument count exceeds the schema range"))
                 }
                 count += fields
             } else if component.has_annotation("cli", "subcommand") {
+                component.require(
+                    !component.has_annotation("cli", "option") && !component.has_annotation("cli", "positional") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "about"),
+                    "subcommands cannot combine option or positional metadata",
+                    "put options and positionals on the command case's argument record",
+                )
                 register_inline_command[component.Type](&command)?
             } else if component.has_default || component.optional || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
+                    component.require(
+                        component.optional || !component.has_default,
+                        "native path arguments have no owned default",
+                        "use an optional path and choose a default at the application boundary",
+                    )
+                    component.require(
+                        !component.has_annotation("cli", "option", "aliases") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "option", "choice") && !component.has_annotation("cli", "positional", "choice"),
+                        "native path arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                    component.require(
+                        !component.has_annotation("cli", "positional", "min") && !component.has_annotation("cli", "positional", "max") && !component.has_annotation("cli", "positional", "min_exclusive") && !component.has_annotation("cli", "positional", "max_exclusive"),
+                        "native path arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                    component.require(
+                        !component.has_annotation("cli", "option", "min") && !component.has_annotation("cli", "option", "max") && !component.has_annotation("cli", "option", "min_exclusive") && !component.has_annotation("cli", "option", "max_exclusive"),
+                        "native path arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
+                    component.require(
+                        !component.has_annotation("cli", "option", "aliases") && !component.has_annotation("cli", "choice") && !component.has_annotation("cli", "option", "choice") && !component.has_annotation("cli", "positional", "choice"),
+                        "owned text arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                    component.require(
+                        !component.has_annotation("cli", "positional", "min") && !component.has_annotation("cli", "positional", "max") && !component.has_annotation("cli", "positional", "min_exclusive") && !component.has_annotation("cli", "positional", "max_exclusive"),
+                        "owned text arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                    component.require(
+                        !component.has_annotation("cli", "option", "min") && !component.has_annotation("cli", "option", "max") && !component.has_annotation("cli", "option", "min_exclusive") && !component.has_annotation("cli", "option", "max_exclusive"),
+                        "owned text arguments cannot have numeric bounds, fixed aliases or choices",
+                        "use a parsed value type for typed constraints",
+                    )
+                }
                 let about: Str = if component.has_annotation("cli", "option", "about") {
                     component.annotation("cli", "option", "about")
                 } else if component.has_annotation("cli", "positional", "about") {
@@ -1119,9 +1173,9 @@ template impl Arguments where reflect.target: struct {
                         } else {
                             component.name
                         }
-                        if component.native_path {
+                        if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                             inline_native_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
-                        } else if component.owned_text {
+                        } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                             inline_text_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
                         } else {
                             let _field = inline_positional[component.Type](&command, name, about: about, identity: component.name)?
@@ -1170,9 +1224,9 @@ template impl Arguments where reflect.target: struct {
                     }
                     if component.boolean {
                         let _ = &command.typed_flag(component.name, long, about: about, short: short, global: global)?
-                    } else if component.native_path {
+                    } else if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                         inline_native_option(&command, component.name, long, about: about, short: short, global: global, required: !component.optional)?
-                    } else if component.owned_text {
+                    } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                         let default: Option[Str] = if component.has_default && !component.optional {
                             .Some(component.default)
                         } else {
@@ -1278,13 +1332,13 @@ template impl Arguments where reflect.target: struct {
                             } else {
                                 component.name
                             }
-                            if component.native_path {
+                            if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                                 if component.optional {
                                     &matches.inline_optional_native(name, positional: true)?
                                 } else {
                                     &matches.inline_native(name, positional: true)?
                                 }
-                            } else if component.owned_text {
+                            } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                                 if component.optional {
                                     &matches.inline_optional_text(name, positional: true)?
                                 } else {
@@ -1306,13 +1360,13 @@ template impl Arguments where reflect.target: struct {
                         }
                     } else if component.boolean {
                         &matches.inline_flag(component.name)?
-                    } else if component.native_path {
+                    } else if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                         if component.optional {
                             &matches.inline_optional_native(component.name)?
                         } else {
                             &matches.inline_native(component.name)?
                         }
-                    } else if component.owned_text {
+                    } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
                         if component.optional {
                             &matches.inline_optional_text(component.name)?
                         } else {
