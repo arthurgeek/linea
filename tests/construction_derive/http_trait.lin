@@ -3,15 +3,17 @@ import std.openapi
 import std.json
 
 use http.Api
-use openapi.Document
 
-@derive(http.Api, openapi.Document)
+@derive(http.Api, openapi.Describe)
 pub trait ArtifactCatalog {
     @http.get(path: r"/artifacts/{artifact_id}/checksum")
     fn checksum(artifact_id: Str) -> Str
 
     @http.get(path: r"/artifacts/{artifact_id}/size")
     fn size_bytes(artifact_id: Str) -> UInt64
+
+    @http.query(path: "/artifacts")
+    fn search(term: Str) -> UInt64
 
     @http.post(path: "/artifacts")
     fn create(size: UInt64) -> UInt64
@@ -29,27 +31,81 @@ impl ArtifactCatalog for Catalog {
         artifact_id.length()
     }
 
+    fn search(term: Str) -> UInt64 {
+        term.length()
+    }
+
     fn create(size: UInt64) -> UInt64 {
         size + 1
     }
 }
 
+// These calls also check the client-side ownership of a borrowed server result.
+fn _lookup(inout client: http.Client, origin: http.Origin, name: Str) -> UInt8 {
+    let service: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    defer let result = service.checksum.send(&client, origin, name, max_bytes: 128)
+    if result.is_err() {
+        return 1
+    }
+    let _size = service.size_bytes.send(&client, origin, name, max_bytes: 128).unwrap()
+    0
+}
+
 fn main() -> UInt8 {
-    let spec_source: ArtifactCatalogDocument[Catalog] = .{}
-    defer let document = spec_source.document("Catalog", "1.0.0").unwrap()
+    defer let schema = openapi.generate[ArtifactCatalogDescribe[Catalog]](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
+    if schema.operations.length() != 4 || schema.operations[0].name != "checksum" {
+        return 14
+    }
+    defer let document = schema.json().unwrap()
     defer let spec = json.parse(document.view()).unwrap()
     let paths = spec.get("paths").unwrap()
     let operation = paths.get(r"/artifacts/{artifact_id}/size").unwrap().get("get").unwrap()
     if operation.get("operationId").unwrap().as_str().unwrap() != "size_bytes" {
         return 4
     }
-    let service: ArtifactCatalogApi[Catalog] = .{}
+    let collection = paths.get("/artifacts").unwrap()
+    let parameter = collection.get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
+    if parameter.get("in").unwrap().as_str().unwrap() != "query" || parameter.get("name").unwrap().as_str().unwrap() != "term" || collection.get("post").is_none() {
+        return 10
+    }
+    let service: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let request = service.size_bytes.request(origin, "a/b ?").unwrap()
+    if request.url() != "https://example.test/artifacts/a%2Fb%20%3F/size" {
+        return 6
+    }
+    defer let target = service.checksum.target("a b").unwrap()
+    if target.view() != "/artifacts/a%20b/checksum" {
+        return 7
+    }
+    defer let post_path = service.create.target(UInt64(9)).unwrap()
+    if post_path.view() != "/artifacts" {
+        return 9
+    }
+    defer let create = service.create.request(origin, UInt64(9)).unwrap()
+    if create.method() != "POST" || create.url() != "https://example.test/artifacts" {
+        return 8
+    }
     defer var router = service.router().unwrap()
     defer let exchange = http.TestExchange.open()
+    openapi.publish(&router, document.view()).unwrap()
     defer var docs = exchange.request("GET", "/openapi.json").unwrap()
-    let served = openapi.serve(docs.request(), document.view()).unwrap()
+    let served = &docs.send(&router).unwrap()
     if served.text().unwrap() != document.view() || served.header("Content-Type").unwrap() != "application/json" {
         return 5
+    }
+    defer let query = service.search.target("a+b c").unwrap()
+    if query.view() != "/artifacts?term=a%2Bb%20c" {
+        return 11
+    }
+    defer var search = exchange.request("GET", query.view()).unwrap()
+    let found = &search.send(&router).unwrap()
+    if found.text().unwrap() != "5" {
+        return 12
+    }
+    defer var repeated = exchange.request("GET", "/artifacts?term=one&term=two").unwrap()
+    if !http.expect_handler_error(&repeated.send(&router), .BadRequest).is_ok() {
+        return 13
     }
     defer var lookup = exchange.request("GET", "/artifacts/a%20b/size").unwrap()
     let size = &lookup.send(&router).unwrap()
