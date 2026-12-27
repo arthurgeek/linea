@@ -1,0 +1,172 @@
+// Start the API on a loopback port or export its description for a client.
+import std.cli
+import std.fmt
+import std.http
+import std.io
+import std.json
+import std.mem
+import std.net
+import std.openapi
+import std.testing
+import std.text
+
+use http.Api
+
+@(copyable, derive(Release, Equatable, text.Parse, fmt.CanonicalText, json.Schema))
+type ChunkCount = UInt64 where it in 1..=1000000
+
+@derive(Release, json.Encode, json.Decode[mem.Handle], json.Schema)
+@json.camel_case
+struct Transfer {
+    /// Number of bytes to store.
+    byte_count: UInt64,
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+@json.camel_case
+struct Plan {
+    chunks: UInt64,
+    padding_bytes: UInt64,
+}
+
+@derive(http.Api, openapi.Describe)
+pub trait Storage {
+    /// Capacity in bytes for a fixed number of chunks.
+    @http.get(path: r"/chunks/{count}/capacity")
+    fn capacity(count: ChunkCount) -> UInt64
+
+    /// Number of chunks required to store a file.
+    @http.query(path: "/chunks")
+    fn required(bytes: UInt64) -> UInt64
+
+    /// Plan a transfer and report its unused space.
+    @http.post(path: "/chunks")
+    fn plan(transfer: Transfer) -> Plan where carries(transfer)
+}
+
+struct Disk {}
+
+let chunk_bytes: UInt64 = 4096
+
+impl Storage for Disk {
+    fn capacity(count: ChunkCount) -> UInt64 {
+        let ChunkCount(n) = copy(count)
+        n * chunk_bytes
+    }
+
+    fn required(bytes: UInt64) -> UInt64 {
+        if bytes == 0 {
+            return 0
+        }
+        1 + (bytes - 1) / chunk_bytes
+    }
+
+    fn plan(transfer: Transfer) -> Plan where carries(transfer) {
+        let bytes = transfer.byte_count
+        let padding = (chunk_bytes - bytes % chunk_bytes) % chunk_bytes
+        .{ chunks = Disk.required(bytes), padding_bytes = padding }
+    }
+}
+
+fn document() -> Result[String[mem.SystemAllocator], openapi.Error] {
+    defer let spec = openapi.generate[StorageDescribe[Disk]](title: "Storage planning", version: "1.0.0")?
+    spec.json()
+}
+
+fn router(document: Str) -> Result[http.Router[()], http.RouteError] where carries(.Ok: document) {
+    let api: StorageApi[Disk] = http.Api.contract()
+    defer var routes = api.router()?
+    openapi.publish(&routes, document)?
+    .Ok(routes)
+}
+
+@derive(Release, cli.Arguments)
+@cli.command(name: "storage-plan", about: "Serve a storage planning API or export its OpenAPI document.")
+struct Options {
+    /// Listen on this loopback port.
+    port: Option[UInt16],
+
+    /// Write the OpenAPI document to standard output.
+    export_openapi: Bool = false,
+
+    /// Publish the specification at /openapi.json.
+    docs: Bool = false,
+}
+
+@derive(Display, Release)
+enum AppError {
+    @display("Could not generate the OpenAPI document.")
+    Document,
+    @display("{0}")
+    Output(@from io.IoError),
+    @display("{0}")
+    Server(@from http.ListenAndServeError[http.RouteError]),
+}
+
+fn main() -> Result[UInt8, AppError] {
+    cli.run[Options, AppError](run)
+}
+
+fn run(sink options: Options) -> Result[UInt8, AppError] {
+    let { port, export_openapi, docs } = options
+    if export_openapi {
+        defer let spec = document() else |error| {
+            error.release()
+            return .Err(.Document)
+        }
+        io.print(spec.view())?
+        return .Ok(0)
+    }
+    let address = port else {
+        io.eprintln("Supply --port to serve the API or --export-openapi to write the document.")
+        return .Ok(64)
+    }
+    if !docs {
+        http.serve_api[StorageApi[Disk]](net.Address.loopback(address))?
+        return .Ok(0)
+    }
+    defer let spec = document() else |error| {
+        error.release()
+        return .Err(.Document)
+    }
+    http.serve_api[StorageApi[Disk]](net.Address.loopback(address), docs: .Some(http.Docs.new(spec.view())))?
+    .Ok(0)
+}
+
+test "the router serves the exported document and the typed API" {
+    defer let spec = document().unwrap()
+    defer var routes = router(spec.view()).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var docs = exchange.request("GET", "/openapi.json").unwrap()
+    http.expect_response(&docs.send(&routes), .Ok, body: .Some(spec.view()), content_type: .Some("application/json"))?
+    defer var post = exchange.request("POST", "/chunks", body: r#"{"byteCount":4097}"#, content_type: "application/json").unwrap()
+    http.expect_response(&post.send(&routes), .Ok, body: .Some(r#"{"chunks":2,"paddingBytes":4095}"#))?
+    defer var invalid = exchange.request("GET", "/chunks/0/capacity").unwrap()
+    http.expect_handler_error(&invalid.send(&routes), .BadRequest)
+}
+
+test "the typed client targets the same query as the router" {
+    let api: StorageApi[Disk] = http.Api.contract()
+    defer let target = api.required.target(UInt64(4097)).unwrap()
+    testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
+    defer let spec = document().unwrap()
+    defer var routes = router(spec.view()).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var sent = exchange.request("GET", target.view()).unwrap()
+    http.expect_response(&sent.send(&routes), .Ok, body: .Some("2"))
+}
+
+test "documentation can serve a local UI without a CDN" {
+    defer let spec = document().unwrap()
+    let api: StorageApi[Disk] = http.Api.contract()
+    defer var routes = api.router().unwrap()
+    let bundle = r"window.Scalar = {}"
+    let ui = openapi.scalar(bundle)
+    http.Docs.new(spec.view(), ui: .Some(copy(ui))).install(&routes).unwrap()
+
+    defer let exchange = http.TestExchange.open()
+    defer var page = exchange.request("GET", "/docs").unwrap()
+    http.expect_response(&page.send(&routes), .Ok, body: .Some(copy(ui.html)), content_type: .Some("text/html; charset=utf-8"))?
+    defer var script = exchange.request("GET", "/docs/scalar.js").unwrap()
+    http.expect_response(&script.send(&routes), .Ok, body: .Some(bundle), content_type: .Some("application/javascript"))
+}

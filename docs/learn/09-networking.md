@@ -1902,6 +1902,105 @@ where a parameter holds the `Path`, and `?` answers the request with the
 refusal. The [calendar
 export](../../examples/calendar-export/main.lin) does this.
 
+### A typed HTTP service and its OpenAPI document
+
+[Storage planning](../../examples/storage_plan.lin) uses one trait to describe
+a service that stores data in 4096-byte chunks. The operation names become
+the names a client calls and the operation IDs in the OpenAPI document.
+The methods of `Disk` implement the calculations.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+@derive(http.Api, openapi.Describe)
+pub trait Storage {
+    /// Capacity in bytes for a fixed number of chunks.
+    @http.get(path: r"/chunks/{count}/capacity")
+    fn capacity(count: ChunkCount) -> UInt64
+
+    /// Number of chunks required to store a file.
+    @http.query(path: "/chunks")
+    fn required(bytes: UInt64) -> UInt64
+
+    /// Plan a transfer and report its unused space.
+    @http.post(path: "/chunks")
+    fn plan(transfer: Transfer) -> Plan where carries(transfer)
+}
+```
+
+The router reads `count` from the path, `bytes` from the query string and
+`transfer` from a JSON body. The path parameter must have the same name as
+the method argument. The router checks the `ChunkCount` refinement before
+calling `capacity`. A count of zero gives a 400 response.
+
+OpenAPI describes the operations in a form that tools can read. The document
+gives the path parameter its inclusive bounds of 1 and 1000000. The JSON
+schemas use the names the codecs read and write. The request uses
+`byteCount` and the response uses `paddingBytes`, even though the Linea
+fields are `byte_count` and `padding_bytes`. The GET and POST operations
+on `/chunks` share one path entry.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+fn document() -> Result[String[mem.SystemAllocator], openapi.Error] {
+    defer let spec = openapi.generate[StorageDescribe[Disk]](title: "Storage planning", version: "1.0.0")?
+    spec.json()
+}
+```
+
+`openapi.generate` builds a typed `Document`. You can inspect its operations
+or add another service with `Document.add` before serializing it with
+`spec.json()`. The server builds the document once when you pass `--docs`.
+It keeps the bytes alive while `http.serve_api` lends them to each router.
+Without `--docs`, the server exposes only the application routes.
+
+Start the service on loopback with the specification enabled.
+
+```sh
+linea run examples/storage_plan.lin -- --port 8080 --docs
+```
+
+In a second terminal, run these commands.
+
+```sh
+curl -fsS http://127.0.0.1:8080/openapi.json
+curl -fsS 'http://127.0.0.1:8080/chunks?bytes=4097'
+curl -fsS -H 'Content-Type: application/json' -d '{"byteCount":4097}' http://127.0.0.1:8080/chunks
+```
+
+The query returns `2`. The POST returns `{"chunks":2,"paddingBytes":4095}`.
+A client can also build the query target without spelling the URL itself.
+The [example's test](../../examples/storage_plan.lin) sends that target
+through the router and checks the result.
+
+<!-- guide: excerpt examples/storage_plan.lin -->
+```linea
+test "the typed client targets the same query as the router" {
+    let api: StorageApi[Disk] = http.Api.contract()
+    defer let target = api.required.target(UInt64(4097)).unwrap()
+    testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
+    defer let spec = document().unwrap()
+    defer var routes = router(spec.view()).unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var sent = exchange.request("GET", target.view()).unwrap()
+    http.expect_response(&sent.send(&routes), .Ok, body: .Some("2"))
+}
+```
+
+For a build that checks the public contract or generates a client, export
+the same document without opening a socket.
+
+```sh
+linea run examples/storage_plan.lin -- --export-openapi > openapi.json
+```
+
+The example serves the specification alone. For an interactive reference,
+bundle Scalar's browser script alongside your application and pass
+`ui: .Some(openapi.scalar(embed("scalar.js")))` to `http.Docs.new`. With
+the default paths, `/docs` loads `/docs/scalar.js` and reads
+`/openapi.json` from the same server. The application supplies the script,
+so the page can load offline. To use a different UI or a custom specification
+path, supply your own `http.UiAssets` with HTML that points to that path.
+
 ### Percent-encoding text for a URL
 
 A path segment, a query value and a cookie can each hold only some

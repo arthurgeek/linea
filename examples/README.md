@@ -70,6 +70,7 @@ Traits, allocator parameters, borrow contracts, and `From`.
 
 - [cash_register.lin](cash_register.lin): totals coins and notes; a trait and a bounded generic function.
 - [packing_checklist.lin](packing_checklist.lin): reports how much of two checklists is done; a length parameter, `let n: UInt64`, for arrays of any length.
+- [field-labels](field-labels/main.lin) defines a typed field annotation in a library and uses it to derive a heading from a record.
 - [network_allowlist.lin](network_allowlist.lin): checks connections against rules; a generic type and `Equatable` bounds.
 - [release_comparison.lin](release_comparison.lin): plans an upgrade from release versions; derived ordering.
 - [temperature_conversion.lin](temperature_conversion.lin): converts sensor readings; `From` and `TryFrom` conversions.
@@ -126,6 +127,7 @@ Sockets, connections, and what a server owes each one.
 
 HTTP routing, request bodies, and responses, from two routes to a full JSON service, and clients that call such services.
 
+- [storage_plan.lin](storage_plan.lin) derives a router, typed client operations and an OpenAPI 3.1 document from a service trait. Run `linea run examples/storage_plan.lin -- --port 8080 --docs` and visit `http://127.0.0.1:8080/openapi.json`. Use `--export-openapi` to write the same document to standard output.
 - [hello_http.lin](hello_http.lin): an HTTP service with two routes; routing and JSON bodies.
 - [word_count_server.lin](word_count_server.lin): counts the lines, words and bytes of posted text, as `wc` does; a typed `text_to_json` endpoint under the service's body limits, tested through `http.TestExchange` assertions.
 - [party_rsvp.lin](party_rsvp.lin): collects party replies from a web form; a handler run as a CGI program with `http.serve_cgi`.
