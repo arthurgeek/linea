@@ -3,7 +3,7 @@ import std.cli
 @derive(Release, cli.Arguments)
 struct Options {
     max_count: Option[UInt64],
-    @cli(option: "--max-count")
+    @cli.option("--max-count")
     other: UInt64 = 8,
 }
 

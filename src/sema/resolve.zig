@@ -2724,7 +2724,7 @@ pub fn isStandardDisplay(program: *const Program, trait: DeclId) bool {
 }
 
 /// Identity of the standard CLI structural record trait.
-pub fn isStandardArguments(program: *const Program, trait: DeclId) bool {
+fn isStandardArguments(program: *const Program, trait: DeclId) bool {
     if (trait == .none or program.ast.declTag(trait) != .trait_) return false;
     const module = program.moduleOf(trait);
     return program.get(module).library and
@@ -11658,35 +11658,100 @@ const Resolver = struct {
         return .{ .start = TokenId.at(start), .end = TokenId.at(end) };
     }
 
-    const SiteConsumer = struct { defaults: bool = false, cli: bool = false };
+    /// A template consumes the metadata it selects. Track each written site
+    /// and argument separately, so unrelated derives can share a product
+    /// without silently accepting a misspelled key on another field.
+    const SiteConsumer = struct {
+        defaults: bool = false,
+        sites: std.AutoHashMapUnmanaged(TokenId, void) = .empty,
+        arguments: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
 
-    fn cliAnnotationToken(self: *const Resolver, range: node.AnnotationRange) TokenId {
-        for (self.ast.siteAnnotations(range)) |annotation| {
-            if (annotation.namespace != .none and std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) return annotation.namespace;
+        fn deinit(self: *SiteConsumer, gpa: std.mem.Allocator) void {
+            self.sites.deinit(gpa);
+            self.arguments.deinit(gpa);
         }
-        return .none;
-    }
+
+        fn select(self: *SiteConsumer, gpa: std.mem.Allocator, ast: *const Ast, range: node.AnnotationRange, selector: reflection.AnnotationSelector, read_value: bool) !void {
+            const site = reflection.findAnnotation(ast, range, selector) orelse return;
+            try self.sites.put(gpa, site.namespace, {});
+            if (selector.key == .none and !read_value) return;
+            const value = reflection.annotationValue(ast, range, selector);
+            if (value != .none) try self.arguments.put(gpa, value, {});
+        }
+
+        fn record(self: *SiteConsumer, gpa: std.mem.Allocator, ast: *const Ast, target: DeclId, members: []const reflection.ReflectionMemberPlan) !void {
+            const fields = ast.declFields(target);
+            for (members) |reflected| {
+                for (reflected.metadata) |metadata| switch (metadata.kind) {
+                    .component_default => self.defaults = true,
+                    .product_annotation, .product_has_annotation, .product_annotation_count => {
+                        try self.select(gpa, ast, ast.declAnnotationRange(target), metadata.annotation, metadata.kind != .product_has_annotation);
+                    },
+                    .component_annotation, .component_annotation_name, .component_has_annotation, .component_annotation_count => {
+                        for (fields) |field| {
+                            if (field.annotations.len() == 0) continue;
+                            try self.select(gpa, ast, field.annotations, metadata.annotation, metadata.kind != .component_has_annotation);
+                        }
+                    },
+                    else => {},
+                };
+                for (reflected.constructions) |construction| {
+                    const selector = construction.first_annotation orelse continue;
+                    for (fields) |field| try self.select(gpa, ast, field.annotations, selector, false);
+                }
+            }
+        }
+    };
 
     fn hasUnsettledSiteMetadata(self: *const Resolver, target: DeclId) bool {
         if (self.ast.declTag(target) != .struct_) return false;
-        if (self.cliAnnotationToken(self.ast.declAnnotationRange(target)) != .none) return true;
+        if (self.ast.declAnnotationRange(target).len() != 0) return true;
         for (self.ast.declFields(target)) |field| {
-            if (field.default_value != .none or self.cliAnnotationToken(field.annotations) != .none) return true;
+            if (field.default_value != .none or field.annotations.len() != 0) return true;
         }
         return false;
     }
 
+    const AnnotationIdentity = struct {
+        namespace: StringId,
+        member: StringId,
+
+        fn of(ast: *const Ast, site: node.Annotation) AnnotationIdentity {
+            return .{
+                .namespace = ast.tokenName(site.namespace),
+                .member = if (site.name == .none) .none else ast.tokenName(site.name),
+            };
+        }
+    };
+
+    fn reportUnconsumedAnnotations(self: *Resolver, range: node.AnnotationRange, consumer: SiteConsumer) !void {
+        var seen: std.AutoHashMapUnmanaged(AnnotationIdentity, void) = .empty;
+        defer seen.deinit(self.gpa);
+        for (self.ast.siteAnnotations(range)) |site| {
+            if (site.namespace == .none) continue;
+            // Resolution already diagnosed duplicates. A second occurrence
+            // cannot be selected independently of the first occurrence.
+            if (range.len() > 1 and (try seen.getOrPut(self.gpa, AnnotationIdentity.of(self.ast, site))).found_existing) continue;
+            if (!consumer.sites.contains(site.namespace)) {
+                try self.sink.addError(.t_reflection, self.ast.fileOf(site.namespace), self.ast.tokenSpan(site.namespace), "derive a structural trait that consumes this annotation", "this annotation has no consumer");
+                continue;
+            }
+            for (self.ast.annotationArguments(site)) |argument| {
+                if (argument.value == .none or consumer.arguments.contains(argument.value)) continue;
+                const at = if (argument.name != .none) argument.name else self.ast.exprTokens(argument.value).start;
+                try self.sink.addError(.t_reflection, self.ast.fileOf(at), self.ast.tokenSpan(at), "use an argument understood by the consuming template", "this annotation argument has no consumer");
+            }
+        }
+    }
+
     fn reportUnconsumedSiteMetadata(self: *Resolver, target: DeclId, consumer: SiteConsumer) !void {
         if (self.ast.declTag(target) != .struct_) return;
-        var cli_at = self.cliAnnotationToken(self.ast.declAnnotationRange(target));
+        try self.reportUnconsumedAnnotations(self.ast.declAnnotationRange(target), consumer);
         for (self.ast.declFields(target)) |field| {
-            if (cli_at == .none) cli_at = self.cliAnnotationToken(field.annotations);
+            try self.reportUnconsumedAnnotations(field.annotations, consumer);
             if (!consumer.defaults and field.default_value != .none) {
                 try self.sink.addError(.t_reflection, self.ast.fileOfExpr(field.default_value), self.ast.exprSpan(field.default_value), "derive a structural trait that consumes the field default", "field defaults currently supply derive metadata, not implicit initialization");
             }
-        }
-        if (!consumer.cli and cli_at != .none) {
-            try self.sink.addError(.t_reflection, self.ast.fileOf(cli_at), self.ast.tokenSpan(cli_at), "derive std.cli.Arguments for this record", "CLI metadata has no schema consumer");
         }
     }
 
@@ -11824,7 +11889,11 @@ const Resolver = struct {
         // Reports from a recovered entry are dropped before the next entry
         // is read and once every request has expanded.
         var site_consumers: std.AutoHashMapUnmanaged(DeclId, SiteConsumer) = .empty;
-        defer site_consumers.deinit(self.gpa);
+        defer {
+            var consumers = site_consumers.valueIterator();
+            while (consumers.next()) |consumer| consumer.deinit(self.gpa);
+            site_consumers.deinit(self.gpa);
+        }
         var before_recovered_entry: ?Sink.Checkpoint = null;
         for (first_decl..self.program.ast.declCount()) |i| {
             const request = DeclId.at(@intCast(i));
@@ -11915,12 +11984,7 @@ const Resolver = struct {
                 if (self.hasUnsettledSiteMetadata(target)) {
                     const consumer = try site_consumers.getOrPut(self.gpa, target);
                     if (!consumer.found_existing) consumer.value_ptr.* = .{};
-                    consumer.value_ptr.cli = consumer.value_ptr.cli or standard_arguments;
-                    for (template_plan.reflection_members) |reflected_member| {
-                        for (reflected_member.metadata) |metadata| {
-                            if (metadata.kind == .component_default) consumer.value_ptr.defaults = true;
-                        }
-                    }
+                    try consumer.value_ptr.record(self.gpa, self.ast, target, template_plan.reflection_members);
                 }
                 const trait_module = self.program.moduleOf(trait);
                 const supported = self.program.moduleOf(template_plan.template) == trait_module;
@@ -12146,7 +12210,16 @@ const Resolver = struct {
                         return a.index() < b.index();
                     }
                 }.less);
-                for (metadata_order) |expression| try copied_ranges.append(self.gpa, self.program.ast.exprTokens(expression));
+                for (metadata_order) |expression| {
+                    // Only value selectors copy their expression. Resolve a
+                    // deferred name here so ordinary undefined-name errors
+                    // retain the author's location, including across imports.
+                    if (self.ast.exprTag(expression) == .name_ref and self.targets.items[expression.index()] == .none) {
+                        if (self.current != module) try self.enter(module);
+                        try self.expr(expression);
+                    }
+                    try copied_ranges.append(self.gpa, self.program.ast.exprTokens(expression));
+                }
                 copied: for (copied_ranges.items) |copied_range| {
                     for (copied_range.start.index()..copied_range.end.index()) |token_index| {
                         if (token_index >= self.written.items.len) continue;
@@ -15209,16 +15282,11 @@ const Resolver = struct {
     }
 
     fn resolveAnnotationValues(self: *Resolver, range: node.AnnotationRange) !void {
-        const Key = struct { namespace: StringId, member: StringId };
-        var annotations: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        var annotations: std.AutoHashMapUnmanaged(AnnotationIdentity, void) = .empty;
         defer annotations.deinit(self.gpa);
         for (self.ast.annotations[range.start..range.end]) |annotation| {
             if (annotation.namespace == .none) continue;
-            const key = Key{
-                .namespace = self.ast.tokenName(annotation.namespace),
-                .member = if (annotation.name == .none) .none else self.ast.tokenName(annotation.name),
-            };
-            const entered = try annotations.getOrPut(self.gpa, key);
+            const entered = try annotations.getOrPut(self.gpa, AnnotationIdentity.of(self.ast, annotation));
             if (entered.found_existing) {
                 try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
             }
@@ -15232,25 +15300,23 @@ const Resolver = struct {
                         try self.reportReflection(argument.value, "write one value per annotation key", "this annotation argument is repeated");
                     }
                 }
-                // CLI relationships name sibling fields, not lexical values.
-                if (argument.name != .none and self.ast.exprTag(argument.value) == .name_ref and
-                    std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli"))
-                {
-                    const spelling = self.ast.tokenText(argument.name);
-                    if (std.mem.eql(u8, spelling, "conflicts") or std.mem.eql(u8, spelling, "requires") or std.mem.eql(u8, spelling, "together_with")) continue;
-                }
+                // A bare identifier can be a structural name or a value.
+                // Defer unbound names until the consuming template selects
+                // the interpretation. Name selectors need no lexical binding.
+                if (self.ast.exprTag(argument.value) == .name_ref and
+                    self.lookupName(self.ast.tokenName(self.ast.exprMain(argument.value))) == null) continue;
                 try self.expr(argument.value);
             }
         }
     }
 
-    fn annotationSelectorToken(self: *const Resolver, id: ExprId, allow_empty: bool) ?TokenId {
+    fn annotationSelectorToken(self: *const Resolver, id: ExprId) ?TokenId {
         if (self.ast.exprTag(id) != .str_literal) return null;
         const literal = self.ast.exprMain(id);
         const raw = self.ast.tokenText(literal);
         if (raw.len < 2) return null;
         const name = raw[1 .. raw.len - 1];
-        if (name.len == 0) return if (allow_empty) literal else null;
+        if (name.len == 0) return null;
         if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return null;
         for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return null;
         return literal;
@@ -15265,7 +15331,7 @@ const Resolver = struct {
         const name = self.ast.tokenText(self.ast.exprMain(call.callee));
         const product = self.isReflectionField(receiver, "product");
         const component = if (context.active_loop) |loop|
-            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null)
+            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_)
         else
             false;
         if (!product and !component) return false;
@@ -15287,9 +15353,9 @@ const Resolver = struct {
             try self.reportReflection(id, "pass the literal annotation selector positionally", "annotation selectors have no named arguments");
             return true;
         };
-        const namespace = self.annotationSelectorToken(call.args[0], false);
-        const annotation = self.annotationSelectorToken(call.args[1], true);
-        const key: ?TokenId = if (call.args.len == 3) self.annotationSelectorToken(call.args[2], false) else TokenId.none;
+        const namespace = self.annotationSelectorToken(call.args[0]);
+        const annotation = self.annotationSelectorToken(call.args[1]);
+        const key: ?TokenId = if (call.args.len == 3) self.annotationSelectorToken(call.args[2]) else TokenId.none;
         if (namespace == null or annotation == null or key == null) {
             try self.reportReflection(id, "write literal identifier names without escapes", "annotation selectors are compile-time names");
             return true;
@@ -15563,8 +15629,8 @@ const Resolver = struct {
                 try self.reportReflection(order, "supply the annotation namespace and member", "a construction order selector takes two identifier strings");
                 return true;
             }
-            const namespace = self.annotationSelectorToken(parts[0], false);
-            const member_name = self.annotationSelectorToken(parts[1], true);
+            const namespace = self.annotationSelectorToken(parts[0]);
+            const member_name = self.annotationSelectorToken(parts[1]);
             if (namespace == null or member_name == null) {
                 try self.reportReflection(order, "write literal identifier names without escapes", "construction order selectors are compile-time names");
                 return true;

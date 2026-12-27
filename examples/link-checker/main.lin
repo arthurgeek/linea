@@ -240,7 +240,7 @@ fn old_guide[P: Allocator](inout _: (), request: http.Request[P], inout body: ht
 type Jobs = UInt64 where it in 1..=18446744073709551615
 
 @derive(Release, cli.Arguments)
-@cli(name: "link-checker", about: "Report the broken and moved links a file lists")
+@cli.command(name: "link-checker", about: "Report the broken and moved links a file lists")
 struct Options {
     /// a file listing one URL per line
     @cli.positional

@@ -15,15 +15,15 @@ enum Device {
 @cli.about("Train a small classifier.")
 struct Options {
     /// Device request.
-    @cli(option: "--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
     device: Device = .Cpu,
 
     /// Training updates.
-    @cli(short: "-n", long: "--steps", min: 1)
+    @cli.option(short: "-n", long: "--steps", min: 1)
     steps: UInt64 = 150,
     @cli.positional(["A", "B"])
     inputs: Option[(Bit, Bit)],
-    @cli(option: "--verbose")
+    @cli.option("--verbose")
     verbose: Bool = false,
 }
 

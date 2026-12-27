@@ -182,7 +182,7 @@ fn summarize(file: Option[fs.Path]) -> Result[(), InventoryError] {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "json_inventory", about: "Summarize an inventory JSON document, or use a sample.")
+@cli.command(name: "json_inventory", about: "Summarize an inventory JSON document, or use a sample.")
 struct Options {
     /// Inventory document. Omit to use the sample.
     @cli.positional

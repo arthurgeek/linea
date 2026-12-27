@@ -1211,22 +1211,16 @@ const Parser = struct {
     }
 
     // Site metadata is separate from closed built-in ownership and derive
-    // attributes. Qualified spellings name the namespace and member;
-    // @cli(...) is the compact spelling with named metadata arguments.
+    // attributes. Qualified spellings name the namespace and member.
     fn atSiteAnnotation(self: *const Parser) bool {
-        if (!self.cursor.at(.at_sign) or self.cursor.peekAt(1) != .identifier) return false;
-        if (self.cursor.peekAt(2) == .dot) return true;
-        const name = self.cursor.ahead(1) orelse return false;
-        return self.cursor.peekAt(2) == .l_paren and std.mem.eql(u8, self.cursor.textOf(name), "cli");
+        return self.cursor.at(.at_sign) and self.cursor.peekAt(1) == .identifier and self.cursor.peekAt(2) == .dot;
     }
 
     fn parseSiteAnnotation(self: *Parser) std.mem.Allocator.Error!void {
         const at = self.cursor.advance();
         const namespace = self.cursor.advance();
-        const name = if (self.cursor.eat(.dot) != null)
-            try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace")
-        else
-            TokenId.none;
+        _ = self.cursor.advance(); // .
+        const name = try self.expectName(.s_entry, "expected an annotation name", "name the metadata member after the namespace");
         const first: u32 = @intCast(self.builder.annotation_arguments.items.len);
         if (self.cursor.eat(.l_paren) != null) {
             var naming = false;
@@ -13327,7 +13321,7 @@ test "site annotations retain typed field defaults and named or positional metad
         \\struct Options {
         \\    @cli.option("--steps", short: "-n", min: 1)
         \\    steps: UInt64 = 150,
-        \\    @cli(option = "--device", aliases = [("--cpu", .Cpu), ("--gpu", .Gpu)])
+        \\    @cli.option(long = "--device", aliases = [("--cpu", .Cpu), ("--gpu", .Gpu)])
         \\    device: Device = .Cpu,
         \\    @cli.positional
         \\    inputs: Option[(Bit, Bit)],
@@ -13354,9 +13348,10 @@ test "site annotations retain typed field defaults and named or positional metad
     try testing.expectEqualStrings("short", ast.tokenText(args[1].name));
     try testing.expectEqualStrings("min", ast.tokenText(args[2].name));
     try testing.expectEqual(node.Expr.Tag.int_literal, ast.exprTag(fields[0].default_value));
-    const compact = ast.siteAnnotations(fields[1].annotations)[0];
-    try testing.expectEqual(TokenId.none, compact.name);
-    try testing.expectEqualStrings("aliases", ast.tokenText(ast.annotationArguments(compact)[1].name));
+    const named = ast.siteAnnotations(fields[1].annotations)[0];
+    try testing.expectEqualStrings("option", ast.tokenText(named.name));
+    try testing.expectEqualStrings("long", ast.tokenText(ast.annotationArguments(named)[0].name));
+    try testing.expectEqualStrings("aliases", ast.tokenText(ast.annotationArguments(named)[1].name));
     try testing.expectEqualStrings("positional", ast.tokenText(ast.siteAnnotations(fields[2].annotations)[0].name));
     try testing.expectEqual(ExprId.none, fields[2].default_value);
 

@@ -6266,11 +6266,11 @@ test "declarative site metadata uses ordinary named expressions and defaults" {
 test "site metadata preserves an accepted equals separator" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try check(arena.allocator(), "@derive(cli.Arguments) @cli(name=\"demo\",about:\"a command\") struct Options{@cli(option=\"--steps\",short:\"-n\") steps:UInt64=150}\n",
+    try check(arena.allocator(), "@derive(cli.Arguments) @cli.command(name=\"demo\",about:\"a command\") struct Options{@cli.option(long=\"--steps\",short:\"-n\") steps:UInt64=150}\n",
         \\@derive(cli.Arguments)
-        \\@cli(name = "demo", about: "a command")
+        \\@cli.command(name = "demo", about: "a command")
         \\struct Options {
-        \\    @cli(option = "--steps", short: "-n")
+        \\    @cli.option(long = "--steps", short: "-n")
         \\    steps: UInt64 = 150,
         \\}
         \\

@@ -2,13 +2,13 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct First {
-    @cli(option: "--first")
+    @cli.option("--first")
     count: UInt64 = 0,
 }
 
 @derive(Release, cli.Arguments)
 struct Second {
-    @cli(option: "--second")
+    @cli.option("--second")
     count: UInt64 = 0,
 }
 

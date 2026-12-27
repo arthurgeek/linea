@@ -269,6 +269,13 @@ returning `.Ignore` accepts additional members. Nested record types select
 their own policies. Parsing still checks every member, including duplicate
 names and invalid syntax.
 
+Use `@json.field(rename: "wire_id")` on a field to select its JSON member
+name for encoding and decoding. Missing-member and default handling use the
+wire name. On an Option field, `@json.field(omit_empty: true)` omits None
+during encoding. A present false, zero or empty string is still written.
+Without that setting, None is encoded as null. A field may specify both
+settings in the same annotation.
+
 A derived field with a declared default uses that default when its JSON member
 is absent. Present members are always decoded normally, including explicit
 `null`, and an invalid value still reports its decoding error. Without a

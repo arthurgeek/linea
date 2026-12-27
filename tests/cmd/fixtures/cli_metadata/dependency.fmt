@@ -2,11 +2,11 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--resume", conflicts: initial)
+    @cli.option("--resume", conflicts: initial)
     resume: Option[UInt64],
-    @cli(option: "--init")
+    @cli.option("--init")
     initial: Option[UInt64],
-    @cli(option: "--export", requires: initial)
+    @cli.option("--export", requires: initial)
     export_path: Bool = false,
 }
 

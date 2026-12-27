@@ -2,9 +2,9 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--same")
+    @cli.option("--same")
     first: UInt64 = 1,
-    @cli(option: "--same")
+    @cli.option("--same")
     second: UInt64 = 2,
 }
 

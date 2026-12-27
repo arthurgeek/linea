@@ -1070,20 +1070,20 @@ impl[R] ArgumentMatches[R] {
 
 template impl Arguments where reflect.target: struct {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
-        if reflect.product.has_annotation("cli", "", "name") {
-            describe_inline_command(&command, name: .Some(reflect.product.annotation("cli", "", "name")))
+        if reflect.product.has_annotation("cli", "command", "name") {
+            describe_inline_command(&command, name: .Some(reflect.product.annotation("cli", "command", "name")))
         }
         if reflect.product.has_annotation("cli", "about") {
             describe_inline_command(&command, about: reflect.product.annotation("cli", "about"))
-        } else if reflect.product.has_annotation("cli", "", "about") {
-            describe_inline_command(&command, about: reflect.product.annotation("cli", "", "about"))
+        } else if reflect.product.has_annotation("cli", "command", "about") {
+            describe_inline_command(&command, about: reflect.product.annotation("cli", "command", "about"))
         } else {
             describe_inline_command(&command, about: reflect.product.documentation)
         }
         if reflect.product.has_annotation("cli", "version") {
             describe_inline_version(&command, reflect.product.annotation("cli", "version"))
-        } else if reflect.product.has_annotation("cli", "", "version") {
-            describe_inline_version(&command, reflect.product.annotation("cli", "", "version"))
+        } else if reflect.product.has_annotation("cli", "command", "version") {
+            describe_inline_version(&command, reflect.product.annotation("cli", "command", "version"))
         }
         register_argument_group[Self](&command)
     }
@@ -1099,28 +1099,22 @@ template impl Arguments where reflect.target: struct {
                 count += fields
             } else if component.has_annotation("cli", "subcommand") {
                 register_inline_command[component.Type](&command)?
-            } else if component.has_default || component.optional || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
-                let about: Str = if component.has_annotation("cli", "", "about") {
-                    component.annotation("cli", "", "about")
-                } else if component.has_annotation("cli", "option", "about") {
+            } else if component.has_default || component.optional || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                let about: Str = if component.has_annotation("cli", "option", "about") {
                     component.annotation("cli", "option", "about")
+                } else if component.has_annotation("cli", "positional", "about") {
+                    component.annotation("cli", "positional", "about")
                 } else if component.has_annotation("cli", "about") {
                     component.annotation("cli", "about")
                 } else {
                     component.documentation
                 }
-                if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
-                    if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "positional") == 2 {
-                        let names: [Str; 2] = if component.has_annotation("cli", "", "positional") {
-                            component.annotation("cli", "", "positional")
-                        } else {
-                            component.annotation("cli", "positional")
-                        }
+                if component.has_annotation("cli", "positional") {
+                    if component.annotation_count("cli", "positional") == 2 {
+                        let names: [Str; 2] = component.annotation("cli", "positional")
                         inline_pair[component.Type](&command, names, about)?
                     } else {
-                        let name: Str = if component.has_annotation("cli", "", "positional") {
-                            component.annotation("cli", "", "positional")
-                        } else if component.annotation_count("cli", "positional") == 1 {
+                        let name: Str = if component.annotation_count("cli", "positional") == 1 {
                             component.annotation("cli", "positional")
                         } else {
                             component.name
@@ -1131,29 +1125,21 @@ template impl Arguments where reflect.target: struct {
                             inline_text_positional(&command, name, about: about, identity: component.name, required: !component.optional)?
                         } else {
                             let _field = inline_positional[component.Type](&command, name, about: about, identity: component.name)?
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
                                 &command.choices(_field)?
                             }
-                            if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
+                            if component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
                                 inline_range[component.Type](
                                     &command,
                                     _field,
-                                    minimum: if component.has_annotation("cli", "", "min") {
-                                        .Some(.{ value = component.annotation("cli", "", "min"), inclusive = true })
-                                    } else if component.has_annotation("cli", "", "min_exclusive") {
-                                        .Some(.{ value = component.annotation("cli", "", "min_exclusive"), inclusive = false })
-                                    } else if component.has_annotation("cli", "positional", "min") {
+                                    minimum: if component.has_annotation("cli", "positional", "min") {
                                         .Some(.{ value = component.annotation("cli", "positional", "min"), inclusive = true })
                                     } else if component.has_annotation("cli", "positional", "min_exclusive") {
                                         .Some(.{ value = component.annotation("cli", "positional", "min_exclusive"), inclusive = false })
                                     } else {
                                         .None
                                     },
-                                    maximum: if component.has_annotation("cli", "", "max") {
-                                        .Some(.{ value = component.annotation("cli", "", "max"), inclusive = true })
-                                    } else if component.has_annotation("cli", "", "max_exclusive") {
-                                        .Some(.{ value = component.annotation("cli", "", "max_exclusive"), inclusive = false })
-                                    } else if component.has_annotation("cli", "positional", "max") {
+                                    maximum: if component.has_annotation("cli", "positional", "max") {
                                         .Some(.{ value = component.annotation("cli", "positional", "max"), inclusive = true })
                                     } else if component.has_annotation("cli", "positional", "max_exclusive") {
                                         .Some(.{ value = component.annotation("cli", "positional", "max_exclusive"), inclusive = false })
@@ -1165,27 +1151,19 @@ template impl Arguments where reflect.target: struct {
                         }
                     }
                 } else {
-                    let long: Str = if component.has_annotation("cli", "", "long") {
-                        component.annotation("cli", "", "long")
-                    } else if component.has_annotation("cli", "", "option") {
-                        component.annotation("cli", "", "option")
-                    } else if component.has_annotation("cli", "option", "long") {
+                    let long: Str = if component.has_annotation("cli", "option", "long") {
                         component.annotation("cli", "option", "long")
                     } else if component.annotation_count("cli", "option") == 1 {
                         component.annotation("cli", "option")
                     } else {
                         "--{component.kebab_name}"
                     }
-                    let short: Option[Str] = if component.has_annotation("cli", "", "short") {
-                        .Some(component.annotation("cli", "", "short"))
-                    } else if component.has_annotation("cli", "option", "short") {
+                    let short: Option[Str] = if component.has_annotation("cli", "option", "short") {
                         .Some(component.annotation("cli", "option", "short"))
                     } else {
                         .None
                     }
-                    let global: Bool = if component.has_annotation("cli", "", "global") {
-                        component.annotation("cli", "", "global")
-                    } else if component.has_annotation("cli", "option", "global") {
+                    let global: Bool = if component.has_annotation("cli", "option", "global") {
                         component.annotation("cli", "option", "global")
                     } else {
                         false
@@ -1207,29 +1185,21 @@ template impl Arguments where reflect.target: struct {
                         } else {
                             inline_option[component.Type](&command, component.name, long, about: about, short: short, global: global)?
                         }
-                        if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
                             &command.choices(_field)?
                         }
-                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
                             inline_range[component.Type](
                                 &command,
                                 _field,
-                                minimum: if component.has_annotation("cli", "", "min") {
-                                    .Some(.{ value = component.annotation("cli", "", "min"), inclusive = true })
-                                } else if component.has_annotation("cli", "", "min_exclusive") {
-                                    .Some(.{ value = component.annotation("cli", "", "min_exclusive"), inclusive = false })
-                                } else if component.has_annotation("cli", "option", "min") {
+                                minimum: if component.has_annotation("cli", "option", "min") {
                                     .Some(.{ value = component.annotation("cli", "option", "min"), inclusive = true })
                                 } else if component.has_annotation("cli", "option", "min_exclusive") {
                                     .Some(.{ value = component.annotation("cli", "option", "min_exclusive"), inclusive = false })
                                 } else {
                                     .None
                                 },
-                                maximum: if component.has_annotation("cli", "", "max") {
-                                    .Some(.{ value = component.annotation("cli", "", "max"), inclusive = true })
-                                } else if component.has_annotation("cli", "", "max_exclusive") {
-                                    .Some(.{ value = component.annotation("cli", "", "max_exclusive"), inclusive = false })
-                                } else if component.has_annotation("cli", "option", "max") {
+                                maximum: if component.has_annotation("cli", "option", "max") {
                                     .Some(.{ value = component.annotation("cli", "option", "max"), inclusive = true })
                                 } else if component.has_annotation("cli", "option", "max_exclusive") {
                                     .Some(.{ value = component.annotation("cli", "option", "max_exclusive"), inclusive = false })
@@ -1238,13 +1208,7 @@ template impl Arguments where reflect.target: struct {
                                 },
                             )?
                         }
-                        if component.has_annotation("cli", "", "aliases") {
-                            if component.has_annotation("cli", "", "consistent_aliases") {
-                                inline_consistent_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
-                            } else {
-                                inline_aliases(&command, _field, component.annotation("cli", "", "aliases"))?
-                            }
-                        } else if component.has_annotation("cli", "option", "aliases") {
+                        if component.has_annotation("cli", "option", "aliases") {
                             if component.has_annotation("cli", "option", "consistent_aliases") {
                                 inline_consistent_aliases(&command, _field, component.annotation("cli", "option", "aliases"))?
                             } else {
@@ -1256,27 +1220,21 @@ template impl Arguments where reflect.target: struct {
                 inline_relationships(
                     &command,
                     component.name,
-                    conflicts: if component.has_annotation("cli", "", "conflicts") {
-                        .Some(component.annotation_name("cli", "", "conflicts"))
-                    } else if component.has_annotation("cli", "option", "conflicts") {
+                    conflicts: if component.has_annotation("cli", "option", "conflicts") {
                         .Some(component.annotation_name("cli", "option", "conflicts"))
                     } else if component.has_annotation("cli", "positional", "conflicts") {
                         .Some(component.annotation_name("cli", "positional", "conflicts"))
                     } else {
                         .None
                     },
-                    together: if component.has_annotation("cli", "", "together_with") {
-                        .Some(component.annotation_name("cli", "", "together_with"))
-                    } else if component.has_annotation("cli", "option", "together_with") {
+                    together: if component.has_annotation("cli", "option", "together_with") {
                         .Some(component.annotation_name("cli", "option", "together_with"))
                     } else if component.has_annotation("cli", "positional", "together_with") {
                         .Some(component.annotation_name("cli", "positional", "together_with"))
                     } else {
                         .None
                     },
-                    requires: if component.has_annotation("cli", "", "requires") {
-                        .Some(component.annotation_name("cli", "", "requires"))
-                    } else if component.has_annotation("cli", "option", "requires") {
+                    requires: if component.has_annotation("cli", "option", "requires") {
                         .Some(component.annotation_name("cli", "option", "requires"))
                     } else if component.has_annotation("cli", "positional", "requires") {
                         .Some(component.annotation_name("cli", "positional", "requires"))
@@ -1309,19 +1267,13 @@ template impl Arguments where reflect.target: struct {
                     &matches.inline_flattened()?
                 } else if component.has_annotation("cli", "subcommand") {
                     &matches.inline_command()?
-                } else if component.has_default || component.optional || component.has_annotation("cli", "") || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
-                    if component.has_annotation("cli", "positional") || component.has_annotation("cli", "", "positional") {
-                        if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "positional") == 2 {
-                            let names: [Str; 2] = if component.has_annotation("cli", "", "positional") {
-                                component.annotation("cli", "", "positional")
-                            } else {
-                                component.annotation("cli", "positional")
-                            }
+                } else if component.has_default || component.optional || component.has_annotation("cli", "option") || component.has_annotation("cli", "positional") || component.has_annotation("cli", "about") || component.has_annotation("cli", "choice") {
+                    if component.has_annotation("cli", "positional") {
+                        if component.annotation_count("cli", "positional") == 2 {
+                            let names: [Str; 2] = component.annotation("cli", "positional")
                             &matches.inline_pair(names)?
                         } else {
-                            let name: Str = if component.has_annotation("cli", "", "positional") {
-                                component.annotation("cli", "", "positional")
-                            } else if component.annotation_count("cli", "positional") == 1 {
+                            let name: Str = if component.annotation_count("cli", "positional") == 1 {
                                 component.annotation("cli", "positional")
                             } else {
                                 component.name
@@ -1339,13 +1291,13 @@ template impl Arguments where reflect.target: struct {
                                     &matches.inline_text(name, positional: true)?
                                 }
                             } else {
-                                if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
-                                    if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                if component.has_annotation("cli", "positional", "min") || component.has_annotation("cli", "positional", "min_exclusive") || component.has_annotation("cli", "positional", "max") || component.has_annotation("cli", "positional", "max_exclusive") {
+                                    if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
                                         &matches.inline_range_choice_value(name, positional: true)?
                                     } else {
                                         &matches.inline_range_value(name, positional: true)?
                                     }
-                                } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "positional", "choice") {
+                                } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "positional", "choice") {
                                     &matches.inline_choice_value(name, positional: true)?
                                 } else {
                                     &matches.inline_value(name, positional: true)?
@@ -1367,25 +1319,25 @@ template impl Arguments where reflect.target: struct {
                             &matches.inline_text(component.name)?
                         }
                     } else if component.has_default && !component.optional {
-                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
                                 &matches.inline_range_choice_default(component.name)?
                             } else {
                                 &matches.inline_range_default(component.name)?
                             }
-                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
                             &matches.inline_choice_default(component.name)?
                         } else {
                             &matches.inline_default(component.name)?
                         }
                     } else {
-                        if component.has_annotation("cli", "", "min") || component.has_annotation("cli", "", "min_exclusive") || component.has_annotation("cli", "", "max") || component.has_annotation("cli", "", "max_exclusive") || component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                        if component.has_annotation("cli", "option", "min") || component.has_annotation("cli", "option", "min_exclusive") || component.has_annotation("cli", "option", "max") || component.has_annotation("cli", "option", "max_exclusive") {
+                            if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
                                 &matches.inline_range_choice_value(component.name)?
                             } else {
                                 &matches.inline_range_value(component.name)?
                             }
-                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "", "choice") || component.has_annotation("cli", "option", "choice") {
+                        } else if component.payloadless_enum || component.has_annotation("cli", "choice") || component.has_annotation("cli", "option", "choice") {
                             &matches.inline_choice_value(component.name)?
                         } else {
                             &matches.inline_value(component.name)?
@@ -2424,9 +2376,9 @@ type CanonicalSteps = UInt64 where it in 1..=1000
 type WrappedSteps = CanonicalSteps
 
 @derive(Release, Arguments)
-@cli(name: "canonical")
+@cli.command(name: "canonical")
 struct CanonicalOptions {
-    @cli(option: "--steps", aliases: [("--quick", CanonicalSteps(12))])
+    @cli.option("--steps", aliases: [("--quick", CanonicalSteps(12))])
     steps: CanonicalSteps = CanonicalSteps(150),
     @cli.option
     wrapped: WrappedSteps = WrappedSteps(CanonicalSteps(20)),

@@ -10,11 +10,11 @@ type Left = UInt64
 type Right = UInt64
 
 @derive(Release, cli.Arguments)
-@cli(name: "witness-probe", about: "Verify deferred argument type witnesses.")
+@cli.command(name: "witness-probe", about: "Verify deferred argument type witnesses.")
 struct Options {
-    @cli(option: "--left")
+    @cli.option("--left")
     left: Left,
-    @cli(option: "--right")
+    @cli.option("--right")
     right: Right,
     file: path.RequiredPositional,
 }

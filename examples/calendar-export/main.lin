@@ -183,10 +183,10 @@ fn run(sink arguments: Options) -> Result[UInt8, Never] {
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
 @derive(Release, cli.Arguments)
-@cli(name: "calendar-export", about: "Calendar export server")
+@cli.command(name: "calendar-export", about: "Calendar export server")
 struct Options {
     /// port to listen on
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// number of requests to serve
     requests: Option[UInt64],

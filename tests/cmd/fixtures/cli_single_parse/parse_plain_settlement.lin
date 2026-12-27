@@ -30,9 +30,9 @@ impl Release for Held {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--value")
+    @cli.option("--value")
     value: Held,
-    @cli(option: "--optional")
+    @cli.option("--optional")
     optional: Option[Held],
 }
 

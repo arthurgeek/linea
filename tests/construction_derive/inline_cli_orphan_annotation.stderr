@@ -1,5 +1,5 @@
-error[T-Reflection]: derive std.cli.Arguments for this record
+error[T-Reflection]: derive a structural trait that consumes this annotation
  --> tests/construction_derive/inline_cli_orphan_annotation.lin:1:2
   |
 1 | @cli.about("No schema consumer.")
-  |  ^^^ CLI metadata has no schema consumer
+  |  ^^^ this annotation has no consumer

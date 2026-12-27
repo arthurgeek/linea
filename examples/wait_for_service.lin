@@ -78,7 +78,7 @@ test "a service that never listens is given up on before the deadline" {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "wait_for_service", about: "Wait for a local service to accept connections (default wait: 30 seconds).")
+@cli.command(name: "wait_for_service", about: "Wait for a local service to accept connections (default wait: 30 seconds).")
 struct Options {
     /// port to connect to
     @cli.positional("PORT")

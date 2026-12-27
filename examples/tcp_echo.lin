@@ -43,7 +43,7 @@ enum Command {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "tcp_echo", about: "Echo text over TCP")
+@cli.command(name: "tcp_echo", about: "Echo text over TCP")
 struct Options {
     @cli.subcommand
     command: Option[Command],

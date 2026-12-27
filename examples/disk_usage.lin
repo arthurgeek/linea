@@ -344,7 +344,7 @@ fn report_on(root: fs.Path, shown: fs.Path) -> UInt8 {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "disk_usage", about: "Report storage used by a directory, or a sample project.")
+@cli.command(name: "disk_usage", about: "Report storage used by a directory, or a sample project.")
 struct Options {
     /// Directory to measure. Omit to use the sample project.
     @cli.positional

@@ -44,8 +44,7 @@ pub trait Encode {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
 }
 
-// Derived encoding writes a struct as an object, one member per field in
-// declaration order.
+// Derived encoding writes members in declaration order.
 template impl Encode where
     reflect.target: struct,
     reflect.components: Encode,
@@ -55,8 +54,17 @@ template impl Encode where
         match read self {
             reflect.case => {
                 for component in reflect.components {
-                    Encoder.key(&encoder, &writer, component.name)?
-                    Encoder.value(&encoder, &writer, component.of(self))?
+                    let name: Str = if component.has_annotation("json", "field", "rename") {
+                        component.annotation("json", "field", "rename")
+                    } else {
+                        component.name
+                    }
+                    if component.has_annotation("json", "field", "omit_empty") {
+                        Encoder.optional_member(&encoder, &writer, name, component.of(self), component.annotation("json", "field", "omit_empty"))?
+                    } else {
+                        Encoder.key(&encoder, &writer, name)?
+                        Encoder.value(&encoder, &writer, component.of(self))?
+                    }
                 }
             },
         }
@@ -454,6 +462,16 @@ impl Encoder {
             return .Err(.InvalidState)
         }
         .Ok(())
+    }
+
+    // Omission is restricted to Option. An explicit Some is always written,
+    // including false, zero and empty strings.
+    pub fn optional_member[T: Encode, W: Writer](inout self: Self, inout writer: W, name: Str, value: Option[T], omit_empty: Bool) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        if omit_empty && value.is_none() {
+            return .Ok(())
+        }
+        &self.key(&writer, name)?
+        &self.value(&writer, value)
     }
 
     // Encode `value` with its own codec, checking that it wrote exactly one

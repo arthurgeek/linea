@@ -1,5 +1,7 @@
 # 450. Reflected construction can prioritize annotated fields
 
+The shorthand annotation and empty-member selector clauses are superseded by [0462](0462-site-annotations-name-a-member.md).
+
 Status: Accepted — 2026-12-21.
 
 Extends [0142](0142-construction-derives-expand-to-ordinary-source.md)

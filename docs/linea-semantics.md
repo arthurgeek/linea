@@ -100,7 +100,7 @@ declaration  ::= visibility? "export"? (external | trait | reexport | constant |
                | attribute* visibility? "export"? (function | typedecl) | test | impl | template_impl
 visibility   ::= "pub" | "internal"
 attribute    ::= "@" attribute_item | "@" "(" attribute_item ("," attribute_item)* ","? ")" | site_annotation
-site_annotation ::= "@" name "." name annotation_arguments? | "@" "cli" annotation_arguments
+site_annotation ::= "@" name "." name annotation_arguments?
 annotation_arguments ::= "(" (annotation_argument ("," annotation_argument)* ","?)? ")"
 annotation_argument ::= (name (":" | "="))? expression
 attribute_item ::= "opaque" | "linear" | "copyable" | "carrier" | "unshareable" | "shareable" | "derive" generics? "(" derive_item ")"
@@ -4041,18 +4041,20 @@ shapes, including canonical String, OwnedPath and an Option of either or a
 payload-free enum where appropriate. A product exposes
 `reflect.product.documentation` as its declaration's documentation.
 
-A site annotation has a namespace, optional member name and positional or
+A site annotation has a namespace, a member name and positional or
 named expression arguments. A namespace and member are unique on their site;
 named argument keys are unique. A type-only product or component selects
 metadata with `has_annotation(namespace, member, key?)`,
 `annotation(namespace, member, key?)` or `annotation_count(namespace, member,
 key?)`. The selector strings are identifier spellings known to expansion.
-The empty member name selects shorthand metadata. An absent key selects the
+An absent key selects the
 annotation itself for presence and its positional argument for value access.
 Count is zero for no matching argument, one for a scalar expression and the
 element count for an array or tuple literal. Value access to absent metadata
 is refused. `component.annotation_name` instead reads a name or string,
-including the structural sibling names used in CLI relationships.
+including a bare name that has no lexical binding. A value selector still
+requires a lexically resolved value. Each site and each supplied argument
+must be selected by an applicable derive or construction order selector.
 
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor
@@ -4063,7 +4065,9 @@ ordinary typed registration and decoding calls. A bare `@cli.subcommand`
 selects a command enum or optional command enum as the record's one child
 group. It cannot combine option or positional metadata. An optional command
 may default to None. A field's documentation
-may precede its site annotations. These rules extend ADR 0443.
+may precede its site annotations. Command metadata uses `@cli.command`,
+option fields use `@cli.option` and positional fields use `@cli.positional`.
+These rules extend ADR 0443 and revise it through ADR 0462.
 
 An interpolated literal whose every value is a descriptor written without a
 format spec is the plain `Str` literal it spells: each value is written as
@@ -4135,7 +4139,7 @@ An invalid selector or construction shape is [T-Reflection].
 
 A template explicitly selecting a struct product may supply a fourth named
 argument, `first_annotation: ("namespace", "member")`, with literal identifier
-spellings. The empty member name selects shorthand metadata. The expansion
+spellings. The expansion
 materializes fields carrying that annotation first, preserving declaration order
 within both the selected and remaining groups. Each field's original ordinal,
 local binding identity and final constructor position are preserved. An invalid

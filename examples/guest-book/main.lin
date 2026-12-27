@@ -480,7 +480,7 @@ fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteErro
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "guest-book", about: "Serve a guest book stored in SQLite.")
+@cli.command(name: "guest-book", about: "Serve a guest book stored in SQLite.")
 struct Options {
     /// TCP port to listen on
     @cli.positional

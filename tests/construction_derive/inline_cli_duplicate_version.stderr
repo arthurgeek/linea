@@ -1,5 +1,5 @@
 error[T-Derive]: CLI record metadata is already declared
- --> tests/construction_derive/inline_cli_duplicate_version.lin:5:15
+ --> tests/construction_derive/inline_cli_duplicate_version.lin:5:23
   |
-5 | @cli(version: "second")
-  |               ^^^^^^^^ choose one value for each key
+5 | @cli.command(version: "second")
+  |                       ^^^^^^^^ choose one value for each key

@@ -23,7 +23,7 @@ impl Display for Counted {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--value", aliases: [("--two", Counted { value = 2 })])
+    @cli.option("--value", aliases: [("--two", Counted { value = 2 })])
     value: Counted = Counted { value = 1 },
 }
 

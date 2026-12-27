@@ -78,7 +78,7 @@ test "json endpoint preserves content type and syntax refusals" {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "hello_http", about: "Serve a health check and a JSON echo endpoint.")
+@cli.command(name: "hello_http", about: "Serve a health check and a JSON echo endpoint.")
 struct Options {
     /// TCP port to listen on
     @cli.positional

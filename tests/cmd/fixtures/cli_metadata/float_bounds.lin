@@ -2,7 +2,7 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--rate", min: 0.25, max: 0.75)
+    @cli.option("--rate", min: 0.25, max: 0.75)
     rate: Float32 = 0.5,
 }
 

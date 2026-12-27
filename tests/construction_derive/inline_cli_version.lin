@@ -2,7 +2,7 @@ import std.cli
 import std.testing
 
 @derive(Release, cli.Arguments)
-@cli(version: "demo 1.2.3")
+@cli.command(version: "demo 1.2.3")
 struct Options {
     @cli.positional
     target: UInt64,

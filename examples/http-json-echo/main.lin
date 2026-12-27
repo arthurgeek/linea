@@ -23,10 +23,10 @@ import std.uuid
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
 @derive(Release, cli.Arguments)
-@cli(name: "http-json-echo", about: "HTTP JSON echo server")
+@cli.command(name: "http-json-echo", about: "HTTP JSON echo server")
 struct Options {
     /// port to listen on
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// number of requests to serve
     requests: Option[UInt64],

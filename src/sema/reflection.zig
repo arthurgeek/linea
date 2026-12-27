@@ -88,8 +88,7 @@ pub const SameCasePlan = struct {
 };
 
 /// A metadata selector is written with literal identifier spellings in
-/// the template. Empty annotation names select the shorthand namespace
-/// annotation, and an omitted key reads its positional argument.
+/// the template. An omitted key reads the positional argument.
 pub const AnnotationSelector = struct {
     namespace: token.TokenId = .none,
     annotation: token.TokenId = .none,
@@ -150,7 +149,7 @@ pub fn selectorText(ast: *const Ast, literal: token.TokenId) []const u8 {
     return raw[1 .. raw.len - 1];
 }
 
-/// Select one actual annotation by its namespace and optional member.
+/// Select one actual annotation by its namespace and member.
 /// Duplicate annotation identities are diagnosed in ordinary resolution.
 pub fn findAnnotation(ast: *const Ast, range: node.AnnotationRange, selector: AnnotationSelector) ?node.Annotation {
     const namespace = selectorText(ast, selector.namespace);

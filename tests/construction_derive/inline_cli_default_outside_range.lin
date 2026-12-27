@@ -2,7 +2,7 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--steps", min: 1)
+    @cli.option("--steps", min: 1)
     steps: UInt64 = 0,
 }
 

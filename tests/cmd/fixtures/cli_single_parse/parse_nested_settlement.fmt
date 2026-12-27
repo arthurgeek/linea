@@ -37,7 +37,7 @@ impl cli.ArgumentInfo for ConfigInfo {
 
 @derive(Release, cli.Arguments)
 struct LeafArgs {
-    @cli(option: "--shared")
+    @cli.option("--shared")
     leaf: Held,
 }
 
@@ -49,7 +49,7 @@ enum Child {
 
 @derive(Release, cli.Arguments)
 struct BranchArgs {
-    @cli(option: "--shared", global: true)
+    @cli.option("--shared", global: true)
     branch: Held,
     @cli.subcommand
     child: Child,
@@ -63,12 +63,12 @@ enum Command {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--shared", global: true)
+    @cli.option("--shared", global: true)
     root: Held,
     config: path.OptionalOption[ConfigInfo],
-    @cli(option: "--notify", requires: backup)
+    @cli.option("--notify", requires: backup)
     notify: Option[Held],
-    @cli(option: "--backup")
+    @cli.option("--backup")
     backup: Option[Held],
     @cli.subcommand
     command: Command,

@@ -1,5 +1,7 @@
 # 443. Inline argument metadata shares the typed command schema
 
+The shorthand annotation and empty-member selector clauses are superseded by [0462](0462-site-annotations-name-a-member.md).
+
 Status: Accepted — 2026-12-21.
 
 Extends [0414](0414-typed-command-fields-share-one-parser.md),

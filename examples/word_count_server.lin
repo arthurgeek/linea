@@ -78,7 +78,7 @@ test "counting needs a post" {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "word_count_server", about: "Count the lines, words and bytes of posted text.")
+@cli.command(name: "word_count_server", about: "Count the lines, words and bytes of posted text.")
 struct Options {
     /// TCP port to listen on
     @cli.positional

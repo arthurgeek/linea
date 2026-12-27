@@ -17,7 +17,7 @@ import std.http
 import std.io
 
 @derive(Release, cli.Arguments)
-@cli(name: "github-issues", about: "List a GitHub repository's open issues")
+@cli.command(name: "github-issues", about: "List a GitHub repository's open issues")
 struct Options {
     /// the repository, as owner/name
     @cli.positional

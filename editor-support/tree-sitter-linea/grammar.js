@@ -105,10 +105,8 @@ module.exports = grammar({
 
     site_annotation: $ => seq(
       '@',
-      choice(
-        seq(field('namespace', choice($.identifier, alias('cli', $.identifier))), '.', field('name', $.identifier), optional(seq('(', commaSep($.annotation_argument), ')'))),
-        seq(field('namespace', alias('cli', $.identifier)), '(', commaSep($.annotation_argument), ')'),
-      ),
+      field('namespace', $.identifier), '.', field('name', $.identifier),
+      optional(seq('(', commaSep($.annotation_argument), ')')),
     ),
 
     annotation_argument: $ => choice(

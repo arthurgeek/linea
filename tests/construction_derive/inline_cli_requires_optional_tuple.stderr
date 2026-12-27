@@ -6,8 +6,8 @@ error[T-Bound]: `T` requires `InlinePositionalPair`, and `Option[UInt64]` does n
 6 |     bits: Option[UInt64],
   |     ---- the code was generated for this field
  ::: std/cli/arguments.lin
-L |                     if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", "po ...
-  |                     ---------------------------------------------------------------------------------------------------- generated from this template code for `Options.bits`
+L |                     if component.annotation_count("cli", "positional") == 2 {
+  |                     --------------------------------------------------------- generated from this template code for `Options.bits`
   |
   = help: `Option[P]` implements `InlinePositionalPair` when `P` implements `InlinePairPayload`, and `UInt64` does not
 error[T-Bound]: `F` requires `InlinePositionalPair`, and `Option[UInt64]` does not implement it
@@ -18,7 +18,7 @@ error[T-Bound]: `F` requires `InlinePositionalPair`, and `Option[UInt64]` does n
 6 |     bits: Option[UInt64],
   |     ---- the code was generated for this field
  ::: std/cli/arguments.lin
-L |                         if component.annotation_count("cli", "positional") == 2 || component.annotation_count("cli", "", ...
-  |                         ------------------------------------------------------------------------------------------------ generated from this template code for `Options.bits`
+L |                         if component.annotation_count("cli", "positional") == 2 {
+  |                         --------------------------------------------------------- generated from this template code for `Options.bits`
   |
   = help: `Option[P]` implements `InlinePositionalPair` when `P` implements `InlinePairPayload`, and `UInt64` does not

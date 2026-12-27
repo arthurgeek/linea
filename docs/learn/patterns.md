@@ -191,7 +191,7 @@ let serving = [sink logger = copy(logger)] |app: task.Client[App]| -> where carr
 ```linea
 let finished = http.listen_and_serve_with(net.Address.loopback(options.port), serving, App { echoed = 0 }, limits: limits, on: execution) else |error| {
     logger.error("serving stopped", log.field("error", error))
-    return 1
+    return .Ok(1)
 }
 ```
 
@@ -354,7 +354,7 @@ import std.io
 @cli.about("Print a greeting.")
 struct Options {
     /// number of greetings
-    @cli(short: "-n", long: "--count", min: 1)
+    @cli.option(short: "-n", long: "--count", min: 1)
     count: UInt64 = 1,
 }
 
@@ -452,7 +452,7 @@ To parse a supplied argument slice without printing or exiting, open
 `cli.ArgumentSchema[Options]` and call `parse(&cursor)`; it returns
 `.Parsed(options)`, `.Help(text)` or `.Version(text)` inside the result. The imperative
 typed command remains available for dynamic schemas and field relationships.
-A version is opt-in: `@cli(version: "tool 1.2.3")` or
+A version is opt-in: `@cli.command(version: "tool 1.2.3")` or
 `@cli.version("tool 1.2.3")` on a derived record supplies the exact
 single-line version text. Dynamic commands can pass
 `version: .Some("tool 1.2.3")` when constructed. The available

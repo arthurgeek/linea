@@ -30,7 +30,7 @@ impl Release for Held {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(positional: ["A", "B"])
+    @cli.positional(["A", "B"])
     bits: Option[(Held, Held)],
 }
 

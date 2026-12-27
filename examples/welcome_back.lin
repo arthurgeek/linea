@@ -97,7 +97,7 @@ test "a name with markup is shown as text" {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "welcome_back", about: "Serve a greeting and track visits with a cookie.")
+@cli.command(name: "welcome_back", about: "Serve a greeting and track visits with a cookie.")
 struct Options {
     /// TCP port on which to serve greetings.
     @cli.positional

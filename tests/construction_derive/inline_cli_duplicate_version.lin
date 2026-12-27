@@ -2,7 +2,7 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 @cli.version("first")
-@cli(version: "second")
+@cli.command(version: "second")
 struct Options {
     @cli.positional
     value: UInt64,

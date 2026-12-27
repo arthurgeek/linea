@@ -39,8 +39,8 @@ pub fn object_policy[T: ObjectPolicy]() -> UnknownFields {
     T.unknown_fields()
 }
 
-// Derived decoding reads a struct from an object, each field from the member
-// of the same name, and applies the target's explicit unknown-field policy.
+// Derived decoding reads each member by its declared wire name and applies
+// the target's explicit unknown-field policy.
 template impl[A: Allocator] Decode[A] where
     reflect.target: struct,
     reflect.components: Decode[A],
@@ -50,10 +50,15 @@ template impl[A: Allocator] Decode[A] where
         let result: Self = reflect.construct(
             reflect.product,
             |component| {
-                defer let field: component.Type = if component.has_default {
-                    ObjectDecoder.field_or(&fields, value, component.name, component.default)?
+                let name: Str = if component.has_annotation("json", "field", "rename") {
+                    component.annotation("json", "field", "rename")
                 } else {
-                    ObjectDecoder.field(&fields, value, component.name)?
+                    component.name
+                }
+                defer let field: component.Type = if component.has_default {
+                    ObjectDecoder.field_or(&fields, value, name, component.default)?
+                } else {
+                    ObjectDecoder.field(&fields, value, name)?
                 }
                 field
             },

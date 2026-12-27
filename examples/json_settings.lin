@@ -58,7 +58,7 @@ struct ServiceTuning {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "json_settings", about: "Read, validate and print service settings as JSON, or use a sample.")
+@cli.command(name: "json_settings", about: "Read, validate and print service settings as JSON, or use a sample.")
 struct Options {
     /// JSON settings file. Omit to use the sample.
     @cli.positional

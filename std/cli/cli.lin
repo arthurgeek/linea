@@ -5689,7 +5689,7 @@ type ExpectedBit = UInt8 where it in 0..=1
 struct ExpectationOptions {
     @cli.option
     steps: ExpectedSteps = ExpectedSteps(150),
-    @cli(positional: ["A", "B"])
+    @cli.positional(["A", "B"])
     bits: Option[(ExpectedBit, ExpectedBit)],
 }
 

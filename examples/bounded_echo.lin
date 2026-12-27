@@ -33,17 +33,17 @@ struct Bounds {
 @derive(Release, cli.Arguments)
 struct ServeArguments {
     /// port to listen on
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// maximum connections to accept
-    @cli(option: "--connections")
+    @cli.option("--connections")
     connections: Option[UInt64],
 }
 
 @derive(Release, cli.Arguments)
 struct SendArguments {
     /// server port to connect to
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// messages to send
     message: cli.VariadicTextPositional,
@@ -58,7 +58,7 @@ enum Command {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "bounded_echo", about: "Bounded echo server and client")
+@cli.command(name: "bounded_echo", about: "Bounded echo server and client")
 struct Options {
     @cli.subcommand
     command: Option[Command],

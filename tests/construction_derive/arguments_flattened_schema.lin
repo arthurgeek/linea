@@ -2,13 +2,13 @@ import std.cli
 import std.testing
 
 @derive(Release, cli.Arguments)
-@cli(name: "ignored-group-name", about: "ignored-group-description")
+@cli.command(name: "ignored-group-name", about: "ignored-group-description")
 struct Common {
     /// Shared timeout.
-    @cli(option: "--timeout", aliases: [("--quick", UInt64(1))], global: true)
+    @cli.option("--timeout", aliases: [("--quick", UInt64(1))], global: true)
     timeout: UInt64 = 5,
     /// Optional credential.
-    @cli(option: "--token")
+    @cli.option("--token")
     token: Option[String],
 }
 
@@ -34,7 +34,7 @@ enum Action {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "flattened", about: "root description")
+@cli.command(name: "flattened", about: "root description")
 struct Root {
     @cli.flatten
     common: Common,

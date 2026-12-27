@@ -2,13 +2,13 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct First {
-    @cli(positional: "ITEM")
+    @cli.positional("ITEM")
     first: UInt64,
 }
 
 @derive(Release, cli.Arguments)
 struct Second {
-    @cli(positional: "ITEM")
+    @cli.positional("ITEM")
     second: UInt64,
 }
 

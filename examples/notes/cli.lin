@@ -109,20 +109,20 @@ struct AddArguments {
     @cli.positional
     title: String,
     /// comma-separated list of tags
-    @cli(option: "--tags")
+    @cli.option("--tags")
     tags: Option[String],
     /// note priority (low, normal, high)
-    @cli(option: "--priority", choice: true)
+    @cli.option("--priority", choice: true)
     priority: Option[Priority],
 }
 
 @derive(Release, cli.Arguments)
 struct ListArguments {
     /// filter by status (open, done, all)
-    @cli(option: "--status", choice: true)
+    @cli.option("--status", choice: true)
     status: Option[StatusFilter],
     /// filter by tag
-    @cli(option: "--tag")
+    @cli.option("--tag")
     tag: Option[String],
 }
 
@@ -150,17 +150,17 @@ enum NotesCommand {
 @derive(Release, cli.Arguments)
 struct OutputArguments {
     /// output format: table or json
-    @cli(option: "--format", global: true, choice: true, aliases: [("--json", OutputFormat.Json), ("--table", OutputFormat.Table)], consistent_aliases: true)
+    @cli.option("--format", global: true, choice: true, aliases: [("--json", OutputFormat.Json), ("--table", OutputFormat.Table)], consistent_aliases: true)
     format: Option[OutputFormat],
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "notes", about: "Manage personal notes")
+@cli.command(name: "notes", about: "Manage personal notes")
 struct NotesArguments {
     @cli.flatten
     output: OutputArguments,
     /// path to configuration file (default: notes.cfg)
-    @cli(option: "--config", global: true)
+    @cli.option("--config", global: true)
     config: Option[fs.OwnedPath],
     @cli.subcommand
     command: Option[NotesCommand],

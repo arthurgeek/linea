@@ -39,7 +39,7 @@ enum Action {
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--mode", choice: true, global: true, aliases: [("--first", Mode.First), ("--second", Mode.Second)], consistent_aliases: true)
+    @cli.option("--mode", choice: true, global: true, aliases: [("--first", Mode.First), ("--second", Mode.Second)], consistent_aliases: true)
     mode: Option[Mode],
     @cli.subcommand
     action: Action,

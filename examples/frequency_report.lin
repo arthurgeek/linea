@@ -122,7 +122,7 @@ let sample =
     \\
 
 @derive(Release, cli.Arguments)
-@cli(name: "frequency_report", about: "Count trimmed nonempty UTF-8 lines, or a sample.")
+@cli.command(name: "frequency_report", about: "Count trimmed nonempty UTF-8 lines, or a sample.")
 struct Options {
     /// UTF-8 lines to count. Omit to use the sample.
     @cli.positional

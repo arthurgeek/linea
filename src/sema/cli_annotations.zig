@@ -95,7 +95,8 @@ const Validator = struct {
         for (self.ast.annotations[range.start..range.end]) |annotation| {
             if (annotation.namespace == .none or !std.mem.eql(u8, self.ast.tokenText(annotation.namespace), "cli")) continue;
             const member = if (annotation.name == .none) "" else self.ast.tokenText(annotation.name);
-            if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "version")) {
+            const command = std.mem.eql(u8, member, "command");
+            if (!command and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "version")) {
                 try self.at(annotation.name, "unknown CLI record annotation", "declare a command name, about or version text");
                 continue;
             }
@@ -106,11 +107,11 @@ const Validator = struct {
             for (arguments) |argument| {
                 if (argument.value == .none) continue;
                 const key = if (argument.name != .none) self.ast.tokenText(argument.name) else member;
-                const seen: *bool = if (std.mem.eql(u8, key, "about") and (member.len == 0 or std.mem.eql(u8, member, "about")))
+                const seen: *bool = if (std.mem.eql(u8, key, "about") and (command or std.mem.eql(u8, member, "about")))
                     &about_seen
-                else if (std.mem.eql(u8, key, "name") and member.len == 0)
+                else if (std.mem.eql(u8, key, "name") and command)
                     &name_seen
-                else if (std.mem.eql(u8, key, "version") and (member.len == 0 or std.mem.eql(u8, member, "version")))
+                else if (std.mem.eql(u8, key, "version") and (command or std.mem.eql(u8, member, "version")))
                     &version_seen
                 else {
                     try self.atValue(argument.value, "unknown CLI record metadata", "choose name, about or version");

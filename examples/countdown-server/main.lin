@@ -164,13 +164,13 @@ fn main() -> UInt8 {
 // and how many requests to answer before stopping, or `.None` to serve until
 // killed.
 @derive(Release, cli.Arguments)
-@cli(name: "countdown-server", about: "Countdown server")
+@cli.command(name: "countdown-server", about: "Countdown server")
 struct Options {
     /// port to listen on
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// number of requests to serve
-    @cli(option: "--requests")
+    @cli.option("--requests")
     requests: Option[UInt64],
 }
 

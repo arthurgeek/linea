@@ -59,7 +59,7 @@ enum Action {
 
 @derive(Release, cli.Arguments)
 struct Inner {
-    @cli(option: "--inner", global: true)
+    @cli.option("--inner", global: true)
     inner: Held,
     @cli.subcommand
     action: Action,
@@ -67,22 +67,22 @@ struct Inner {
 
 @derive(Release, cli.Arguments)
 struct Outer {
-    @cli(option: "--prefix", global: true)
+    @cli.option("--prefix", global: true)
     prefix: Held,
     @cli.flatten
     inner: Inner,
-    @cli(option: "--suffix", global: true)
+    @cli.option("--suffix", global: true)
     suffix: Held,
 }
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--root", global: true)
+    @cli.option("--root", global: true)
     root: Held,
     manual: Manual,
     @cli.flatten
     outer: Outer,
-    @cli(option: "--tail", global: true)
+    @cli.option("--tail", global: true)
     tail: Held,
 }
 

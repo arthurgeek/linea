@@ -106,17 +106,17 @@ fn run(sink arguments: Options) -> Result[UInt8, Never] {
 
 // The port, how many requests to serve before stopping, and native paths.
 @derive(Release, cli.Arguments)
-@cli(name: "https-greeting", about: "Greetings over HTTPS")
+@cli.command(name: "https-greeting", about: "Greetings over HTTPS")
 struct Options {
     /// port to listen on
-    @cli(option: "--port")
+    @cli.option("--port")
     port: UInt16,
     /// number of requests to serve
     requests: Option[UInt64],
     /// PEM certificate chain
-    @cli(option: "--certificate")
+    @cli.option("--certificate")
     certificate: fs.OwnedPath,
     /// PEM private key
-    @cli(option: "--key")
+    @cli.option("--key")
     key: fs.OwnedPath,
 }

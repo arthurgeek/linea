@@ -23,7 +23,8 @@ use mem.Lender
 struct Check[A: Allocator = mem.SystemAllocator] {
     service: String[A],
     ok: Bool,
-    ms: UInt64,
+    @json.field(rename: "ms")
+    duration: UInt64,
 }
 
 // Tally is what the report knows about one service so far.
@@ -51,7 +52,8 @@ alias OrderedTallies = Vec[borrow collections.Entry[String, Tally]]
 // The decoded service name is already owned. A hit updates its value and
 // releases this check's name; a miss transfers the name into the map.
 fn record[A: Allocator, K: Allocator](inout tallies: collections.Map[String[K], Tally, A], sink check: Check[K]) -> Result[(), mem.Oom] where retains(tallies: check) {
-    let Check { service, ok, ms } = check
+    let Check { service, ok, duration } = check
+    let ms = duration
     defer service.release()
     let failed = if ok {
         UInt64(0)
@@ -90,9 +92,9 @@ fn ordered(tallies: Tallies) -> Result[OrderedTallies, mem.Oom] where borrows(.O
 
 test "checks are tallied per service in the order services appear" {
     defer var tallies = Tallies.new()
-    let first = Check { service = "search".to_owned().unwrap(), ok = true, ms = 40 }
-    let second = Check { service = "checkout".to_owned().unwrap(), ok = false, ms = 900 }
-    let third = Check { service = "search".to_owned().unwrap(), ok = false, ms = 75 }
+    let first = Check { service = "search".to_owned().unwrap(), ok = true, duration = 40 }
+    let second = Check { service = "checkout".to_owned().unwrap(), ok = false, duration = 900 }
+    let third = Check { service = "search".to_owned().unwrap(), ok = false, duration = 75 }
     record(&tallies, first).unwrap()
     record(&tallies, second).unwrap()
     record(&tallies, third).unwrap()
@@ -109,7 +111,7 @@ test "checks are tallied per service in the order services appear" {
 test "a refused tally insertion settles the decoded name" {
     defer let arena = mem.Arena.open(mem.system(), size: 1)
     defer var tallies: collections.Map[String, Tally, mem.Handle] = collections.Map.new_in(arena.handle())
-    let check = Check { service = "search".to_owned().unwrap(), ok = true, ms = 40 }
+    let check = Check { service = "search".to_owned().unwrap(), ok = true, duration = 40 }
     testing.assert(record(&tallies, check).is_err(), "a map without storage accepted a new tally")?
     testing.assert_eq(tallies.length(), UInt64(0), "refused insertion published a tally")?
 }
@@ -118,9 +120,9 @@ test "a repeated service updates without allocating and releases its incoming na
     defer let log = testing.TestAllocator.open(mem.system()).unwrap()
     {
         defer var tallies: collections.Map[String[mem.TestHandle[mem.SystemAllocator]], Tally, mem.TestHandle[mem.SystemAllocator]] = collections.Map.new_in(log.handle())
-        let first: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = true, ms = 40 }
+        let first: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = true, duration = 40 }
         record(&tallies, first).unwrap()
-        let second: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = false, ms = 70 }
+        let second: Check[mem.TestHandle[mem.SystemAllocator]] = .{ service = "search".to_owned_in(log.handle()).unwrap(), ok = false, duration = 70 }
         let attempts = log.attempts()
         let disposals = log.disposed()
         record(&tallies, second).unwrap()
@@ -225,7 +227,7 @@ fn write_summaries[W: Writer](inout output: W, rows: OrderedTallies) -> Result[(
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "uptime_report", about: "Summarize JSON Lines health checks from a file or stdin.")
+@cli.command(name: "uptime_report", about: "Summarize JSON Lines health checks from a file or stdin.")
 struct Options {
     /// JSON Lines file. Omit to read standard input.
     @cli.positional

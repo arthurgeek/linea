@@ -12,21 +12,21 @@ enum Device {
 }
 
 @derive(Release, cli.Arguments)
-@cli(name: "inline", about: "Check typed argument metadata.")
+@cli.command(name: "inline", about: "Check typed argument metadata.")
 struct Options {
     /// execution device
-    @cli(option: "--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
+    @cli.option("--device", aliases: [("--cpu", .Cpu), ("--gpu", .Gpu)])
     device: Device = .Cpu,
     /// update count
-    @cli(short: "-n", long: "--steps", min: 1)
+    @cli.option(short: "-n", long: "--steps", min: 1)
     steps: UInt64 = 150,
-    @cli(option: "--memo")
+    @cli.option("--memo")
     memo: Option[String] = .None,
-    @cli(option: "--api")
+    @cli.option("--api")
     api: String = "https://example.test",
-    @cli(option: "--rate", min: 0.25, max: 0.75)
+    @cli.option("--rate", min: 0.25, max: 0.75)
     rate: Float32 = 0.5,
-    @cli(option = "--verbose")
+    @cli.option("--verbose")
     verbose: Bool = false,
     @cli.positional(["A", "B"])
     inputs: Option[(Bit, Bit)],

@@ -60,7 +60,7 @@ fn load(path: Option[fs.Path]) -> Option[String] {
 // `main` returns an exit status in `Ok`. The `?` after `io.println` returns
 // the printing error instead when writing to standard output fails.
 @derive(Release, cli.Arguments)
-@cli(name: "server_settings", about: "Read the server settings file, or a sample.")
+@cli.command(name: "server_settings", about: "Read the server settings file, or a sample.")
 struct Options {
     /// Settings file. Omit to use the built-in sample.
     @cli.positional

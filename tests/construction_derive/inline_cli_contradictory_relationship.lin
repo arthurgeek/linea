@@ -2,7 +2,7 @@ import std.cli
 
 @derive(Release, cli.Arguments)
 struct Options {
-    @cli(option: "--first", conflicts: second, requires: second)
+    @cli.option("--first", conflicts: second, requires: second)
     first: Bool = false,
     @cli.option
     second: Bool = false,
