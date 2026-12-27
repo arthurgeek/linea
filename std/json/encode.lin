@@ -466,7 +466,7 @@ impl Encode for SwallowedCodecFailure {
 
 impl Encoder {
     // Start an encoder that has written nothing.
-    fn new() -> Self {
+    pub fn new() -> Self {
         .{ frames = empty_encoder_frames, depth = 0, root = false, failed = false, value_floor = 0 }
     }
 
@@ -587,7 +587,7 @@ impl Encoder {
     }
 
     // Refuse an encoding that wrote no root value or left a container open.
-    fn finish[E](inout self: Self) -> Result[(), EncodeError[E]] {
+    pub fn finish[E](inout self: Self) -> Result[(), EncodeError[E]] {
         if self.failed || !self.root || self.depth != 0 {
             self.failed = true
             return .Err(.InvalidState)
