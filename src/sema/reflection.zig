@@ -386,6 +386,16 @@ pub const ErasableUse = struct {
 /// What a decidable condition's subexpression evaluates to.
 const Decidable = enum { boolean, integer, name };
 
+/// Validation and evaluation share the classification of a reflected value.
+fn descriptorCategory(kind: MetadataPlan.Kind) ?Decidable {
+    return switch (kind) {
+        .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
+        .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
+        .component_name, .parameter_name, .component_annotation_name, .case_name, .case_lower_name => .name,
+        .projected, .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+    };
+}
+
 /// Whether expansion can evaluate `id` from the descriptors in `metadata`
 /// alone, and to which kind of value: a `Bool` descriptor, an integer one, a
 /// literal, or `!`, `&&`, `||`, `==` and `!=` over two values of one kind,
@@ -421,12 +431,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
         .field, .call => {
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
-            return switch (kind) {
-                .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
-                .case_ordinal, .component_count, .parameter_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
-                .component_name, .parameter_name, .component_annotation_name, .case_name, .case_lower_name => .name,
-                .projected, .component_implementation, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
-            };
+            return descriptorCategory(kind);
         },
         else => return null,
     }
@@ -2194,8 +2199,8 @@ const Renderer = struct {
                 const operands = self.ast.binary(id);
                 if (tag == .eq or tag == .ne) {
                     const first = self.ast.withoutGroups(operands.lhs);
-                    const kind = descriptorKind(first, metadata);
-                    if (self.ast.exprTag(first) == .str_literal or kind == .case_name or kind == .case_lower_name or kind == .component_name or kind == .component_annotation_name) {
+                    const category = if (descriptorKind(first, metadata)) |kind| descriptorCategory(kind) else null;
+                    if (self.ast.exprTag(first) == .str_literal or category == .name) {
                         var a: std.ArrayList(u8) = .empty;
                         defer a.deinit(self.gpa);
                         var b: std.ArrayList(u8) = .empty;
