@@ -19318,6 +19318,12 @@ const Checker = struct {
         }
     }
 
+    const DeferredAnnotation = struct {
+        id: ExprId,
+        expected: Expected,
+        parameter: usize,
+    };
+
     fn checkAnnotationRange(self: *Checker, range: node.AnnotationRange) !void {
         for (self.ast.siteAnnotations(range)) |site| {
             const binding = self.res.writtenAt(if (site.name == .none) site.namespace else site.name);
@@ -19330,6 +19336,8 @@ const Checker = struct {
             const parameters = try self.gpa.alloc(TypeId, self.ast.declTypeParams(declaration).len);
             defer self.gpa.free(parameters);
             @memset(parameters, .poison);
+            var deferred: std.ArrayList(DeferredAnnotation) = .empty;
+            defer deferred.deinit(self.gpa);
             const supplied = try self.gpa.alloc(bool, params.len);
             defer self.gpa.free(supplied);
             @memset(supplied, false);
@@ -19358,13 +19366,17 @@ const Checker = struct {
                     .source = .{ .written = .{ .reference = written, .within = declaration } },
                     .reason = .annotation,
                 };
-                try self.checkAnnotationArgument(declaration, parameters, argument.value, want);
+                try self.checkAnnotationArgument(declaration, parameters, &deferred, argument.value, want);
             }
             if (parameters.len != 0) {
                 for (parameters) |*ty| {
                     if (ty.* == .poison) continue;
                     try self.forceLeaves(ty.*, null);
                     ty.* = try self.builder.resolveOpen(ty.*, &self.open_types);
+                }
+                for (deferred.items) |argument| {
+                    const ty = parameters[argument.parameter];
+                    if (ty != .poison) _ = try self.check(argument.id, argument.expected.withType(ty));
                 }
                 try self.checkArgumentBounds(declaration, parameters, null, site.namespace);
             }
@@ -19378,7 +19390,7 @@ const Checker = struct {
     /// A field-dependent argument can leave a type or length open until
     /// the generated member is checked. The enclosing shape and all closed
     /// components are already known, even for a presence-only consumer.
-    fn checkAnnotationArgument(self: *Checker, declaration: DeclId, parameters: []TypeId, id: ExprId, expected: Expected) std.mem.Allocator.Error!void {
+    fn checkAnnotationArgument(self: *Checker, declaration: DeclId, parameters: []TypeId, deferred: *std.ArrayList(DeferredAnnotation), id: ExprId, expected: Expected) std.mem.Allocator.Error!void {
         var want = expected;
         if (self.builder.get(want.ty) == .array and self.ast.exprTag(id) == .array_literal) {
             const array = self.builder.get(want.ty).array;
@@ -19399,7 +19411,7 @@ const Checker = struct {
                         return;
                     }
                 }
-                for (entries) |entry| try self.checkAnnotationArgument(declaration, parameters, entry, want.withType(array.element));
+                for (entries) |entry| try self.checkAnnotationArgument(declaration, parameters, deferred, entry, want.withType(array.element));
                 return;
             }
         }
@@ -19417,7 +19429,14 @@ const Checker = struct {
                 _ = try self.check(id, want.withType(known));
                 return;
             }
-            if (self.contextualConstructor(id)) return;
+            if (self.contextualConstructor(id)) {
+                // A later argument may supply the type of this case, even
+                // inside a tuple or an array. Check it once that type settles.
+                if (param.owner == declaration.index() and param.index < parameters.len) {
+                    try deferred.append(self.gpa, .{ .id = id, .expected = want, .parameter = param.index });
+                }
+                return;
+            }
         }
         if (self.builder.instanceOf(want.ty)) |instance| {
             if (self.builder.isTupleDecl(instance.decl) and self.ast.exprTag(id) == .tuple_literal) {
@@ -19427,7 +19446,7 @@ const Checker = struct {
                     // Checking an entry can add instances and move this slice.
                     var types: [node.max_tuple_arity]TypeId = undefined;
                     @memcpy(types[0..components.len], components);
-                    for (entries, types[0..entries.len]) |entry, ty| try self.checkAnnotationArgument(declaration, parameters, entry, want.withType(ty));
+                    for (entries, types[0..entries.len]) |entry, ty| try self.checkAnnotationArgument(declaration, parameters, deferred, entry, want.withType(ty));
                     return;
                 }
             }

@@ -4070,8 +4070,9 @@ defaults. An `Option[T]` parameter admits omission and checks a supplied
 expression against `T`. An omitted optional parameter has no selected value.
 Each site instantiates the annotation signature once. Supplied values,
 including tuple elements and array lengths, settle shared parameters
-together. The checker verifies their bounds even when a template only
-queries presence. A structural name selected as a field name is not a
+together. A later argument can establish the type of an earlier unqualified
+case. The checker verifies their bounds even when a template only queries
+presence. A structural name selected as a field name is not a
 value argument. A parameter depending on the annotated field's type is checked in the
 generated consuming operation, which supplies the context for its values.
 A dependent array or tuple literal must still have its declared shape.

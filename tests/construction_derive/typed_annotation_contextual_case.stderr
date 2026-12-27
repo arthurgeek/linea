@@ -1,0 +1,5 @@
+error[N-Variant]: `Missing` is not a variant of `Mood`
+ --> tests/construction_derive/typed_annotation_contextual_case/main.lin:9:23
+  |
+9 |     @tags.pair(first: .Missing, second: Mood.Happy)
+  |                       ^^^^^^^^ not a variant of the type expected here
