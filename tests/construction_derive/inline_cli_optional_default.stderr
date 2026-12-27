@@ -1,0 +1,5 @@
+error[T-Derive]: an optional CLI field defaults to None
+ --> tests/construction_derive/inline_cli_optional_default.lin:6:29
+  |
+6 |     count: Option[UInt64] = .Some(1),
+  |                             ^^^^^^^^ use a required field with a typed default for another value

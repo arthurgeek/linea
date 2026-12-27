@@ -15440,6 +15440,33 @@ const Resolver = struct {
             });
             return true;
         }
+        if (component and std.mem.eql(u8, name, "matches_literal")) {
+            if (context.target_shape != .struct_ or call.args.len != 2 or self.ast.callMarked(id) or
+                self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none or
+                (self.ast.exprTag(call.args[1]) != .bool_literal and self.ast.exprTag(call.args[1]) != .variant_ref))
+            {
+                try self.reportReflection(id, "supply a reflected value and a Boolean or variant literal", "a literal comparison needs two positional arguments");
+                return true;
+            }
+            context.component_receiver = true;
+            try self.expr(receiver);
+            context.component_receiver = false;
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
+                (descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_default))
+            {
+                try self.reportReflection(call.args[0], "select an annotation value or field default", "a literal comparison requires a value from this field");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = .component_matches_literal,
+                .annotation = descriptors[0].annotation,
+            });
+            return true;
+        }
         if (component and std.mem.eql(u8, name, "require_unique")) {
             if (context.target_shape != .struct_ or call.args.len < 3 or call.args.len > 6 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
@@ -15513,19 +15540,22 @@ const Resolver = struct {
                 return true;
             }
             var anchor: reflection.AnnotationSelector = .{};
+            var anchor_default = false;
             if (call.args.len == 4) {
                 try self.expr(call.args[3]);
                 const descriptors = context.metadata.items[end..];
-                if (descriptors.len != 1 or descriptors[0].expression != call.args[3] or descriptors[0].kind != .component_annotation_name) {
-                    try self.reportReflection(call.args[3], "select the annotation argument with `component.annotation_name`", "the diagnostic location must belong to this field");
+                if (descriptors.len != 1 or descriptors[0].expression != call.args[3] or (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_default)) {
+                    try self.reportReflection(call.args[3], "select an annotation argument or the field default", "the diagnostic location must belong to this field");
                     return true;
                 }
                 anchor = descriptors[0].annotation;
+                anchor_default = descriptors[0].kind == .component_default;
             }
             try context.metadata.append(self.gpa, .{
                 .expression = id,
                 .kind = .component_requirement,
                 .annotation = anchor,
+                .anchor_default = anchor_default,
                 .requirement_start = start,
                 .requirement_end = end,
             });
@@ -15671,7 +15701,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .component_matches_literal, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

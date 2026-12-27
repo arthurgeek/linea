@@ -1114,6 +1114,12 @@ template impl Arguments where reflect.target: struct {
         for component in reflect.product.components {
             if component.has_annotation(flatten) {
                 component.require(
+                    !component.has_default,
+                    "a flattened CLI field has no default",
+                    "declare defaults on the flattened record's fields",
+                    at: component.default,
+                )
+                component.require(
                     !component.has_annotation(subcommand) && !component.has_annotation(option) && !component.has_annotation(positional) && !component.has_annotation(choice) && !component.has_annotation(about),
                     "a flattened CLI field cannot combine other field metadata",
                     "declare metadata on the argument record's own fields",
@@ -1130,12 +1136,97 @@ template impl Arguments where reflect.target: struct {
                 count += fields
             } else if component.has_annotation(subcommand) {
                 component.require(
+                    !component.has_default || (component.optional && component.matches_literal(component.default, .None)),
+                    "a subcommand field has no typed default",
+                    "use Option to allow omission",
+                    at: component.default,
+                )
+                component.require(
                     !component.has_annotation(option) && !component.has_annotation(positional) && !component.has_annotation(choice) && !component.has_annotation(about),
                     "subcommands cannot combine option or positional metadata",
                     "put options and positionals on the command case's argument record",
                 )
                 register_inline_command[component.Type](&command)?
             } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
+                if component.has_annotation(positional) {
+                    component.require(
+                        !component.has_default || (component.optional && component.matches_literal(component.default, .None)),
+                        "a positional cannot have a field default",
+                        "use Option for an optional positional",
+                        at: component.default,
+                    )
+                    if component.annotation_count(positional) == 2 {
+                        component.require(
+                            component.optional,
+                            "a two-name positional group requires Option[(T, U)]",
+                            "the pair must be supplied together or omitted",
+                        )
+                        component.require(
+                            !component.has_annotation(choice) && !component.has_annotation(positional, "choice") && !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
+                            "paired positional metadata cannot constrain one component",
+                            "put value constraints in the two component types",
+                            at: component.annotation(positional),
+                        )
+                    }
+                } else if component.optional {
+                    component.require(
+                        !component.has_default || component.matches_literal(component.default, .None),
+                        "an optional CLI field defaults to None",
+                        "use a required field with a typed default for another value",
+                        at: component.default,
+                    )
+                }
+                if component.has_annotation(option, "consistent_aliases") {
+                    component.require(
+                        component.matches_literal(component.annotation(option, "consistent_aliases"), true),
+                        "CLI consistent aliases require true",
+                        "write true or omit this annotation",
+                        at: component.annotation(option, "consistent_aliases"),
+                    )
+                    component.require(
+                        component.has_annotation(option, "aliases"),
+                        "CLI consistent aliases require fixed value aliases",
+                        "declare aliases for this choice option",
+                        at: component.annotation(option, "consistent_aliases"),
+                    )
+                    component.require(
+                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                        "consistent choice aliases cannot combine a numerical range",
+                        "use fixed aliases or remove the range",
+                        at: component.annotation(option, "consistent_aliases"),
+                    )
+                }
+                if component.has_annotation(option, "global") {
+                    component.require(
+                        component.matches_literal(component.annotation(option, "global"), true) || component.matches_literal(component.annotation(option, "global"), false),
+                        "write this CLI switch as a literal Bool",
+                        "schema policy must be known during derivation",
+                        at: component.annotation(option, "global"),
+                    )
+                }
+                if component.annotation_count(choice) != 0 {
+                    component.require(
+                        component.matches_literal(component.annotation(choice), true),
+                        "CLI choice metadata enables choice validation",
+                        "write true or omit this annotation",
+                        at: component.annotation(choice),
+                    )
+                }
+                if component.has_annotation(option, "choice") {
+                    component.require(
+                        component.matches_literal(component.annotation(option, "choice"), true),
+                        "CLI choice metadata enables choice validation",
+                        "write true or omit this annotation",
+                        at: component.annotation(option, "choice"),
+                    )
+                } else if component.has_annotation(positional, "choice") {
+                    component.require(
+                        component.matches_literal(component.annotation(positional, "choice"), true),
+                        "CLI choice metadata enables choice validation",
+                        "write true or omit this annotation",
+                        at: component.annotation(positional, "choice"),
+                    )
+                }
                 if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                     component.require(
                         component.optional || !component.has_default,
@@ -1257,6 +1348,17 @@ template impl Arguments where reflect.target: struct {
                         false
                     }
                     if component.boolean {
+                        component.require(
+                            !component.has_default || component.matches_literal(component.default, false),
+                            "a CLI switch defaults to false",
+                            "use a valued option for other defaults",
+                            at: component.default,
+                        )
+                        component.require(
+                            !component.has_annotation(choice) && !component.has_annotation(option, "choice") && !component.has_annotation(option, "aliases") && !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                            "a CLI switch cannot have value aliases, choices or bounds",
+                            "use a valued option for typed constraints",
+                        )
                         let _ = &command.typed_flag(component.name, long, about: description, short: short, global: global)?
                     } else if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
                         inline_native_option(&command, component.name, long, about: description, short: short, global: global, required: !component.optional)?

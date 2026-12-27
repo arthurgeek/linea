@@ -24,7 +24,6 @@ const FieldOptions = struct {
     aliases: ExprId = .none,
     consistent_aliases: ExprId = .none,
     global: ExprId = .none,
-    choice: bool = false,
     position: ExprId = .none,
     minimum: ExprId = .none,
     maximum: ExprId = .none,
@@ -152,7 +151,6 @@ const Validator = struct {
                 if (annotation.arguments.len() != 0) try self.at(annotation.name, "a subcommand annotation has no values", "declare the command enum or Option of it as the field type");
                 continue;
             }
-            if (std.mem.eql(u8, member, "choice")) options.choice = true;
             if (std.mem.eql(u8, member, "option")) try self.selectKind(&options, .option, annotation.namespace) else if (std.mem.eql(u8, member, "positional")) try self.selectKind(&options, .positional, annotation.namespace) else if (member.len != 0 and !std.mem.eql(u8, member, "about") and !std.mem.eql(u8, member, "choice"))
                 try self.at(annotation.name, "unknown CLI field annotation", "use option, positional, subcommand, flatten, about or choice");
             for (self.ast.annotation_arguments[annotation.arguments.start..annotation.arguments.end]) |argument| {
@@ -173,8 +171,6 @@ const Validator = struct {
                 } else if (std.mem.eql(u8, key, "consistent_aliases")) {
                     try self.selectKind(&options, .option, annotation.namespace);
                     try self.setValue(&options.consistent_aliases, argument);
-                    if (self.ast.exprTag(argument.value) != .bool_literal or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(argument.value)), "true"))
-                        try self.atValue(argument.value, "CLI consistent aliases require true", "write true or omit this annotation");
                 } else if (std.mem.eql(u8, key, "positional")) {
                     try self.selectKind(&options, .positional, annotation.namespace);
                     try self.setValue(&options.position, argument);
@@ -189,13 +185,9 @@ const Validator = struct {
                 } else if (std.mem.eql(u8, key, "about")) {
                     _ = try self.text(argument.value);
                 } else if (std.mem.eql(u8, key, "choice")) {
-                    options.choice = true;
-                    if (self.ast.exprTag(argument.value) != .bool_literal or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(argument.value)), "true"))
-                        try self.atValue(argument.value, "CLI choice metadata enables choice validation", "write true or omit this annotation");
+                    // The template checks the literal policy.
                 } else if (std.mem.eql(u8, key, "global")) {
                     try self.setValue(&options.global, argument);
-                    if (self.ast.exprTag(argument.value) != .bool_literal)
-                        try self.atValue(argument.value, "write this CLI switch as a literal Bool", "schema policy must be known during derivation");
                 } else {
                     try self.atValue(argument.value, "unknown CLI field metadata", "this annotation key has no schema meaning");
                 }
@@ -388,8 +380,6 @@ const Validator = struct {
             if (try self.text(options.short)) |name|
                 try self.switchSpelling(name, self.ast.exprMain(options.short), true);
         }
-        if (options.consistent_aliases != .none and options.aliases == .none)
-            try self.atValue(options.consistent_aliases, "CLI consistent aliases require fixed value aliases", "declare aliases for this choice option");
         if (options.aliases == .none) return;
         if (self.ast.exprTag(options.aliases) != .array_literal) {
             try self.atValue(options.aliases, "write fixed aliases as a list of pairs", "each alias supplies its spelling and typed value");
@@ -428,10 +418,6 @@ const Validator = struct {
         return shape == .optional or shape == .optional_choice;
     }
 
-    fn noneDefault(self: *Validator, value: ExprId) bool {
-        return self.ast.exprTag(value) == .variant_ref and std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(value)), "None");
-    }
-
     fn positional(self: *Validator, field: node.Field, options: FieldOptions, shape: FieldShape) !void {
         if (self.optional_positionals and !optionalShape(shape) and shape != .unknown) {
             if (self.aggregate) {
@@ -443,9 +429,6 @@ const Validator = struct {
         if (optionalShape(shape)) self.noteOptional(field.name);
         if (options.aliases != .none or options.long != .none or options.short != .none or options.global != .none) {
             try self.at(field.name, "a positional cannot have switch spellings", "remove the option metadata");
-        }
-        if (field.default_value != .none and !(optionalShape(shape) and self.noneDefault(field.default_value))) {
-            try self.atValue(field.default_value, "a positional cannot have a field default", "use Option for an optional positional");
         }
         if (options.position == .none) {
             try self.positionalSpelling(self.ast.tokenText(field.name), field.name);
@@ -463,17 +446,7 @@ const Validator = struct {
         for (positions) |position| {
             if (try self.text(position)) |name| try self.positionalSpelling(name, self.ast.exprMain(position));
         }
-        // A two-name annotation is specifically the optional positional-pair
-        // contract. The ordinary trait constraint checks Option[(T, U)].
-        // All subsequent scalar cardinality is checked by the typed schema,
-        // where the actual nominal Option identity is known.
-        if (positions.len == 2) {
-            if (options.minimum != .none or options.maximum != .none or options.choice)
-                try self.atValue(options.position, "paired positional metadata cannot constrain one component", "put value constraints in the two component types");
-            if (!optionalShape(shape) and shape != .unknown)
-                try self.at(field.name, "a two-name positional group requires Option[(T, U)]", "the pair must be supplied together or omitted");
-            self.noteOptional(field.name);
-        }
+        self.noteOptional(field.name);
     }
 };
 
@@ -490,29 +463,13 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, resolver: 
     for (ast.declFields(target), shapes) |field, shape| {
         const options = try validator.readField(resolver, trait, field, shape) orelse continue;
         if (field.name == .none) continue;
-        if (options.flatten) {
-            if (field.default_value != .none)
-                try validator.atValue(field.default_value, "a flattened CLI field has no default", "declare defaults on the flattened record's fields");
-            continue;
-        }
+        if (options.flatten) continue;
         if (options.subcommand) {
             if (subcommand_seen) try validator.at(field.name, "a CLI record declares more than one subcommand group", "choose one command field");
             subcommand_seen = true;
-            if (field.default_value != .none and !(Validator.optionalShape(shape) and validator.noneDefault(field.default_value)))
-                try validator.atValue(field.default_value, "a subcommand field has no typed default", "use Option to allow omission");
             continue;
         }
-        if (options.consistent_aliases != .none and (options.minimum != .none or options.maximum != .none))
-            try validator.atValue(options.consistent_aliases, "consistent choice aliases cannot combine a numerical range", "use fixed aliases or remove the range");
         try validator.validateRange(field, options);
-        if (Validator.optionalShape(shape) and field.default_value != .none and !validator.noneDefault(field.default_value))
-            try validator.atValue(field.default_value, "an optional CLI field defaults to None", "use a required field with a typed default for another value");
-        if (shape == .boolean and (options.kind orelse .option) == .option) {
-            if (field.default_value != .none and (ast.exprTag(field.default_value) != .bool_literal or !std.mem.eql(u8, ast.tokenText(ast.exprMain(field.default_value)), "false")))
-                try validator.atValue(field.default_value, "a CLI switch defaults to false", "use a valued option for other defaults");
-            if (options.aliases != .none or options.minimum != .none or options.maximum != .none or options.choice)
-                try validator.at(field.name, "a CLI switch cannot have value aliases, choices or bounds", "use a valued option for typed constraints");
-        }
         switch (options.kind orelse .option) {
             .option => try validator.option(field, options),
             .positional => try validator.positional(field, options, shape),

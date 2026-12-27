@@ -139,6 +139,7 @@ pub const MetadataPlan = struct {
     } = .{},
     // The descriptors belonging to a component requirement immediately
     // precede it in the member's metadata run.
+    anchor_default: bool = false,
     requirement_start: u32 = 0,
     requirement_end: u32 = 0,
 
@@ -156,6 +157,7 @@ pub const MetadataPlan = struct {
         component_documentation,
         component_ordinal,
         component_requirement,
+        component_matches_literal,
         component_unique,
         component_has_default,
         component_default,
@@ -314,7 +316,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
             return switch (kind) {
-                .components_named, .case_has_display, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
+                .components_named, .case_has_display, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
                 .component_name, .component_annotation_name => .name,
                 .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_requirement, .component_unique, .product_annotation, .product_documentation => null,
@@ -1306,6 +1308,14 @@ const Renderer = struct {
                 .optional, .optional_choice => true,
                 else => false,
             }),
+            .component_matches_literal => matched: {
+                const field = try self.componentField(state);
+                const value = if (plan.annotation.declaration == .none) field.default_value else annotationValue(ast, self.annotation_ids, field.annotations, plan.annotation);
+                if (value == .none) break :matched 0;
+                const expected = ast.call(plan.expression).args[1];
+                break :matched @intFromBool(ast.exprTag(value) == ast.exprTag(expected) and
+                    std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
+            },
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
             .component_has_annotation => @intFromBool(annotationPresent(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation)),
             .component_annotation_count => annotationCount(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation),
@@ -1339,9 +1349,10 @@ const Renderer = struct {
                 const args = self.ast.call(plan.expression).args;
                 const descriptors = self.plan.metadata[plan.requirement_start..plan.requirement_end];
                 if (try self.evaluate(args[0], descriptors, state) == 0) {
+                    const field = try self.componentField(state);
                     self.rejection.* = .{
-                        .field = (try self.componentField(state)).name,
-                        .value = if (plan.annotation.declaration != .none) annotationValue(self.ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation) else .none,
+                        .field = field.name,
+                        .value = if (plan.anchor_default) field.default_value else if (plan.annotation.declaration != .none) annotationValue(self.ast, self.annotation_ids, field.annotations, plan.annotation) else .none,
                         .message = args[1],
                         .label = args[2],
                     };
@@ -1366,7 +1377,7 @@ const Renderer = struct {
                 }
             },
             .product_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, self.annotation_ids, self.ast.declAnnotationRange(self.target), plan.annotation), state),
-            .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
+            .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
             .component_annotation_count, .product_annotation_count => {
                 try self.append("UInt64(");
                 try self.appendOrdinal(@intCast(try self.metadataNumber(plan, state)));
@@ -1395,7 +1406,7 @@ const Renderer = struct {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
             .case_has_display => try self.append(if (self.displayExpression(case) != .none) "true" else "false"),
-            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
+            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .component_unique, .product_annotation, .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
             .case_documentation => {
@@ -1603,7 +1614,7 @@ const Renderer = struct {
                 for (metadata) |plan| {
                     if (plan.expression != id) continue;
                     return switch (plan.kind) {
-                        .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
+                        .component_matches_literal, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
                         .components_named => @intFromBool(self.componentsNamed()),
                         .case_has_display => @intFromBool(self.displayExpression(state.case orelse return error.UnsupportedReflectionTarget) != .none),
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),

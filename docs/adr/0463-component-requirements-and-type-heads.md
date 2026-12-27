@@ -5,6 +5,8 @@ Status: Accepted — 2026-12-26.
 Extends [0462](0462-site-annotations-name-a-member.md) and partially
 supersedes [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md).
 
+Extended by [0467](0467-reflected-literal-requirements.md).
+
 ## Context
 
 An argument record needs to distinguish ordinary fields from fields whose

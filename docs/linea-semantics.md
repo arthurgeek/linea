@@ -4067,8 +4067,12 @@ statically selected branch. The last two arguments are literal strings.
 When the condition is false, the derive fails with [T-Derive] at the field
 name and reports the template's message and label. A satisfied requirement
 expands to unit and has no runtime validation work. An optional fourth
-argument, `at: component.annotation_name(...)`, places the diagnostic at
-the selected argument. A component name and an annotation name may be
+argument, `at: component.annotation_name(...)`, `at: component.annotation(...)`
+or `at: component.default`, places the diagnostic at the selected argument
+or default. `component.matches_literal(value, literal)` compares a selected
+annotation value or field default with a Boolean or variant literal. It
+compares the written expression's kind and spelling without evaluating it.
+An absent expression does not match. A component name and an annotation name may be
 compared using `==` or `!=`. In a product component loop,
 `reflect.product.has_field(name)` checks for a field whose declared name
 matches the selected name. The lookup accepts a component name or an

@@ -1,0 +1,5 @@
+error[T-Derive]: a CLI switch defaults to false
+ --> tests/construction_derive/inline_cli_switch_default.lin:6:21
+  |
+6 |     verbose: Bool = true,
+  |                     ^^^^ use a valued option for other defaults

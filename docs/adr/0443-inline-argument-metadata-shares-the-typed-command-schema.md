@@ -17,6 +17,8 @@ Extended by [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md
 and [0450](0450-reflected-construction-can-prioritize-annotated-fields.md), and
 [0455](0455-canonical-text-preserves-typed-value-spellings.md).
 
+The default and flag validation clauses are partially superseded by [0467](0467-reflected-literal-requirements.md).
+
 ## Context
 
 Field descriptor types express typing and ownership at the command boundary.
