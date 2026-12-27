@@ -1271,6 +1271,104 @@ template impl Arguments where reflect.target: struct {
                         }
                     }
                 }
+                if component.has_annotation("cli", "option", "conflicts") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "option", "conflicts")) && component.annotation_name("cli", "option", "conflicts") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "option", "conflicts"),
+                    )
+                }
+                if component.has_annotation("cli", "option", "requires") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "option", "requires")) && component.annotation_name("cli", "option", "requires") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "option", "requires"),
+                    )
+                    if component.has_annotation("cli", "option", "conflicts") {
+                        component.require(
+                            component.annotation_name("cli", "option", "conflicts") != component.annotation_name("cli", "option", "requires"),
+                            "contradictory CLI field relationships",
+                            "a conflicting argument cannot also be required by this field",
+                            at: component.annotation_name("cli", "option", "requires"),
+                        )
+                    }
+                }
+                if component.has_annotation("cli", "option", "together_with") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "option", "together_with")) && component.annotation_name("cli", "option", "together_with") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "option", "together_with"),
+                    )
+                    if component.has_annotation("cli", "option", "conflicts") {
+                        component.require(
+                            component.annotation_name("cli", "option", "conflicts") != component.annotation_name("cli", "option", "together_with"),
+                            "contradictory CLI field relationships",
+                            "a conflicting argument cannot also be required by this field",
+                            at: component.annotation_name("cli", "option", "together_with"),
+                        )
+                    }
+                }
+                if component.has_annotation("cli", "positional", "conflicts") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "positional", "conflicts")) && component.annotation_name("cli", "positional", "conflicts") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "positional", "conflicts"),
+                    )
+                    component.require(
+                        component.annotation_count("cli", "positional") != 2,
+                        "a grouped positional cannot declare another relationship",
+                        "the two fields already form one all-or-nothing group",
+                        at: component.annotation_name("cli", "positional", "conflicts"),
+                    )
+                }
+                if component.has_annotation("cli", "positional", "requires") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "positional", "requires")) && component.annotation_name("cli", "positional", "requires") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "positional", "requires"),
+                    )
+                    component.require(
+                        component.annotation_count("cli", "positional") != 2,
+                        "a grouped positional cannot declare another relationship",
+                        "the two fields already form one all-or-nothing group",
+                        at: component.annotation_name("cli", "positional", "requires"),
+                    )
+                    if component.has_annotation("cli", "positional", "conflicts") {
+                        component.require(
+                            component.annotation_name("cli", "positional", "conflicts") != component.annotation_name("cli", "positional", "requires"),
+                            "contradictory CLI field relationships",
+                            "a conflicting argument cannot also be required by this field",
+                            at: component.annotation_name("cli", "positional", "requires"),
+                        )
+                    }
+                }
+                if component.has_annotation("cli", "positional", "together_with") {
+                    component.require(
+                        reflect.product.has_field(component.annotation_name("cli", "positional", "together_with")) && component.annotation_name("cli", "positional", "together_with") != component.name,
+                        "CLI relationship must name a different declared field",
+                        "unknown or self-dependent argument",
+                        at: component.annotation_name("cli", "positional", "together_with"),
+                    )
+                    component.require(
+                        component.annotation_count("cli", "positional") != 2,
+                        "a grouped positional cannot declare another relationship",
+                        "the two fields already form one all-or-nothing group",
+                        at: component.annotation_name("cli", "positional", "together_with"),
+                    )
+                    if component.has_annotation("cli", "positional", "conflicts") {
+                        component.require(
+                            component.annotation_name("cli", "positional", "conflicts") != component.annotation_name("cli", "positional", "together_with"),
+                            "contradictory CLI field relationships",
+                            "a conflicting argument cannot also be required by this field",
+                            at: component.annotation_name("cli", "positional", "together_with"),
+                        )
+                    }
+                }
                 inline_relationships(
                     &command,
                     component.name,

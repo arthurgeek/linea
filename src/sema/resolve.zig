@@ -12592,7 +12592,11 @@ const Resolver = struct {
                             var label: std.ArrayList(u8) = .empty;
                             _ = try self.ast.literalText(self.sink.arena, &message, failure.message);
                             _ = try self.ast.literalText(self.sink.arena, &label, failure.label);
-                            try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), message.items, label.items);
+                            if (failure.value != .none) {
+                                try self.sink.addError(.t_derive, self.ast.fileOfExpr(failure.value), self.ast.exprSpan(failure.value), message.items, label.items);
+                            } else {
+                                try self.sink.addError(.t_derive, self.ast.fileOf(failure.field), self.ast.tokenSpan(failure.field), message.items, label.items);
+                            }
                             representable = false;
                             break;
                         },
@@ -15360,17 +15364,40 @@ const Resolver = struct {
             });
             return true;
         }
+        if (product and std.mem.eql(u8, name, "has_field")) {
+            if (context.target_shape != .struct_ or call.args.len != 1 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none) {
+                try self.reportReflection(id, "supply one reflected field name", "a product field lookup needs a name descriptor");
+                return true;
+            }
+            const start = self.reflectionMetadataCount();
+            try self.expr(call.args[0]);
+            const descriptors = context.metadata.items[start..];
+            if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_name))
+            {
+                try self.reportReflection(call.args[0], "write a component name or annotation name", "a product field lookup must be decidable during expansion");
+                return true;
+            }
+            try context.metadata.append(self.gpa, .{
+                .expression = id,
+                .kind = .product_has_field,
+                .annotation = descriptors[0].annotation,
+            });
+            return true;
+        }
         if (component and std.mem.eql(u8, name, "require")) {
-            if (context.target_shape != .struct_ or call.args.len != 3 or self.ast.callMarked(id) or
+            if (context.target_shape != .struct_ or call.args.len < 3 or call.args.len > 4 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
             {
                 try self.reportReflection(id, "write `component.require(condition, message, label)` with two literal strings", "a field requirement needs a static condition and diagnostic text");
                 return true;
             }
-            for (self.ast.callNames(id)) |argument_name| if (argument_name != .none) {
-                try self.reportReflection(id, "pass the field requirement arguments positionally", "a field requirement has no named arguments");
+            for (self.ast.callNames(id), 0..) |argument_name, index| {
+                if (index < 3 and argument_name == .none) continue;
+                if (index == 3 and argument_name != .none and std.mem.eql(u8, self.ast.tokenText(argument_name), "at")) continue;
+                try self.reportReflection(id, "pass the condition, message and label positionally, followed by an optional `at:` selector", "invalid field requirement arguments");
                 return true;
-            };
+            }
             context.component_receiver = true;
             try self.expr(receiver);
             context.component_receiver = false;
@@ -15381,9 +15408,20 @@ const Resolver = struct {
                 try self.reportReflection(call.args[0], "use a condition decided by structural metadata", "a field requirement must be decidable during expansion");
                 return true;
             }
+            var anchor: reflection.AnnotationSelector = .{};
+            if (call.args.len == 4) {
+                try self.expr(call.args[3]);
+                const descriptors = context.metadata.items[end..];
+                if (descriptors.len != 1 or descriptors[0].expression != call.args[3] or descriptors[0].kind != .component_annotation_name) {
+                    try self.reportReflection(call.args[3], "select the annotation argument with `component.annotation_name`", "the diagnostic location must belong to this field");
+                    return true;
+                }
+                anchor = descriptors[0].annotation;
+            }
             try context.metadata.append(self.gpa, .{
                 .expression = id,
                 .kind = .component_requirement,
+                .annotation = anchor,
                 .requirement_start = start,
                 .requirement_end = end,
             });
@@ -15530,7 +15568,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

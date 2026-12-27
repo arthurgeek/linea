@@ -28,9 +28,6 @@ const FieldOptions = struct {
     position: ExprId = .none,
     minimum: ExprId = .none,
     maximum: ExprId = .none,
-    conflicts: ExprId = .none,
-    requires: ExprId = .none,
-    together: ExprId = .none,
     min_inclusive: bool = true,
     max_inclusive: bool = true,
 };
@@ -59,7 +56,6 @@ const Validator = struct {
     subcommand_origin: ?Origin = null,
     valid: bool = true,
     optional_positionals: bool = false,
-    fields: std.StringHashMapUnmanaged(void) = .empty,
 
     fn at(self: *Validator, where: TokenId, message: []const u8, label: []const u8) !void {
         if (self.aggregate) return;
@@ -190,12 +186,8 @@ const Validator = struct {
                 } else if (std.mem.eql(u8, key, "max") or std.mem.eql(u8, key, "max_exclusive")) {
                     try self.setValue(&options.maximum, argument);
                     options.max_inclusive = std.mem.eql(u8, key, "max");
-                } else if (std.mem.eql(u8, key, "conflicts")) {
-                    try self.setValue(&options.conflicts, argument);
-                } else if (std.mem.eql(u8, key, "requires")) {
-                    try self.setValue(&options.requires, argument);
-                } else if (std.mem.eql(u8, key, "together_with")) {
-                    try self.setValue(&options.together, argument);
+                } else if (std.mem.eql(u8, key, "conflicts") or std.mem.eql(u8, key, "requires") or std.mem.eql(u8, key, "together_with")) {
+                    // The structural template checks these names against the product.
                 } else if (std.mem.eql(u8, key, "about")) {
                     _ = try self.text(argument.value);
                 } else if (std.mem.eql(u8, key, "choice")) {
@@ -274,30 +266,6 @@ const Validator = struct {
         }
         if (self.literalOrder(field.default_value, options.maximum)) |order| {
             if (order == .gt or (order == .eq and !options.max_inclusive and self.identicalLiteral(field.default_value, options.maximum))) try self.atValue(field.default_value, "CLI default is outside its maximum", "choose a default in the declared range");
-        }
-    }
-
-    fn validateRelationships(self: *Validator, field: node.Field, options: FieldOptions) !void {
-        var targets: [3]?[]const u8 = @splat(null);
-        for ([_]ExprId{ options.conflicts, options.requires, options.together }, 0..) |value, index| {
-            if (value == .none) continue;
-            const member = if (self.ast.exprTag(value) == .name_ref)
-                self.ast.tokenText(self.ast.exprMain(value))
-            else
-                (try self.text(value)) orelse continue;
-            if (!self.fields.contains(member) or std.mem.eql(u8, member, self.ast.tokenText(field.name))) {
-                try self.atValue(value, "CLI relationship must name a different declared field", "unknown or self-dependent argument");
-            } else targets[index] = member;
-            if (options.position != .none and self.ast.exprTag(options.position) == .array_literal)
-                try self.atValue(value, "a grouped positional cannot declare another relationship", "the two fields already form one all-or-nothing group");
-        }
-        if (targets[0]) |conflict| {
-            for ([_]ExprId{ options.requires, options.together }, targets[1..]) |value, target| {
-                if (target) |member| {
-                    if (std.mem.eql(u8, conflict, member))
-                        try self.atValue(value, "contradictory CLI field relationships", "a conflicting argument cannot also be required by this field");
-                }
-            }
         }
     }
 
@@ -526,9 +494,6 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
     defer arena.deinit();
     var validator: Validator = .{ .ast = ast, .sink = sink, .scratch = arena.allocator() };
     try validator.validateProduct(target);
-    for (ast.declFields(target)) |field| {
-        if (field.name != .none) try validator.fields.put(validator.scratch, ast.tokenText(field.name), {});
-    }
     var subcommand_seen = false;
     for (ast.declFields(target), shapes) |field, shape| {
         const options = try validator.readField(field, shape) orelse continue;
@@ -548,7 +513,6 @@ pub fn validate(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink, target: De
         if (options.consistent_aliases != .none and (options.minimum != .none or options.maximum != .none))
             try validator.atValue(options.consistent_aliases, "consistent choice aliases cannot combine a numerical range", "use fixed aliases or remove the range");
         try validator.validateRange(field, options);
-        try validator.validateRelationships(field, options);
         if (Validator.optionalShape(shape) and field.default_value != .none and !validator.noneDefault(field.default_value))
             try validator.atValue(field.default_value, "an optional CLI field defaults to None", "use a required field with a typed default for another value");
         if (shape == .boolean and (options.kind orelse .option) == .option) {

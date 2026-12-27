@@ -440,7 +440,7 @@ ones most likely to be superseded as the compiler grows.
 | [0428](0428-enum-choices-and-subcommand-records-share-cli-schema.md) | Enum choices and subcommand records share the command schema | Accepted; extends 0414, 0421, 0422, 0423 and 0425; extended by 0429, 0430 and 0431 |
 | [0431](0431-typed-repeated-fields-preserve-command-schema.md) | Typed repeated fields preserve the command schema | Accepted; extends 0414, 0423, 0428 and 0430; refined by 0434 |
 | [0434](0434-named-relationships-keep-structural-field-identities.md) | Named relationships keep structural field identities | Accepted; refines 0431; extended by 0443 |
-| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447, 0450, 0455, 0460 and 0461; partially superseded by 0462 and 0463 |
+| [0443](0443-inline-argument-metadata-shares-the-typed-command-schema.md) | Inline argument metadata shares the typed command schema | Accepted; extends 0414, 0423, 0430 and 0434; extended by 0447, 0450, 0455, 0460 and 0461; partially superseded by 0462, 0463 and 0464 |
 | [0447](0447-deferred-cli-decoding-proves-registered-type-identity.md) | Deferred CLI decoding proves registered type identity | Accepted; extends 0443 and 0255; witness representation superseded by 0456 |
 | [0450](0450-reflected-construction-can-prioritize-annotated-fields.md) | Reflected construction can prioritize annotated fields | Accepted; extends 0142 and 0443; partially superseded by 0462 |
 | [0455](0455-canonical-text-preserves-typed-value-spellings.md) | Canonical text preserves typed value spellings | Accepted; extends 0414 and 0443 |
@@ -448,7 +448,8 @@ ones most likely to be superseded as the compiler grows.
 | [0460](0460-explicit-cli-versions-and-flattened-argument-groups-share-schema.md) | Explicit CLI versions and flattened argument groups share the schema | Accepted; extends 0414 and 0443 |
 | [0461](0461-refinement-expectations-follow-concrete-types.md) | Refinement expectations follow concrete types | Accepted; extends 0414 and 0443 |
 | [0462](0462-site-annotations-name-a-member.md) | Site annotations name a member | Accepted; partially supersedes 0443 and 0450; extended by 0463 |
-| [0463](0463-component-requirements-and-type-heads.md) | Component requirements and type heads | Accepted; extends 0462; partially supersedes 0443 |
+| [0463](0463-component-requirements-and-type-heads.md) | Component requirements and type heads | Accepted; extends 0462; partially supersedes 0443; extended by 0464 |
+| [0464](0464-reflected-product-field-names.md) | Reflected product field names | Accepted; extends 0463; partially supersedes 0443 |
 
 ## Open questions
 

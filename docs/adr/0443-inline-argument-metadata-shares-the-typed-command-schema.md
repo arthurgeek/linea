@@ -5,6 +5,8 @@ The shorthand annotation and empty-member selector clauses are superseded by [04
 The named text and path classifiers and local field rules are revised by
 [0463](0463-component-requirements-and-type-heads.md).
 
+Relationship validation is revised by [0464](0464-reflected-product-field-names.md).
+
 Status: Accepted — 2026-12-21.
 
 Extends [0414](0414-typed-command-fields-share-one-parser.md),

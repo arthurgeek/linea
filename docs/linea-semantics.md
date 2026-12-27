@@ -4064,7 +4064,13 @@ message, label)` evaluates a descriptor condition using the same rules as a
 statically selected branch. The last two arguments are literal strings.
 When the condition is false, the derive fails with [T-Derive] at the field
 name and reports the template's message and label. A satisfied requirement
-expands to unit and has no runtime validation work.
+expands to unit and has no runtime validation work. An optional fourth
+argument, `at: component.annotation_name(...)`, places the diagnostic at
+the selected argument. A component name and an annotation name may be
+compared using `==` or `!=`. In a product component loop,
+`reflect.product.has_field(name)` checks for a field whose declared name
+matches the selected name. The lookup accepts a component name or an
+annotation name and compares the decoded spelling.
 
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor

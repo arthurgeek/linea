@@ -118,6 +118,7 @@ pub const CopiedMetadataExpression = struct {
 /// text belongs to the template, and is decoded only when the condition fails.
 pub const Rejection = struct {
     field: token.TokenId,
+    value: ExprId = .none,
     message: ExprId,
     label: ExprId,
 };
@@ -153,6 +154,7 @@ pub const MetadataPlan = struct {
         component_annotation,
         component_annotation_count,
         component_annotation_name,
+        product_has_field,
         product_has_annotation,
         product_annotation,
         product_annotation_count,
@@ -269,7 +271,7 @@ pub const ErasableUse = struct {
 };
 
 /// What a decidable condition's subexpression evaluates to.
-const Decidable = enum { boolean, integer };
+const Decidable = enum { boolean, integer, name };
 
 /// Whether expansion can evaluate `id` from the descriptors in `metadata`
 /// alone, and to which kind of value: a `Bool` descriptor, an integer one, a
@@ -306,9 +308,10 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
             return switch (kind) {
-                .components_named, .case_has_display, .component_has_default, .component_has_annotation, .product_has_annotation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
+                .components_named, .case_has_display, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
-                .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .product_documentation => null,
+                .component_name, .component_annotation_name => .name,
+                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_documentation, .case_display, .component_default, .component_annotation, .component_requirement, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -323,11 +326,15 @@ fn comparesDescriptor(ast: *const Ast, lhs: ExprId, rhs: ExprId, metadata: []con
     return descriptorKind(ast.withoutGroups(lhs), metadata) != null or descriptorKind(ast.withoutGroups(rhs), metadata) != null;
 }
 
-fn descriptorKind(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan.Kind {
+fn descriptorFor(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan {
     for (metadata) |entry| {
-        if (entry.expression == id) return entry.kind;
+        if (entry.expression == id) return entry;
     }
     return null;
+}
+
+fn descriptorKind(id: ExprId, metadata: []const MetadataPlan) ?MetadataPlan.Kind {
+    return (descriptorFor(id, metadata) orelse return null).kind;
 }
 
 /// A display annotation refers to an existing positional payload by decimal
@@ -579,6 +586,7 @@ const Renderer = struct {
     operations: []Operation,
     bindings: std.ArrayList([]const u8) = .empty,
     binding_index: std.AutoHashMapUnmanaged(BindingKey, u32) = .empty,
+    field_names: std.StringHashMapUnmanaged(void) = .empty,
     /// The identifiers the target and the derive spell, shared by every
     /// member rendered for one derive.
     spelled: *const Spelled,
@@ -606,6 +614,7 @@ const Renderer = struct {
         for (self.member_type_names) |name| if (name.len != 0) self.gpa.free(name);
         self.gpa.free(self.member_type_names);
         self.binding_index.deinit(self.gpa);
+        self.field_names.deinit(self.gpa);
         self.occupied.deinit(self.gpa);
     }
 
@@ -1198,7 +1207,30 @@ const Renderer = struct {
         return self.component_shapes[at];
     }
 
-    fn metadataNumber(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!u64 {
+    /// A descriptor name is either a field's declared spelling or an
+    /// annotation argument written as a name or a string literal.
+    fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
+        const field = try self.componentField(state);
+        if (plan.kind == .component_name or plan.annotation.namespace == .none) return self.ast.tokenText(field.name);
+        const value = annotationValue(self.ast, field.annotations, plan.annotation);
+        if (value == .none) return error.MissingAnnotationValue;
+        if (self.ast.exprTag(value) == .name_ref) return self.ast.tokenText(self.ast.exprMain(value));
+        if (self.ast.exprTag(value) != .str_literal or !try self.ast.literalText(self.gpa, scratch, value)) return error.MissingAnnotationValue;
+        return scratch.items;
+    }
+
+    fn hasField(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!bool {
+        if (self.field_names.count() == 0) {
+            for (self.ast.declFields(self.target)) |field| {
+                if (field.name != .none) try self.field_names.put(self.gpa, self.ast.tokenText(field.name), {});
+            }
+        }
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(self.gpa);
+        return self.field_names.contains(try self.descriptorName(plan, state, &scratch));
+    }
+
+    fn metadataNumber(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!u64 {
         const ast = self.ast;
         return switch (plan.kind) {
             .component_payloadless_enum => @intFromBool(switch ((try self.componentInfo(state)).shape) {
@@ -1215,6 +1247,7 @@ const Renderer = struct {
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
             .component_has_annotation => @intFromBool(annotationPresent(ast, (try self.componentField(state)).annotations, plan.annotation)),
             .component_annotation_count => annotationCount(ast, (try self.componentField(state)).annotations, plan.annotation),
+            .product_has_field => @intFromBool(try self.hasField(plan, state)),
             .product_has_annotation => @intFromBool(annotationPresent(ast, ast.declAnnotationRange(self.target), plan.annotation)),
             .product_annotation_count => annotationCount(ast, ast.declAnnotationRange(self.target), plan.annotation),
             else => error.UnsupportedReflectionTarget,
@@ -1242,6 +1275,7 @@ const Renderer = struct {
                 if (try self.evaluate(args[0], descriptors, state) == 0) {
                     self.rejection.* = .{
                         .field = (try self.componentField(state)).name,
+                        .value = if (plan.annotation.namespace != .none) annotationValue(self.ast, (try self.componentField(state)).annotations, plan.annotation) else .none,
                         .message = args[1],
                         .label = args[2],
                     };
@@ -1266,7 +1300,7 @@ const Renderer = struct {
                 }
             },
             .product_annotation => try self.copiedMetadataExpression(annotationValue(self.ast, self.ast.declAnnotationRange(self.target), plan.annotation), state),
-            .component_has_default, .component_has_annotation, .product_has_annotation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
+            .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => try self.append(if (try self.metadataNumber(plan, state) != 0) "true" else "false"),
             .component_annotation_count, .product_annotation_count => {
                 try self.append("UInt64(");
                 try self.appendOrdinal(@intCast(try self.metadataNumber(plan, state)));
@@ -1295,7 +1329,7 @@ const Renderer = struct {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         switch (kind) {
             .case_has_display => try self.append(if (self.displayExpression(case) != .none) "true" else "false"),
-            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count => return error.UnsupportedReflectionTarget,
+            .product_documentation, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional, .case_display, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count => return error.UnsupportedReflectionTarget,
             .case_name => try self.append(self.caseName(case)),
             .case_lower_name => for (self.caseName(case)) |byte| try self.append(&.{std.ascii.toLower(byte)}),
             .case_documentation => {
@@ -1470,6 +1504,21 @@ const Renderer = struct {
             },
             .eq, .ne, .lt, .le, .gt, .ge => |tag| {
                 const operands = self.ast.binary(id);
+                if (tag == .eq or tag == .ne) {
+                    const left = descriptorFor(self.ast.withoutGroups(operands.lhs), metadata);
+                    if (left) |first| {
+                        if (first.kind == .component_name or first.kind == .component_annotation_name) {
+                            const second = descriptorFor(self.ast.withoutGroups(operands.rhs), metadata).?;
+                            var a: std.ArrayList(u8) = .empty;
+                            defer a.deinit(self.gpa);
+                            var b: std.ArrayList(u8) = .empty;
+                            defer b.deinit(self.gpa);
+                            const lhs = try self.descriptorName(first, state, &a);
+                            const rhs = try self.descriptorName(second, state, &b);
+                            return @intFromBool(std.mem.eql(u8, lhs, rhs) == (tag == .eq));
+                        }
+                    }
+                }
                 const lhs = try self.evaluate(operands.lhs, metadata, state);
                 const rhs = try self.evaluate(operands.rhs, metadata, state);
                 return @intFromBool(switch (tag) {
@@ -1488,7 +1537,7 @@ const Renderer = struct {
                 for (metadata) |plan| {
                     if (plan.expression != id) continue;
                     return switch (plan.kind) {
-                        .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
+                        .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_annotation_count, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => self.metadataNumber(plan, state),
                         .components_named => @intFromBool(self.componentsNamed()),
                         .case_has_display => @intFromBool(self.displayExpression(state.case orelse return error.UnsupportedReflectionTarget) != .none),
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
