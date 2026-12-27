@@ -161,7 +161,8 @@ struct Router[S = (), P: Allocator = mem.SystemAllocator] {
     allocator: P,
     nodes: Vec[Node[P], P],
     handlers: Vec[RegisteredRoute[S, P], P],
-    // `patterns` holds each handler's pattern path as a range of `paths`.
+    // Only captures need the pattern text after registration. An empty
+    // span denotes a literal path, including the root.
     patterns: Vec[Span, P],
     paths: String[P],
     matched: Vec[UInt8, P],
@@ -578,9 +579,14 @@ impl[S, P: Allocator] Router[S, P] {
     // Store `handler` and its pattern path, and return its index. A refused
     // allocation releases `handler`.
     fn add_handler(inout self: Self, path: Str, sink handler: RegisteredRoute[S, P]) -> Result[UInt64, RouteError] where carries(), retains(self: handler) {
-        let span = store_part(&self.paths, path) else |reason| {
-            handler.release()
-            return .Err(.Allocation(reason))
+        let span = if path.find(r"{").is_none() {
+            Span { start = 0, end = 0 }
+        } else {
+            let stored = store_part(&self.paths, path) else |reason| {
+                handler.release()
+                return .Err(.Allocation(reason))
+            }
+            stored
         }
         match &self.patterns.push(span).settled() {
             Ok(_) => {},
@@ -782,10 +788,10 @@ impl[S, P: Allocator] Handler[S, P] for Router[S, P] {
         match copy(walked.found) {
             Route(index) => {
                 let span = copy(self.patterns[index])
-                let pattern = stored_part(self.paths.view(), span)
-                if pattern.find(r"{").is_none() {
+                if span.start == span.end {
                     return self.handlers[index].answer(&state, request, &body)
                 }
+                let pattern = stored_part(self.paths.view(), span)
                 // The values of the request answered last are dropped, and
                 // their storage is kept for these.
                 &self.matched.clear()
