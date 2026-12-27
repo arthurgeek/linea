@@ -20,7 +20,7 @@ struct Options {
     /// update count
     @cli.option(short: "-n", long: "--steps", min: 1)
     steps: UInt64 = 150,
-    @cli.option("--memo")
+    @cli.option(spelling: "--memo")
     memo: Option[String] = .None,
     @cli.option("--api")
     api: String = "https://example.test",
@@ -28,7 +28,7 @@ struct Options {
     rate: Float32 = 0.5,
     @cli.option("--verbose")
     verbose: Bool = false,
-    @cli.positional(["A", "B"])
+    @cli.positional(spelling: ["A", "B"])
     inputs: Option[(Bit, Bit)],
 }
 

@@ -2,9 +2,11 @@ import std.cli
 import std.testing
 
 @derive(Release, cli.Arguments)
-@cli.command(version: "demo 1.2.3")
+@cli.version(text: "demo 1.2.3")
+@cli.about(text: "The schema version fixture")
 struct Options {
-    @cli.positional
+    @cli.positional(spelling: "target")
+    @cli.about(text: "The target identifier")
     target: UInt64,
 }
 
@@ -18,7 +20,7 @@ fn main() -> Result[UInt8, testing.Failure] {
     let words = ["--help"]
     var cursor = cli.ArgCursor.from_slice(words.as_slice())
     defer let help = schema.parse(&cursor).unwrap()
-    testing.assert(match read help { Help(text) => text.view().find("-V, --version").is_some(), _ => false }, "version missing from help")?
+    testing.assert(match read help { Help(text) => text.view().find("-V, --version").is_some() && text.view().find("The schema version fixture").is_some() && text.view().find("The target identifier").is_some(), _ => false }, "version missing from help")?
     let value = ["12"]
     var plain = cli.ArgCursor.from_slice(value.as_slice())
     defer let parsed = schema.parse(&plain).unwrap()

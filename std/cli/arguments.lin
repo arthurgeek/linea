@@ -1187,7 +1187,7 @@ template impl Arguments where reflect.target: struct {
                     at: reflect.product.annotation(cli.command, "about"),
                 )
             }
-            describe_inline_command(&command, about: reflect.product.annotation(about))
+            describe_inline_command(&command, about: reflect.product.annotation(about, "text"))
         } else if reflect.product.has_annotation(cli.command, "about") {
             describe_inline_command(&command, about: reflect.product.annotation(cli.command, "about"))
         } else {
@@ -1202,8 +1202,8 @@ template impl Arguments where reflect.target: struct {
                     at: reflect.product.annotation(cli.command, "version"),
                 )
             }
-            reflect.product.require_text(reflect.product.annotation(version), "CLI version must be nonempty single-line text", "choose a version string", minimum: 1, forbid: "\0\r\n")
-            describe_inline_version(&command, reflect.product.annotation(version))
+            reflect.product.require_text(reflect.product.annotation(version, "text"), "CLI version must be nonempty single-line text", "choose a version string", minimum: 1, forbid: "\0\r\n")
+            describe_inline_version(&command, reflect.product.annotation(version, "text"))
         } else if reflect.product.has_annotation(cli.command, "version") {
             reflect.product.require_text(reflect.product.annotation(cli.command, "version"), "CLI version must be nonempty single-line text", "choose a version string", minimum: 1, forbid: "\0\r\n")
             describe_inline_version(&command, reflect.product.annotation(cli.command, "version"))
@@ -1265,7 +1265,7 @@ template impl Arguments where reflect.target: struct {
                 )
                 if component.has_annotation(option) {
                     component.require(
-                        !component.has_annotation(option, "long") || component.annotation_count(option) == 0,
+                        !component.has_annotation(option, "long") || component.annotation_count(option, "spelling") == 0,
                         "a CLI field declares its long option twice",
                         "choose one spelling",
                     )
@@ -1287,15 +1287,13 @@ template impl Arguments where reflect.target: struct {
                         "use Option for an optional positional",
                         at: component.default,
                     )
-                    if component.has_annotation(positional, "spelling") {
+                    if component.has_annotation(positional, "spelling") && component.annotation_count(positional, "spelling") != 1 {
                         component.require(
-                            component.annotation_count(positional, "spelling") > 0 && component.annotation_count(positional, "spelling") <= 2,
+                            component.annotation_count(positional, "spelling") == 2,
                             "write a positional name as text or an all-or-nothing two-name list",
                             "this positional group has unsupported cardinality",
                             at: component.annotation(positional, "spelling"),
                         )
-                    }
-                    if component.annotation_count(positional) == 2 {
                         component.require(
                             component.optional,
                             "a two-name positional group requires Option[(T, U)]",
@@ -1305,7 +1303,7 @@ template impl Arguments where reflect.target: struct {
                             !component.has_annotation(choice) && !component.has_annotation(positional, "choice") && !component.has_annotation(positional, ["min", "min_exclusive", "max", "max_exclusive"]),
                             "paired positional metadata cannot constrain one component",
                             "put value constraints in the two component types",
-                            at: component.annotation(positional),
+                            at: component.annotation(positional, "spelling"),
                         )
                     }
                 } else if component.optional {
@@ -1480,12 +1478,12 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation(option, "global"),
                     )
                 }
-                if component.annotation_count(choice) != 0 {
+                if component.annotation_count(choice, "enabled") != 0 {
                     component.require(
-                        component.matches_literal(component.annotation(choice), true),
+                        component.matches_literal(component.annotation(choice, "enabled"), true),
                         "CLI choice metadata enables choice validation",
                         "write true or omit this annotation",
-                        at: component.annotation(choice),
+                        at: component.annotation(choice, "enabled"),
                     )
                 }
                 if component.has_annotation(option, "choice") {
@@ -1546,7 +1544,7 @@ template impl Arguments where reflect.target: struct {
                 } else if component.has_annotation(positional, "about") {
                     component.annotation(positional, "about")
                 } else if component.has_annotation(about) {
-                    component.annotation(about)
+                    component.annotation(about, "text")
                 } else {
                     component.documentation
                 }
@@ -1556,18 +1554,18 @@ template impl Arguments where reflect.target: struct {
                     } else {
                         component.require_unique("order", "required CLI positional follows an optional positional", "put required arguments before optional arguments", group: "order", rank: 0, nested: "required CLI positional follows an optional positional in a flattened schema")
                     }
-                    if component.annotation_count(positional) == 0 {
+                    if component.annotation_count(positional, "spelling") == 0 {
                         component.require_unique(component.name, r"positional '{name}' is already declared", "choose a unique CLI positional name", group: "positional", nested: r"flattened CLI positional '{name}' is already declared")
                     } else {
-                        component.require_text(component.annotation(positional), "invalid CLI positional name", "a positional name is nonempty text", minimum: 1, forbid: "\0")
-                        component.require_unique(component.annotation(positional), r"positional '{name}' is already declared", "choose a unique CLI positional name", group: "positional", nested: r"flattened CLI positional '{name}' is already declared")
+                        component.require_text(component.annotation(positional, "spelling"), "invalid CLI positional name", "a positional name is nonempty text", minimum: 1, forbid: "\0")
+                        component.require_unique(component.annotation(positional, "spelling"), r"positional '{name}' is already declared", "choose a unique CLI positional name", group: "positional", nested: r"flattened CLI positional '{name}' is already declared")
                     }
-                    if component.annotation_count(positional) == 2 {
-                        let names: [Str; 2] = component.annotation(positional)
+                    if component.annotation_count(positional, "spelling") == 2 {
+                        let names: [Str; 2] = component.annotation(positional, "spelling")
                         inline_pair[component.Type](&command, names, description)?
                     } else {
-                        let name: Str = if component.annotation_count(positional) == 1 {
-                            component.annotation(positional)
+                        let name: Str = if component.annotation_count(positional, "spelling") == 1 {
+                            component.annotation(positional, "spelling")
                         } else {
                             component.name
                         }
@@ -1608,10 +1606,10 @@ template impl Arguments where reflect.target: struct {
                         component.require_text(component.annotation(option, "long"), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"])
                         component.require_unique(component.annotation(option, "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
                         component.annotation(option, "long")
-                    } else if component.annotation_count(option) == 1 {
-                        component.require_text(component.annotation(option), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"])
-                        component.require_unique(component.annotation(option), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
-                        component.annotation(option)
+                    } else if component.annotation_count(option, "spelling") == 1 {
+                        component.require_text(component.annotation(option, "spelling"), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"])
+                        component.require_unique(component.annotation(option, "spelling"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
+                        component.annotation(option, "spelling")
                     } else {
                         component.require_unique(component.kebab_name, r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared", prefix: "--")
                         "--{component.kebab_name}"
@@ -1762,7 +1760,7 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation_name(positional, "conflicts"),
                     )
                     component.require(
-                        component.annotation_count(positional) != 2,
+                        component.annotation_count(positional, "spelling") != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
                         at: component.annotation_name(positional, "conflicts"),
@@ -1776,7 +1774,7 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation_name(positional, "requires"),
                     )
                     component.require(
-                        component.annotation_count(positional) != 2,
+                        component.annotation_count(positional, "spelling") != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
                         at: component.annotation_name(positional, "requires"),
@@ -1804,7 +1802,7 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation_name(positional, "together_with"),
                     )
                     component.require(
-                        component.annotation_count(positional) != 2,
+                        component.annotation_count(positional, "spelling") != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
                         at: component.annotation_name(positional, "together_with"),
@@ -1905,14 +1903,14 @@ template impl Arguments where reflect.target: struct {
                 } else if component.has_annotation(subcommand) {
                     &matches.inline_command()?
                 } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
-                    if component.has_annotation(positional) && component.annotation_count(positional) == 2 {
-                        let names: [Str; 2] = component.annotation(positional)
+                    if component.has_annotation(positional) && component.annotation_count(positional, "spelling") == 2 {
+                        let names: [Str; 2] = component.annotation(positional, "spelling")
                         &matches.inline_pair(names)?
                     } else if component.boolean && !component.has_annotation(positional) {
                         &matches.inline_flag(component.name)?
                     } else {
-                        let name: Str = if component.annotation_count(positional) == 1 {
-                            component.annotation(positional)
+                        let name: Str = if component.annotation_count(positional, "spelling") == 1 {
+                            component.annotation(positional, "spelling")
                         } else {
                             component.name
                         }
