@@ -15975,6 +15975,17 @@ const Resolver = struct {
                 if (index >= 3 and arg != .none) {
                     const key = self.ast.tokenText(arg);
                     const value = call.args[index];
+                    if (std.mem.eql(u8, key, "span_names") and check.text.span_names == .none) {
+                        const method = reflection.selectedField(self.ast, value, "parameters");
+                        if (context.target_shape != .trait_ or !component or method == null or
+                            self.ast.exprTag(method.?) != .name_ref or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(method.?)), self.ast.tokenText(self.ast.exprMain(receiver))))
+                        {
+                            try self.reportReflection(value, "select this method's parameters", "span names need a method signature");
+                            return true;
+                        }
+                        check.text.span_names = value;
+                        continue;
+                    }
                     if (std.mem.eql(u8, key, "span_name") and check.text.span_name == .none) {
                         const before = self.reflectionMetadataCount();
                         try self.expr(value);
@@ -16045,6 +16056,10 @@ const Resolver = struct {
             }
             if (check.text.final_suffix != .none and !check.text.unique_spans) {
                 try self.reportReflection(check.text.final_suffix, "supply unique_spans", "a final suffix needs unique spans");
+                return true;
+            }
+            if (check.text.span_names != .none and !check.text.unique_spans) {
+                try self.reportReflection(check.text.span_names, "supply unique_spans", "a signature selects a sequence of names");
                 return true;
             }
             if (check.text.span_name != .none and check.text.unique_spans) {

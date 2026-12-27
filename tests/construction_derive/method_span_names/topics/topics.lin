@@ -1,0 +1,26 @@
+@annotation(method)
+pub fn topic(pattern: Str) {
+    let _ = borrow pattern
+}
+
+pub trait Subscription {
+    fn count() -> UInt64
+}
+
+template impl Subscription where reflect.target: trait, reflect.implementation: none {
+    fn count() -> UInt64 {
+        var count: UInt64 = 0
+        for method in reflect.product.components {
+            method.require_text(
+                method.annotation(topic, "pattern"),
+                "topic placeholders must follow the argument order",
+                "name each placeholder after a subscription parameter",
+                unique_spans: ["<", ">"],
+                separated_by: ".",
+                span_names: method.parameters,
+            )
+            count += 1
+        }
+        count
+    }
+}

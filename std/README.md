@@ -1200,10 +1200,11 @@ checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and
 uses `S: json.Schema` for both the canonical name and any input aliases.
 The codec remains responsible for enforcing the published constraints.
 
-For a two-argument `@http.get`, the first argument names the captured
-segment and the second names the query value. The generated client accepts
-a tuple in signature order. The router uses the ordinary parameter decoders
-and OpenAPI describes each parameter independently.
+For a two-argument `@http.get`, the path may capture both names in
+signature order. With only the first name in the path, the second argument
+defaults to a query value. The generated client accepts a tuple in signature
+order. The router uses the ordinary parameter decoders and OpenAPI
+describes each parameter independently.
 
 On `@http.get`, `header: "X-Edition"` or `cookie: "theme"` binds the
 last argument to that field. With two arguments, the first names the

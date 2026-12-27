@@ -162,6 +162,7 @@ pub const MetadataPlan = struct {
         final_suffix: ExprId = .none,
         separator: ExprId = .none,
         span_name: ExprId = .none,
+        span_names: ExprId = .none,
         minimum: ?u32 = null,
         maximum: ?u32 = null,
         element: ?u32 = null,
@@ -1534,9 +1535,15 @@ const Renderer = struct {
         }
     }
 
-    /// Each separated item is plain text or a complete delimited name.
-    /// Names borrow the folded text and share one index for this value.
-    fn uniqueSpans(gpa: std.mem.Allocator, text: []const u8, first: []const u8, last: []const u8, separator: []const u8, suffix: []const u8) RenderError!bool {
+    const ParameterNames = struct {
+        ast: *const Ast,
+        parameters: []const node.Param,
+    };
+
+    /// Each item is plain text or a complete delimited name. An ordered
+    /// prefix of a signature is already unique, so that check needs no map.
+    fn uniqueSpans(gpa: std.mem.Allocator, text: []const u8, first: []const u8, last: []const u8, separator: []const u8, suffix: []const u8, expected: ?ParameterNames) RenderError!bool {
+        var ordinal: usize = 0;
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(gpa);
         var items = std.mem.splitSequence(u8, text, separator);
@@ -1549,9 +1556,12 @@ const Renderer = struct {
                 name = name[0 .. name.len - suffix.len];
             }
             if (name.len == 0 or std.mem.indexOf(u8, name, first) != null or std.mem.indexOf(u8, name, last) != null) return false;
-            if ((try names.getOrPut(gpa, name)).found_existing) return false;
+            if (expected) |signature| {
+                if (ordinal >= signature.parameters.len or !std.mem.eql(u8, name, signature.ast.tokenText(signature.parameters[ordinal].name))) return false;
+                ordinal += 1;
+            } else if ((try names.getOrPut(gpa, name)).found_existing) return false;
         }
-        return true;
+        return expected == null or ordinal != 0;
     }
 
     /// Validate a single nonempty delimited value. With a separator it
@@ -1571,7 +1581,11 @@ const Renderer = struct {
             var suffix: std.ArrayList(u8) = .empty;
             defer suffix.deinit(self.gpa);
             if (plan.text.final_suffix != .none and (!try self.ast.literalText(self.gpa, &suffix, plan.text.final_suffix) or suffix.items.len == 0)) return false;
-            return uniqueSpans(self.gpa, text, first.items, last.items, separator.items, suffix.items);
+            const expected: ?ParameterNames = if (plan.text.span_names != .none)
+                .{ .ast = self.ast, .parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs) }
+            else
+                null;
+            return uniqueSpans(self.gpa, text, first.items, last.items, separator.items, suffix.items, expected);
         }
         const start = std.mem.indexOf(u8, text, first.items) orelse return false;
         const body = start + first.items.len;
@@ -2667,9 +2681,9 @@ pub fn renderMember(
 test "unique spans compare names within separated text and reserve the final suffix" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{ "literal", "a.<one>.<two>", "<one>.<two!>", "a.<one>." }) |text| {
-        try std.testing.expect(try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!"));
+        try std.testing.expect(try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!", null));
     }
     for ([_][]const u8{ "<a>.<a>", "<a>.<a!>", "<a!>.b", "a.<!>", "<>", "<x", "x>", "pre<x>", "<x>post", "<<x>>" }) |text| {
-        try std.testing.expect(!try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!"));
+        try std.testing.expect(!try Renderer.uniqueSpans(gpa, text, "<", ">", ".", "!", null));
     }
 }

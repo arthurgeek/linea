@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+pub trait Catalog {
+    @http.get(path: r"/items/{id}/{size}")
+    fn item(id: UInt64, name: Str) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

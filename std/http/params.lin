@@ -108,7 +108,16 @@ impl ParamValues {
         if self.count() != 1 {
             return .Err(.{ name = "", value = "", problem = .Count(self.count()) })
         }
-        let entry = copy(self.fields[0])
+        self.at(0)
+    }
+
+    // Router captures arrive in segment order. This also avoids searching
+    // for the capture by name after the method signature has been checked.
+    fn at[T: ParamValue](self: Self, index: UInt64) -> Result[T, ParamError] where carries(self) {
+        if index >= self.count() {
+            return .Err(.{ name = "", value = "", problem = .Count(self.count()) })
+        }
+        let entry = copy(self.fields[index])
         read_value(stored_part(self.stored, entry.name), stored_part(self.stored, entry.value))
     }
 

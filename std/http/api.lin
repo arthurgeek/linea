@@ -214,16 +214,15 @@ impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiRe
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
         let _ = borrow body
-        defer let key: A = parameter_input(request, .None)?
         defer let cookie = incoming_cookie(request, self.operation)?
-        defer let filter: B = operation_input(request, self.operation, borrow cookie)?
-        defer let output = (self.handler)(key, filter)
+        defer let inputs: (A, B) = paired_input(request, self.operation, borrow cookie)?
+        defer let output = (self.handler)(inputs.0, inputs.1)
         output.respond(request, self.operation.success.as_status())
     }
 }
 
 pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release](inout router: ServiceRouter, info: OperationInfo, handler: fn(key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, info, handler) {
-    if info.source != .PathQuery && info.source != .PathField {
+    if info.source != .PathQuery && info.source != .PathField && info.source != .PathPair {
         return .Err(.InvalidPattern)
     }
     defer let pattern = fmt.render_owned("GET {info.path}") else |failure| {
@@ -254,6 +253,27 @@ fn incoming_cookie[P: Allocator](request: Request[P], info: OperationInfo) -> Re
         Some(Cookie(name)) => .Ok(request.cookie(name)?),
         _ => .Ok(.None),
     }
+}
+
+fn paired_input[A: ParamValue + Release, B: ParamValue + Release, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[(A, B), Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
+    if info.source == .PathPair {
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        if values.count() != 2 {
+            return .Err(error(request, .BadRequest, "expected two path values"))
+        }
+        defer let first: A = values.at(0) else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        let second: B = values.at(1) else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        return .Ok((first, second))
+    }
+    defer let key: A = parameter_input(request, .None)?
+    let filter: B = operation_input(request, info, borrow *cookie)?
+    .Ok((key, filter))
 }
 
 fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[I, Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
@@ -411,6 +431,7 @@ pub enum InputSource {
     Empty,
     Path,
     PathQuery,
+    PathPair,
     PathBody,
     Query,
     Body,
@@ -420,7 +441,7 @@ pub enum InputSource {
 
 impl InputSource {
     pub fn has_capture(self: Self) -> Bool {
-        self == .Path || self == .PathQuery || self == .PathBody || self == .PathField
+        self == .Path || self == .PathQuery || self == .PathBody || self == .PathField || self == .PathPair
     }
 
     pub fn has_named_parameter(self: Self) -> Bool {
@@ -464,13 +485,16 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
     if !path.starts_with("/") || path.find(" ").is_some() || path.find("?").is_some() || path.find("#").is_some() || path.find("\0").is_some() {
         return .Err(.InvalidPattern)
     }
-    let parsed = parse_pattern(path, mem.system(), single_capture: true)?
+    let parsed = parse_pattern(path, mem.system(), single_capture: info.source != .PathPair)?
     let count = capture_count(parsed.path)
-    if info.source.has_capture() {
-        if count != 1 || path.find(r"...}").is_some() {
-            return .Err(.InvalidPattern)
-        }
-    } else if count != 0 {
+    let expected: UInt64 = if info.source == .PathPair {
+        2
+    } else if info.source.has_capture() {
+        1
+    } else {
+        0
+    }
+    if count != expected || path.find(r"...}").is_some() {
         return .Err(.InvalidPattern)
     }
     if info.field.is_some() {
@@ -590,6 +614,20 @@ pub fn bind_path_field[A: ParamValue + ParamText + Equatable + Release, B: Param
 }
 
 fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    if info.source == .PathPair {
+        let (prefix, rest) = info.path.split_once(r"{") else {
+            return .Err(.InvalidRequest)
+        }
+        let (_, suffix) = rest.split_once(r"}") else {
+            return .Err(.InvalidRequest)
+        }
+        defer let first = path_value(input.0)?
+        defer let second = scalar_target(suffix, input.1)?
+        let target = fmt.render_owned("{prefix}{percent_encoded(first.view())}{second.view()}") else |_| {
+            return .Err(.Allocation)
+        }
+        return .Ok(target)
+    }
     let name = copy(info.query_name) else {
         return .Err(.InvalidRequest)
     }
@@ -600,6 +638,16 @@ fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
 fn path_query_request[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
     defer let target = path_query_target(info, input)?
     ClientRequest.new("GET", "{origin}{target.view()}")
+}
+
+/// Two arguments name either two consecutive captures or a capture and
+/// a query parameter. A dynamic caller can still request a query explicitly.
+pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O](path: Str, second_name: Str, status: SuccessCode) -> ClientMethod[(A, B), O] where carries(path, second_name) {
+    if path.split_once(r"{").unwrap_or(("", "")).1.find(r"{").is_none() {
+        return bind_path_query[A, B, O](path, second_name, status: status)
+    }
+    let info = OperationInfo { method = .Get, success = copy(status), source = .PathPair, path = copy(path), query_name = .None, field = .None, required = true }
+    .{ info = copy(info), validation = validate_operation(info), reverse = path_query_target[A, B], build = path_query_request[A, B] }
 }
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O](path: Str, query_name: Str, status: SuccessCode = SuccessCode(200)) -> ClientMethod[(A, B), O] where carries(path, query_name) {
@@ -744,6 +792,19 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     reject_parts: ["//", "\0"],
                 )
                 method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read")
+            } else if method.has_annotation(get) && method.parameter_count == 2 && !method.has_annotation(get, "header") && !method.has_annotation(get, "cookie") {
+                method.require_text(
+                    method.annotation(get, "path"),
+                    "a GET path must capture the first argument or both arguments in order",
+                    "use complete segments named after the method parameters",
+                    prefix: "/",
+                    forbid: "\0?# ",
+                    unique_spans: [r"{", r"}"],
+                    span_names: method.parameters,
+                    separated_by: "/",
+                    reject_parts: ["//", r"...}"],
+                )
+                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
             } else if method.has_annotation(get) {
                 for parameter in method.parameters {
                     if parameter.ordinal == 0 {
@@ -893,7 +954,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                             query_key = parameter.name
                         }
                     }
-                    bind_path_query[method.Parameter[0], method.Parameter[1], method.Type](method.annotation(get, "path"), query_key, status: SuccessCode(method.annotation(get, "status")))
+                    bind_get_pair[method.Parameter[0], method.Parameter[1], method.Type](method.annotation(get, "path"), query_key, status: SuccessCode(method.annotation(get, "status")))
                 } else if method.has_annotation(get) {
                     bind_get[method.Parameter[0], method.Type](method.annotation(get, "path"), status: SuccessCode(method.annotation(get, "status")))
                 } else if method.has_annotation(query) {
@@ -1118,6 +1179,14 @@ fn query_target[I: ParamValue + ParamText + Equatable + Release](path: Str, name
     .Ok(rendered)
 }
 
+fn path_value[I: ParamValue + ParamText + Equatable + Release](input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    defer let value = canonical_parameter(input)?
+    if value.length() == 0 || value.view() == "." || value.view() == ".." {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(value)
+}
+
 /// Render and escape one captured segment, preserving the static path.
 fn scalar_target[I: ParamValue + ParamText + Equatable + Release](path: Str, input: I) -> Result[String[mem.SystemAllocator], ClientError] {
     let (prefix, rest) = path.split_once(r"{") else {
@@ -1129,10 +1198,7 @@ fn scalar_target[I: ParamValue + ParamText + Equatable + Release](path: Str, inp
     if name.length() == 0 || name.ends_with("...") || !prefix.ends_with("/") || suffix.find(r"{").is_some() {
         return .Err(.InvalidRequest)
     }
-    defer let value = canonical_parameter(input)?
-    if value.length() == 0 || value.view() == "." || value.view() == ".." {
-        return .Err(.InvalidRequest)
-    }
+    defer let value = path_value(input)?
     let rendered = fmt.render_owned("{prefix}{percent_encoded(value.view())}{suffix}") else |_| {
         return .Err(.Allocation)
     }

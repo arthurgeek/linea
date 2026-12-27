@@ -14,6 +14,9 @@ trait Meter {
     @http.query(path: "/scaled")
     fn scaled(inout state: Counter, factor: UInt64) -> UInt64
 
+    @http.get(path: r"/adjusted/{factor}/{offset}")
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
     @http.get(path: "/adjusted", header: "X-Offset")
     fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64
 
@@ -36,6 +39,10 @@ impl Meter for Counting {
 
     fn scaled(inout state: Counter, factor: UInt64) -> UInt64 {
         state.total * factor
+    }
+
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64 {
+        state.total * factor + offset
     }
 
     fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64 {
@@ -81,6 +88,10 @@ fn main() -> UInt8 {
     &adjusted.add_header("X-Offset", "4").unwrap()
     if &adjusted.send_to(&router, &counter).unwrap().text().unwrap() != "15" {
         return 5
+    }
+    defer var combined = exchange.request("GET", "/adjusted/2/3").unwrap()
+    if &combined.send_to(&router, &counter).unwrap().text().unwrap() != "25" {
+        return 6
     }
     defer let spec = openapi.generate[MeterDescribe](title: "Meter", version: "1").unwrap()
     defer let body = spec.json().unwrap()

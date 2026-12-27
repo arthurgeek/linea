@@ -4264,7 +4264,11 @@ Alternatively, `unique_spans` takes a delimiter pair and requires
 single nonempty delimited name. Names must be distinct within the value.
 A `final_suffix` is permitted at the end of the last item's name only.
 The suffix is excluded from the name when testing for emptiness and
-duplicates. `span_name` applies only to `one_span`.
+duplicates. `span_name` applies only to `one_span`. In a method
+template, `unique_spans` also accepts `span_names: method.parameters`.
+The delimited names must then form a nonempty prefix of the signature's
+parameter names, in declaration order. A leading mutable context is
+excluded when the template selects `reflect.parameters: inputs`.
 
 A product template can use `reflect.product.exclude_bounds(marker, key?)`
 to omit its structural component requirements for fields selected by an

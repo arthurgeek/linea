@@ -302,7 +302,7 @@ impl Document {
 
     pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
-        if !transport.source.has_named_parameter() && transport.source != .Path {
+        if !transport.source.has_named_parameter() && transport.source != .Path && transport.source != .PathPair {
             return .Err(.InvalidState)
         }
         defer var bytes = String.new()
@@ -310,7 +310,7 @@ impl Document {
         I.describe_parameter(&encoder, &bytes)?
         &encoder.finish[mem.Oom]()?
         defer let input = json.parse(bytes.view())?
-        if transport.source.has_capture() && transport.source.has_named_parameter() {
+        if transport.source == .PathPair || (transport.source.has_capture() && transport.source.has_named_parameter()) {
             let schemas = input.elements() else {
                 return .Err(.InvalidState)
             }
@@ -518,7 +518,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             let (_, capture) = transport.path.split_once(r"{") else {
                 return .Err(.InvalidState)
             }
-            let (name, _) = capture.split_once(r"}") else {
+            let (name, suffix) = capture.split_once(r"}") else {
                 return .Err(.InvalidState)
             }
             let schema = if transport.source != .Path {
@@ -527,6 +527,15 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
                 borrow operation.input
             }
             parameter_entry(&encoder, &writer, name, "path", true, schema)?
+            if transport.source == .PathPair {
+                let (_, next) = suffix.split_once(r"{") else {
+                    return .Err(.InvalidState)
+                }
+                let (second, _) = next.split_once(r"}") else {
+                    return .Err(.InvalidState)
+                }
+                parameter_entry(&encoder, &writer, second, "path", true, operation.input.at(1).unwrap())?
+            }
         }
         if transport.source.has_named_parameter() {
             let schema = if transport.source.has_capture() {

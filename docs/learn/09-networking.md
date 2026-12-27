@@ -1935,8 +1935,27 @@ The router reads `count` from the path, `bytes` from the query string and
 the method argument. The router checks the `ChunkCount` refinement before
 calling `capacity`. A count of zero gives a 400 response.
 
-A GET with two arguments uses the first for the captured path segment and
-the second for a query parameter named after the argument. For example,
+A GET can capture both arguments from the path. Each capture names its
+argument in signature order. For example, a library can use this contract
+to identify a book by shelf and title.
+
+```linea
+import std.http
+import std.openapi
+
+@derive(http.Api, openapi.Describe)
+pub trait Library {
+    @http.get(path: r"/shelves/{shelf}/entries/{title}")
+    fn entry(shelf: UInt64, title: Str) -> UInt64
+}
+```
+
+The client's `entry.target((UInt64(7), "a/b+c"))` produces
+`/shelves/7/entries/a%2Fb%2Bc`. The router decodes each segment separately.
+The OpenAPI document lists two required path values.
+
+With just the first argument in the path, the second defaults to a query
+parameter named after the argument. For example,
 `fn size(id: UInt64, unit: Option[Str]) -> UInt64` on `/items/{id}/size`
 accepts both `/items/7/size` and `/items/7/size?unit=bytes`. The client's
 `size.target((UInt64(7), Option.None))` omits the query. The OpenAPI
