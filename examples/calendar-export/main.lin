@@ -9,9 +9,12 @@ import std.env
 import std.http
 import std.io
 import std.log
+import std.mem
 import std.net
 import std.testing
 import std.time
+
+use http.RoutesIn
 
 // `Writer` is in the prelude, so `write_days` calls `&body.write_str(text)`
 // without a `use`.
@@ -53,20 +56,23 @@ fn calendar(inout app: App, request: http.Request, inout incoming: http.RequestB
     .Ok(response)
 }
 
-// Register the calendar's route. `calendar` reads its own year to log a
-// refusal before answering it, so it takes the state and the request and is
-// registered with `route_raw`; a handler whose parameters name what it reads
-// is registered with `route`, as `countdown-server` does. `route_raw` hands the
-// handler the `App` its task lends on every request.
-fn routes(inout router: http.Router[App]) -> Result[(), http.RouteError] {
-    &router.route_raw(r"GET /calendar/{year}", calendar)
+alias CalendarHandler = fn(inout app: App, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+
+@derive(http.RoutesIn[App, mem.SystemAllocator])
+struct CalendarService {
+    @http.route(r"GET /calendar/{year}")
+    export_days: CalendarHandler,
+}
+
+fn routed() -> Result[http.Router[App], http.RouteError] {
+    let service = CalendarService { export_days = calendar }
+    service.router_in(mem.system())
 }
 
 // A request built in an arena goes through the router, which records the
 // path value the handler reads.
 test "a year out of range is refused before streaming" {
-    defer var router: http.Router[App] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var late = exchange.request("GET", "/calendar/12000").unwrap()
@@ -80,8 +86,7 @@ test "a year out of range is refused before streaming" {
 // `recorded_body` runs the streamed body into the request's arena, so a test
 // reads the CSV a client would receive.
 test "a year streams one line per day" {
-    defer var router: http.Router[App] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/calendar/2024").unwrap()
@@ -95,8 +100,7 @@ test "a year streams one line per day" {
 }
 
 test "calendar streams both supported year boundaries" {
-    defer var router: http.Router[App] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     var app = quiet()
     for (path, first, last) in [
         ("/calendar/1", "0001-01-01,Monday,1", "0001-12-31,Monday,365\n"),
@@ -121,20 +125,6 @@ fn write_days(year: Year, inout body: http.BodyWriter) -> Result[(), http.Error]
         "{date},{date.weekday().name()},{date.day_of_year()}\n".fmt(&body)?
     }
     .Ok(())
-}
-
-// A router holding the route, or the reason the route was refused. The
-// annotation names what the route takes, `App`. A router that could not be
-// finished is released before the reason is returned.
-fn routed() -> Result[http.Router[App], http.RouteError] {
-    var router: http.Router[App] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
 }
 
 fn main() -> Result[UInt8, Never] {

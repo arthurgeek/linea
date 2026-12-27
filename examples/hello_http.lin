@@ -104,14 +104,23 @@ fn main() -> UInt8 {
     }
 }
 
-// A serving task's router. Registering a route can be refused, so the
-// function answers with the router or with the reason, and releases the
-// router it could not finish.
+alias CheckHandler = fn(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+alias ReplyHandler = http.JsonToJson[fn(message: Message) -> Reply where carries(message), borrows(message)]
+
+@derive(http.Routes)
+struct HelloService {
+    @http.route("GET /health")
+    check: CheckHandler,
+    @http.route("POST /echo")
+    reply: ReplyHandler,
+}
+
 fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    defer var router: http.Router[()] = http.Router.new()
-    &router.route("GET /health", health)?
-    &router.route("POST /echo", http.json_to_json(echo))?
-    .Ok(router)
+    let service = HelloService {
+        check = health,
+        reply = http.json_to_json(echo),
+    }
+    http.Routes.router(service)
 }
 
 fn announce(address: net.Address) {

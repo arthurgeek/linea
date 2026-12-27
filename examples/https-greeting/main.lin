@@ -20,21 +20,17 @@ fn hello(name: http.Path[Str], request: http.Request) -> Result[http.Response, h
     http.text(request, "Hello, {name.value}.\n")
 }
 
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route(r"GET /hello/{name}", hello)
+alias GreetingHandler = fn(name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+@derive(http.Routes)
+struct GreetingService {
+    @http.route(r"GET /hello/{name}")
+    greeting: GreetingHandler,
 }
 
-// Each serving task builds its own router, releasing the one it could not
-// finish.
 fn routed() -> Result[http.Router[()], http.RouteError] {
-    var router: http.Router[()] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
+    let service = GreetingService { greeting = hello }
+    http.Routes.router(service)
 }
 
 // A client that trusts the test root connects over TLS, sends `request`

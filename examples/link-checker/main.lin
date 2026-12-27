@@ -219,11 +219,18 @@ fn check_recorded_site(policy: task.Policy, connections: UInt64) -> Result[(), t
 
 // A site whose guide moved: `/guide` answers, `/old-guide` redirects to it,
 // and anything else is answered 404 by the router.
+alias GuideHandler = fn(inout state: (), request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.Routes)
+struct RecordedSite {
+    @http.route("GET /guide")
+    current: GuideHandler,
+    @http.route("GET /old-guide")
+    previous: GuideHandler,
+}
+
 fn site() -> http.Router[()] {
-    var router = http.Router.new()
-    &router.route_raw("GET /guide", guide).unwrap()
-    &router.route_raw("GET /old-guide", old_guide).unwrap()
-    router
+    http.Routes.router(RecordedSite { current = guide, previous = old_guide }).unwrap()
 }
 
 fn guide[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {

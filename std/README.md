@@ -1161,7 +1161,11 @@ repeated patterns, including captures with different names. Registration
 checks the pattern syntax with the router's existing rules. For a group
 that shares state or uses a caller-supplied allocator, derive
 `http.RoutesIn[S, P]` and call `group.router_in(allocator)`. Both forms
-copy the reusable endpoints into the router.
+copy the reusable endpoints into the router. A `json_to_json` adapter
+can be a field when its transform is copyable. [Hello HTTP](../examples/hello_http.lin)
+uses a stateless group, and [HTTP JSON Echo](../examples/http-json-echo/main.lin)
+uses a shared application state. The [Word Count Server](../examples/word_count_server.lin)
+shows direct registration of one endpoint.
 
 `derive(http.Params)` fills a struct field by field from the values of the
 same names. Use `@http.param(name: "page-size")` to select a different

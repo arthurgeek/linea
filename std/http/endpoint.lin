@@ -76,7 +76,7 @@ impl[I, T] JsonTransform for fn(input: I) -> T where carries(input), borrows(inp
     }
 }
 
-@(opaque, derive(Release))
+@(opaque, copyable, derive(Release))
 struct JsonToJson[F] {
     transform: F,
 }

@@ -9,6 +9,7 @@ import std.env
 import std.http
 import std.io
 import std.log
+import std.mem
 import std.net
 import std.testing
 import std.time
@@ -16,6 +17,7 @@ import std.time
 // `use` brings a trait's operations into scope: `ByteWriter` lets `count_down`
 // call `&body.flush()`. `Writer` is in the prelude, so `&body.write_str(text)`
 // needs no `use`.
+use http.RoutesIn
 use io.ByteWriter
 
 // Only a positive countdown of at most ten seconds reaches the stream.
@@ -48,17 +50,23 @@ fn countdown(inout app: App, path: http.Path[UInt64], request: http.Request) -> 
     http.stream(request, [sink seconds] |inout body| count_down(seconds, &body))
 }
 
-// Register the countdown's route. The router hands `countdown` the `App` its
-// task lends on every request, and reads the path value it asks for.
-fn routes(inout router: http.Router[App]) -> Result[(), http.RouteError] {
-    &router.route(r"GET /countdown/{seconds}", countdown)
+alias TimerHandler = fn(inout app: App, path: http.Path[UInt64], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+@derive(http.RoutesIn[App, mem.SystemAllocator])
+struct CountdownService {
+    @http.route(r"GET /countdown/{seconds}")
+    timer: TimerHandler,
+}
+
+fn routed() -> Result[http.Router[App], http.RouteError] {
+    let service = CountdownService { timer = countdown }
+    service.router_in(mem.system())
 }
 
 // A request built in an arena goes through the router, which records the
 // path value the handler reads.
 test "a count out of range is refused before streaming" {
-    defer var router: http.Router[App] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var long = exchange.request("GET", "/countdown/11").unwrap()
@@ -72,8 +80,7 @@ test "a count out of range is refused before streaming" {
 // `recorded_body` runs the streamed body into the request's arena, so a test
 // reads what a client would receive. A countdown from 1 pauses once.
 test "a countdown ends with liftoff" {
-    defer var router: http.Router[App] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = routed().unwrap()
     var app = quiet()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/countdown/1").unwrap()
@@ -100,20 +107,6 @@ fn count_down(count: CountdownSeconds, inout body: http.BodyWriter) -> Result[()
     }
     &body.write_str("liftoff\n")?
     .Ok(())
-}
-
-// A router holding the route, or the reason the route was refused. The
-// annotation names what the route takes, `App`. A router that could not be
-// finished is released before the reason is returned.
-fn routed() -> Result[http.Router[App], http.RouteError] {
-    var router: http.Router[App] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok(router),
-        Err(error) => {
-            router.release()
-            .Err(error)
-        },
-    }
 }
 
 fn main() -> UInt8 {

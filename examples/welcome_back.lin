@@ -44,13 +44,21 @@ fn hello(name: http.Path[Str], request: http.Request) -> Result[http.Response, h
     .Ok(response)
 }
 
-fn routes(inout router: http.Router[()]) -> Result[(), http.RouteError] {
-    &router.route(r"GET /hello/{name}", hello)
+alias GreetingHandler = fn(name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+@derive(http.Routes)
+struct WelcomeService {
+    @http.route(r"GET /hello/{name}")
+    greeting: GreetingHandler,
+}
+
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    let service = WelcomeService { greeting = hello }
+    http.Routes.router(service)
 }
 
 test "a first visit sets the cookie" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     let response = &sent.send(&router).unwrap()
@@ -60,8 +68,7 @@ test "a first visit sets the cookie" {
 }
 
 test "a returning visitor is counted" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "theme=dark; visits=2").unwrap()
@@ -71,8 +78,7 @@ test "a returning visitor is counted" {
 }
 
 test "a cookie that is not a count starts over" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=lots").unwrap()
@@ -80,8 +86,7 @@ test "a cookie that is not a count starts over" {
 }
 
 test "the count stops at its limit" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/ada").unwrap()
     &sent.add_header("Cookie", "visits=4294967295").unwrap()
@@ -89,8 +94,7 @@ test "the count stops at its limit" {
 }
 
 test "a name with markup is shown as text" {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router).unwrap()
+    defer var router = serving_router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var sent = exchange.request("GET", "/hello/%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E").unwrap()
     http.expect_response(&sent.send(&router), .Ok, body: .Some("<h1>Hello, &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;!</h1><p>Visit 1.</p>"))?
@@ -121,15 +125,6 @@ fn main() -> UInt8 {
             1
         },
     }
-}
-
-// A serving task's router. Registering a route can be refused, so the
-// function answers with the router or with the reason, and releases the
-// router it could not finish.
-fn serving_router() -> Result[http.Router[()], http.RouteError] {
-    defer var router: http.Router[()] = http.Router.new()
-    routes(&router)?
-    .Ok(router)
 }
 
 fn announce(address: net.Address) {

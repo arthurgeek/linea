@@ -334,21 +334,26 @@ fn fetched_from_recording(token: Option[Str], secure: Bool, max_pages: UInt64 = 
 // names the second in its `Link` header, the second names no next page, and
 // both report the rate limit. A request without the recorded token is
 // answered 401, as GitHub answers a bad one.
+alias RecordedHandler = fn(inout state: (), request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.Routes)
+struct RecordedApi {
+    @http.route("GET /repos/linea-lang/linea/issues")
+    issues: RecordedHandler,
+}
+
 fn recorded_api(cycle: Bool = false) -> http.Router[()] {
-    var router = http.Router.new()
-    if cycle {
-        &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues_cycle).unwrap()
+    let handler: RecordedHandler = if cycle {
+        recorded_issues_cycle
     } else {
-        &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues).unwrap()
+        recorded_issues
     }
-    router
+    http.Routes.router(RecordedApi { issues = handler }).unwrap()
 }
 
 // The same server over HTTPS, whose relative Link uses the request origin.
 fn recorded_api_over_tls() -> http.Router[()] {
-    var router = http.Router.new()
-    &router.route_raw("GET /repos/linea-lang/linea/issues", recorded_issues_over_tls).unwrap()
-    router
+    http.Routes.router(RecordedApi { issues = recorded_issues_over_tls }).unwrap()
 }
 
 fn recorded_issues[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
@@ -423,10 +428,14 @@ struct BodyAllocationObservation {
     settled: Bool,
 }
 
+@derive(http.Routes)
+struct AllocationApi {
+    @http.route("GET /issues")
+    issues: RecordedHandler,
+}
+
 fn allocation_router() -> http.Router[()] {
-    var router = http.Router.new()
-    &router.route_raw("GET /issues", allocation_response).unwrap()
-    router
+    http.Routes.router(AllocationApi { issues = allocation_response }).unwrap()
 }
 
 fn allocation_response[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {

@@ -893,14 +893,32 @@ fn limits() -> http.Limits {
 
 `main` budgets its descriptors, opens the system-thread database owner, and
 serves the loopback port through HTTP fibers. Each worker builds its own router
-and lends it a `Ctx` holding a restricted database client:
+and lends it a `Ctx` holding a restricted database client. The route group
+declares the three patterns and the callable types. `http.RoutesIn` builds
+the router for that state and allocator:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
-fn routes(inout router: http.Router[Ctx]) -> Result[(), http.RouteError] {
-    &router.route("GET /", home)?
-    &router.route("GET /favicon.ico", favicon)?
-    &router.route("POST /sign", sign)
+alias PageHandler = fn(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+alias SignatureHandler = fn(inout ctx: Ctx, form: http.Form[Signature], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+@derive(http.RoutesIn[Ctx, mem.SystemAllocator])
+struct GuestBookService {
+    @http.route("GET /")
+    page_route: PageHandler,
+    @http.route("GET /favicon.ico")
+    icon_route: PageHandler,
+    @http.route("POST /sign")
+    signature: SignatureHandler,
+}
+
+fn routed() -> Result[http.Router[Ctx], http.RouteError] {
+    let service = GuestBookService {
+        page_route = home,
+        icon_route = favicon,
+        signature = sign,
+    }
+    service.router_in(mem.system())
 }
 ```
 
@@ -914,15 +932,11 @@ client while leaving the server's store alive:
 // route releases both router and client, leaving the server's Store intact.
 fn start(client: store.Client) -> Result[(Ctx, http.Router[Ctx]), http.RouteError] where carries(.Ok: client) {
     let ctx = Ctx { book = copy(client), proxy_trust = proxy_trust() }
-    var router: http.Router[Ctx] = http.Router.new()
-    match routes(&router) {
-        Ok(_) => .Ok((ctx, router)),
-        Err(error) => {
-            router.release()
-            ctx.release()
-            .Err(error)
-        },
+    let router = routed() else |error| {
+        ctx.release()
+        return .Err(error)
     }
+    .Ok((ctx, router))
 }
 ```
 

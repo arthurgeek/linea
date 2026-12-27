@@ -1830,8 +1830,33 @@ fn serving_router() -> Result[http.Router[()], http.RouteError] {
 }
 ```
 
-[Hello HTTP](../../examples/hello_http.lin) uses `json_to_json` for a reply
-that borrows the decoded input. In tests, `&sent.send(&router)`
+[Hello HTTP](../../examples/hello_http.lin) uses `@derive(http.Routes)` to
+build a stateless router from its two annotated fields. The echo field holds
+a `json_to_json` adapter whose reply borrows the decoded input.
+
+<!-- guide: excerpt examples/hello_http.lin -->
+```linea
+alias CheckHandler = fn(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+alias ReplyHandler = http.JsonToJson[fn(message: Message) -> Reply where carries(message), borrows(message)]
+
+@derive(http.Routes)
+struct HelloService {
+    @http.route("GET /health")
+    check: CheckHandler,
+    @http.route("POST /echo")
+    reply: ReplyHandler,
+}
+
+fn serving_router() -> Result[http.Router[()], http.RouteError] {
+    let service = HelloService {
+        check = health,
+        reply = http.json_to_json(echo),
+    }
+    http.Routes.router(service)
+}
+```
+
+In tests, `&sent.send(&router)`
 sends to a stateless router; use `send_to` when the test lends application state.
 `http.expect_response` checks the returned response's status and can check
 its text body and content type. `http.expect_handler_error` checks a handler's
