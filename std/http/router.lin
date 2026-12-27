@@ -186,10 +186,12 @@ template impl Routes where
         match read self {
             reflect.case => {
                 for endpoint in reflect.components {
-                    endpoint.require(
-                        endpoint.annotation_count(route, "pattern") == 1,
-                        "a route needs one pattern",
-                        "write @http.route with a method and path",
+                    endpoint.require_text(
+                        endpoint.annotation(route, "pattern"),
+                        "invalid route pattern",
+                        "use an optional supported method and an absolute path with a final remainder only",
+                        prefix: route_prefixes,
+                        reject_parts: ["//", r"{}", r"{...}", r"...}/"],
                     )
                     endpoint.require_unique(
                         endpoint.annotation(route, "pattern"),
@@ -221,10 +223,12 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
         match read self {
             reflect.case => {
                 for endpoint in reflect.components {
-                    endpoint.require(
-                        endpoint.annotation_count(route, "pattern") == 1,
-                        "a route needs one pattern",
-                        "write @http.route with a method and path",
+                    endpoint.require_text(
+                        endpoint.annotation(route, "pattern"),
+                        "invalid route pattern",
+                        "use an optional supported method and an absolute path with a final remainder only",
+                        prefix: route_prefixes,
+                        reject_parts: ["//", r"{}", r"{...}", r"...}/"],
                     )
                     endpoint.require_unique(
                         endpoint.annotation(route, "pattern"),

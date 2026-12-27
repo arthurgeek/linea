@@ -670,6 +670,18 @@ fn ordinalIndex(ordinal: anytype) usize {
     return @intFromEnum(ordinal);
 }
 
+pub fn validPrefixes(memo: *const constfold.Memo, value: constfold.Value) bool {
+    if (value == .string) return value.string.len != 0;
+    if (value != .aggregate) return false;
+    const list = memo.pool.get(value.aggregate);
+    if (list != .array or list.array.len == 0) return false;
+    for (list.array) |item| {
+        const prefix = memo.pool.get(item);
+        if (prefix != .string or prefix.string.len == 0) return false;
+    }
+    return true;
+}
+
 const Renderer = struct {
     gpa: std.mem.Allocator,
     ast: *const Ast,
@@ -1478,8 +1490,18 @@ const Renderer = struct {
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.gpa);
         if (plan.text.prefix != .none) {
-            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.prefix) or !std.mem.startsWith(u8, text, scratch.items)) return false;
-            scratch.clearRetainingCapacity();
+            const prefixes = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.prefix);
+            if (prefixes == .string) {
+                if (!std.mem.startsWith(u8, text, prefixes.string)) return false;
+            } else {
+                if (prefixes != .aggregate) return false;
+                const list = self.folded.pool.get(prefixes.aggregate);
+                if (list != .array) return false;
+                for (list.array) |item| {
+                    const prefix = self.folded.pool.get(item);
+                    if (prefix == .string and std.mem.startsWith(u8, text, prefix.string)) break;
+                } else return false;
+            }
         }
         if (plan.text.forbid != .none) {
             if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
@@ -1503,7 +1525,15 @@ const Renderer = struct {
     fn requireText(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const range = if (plan.product) self.ast.declAnnotationRange(self.target) else (try self.componentField(state)).annotations;
         const value = try self.observe(range, plan.annotation, true);
-        if (value == .none) return error.MissingAnnotationValue;
+        if (value == .none) {
+            const args = self.ast.call(plan.expression).args;
+            self.rejection.* = .{
+                .field = if (plan.product) self.ast.declName(self.target) else (try self.componentField(state)).name,
+                .message = args[1],
+                .label = args[2],
+            };
+            return error.ComponentRequirementFailed;
+        }
         const values = if (self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
         for (values) |entry| {
             const item = if (plan.text.element) |index| selected: {

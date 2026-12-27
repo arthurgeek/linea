@@ -1162,8 +1162,10 @@ A stateless route group can derive `http.Routes` on a struct of copyable
 endpoints. Annotate each field with its pattern, for example
 `@http.route("GET /health")`. Calling `group.router()` builds the ordinary
 router and returns a `RouteError` on failed registration. The derive catches
-repeated patterns, including captures with different names. Registration
-checks the pattern syntax with the router's existing rules. For a group
+repeated patterns, including captures with different names. Derived groups
+also check the method and absolute path prefix against `http.route_prefixes`
+and reject empty segments and misplaced remainder captures. Registration
+checks the complete pattern with the router's existing rules. For a group
 that shares state or uses a caller-supplied allocator, derive
 `http.RoutesIn[S, P]` and call `group.router_in(allocator)`. Both forms
 copy the reusable endpoints into the router. A `json_to_json` adapter

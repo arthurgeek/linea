@@ -15676,8 +15676,20 @@ const Resolver = struct {
                 if (index >= 3 and arg != .none) {
                     const key = self.ast.tokenText(arg);
                     const value = call.args[index];
+                    if (std.mem.eql(u8, key, "prefix") and check.text.prefix == .none) {
+                        // A library can supply one prefix or a constant list of
+                        // alternatives shared with its ordinary implementation.
+                        try self.expr(value);
+                        const folded = try constfold.foldConstant(self.gpa, self.ast, self.nameSites(), &self.folded, value);
+                        if (!reflection.validPrefixes(&self.folded, folded)) {
+                            try self.reportReflection(value, "supply nonempty constant text or a nonempty array of such strings", "invalid prefix restriction");
+                            return true;
+                        }
+                        check.text.prefix = value;
+                        continue;
+                    }
                     if (self.ast.exprTag(value) == .str_literal) {
-                        const slot = if (std.mem.eql(u8, key, "prefix")) &check.text.prefix else if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else null;
+                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else null;
                         if (slot != null and slot.?.* == .none) {
                             slot.?.* = value;
                             continue;

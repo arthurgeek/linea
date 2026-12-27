@@ -62,6 +62,11 @@ struct Pattern {
     path: Str,
 }
 
+// A route can omit its method. Otherwise the method and the leading slash
+// form one prefix. Check the derived groups' table against the ordinary
+// parser so dynamic registration still needs only one method lookup.
+pub let route_prefixes: [Str; 8] = ["/", "GET /", "HEAD /", "POST /", "PUT /", "PATCH /", "DELETE /", "OPTIONS /"]
+
 // Read `[METHOD ]PATH`. The method is one `Method` names other than `Other`.
 // Every segment of the path is a literal holding no brace, `{name}` or
 // `{name...}`, and only the last may be `{name...}`. Only the last segment
@@ -85,6 +90,14 @@ fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, Ro
     let checked = check_segments(path, allocator)
     checked?
     .Ok(.{ method = copy(parts.method), path })
+}
+
+test "each derived route prefix admits the same method in the router" {
+    for prefix in route_prefixes {
+        let pattern = parse_pattern(prefix, mem.system())
+        testing.assert_eq(pattern.is_ok(), true, prefix)?
+    }
+    .Ok(())
 }
 
 test "a pattern splits into its method and path" {

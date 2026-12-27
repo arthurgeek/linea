@@ -4165,8 +4165,11 @@ field that declares each link.
 The product itself may use `reflect.product.require` with a product
 annotation as the diagnostic anchor. Both the product and a component may
 use `require_text(value, message, label)` on an annotation argument.
-Optional literal restrictions specify a prefix, minimum or maximum scalar
-count, forbidden bytes, rejected spellings and tuple element projection.
+An absent value fails this requirement at the field or product name.
+A prefix restriction accepts a nonempty constant string or an array of
+nonempty constant strings. The selected value must start with at least one
+listed prefix. Optional literal restrictions specify minimum or maximum
+scalar count, forbidden bytes, rejected spellings and tuple element projection.
 `reject_parts` rejects any listed substring. `one_span` takes a pair of
 nonempty literal delimiters and requires exactly one nonempty span without
 stray or nested delimiters. With `separated_by` the span must be a whole
