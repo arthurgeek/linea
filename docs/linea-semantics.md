@@ -4141,11 +4141,18 @@ keys in nondecreasing rank order. No runtime name set is constructed.
 `reflect.product.has_field(name, without: marker)` admits a field only if
 it lacks that annotation. With `via: marker, key: "name"` it instead tests
 whether the named argument on that field refers back to the current field.
+Each marker or key selector also accepts a nonempty array of alternatives.
+An exclusion rejects any matching marker. A reverse lookup succeeds for
+any matching marker and key. It does not consume the other field's metadata.
 The product itself may use `reflect.product.require` with a product
 annotation as the diagnostic anchor. Both the product and a component may
 use `require_text(value, message, label)` on an annotation argument.
 Optional literal restrictions specify a prefix, minimum or maximum scalar
 count, forbidden bytes, rejected spellings and tuple element projection.
+`reject_parts` rejects any listed substring. `one_span` takes a pair of
+nonempty literal delimiters and requires exactly one nonempty span without
+stray or nested delimiters. With `separated_by` the span must be a whole
+item in the separated text, and its contents cannot include the separator.
 
 A product template can use `reflect.product.exclude_bounds(marker, key?)`
 to omit its structural component requirements for fields selected by an

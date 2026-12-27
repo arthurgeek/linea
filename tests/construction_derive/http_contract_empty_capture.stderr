@@ -1,0 +1,5 @@
+error[T-Derive]: a GET operation needs one path parameter
+  --> tests/construction_derive/http_contract_empty_capture.lin:29:21
+   |
+29 |     @http.get(path: r"/sizes/{}")
+   |                     ^^^^^^^^^^^^ use an absolute path with one complete named segment

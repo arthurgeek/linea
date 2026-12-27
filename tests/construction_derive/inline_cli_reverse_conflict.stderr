@@ -2,4 +2,4 @@ error[T-Derive]: contradictory CLI field relationships
  --> tests/construction_derive/inline_cli_reverse_conflict.lin:7:27
   |
 7 |     @cli.option(requires: first)
-  |                           ^^^^^ the referenced argument conflicts with this field
+  |                           ^^^^^ the referenced argument declares an incompatible relationship

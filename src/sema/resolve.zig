@@ -10036,9 +10036,8 @@ const Resolver = struct {
         }
     }
 
-    /// Variant display annotations are consumed only by the standard
-    /// structural Display implementation. Their holes are payload ordinals,
-    /// not unrestricted expressions in declaration scope.
+    /// An interpolated variant annotation refers to payload ordinals.
+    /// Its placeholders are structural references, independent of scope.
     fn checkCaseInterpolation(self: *Resolver, variant: node.Variant) !void {
         for (self.ast.siteAnnotations(variant.annotations)) |site| {
             const declaration = self.annotation_ids.get(site.namespace) orelse continue;
@@ -15388,6 +15387,16 @@ const Resolver = struct {
         return literal;
     }
 
+    fn delimiterPair(self: *const Resolver, value: ExprId) bool {
+        if (self.ast.exprTag(value) != .array_literal) return false;
+        const parts = self.ast.call(value).args;
+        if (parts.len != 2) return false;
+        for (parts) |part| {
+            if (self.ast.exprTag(part) != .str_literal or self.ast.tokenText(self.ast.exprMain(part)).len <= 2) return false;
+        }
+        return true;
+    }
+
     fn reflectionAnnotation(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const context = validation.reflection;
@@ -15439,20 +15448,35 @@ const Resolver = struct {
                 try self.reportReflection(call.args[0], "write a component name or annotation name", "a product field lookup must be decidable during expansion");
                 return true;
             }
-            var check: MetadataPlan = .{ .expression = id, .kind = .product_has_field, .annotation = descriptors[0].annotation };
+            const check: MetadataPlan = .{ .expression = id, .kind = .product_has_field, .annotation = descriptors[0].annotation };
             if (call.args.len > 1) {
                 const mode = if (names[1] == .none) "" else self.ast.tokenText(names[1]);
+                const markers = reflection.selectorList(self.ast, call.args, 1);
+                if (markers.len == 0) {
+                    try self.reportReflection(call.args[1], "supply at least one annotation", "empty field lookup filter");
+                    return true;
+                }
                 if (std.mem.eql(u8, mode, "via") and call.args.len == 3 and names[2] != .none and std.mem.eql(u8, self.ast.tokenText(names[2]), "key")) {
-                    check.other.key = self.annotationSelectorToken(call.args[2]) orelse {
-                        try self.reportReflection(call.args[2], "write a literal identifier", "a reverse reference needs an annotation key");
+                    const keys = reflection.selectorList(self.ast, call.args, 2);
+                    if (keys.len == 0) {
+                        try self.reportReflection(call.args[2], "supply at least one key", "empty reverse reference");
                         return true;
-                    };
+                    }
+                    for (keys) |key| {
+                        if (self.annotationSelectorToken(key) == null) {
+                            try self.reportReflection(key, "write a literal identifier", "a reverse reference needs an annotation key");
+                            return true;
+                        }
+                    }
                 } else if (!std.mem.eql(u8, mode, "without") or call.args.len != 2) {
                     try self.reportReflection(id, "use without: annotation or via: annotation, key: name", "invalid field lookup filter");
                     return true;
                 }
-                check.other.declaration = try self.annotationDeclaration(call.args[1]);
-                if (check.other.declaration == .none) return true;
+                for (markers) |marker| {
+                    const declaration = try self.annotationDeclaration(marker);
+                    if (declaration == .none) return true;
+                    try self.annotation_ids.put(self.gpa, self.ast.exprMain(marker), declaration);
+                }
             }
             try context.metadata.append(self.gpa, check);
             return true;
@@ -15532,10 +15556,7 @@ const Resolver = struct {
                         check.uniqueness.prefix = value;
                         continue;
                     } else if (std.mem.eql(u8, key, "delimiters") and check.uniqueness.delimiters == .none and self.ast.exprTag(value) == .array_literal) {
-                        const parts = self.ast.call(value).args;
-                        if (parts.len == 2 and self.ast.exprTag(parts[0]) == .str_literal and self.ast.exprTag(parts[1]) == .str_literal and
-                            self.ast.tokenText(self.ast.exprMain(parts[0])).len > 2 and self.ast.tokenText(self.ast.exprMain(parts[1])).len > 2)
-                        {
+                        if (self.delimiterPair(value)) {
                             check.uniqueness.delimiters = value;
                             continue;
                         }
@@ -15601,7 +15622,7 @@ const Resolver = struct {
                     const key = self.ast.tokenText(arg);
                     const value = call.args[index];
                     if (self.ast.exprTag(value) == .str_literal) {
-                        const slot = if (std.mem.eql(u8, key, "prefix")) &check.text.prefix else if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else null;
+                        const slot = if (std.mem.eql(u8, key, "prefix")) &check.text.prefix else if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else null;
                         if (slot != null and slot.?.* == .none) {
                             slot.?.* = value;
                             continue;
@@ -15614,18 +15635,31 @@ const Resolver = struct {
                                 continue;
                             }
                         }
-                    } else if (std.mem.eql(u8, key, "reject") and check.text.reject == .none and self.ast.exprTag(value) == .array_literal) {
+                    } else if (self.ast.exprTag(value) == .array_literal) {
+                        if (std.mem.eql(u8, key, "one_span") and check.text.span == .none and self.delimiterPair(value)) {
+                            check.text.span = value;
+                            continue;
+                        }
+                        const slot = if (std.mem.eql(u8, key, "reject")) &check.text.reject else if (std.mem.eql(u8, key, "reject_parts")) &check.text.reject_parts else null;
+                        if (slot == null or slot.?.* != .none) {
+                            try self.reportReflection(value, "supply a delimiter pair or a list of rejected strings", "invalid text restriction");
+                            return true;
+                        }
                         for (self.ast.call(value).args) |literal| {
                             if (self.ast.exprTag(literal) != .str_literal) {
                                 try self.reportReflection(literal, "list literal strings", "a rejected spelling is a string");
                                 return true;
                             }
                         }
-                        check.text.reject = value;
+                        slot.?.* = value;
                         continue;
                     }
                 }
                 try self.reportReflection(call.args[index], "supply text or length restrictions once", "invalid text restriction");
+                return true;
+            }
+            if (check.text.separator != .none and check.text.span == .none) {
+                try self.reportReflection(check.text.separator, "supply a pair of delimiters", "a separator needs a delimited span");
                 return true;
             }
             if (component) {

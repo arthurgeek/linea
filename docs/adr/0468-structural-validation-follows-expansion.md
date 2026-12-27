@@ -64,6 +64,12 @@ A product template may exclude matching components from its structural
 bounds. The compiler still checks the generated expressions and their
 ownership contracts. No annotation grants authority or waives a type check.
 
+A template can look up a structural field with alternative marker and key
+selectors. A reverse lookup only inspects that field. It leaves consumption
+to the field's own expansion. Text requirements can select one delimited
+span and restrict its boundaries or reject particular substrings. The
+library specifies these rules and their diagnostic text.
+
 ## Consequences
 
 The CLI library controls the static naming and relationship checks.

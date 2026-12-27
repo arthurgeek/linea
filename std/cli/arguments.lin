@@ -1688,7 +1688,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "conflicts"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "conflicts"), without: subcommand) && component.annotation_name(option, "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "conflicts"), without: [flatten, subcommand]) && component.annotation_name(option, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(option, "conflicts"),
@@ -1696,15 +1696,15 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "requires"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "requires"), without: subcommand) && component.annotation_name(option, "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "requires"), without: [flatten, subcommand]) && component.annotation_name(option, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(option, "requires"),
                     )
                     component.require(
-                        !reflect.product.has_field(component.annotation_name(option, "requires"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(option, "requires"), via: positional, key: "conflicts"),
+                        !reflect.product.has_field(component.annotation_name(option, "requires"), via: [option, positional], key: ["conflicts", "together_with"]),
                         "contradictory CLI field relationships",
-                        "the referenced argument conflicts with this field",
+                        "the referenced argument declares an incompatible relationship",
                         at: component.annotation_name(option, "requires"),
                     )
                     if component.has_annotation(option, "conflicts") {
@@ -1718,15 +1718,15 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "together_with"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "together_with"), without: subcommand) && component.annotation_name(option, "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "together_with"), without: [flatten, subcommand]) && component.annotation_name(option, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(option, "together_with"),
                     )
                     component.require(
-                        !reflect.product.has_field(component.annotation_name(option, "together_with"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(option, "together_with"), via: positional, key: "conflicts"),
+                        !reflect.product.has_field(component.annotation_name(option, "together_with"), via: [option, positional], key: ["conflicts", "requires"]),
                         "contradictory CLI field relationships",
-                        "the referenced argument conflicts with this field",
+                        "the referenced argument declares an incompatible relationship",
                         at: component.annotation_name(option, "together_with"),
                     )
                     if component.has_annotation(option, "conflicts") {
@@ -1737,10 +1737,18 @@ template impl Arguments where reflect.target: struct {
                             at: component.annotation_name(option, "together_with"),
                         )
                     }
+                    if component.has_annotation(option, "requires") {
+                        component.require(
+                            component.annotation_name(option, "requires") != component.annotation_name(option, "together_with"),
+                            "contradictory CLI field relationships",
+                            "use one relationship per pair of fields",
+                            at: component.annotation_name(option, "together_with"),
+                        )
+                    }
                 }
                 if component.has_annotation(positional, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "conflicts"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "conflicts"), without: subcommand) && component.annotation_name(positional, "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "conflicts"), without: [flatten, subcommand]) && component.annotation_name(positional, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "conflicts"),
@@ -1754,7 +1762,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(positional, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "requires"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "requires"), without: subcommand) && component.annotation_name(positional, "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "requires"), without: [flatten, subcommand]) && component.annotation_name(positional, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "requires"),
@@ -1766,9 +1774,9 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation_name(positional, "requires"),
                     )
                     component.require(
-                        !reflect.product.has_field(component.annotation_name(positional, "requires"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(positional, "requires"), via: positional, key: "conflicts"),
+                        !reflect.product.has_field(component.annotation_name(positional, "requires"), via: [option, positional], key: ["conflicts", "together_with"]),
                         "contradictory CLI field relationships",
-                        "the referenced argument conflicts with this field",
+                        "the referenced argument declares an incompatible relationship",
                         at: component.annotation_name(positional, "requires"),
                     )
                     if component.has_annotation(positional, "conflicts") {
@@ -1782,7 +1790,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(positional, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "together_with"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "together_with"), without: subcommand) && component.annotation_name(positional, "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "together_with"), without: [flatten, subcommand]) && component.annotation_name(positional, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "together_with"),
@@ -1794,9 +1802,9 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation_name(positional, "together_with"),
                     )
                     component.require(
-                        !reflect.product.has_field(component.annotation_name(positional, "together_with"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(positional, "together_with"), via: positional, key: "conflicts"),
+                        !reflect.product.has_field(component.annotation_name(positional, "together_with"), via: [option, positional], key: ["conflicts", "requires"]),
                         "contradictory CLI field relationships",
-                        "the referenced argument conflicts with this field",
+                        "the referenced argument declares an incompatible relationship",
                         at: component.annotation_name(positional, "together_with"),
                     )
                     if component.has_annotation(positional, "conflicts") {
@@ -1804,6 +1812,14 @@ template impl Arguments where reflect.target: struct {
                             component.annotation_name(positional, "conflicts") != component.annotation_name(positional, "together_with"),
                             "contradictory CLI field relationships",
                             "a conflicting argument cannot also be required by this field",
+                            at: component.annotation_name(positional, "together_with"),
+                        )
+                    }
+                    if component.has_annotation(positional, "requires") {
+                        component.require(
+                            component.annotation_name(positional, "requires") != component.annotation_name(positional, "together_with"),
+                            "contradictory CLI field relationships",
+                            "use one relationship per pair of fields",
                             at: component.annotation_name(positional, "together_with"),
                         )
                     }

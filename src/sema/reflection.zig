@@ -154,6 +154,9 @@ pub const MetadataPlan = struct {
         prefix: ExprId = .none,
         forbid: ExprId = .none,
         reject: ExprId = .none,
+        reject_parts: ExprId = .none,
+        span: ExprId = .none,
+        separator: ExprId = .none,
         minimum: ?u32 = null,
         maximum: ?u32 = null,
         element: ?u32 = null,
@@ -203,6 +206,12 @@ pub const MetadataPlan = struct {
         component_optional,
     };
 };
+
+/// A selector may be one declaration or a nonempty list of alternatives.
+pub fn selectorList(ast: *const Ast, args: []const ExprId, index: usize) []const ExprId {
+    const expression = args[index];
+    return if (ast.exprTag(expression) == .array_literal) ast.call(expression).args else args[index..][0..1];
+}
 
 pub fn selectorText(ast: *const Ast, literal: token.TokenId) []const u8 {
     if (literal == .none) return "";
@@ -1339,16 +1348,34 @@ const Renderer = struct {
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.gpa);
         const target = self.field_names.get(try self.descriptorName(plan, state, &scratch)) orelse return false;
-        if (plan.other.declaration == .none) return true;
-        if (plan.other.key == .none) return findAnnotation(self.ast, self.annotation_ids, target.annotations, plan.other) == null;
-        // A reverse lookup inspects a structural name on the other field.
-        // Its own expansion must still consume the referenced metadata.
-        const reverse = annotationValue(self.ast, self.annotation_ids, target.annotations, plan.other);
-        if (reverse == .none) return false;
+        const args = self.ast.call(plan.expression).args;
+        if (args.len == 1) return true;
+        const reverse_lookup = args.len == 3;
+        for (selectorList(self.ast, args, 1)) |marker| {
+            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+            const selector: AnnotationSelector = .{ .declaration = declaration };
+            if (!reverse_lookup) {
+                if (findAnnotation(self.ast, self.annotation_ids, target.annotations, selector) != null) return false;
+                continue;
+            }
+            // A reverse lookup inspects a structural name on the other field.
+            // Its own expansion must still consume the referenced metadata.
+            for (selectorList(self.ast, args, 2)) |key| {
+                const reverse = annotationValue(self.ast, self.annotation_ids, target.annotations, .{
+                    .declaration = declaration,
+                    .key = self.ast.exprMain(key),
+                });
+                if (reverse != .none and try self.refersToCurrentField(reverse, state, &scratch)) return true;
+            }
+        }
+        return !reverse_lookup;
+    }
+
+    fn refersToCurrentField(self: *Renderer, reverse: ExprId, state: RenderState, scratch: *std.ArrayList(u8)) RenderError!bool {
         const current = self.ast.tokenText((try self.componentField(state)).name);
         if (self.ast.exprTag(reverse) == .name_ref) return std.mem.eql(u8, current, self.ast.tokenText(self.ast.exprMain(reverse)));
         scratch.clearRetainingCapacity();
-        return self.ast.exprTag(reverse) == .str_literal and try self.ast.literalText(self.gpa, &scratch, reverse) and std.mem.eql(u8, current, scratch.items);
+        return self.ast.exprTag(reverse) == .str_literal and try self.ast.literalText(self.gpa, scratch, reverse) and std.mem.eql(u8, current, scratch.items);
     }
 
     fn fieldSpelling(self: *Renderer, name: []const u8, kind: MetadataPlan.Kind, out: *std.ArrayList(u8)) RenderError!void {
@@ -1361,6 +1388,32 @@ const Renderer = struct {
             },
             else => try out.appendSlice(self.gpa, name),
         }
+    }
+
+    /// Validate a single nonempty delimited value. With a separator it
+    /// must occupy a whole item, including at the start or end of the text.
+    fn matchesSpan(self: *Renderer, plan: MetadataPlan, text: []const u8) RenderError!bool {
+        const parts = self.ast.call(plan.text.span).args;
+        var first: std.ArrayList(u8) = .empty;
+        defer first.deinit(self.gpa);
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(self.gpa);
+        if (!try self.ast.literalText(self.gpa, &first, parts[0]) or !try self.ast.literalText(self.gpa, &last, parts[1])) return false;
+        if (first.items.len == 0 or last.items.len == 0) return false;
+        const start = std.mem.indexOf(u8, text, first.items) orelse return false;
+        const body = start + first.items.len;
+        const end = std.mem.indexOfPos(u8, text, body, last.items) orelse return false;
+        const tail = text[end + last.items.len ..];
+        if (end == body or std.mem.indexOf(u8, text[0..start], last.items) != null) return false;
+        if (std.mem.indexOf(u8, text[body..end], first.items) != null) return false;
+        if (std.mem.indexOf(u8, tail, first.items) != null or std.mem.indexOf(u8, tail, last.items) != null) return false;
+        if (plan.text.separator == .none) return true;
+        var separator: std.ArrayList(u8) = .empty;
+        defer separator.deinit(self.gpa);
+        if (!try self.ast.literalText(self.gpa, &separator, plan.text.separator) or separator.items.len == 0) return false;
+        if (start != 0 and !std.mem.endsWith(u8, text[0..start], separator.items)) return false;
+        if (tail.len != 0 and !std.mem.startsWith(u8, tail, separator.items)) return false;
+        return std.mem.indexOf(u8, text[body..end], separator.items) == null;
     }
 
     fn textMatches(self: *Renderer, plan: MetadataPlan, value: ExprId) RenderError!bool {
@@ -1377,6 +1430,13 @@ const Renderer = struct {
         }
         if (plan.text.forbid != .none) {
             if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
+        }
+        if (plan.text.span != .none and !try self.matchesSpan(plan, text)) return false;
+        if (plan.text.reject_parts != .none) {
+            for (self.ast.call(plan.text.reject_parts).args) |literal| {
+                scratch.clearRetainingCapacity();
+                if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.indexOf(u8, text, scratch.items) != null) return false;
+            }
         }
         if (plan.text.reject != .none) {
             for (self.ast.call(plan.text.reject).args) |literal| {

@@ -1146,6 +1146,8 @@ A service can derive `http.Api` on a record of typed operations. Implement
 and its error-to-status mapping. Declare a `http.Get[Action]` field with
 `@http.get(path: ...)` for a single captured path value, or a
 `http.Post[Action]` field with `@http.post(path: ...)` for a JSON body.
+The derive requires one complete named segment in the GET path and a
+literal POST path. It checks the decoded text, including constant names.
 `Service.contract()` builds the operation descriptors. The same record
 provides `router()`, reverse GET targets and requests for the existing
 client. Each operation's `send` takes a response byte limit and returns a

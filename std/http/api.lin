@@ -56,12 +56,28 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
             |component| {
                 let path = if component.has_annotation(get) {
                     component.require(component.type_head_is(Get) && !component.has_annotation(post), "a GET operation requires a Get field", "declare a single request method")
-                    component.require_text(component.annotation(get, "path"), "a path starts with a slash", "use an absolute request path", prefix: "/", forbid: "\0?#")
+                    component.require_text(
+                        component.annotation(get, "path"),
+                        "a GET operation needs one path parameter",
+                        "use an absolute path with one complete named segment",
+                        prefix: "/",
+                        forbid: "\0?# ",
+                        one_span: [r"{", r"}"],
+                        separated_by: "/",
+                        reject_parts: ["//", r"...}"],
+                    )
                     component.require_unique(component.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
                     component.annotation(get, "path")
                 } else {
                     component.require(component.has_annotation(post) && component.type_head_is(Post), "a POST operation requires a Post field", "declare a single request method")
-                    component.require_text(component.annotation(post, "path"), "a path starts with a slash", "use an absolute request path", prefix: "/", forbid: "\0?#")
+                    component.require_text(
+                        component.annotation(post, "path"),
+                        "a POST operation needs a literal path",
+                        "use an absolute path without parameters",
+                        prefix: "/",
+                        forbid: r"{} ?#",
+                        reject_parts: ["//", "\0"],
+                    )
                     component.require_unique(component.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
                     component.annotation(post, "path")
                 }
