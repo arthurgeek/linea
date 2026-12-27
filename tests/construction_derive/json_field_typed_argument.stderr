@@ -4,10 +4,10 @@ error[T-Derive]: a reflected name must be known during expansion
 5 |     @json.field(rename: false)
   |                         ^^^^^ supply a constant string or an array of constant strings
 error[T-Mismatch]: expected `Str`, found `Bool`
-  --> tests/construction_derive/json_field_typed_argument.lin:5:25
-   |
-5  |     @json.field(rename: false)
-   |                         ^^^^^ expected `Str`, found `Bool`
-  ::: std/json/encode.lin
-14 |     rename: Option[Str],
-   |                    --- expected because of this annotation
+ --> tests/construction_derive/json_field_typed_argument.lin:5:25
+  |
+5 |     @json.field(rename: false)
+  |                         ^^^^^ expected `Str`, found `Bool`
+ ::: std/json/encode.lin
+L |     rename: Option[Str],
+  |                    --- expected because of this annotation
