@@ -1,1 +1,1 @@
-Supply --port to serve the API or --export-openapi to write the document.
+Supply --port to serve the API or --export-openapi or --export-yaml to write the document.

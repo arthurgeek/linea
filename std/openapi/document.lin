@@ -22,7 +22,14 @@ pub fn publish[S, P: Allocator](inout router: http.Router[S, P], document: Str, 
 /// A document is built outside request execution. The same bytes can be
 /// exported to a file or served by an endpoint.
 pub alias Output = String[mem.SystemAllocator]
-pub alias Error = json.EncodeError[mem.Oom]
+
+@derive(Release, Debug)
+pub enum Error {
+    Encoding(@from json.EncodeError[mem.Oom]),
+    Allocation(@from mem.Oom),
+    Parsing(@from json.ParseError),
+    InvalidState,
+}
 
 /// A typed operation keeps the HTTP descriptor and the two wire schemas.
 @derive(Release)
@@ -56,11 +63,7 @@ pub fn generate[T: Describe](title: Str, version: Str, description: Str = "") ->
 fn wire_schema[T: json.Schema](direction: json.SchemaDirection) -> Result[json.Value[mem.SystemAllocator], Error] where carries() {
     defer var bytes = String.new()
     json.schema[T, Output](&bytes, direction)?
-    let schema = json.parse(bytes.view()) else |failure| {
-        failure.release()
-        return .Err(.InvalidState)
-    }
-    .Ok(schema)
+    .Ok(json.parse(bytes.view())?)
 }
 
 impl Document {
@@ -89,6 +92,16 @@ impl Document {
             output,
         }).settled()?
         .Ok(())
+    }
+
+    /// Render the same document as a YAML block mapping. Keep JSON string
+    /// escaping and quote keys so names such as "200" stay strings.
+    pub fn yaml(self: Self) -> Result[Output, Error] where carries() {
+        defer let encoded = self.json()?
+        defer let root = json.parse(encoded.view())?
+        defer var output = String.new()
+        write_yaml(&output, root, 0)?
+        .Ok(output)
     }
 
     pub fn json(self: Self) -> Result[Output, Error] where carries() {
@@ -147,7 +160,8 @@ impl Document {
 
 fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: Str) -> Result[(), Error] where carries(.Err: writer) {
     &encoder.key(&writer, name)?
-    &encoder.string(&writer, value)
+    &encoder.string(&writer, value)?
+    .Ok(())
 }
 
 fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(.Err: writer) {
@@ -158,7 +172,8 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
     &encoder.key(&writer, "schema")?
     &encoder.value(&writer, schema)?
     &encoder.end_object(&writer)?
-    &encoder.end_object(&writer)
+    &encoder.end_object(&writer)?
+    .Ok(())
 }
 
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation) -> Result[(), Error] where carries(.Err: writer) {
@@ -207,7 +222,8 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     member(&encoder, &writer, "description", "Successful response")?
     content(&encoder, &writer, operation.output)?
     &encoder.end_object(&writer)?
-    &encoder.end_object(&writer)
+    &encoder.end_object(&writer)?
+    .Ok(())
 }
 
 template impl Describe where reflect.target: trait {

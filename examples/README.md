@@ -127,7 +127,7 @@ Sockets, connections, and what a server owes each one.
 
 HTTP routing, request bodies, and responses, from two routes to a full JSON service, and clients that call such services.
 
-- [storage_plan.lin](storage_plan.lin) derives a router, typed client operations and an OpenAPI 3.1 document from a service trait. Run `linea run examples/storage_plan.lin -- --port 8080 --docs` and visit `http://127.0.0.1:8080/openapi.json`. Use `--export-openapi` to write the same document to standard output.
+- [storage_plan.lin](storage_plan.lin) derives a router, typed client operations and an OpenAPI 3.1 document from a service trait. Run `linea run examples/storage_plan.lin -- --port 8080 --docs` and visit `http://127.0.0.1:8080/openapi.json`. Use `--export-openapi` for JSON or `--export-yaml` for YAML on standard output.
 - [hello_http.lin](hello_http.lin): an HTTP service with two routes; routing and JSON bodies.
 - [word_count_server.lin](word_count_server.lin): counts the lines, words and bytes of posted text, as `wc` does; a typed `text_to_json` endpoint under the service's body limits, tested through `http.TestExchange` assertions.
 - [party_rsvp.lin](party_rsvp.lin): collects party replies from a web form; a handler run as a CGI program with `http.serve_cgi`.

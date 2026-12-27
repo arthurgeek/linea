@@ -1,0 +1,38 @@
+import std.json
+import std.mem
+
+// The JSON tree already bounds nesting. Each container emits its own lines;
+// scalars and empty containers stay on the line with their key or list marker.
+fn write_yaml(inout output: Output, value: json.Value[mem.SystemAllocator], depth: UInt64) -> Result[(), Error] where carries() {
+    if value.kind() == .Object && value.members().unwrap().count() != 0 {
+        for entry in value.members().unwrap() {
+            yaml_indent(&output, depth)?
+            json.encode(&output, entry.key.view())?
+            &output.append(":")?
+            write_yaml(&output, entry.value, depth + 1)?
+        }
+    } else if value.kind() == .Array && value.elements().unwrap().length() != 0 {
+        for read child in value.elements().unwrap() {
+            yaml_indent(&output, depth)?
+            &output.append("-")?
+            write_yaml(&output, child, depth + 1)?
+        }
+    } else {
+        &output.append(" ")?
+        json.write(&output, value)?
+    }
+    if depth == 0 {
+        &output.append("\n")?
+    }
+    .Ok(())
+}
+
+fn yaml_indent(inout output: Output, depth: UInt64) -> Result[(), Error] where carries() {
+    if output.length() != 0 {
+        &output.append("\n")?
+    }
+    for _ in UInt64(0)..depth {
+        &output.append("  ")?
+    }
+    .Ok(())
+}

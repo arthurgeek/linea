@@ -68,8 +68,11 @@ impl Storage for Disk {
     }
 }
 
-fn document() -> Result[String[mem.SystemAllocator], openapi.Error] {
+fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.Error] {
     defer let spec = openapi.generate[StorageDescribe[Disk]](title: "Storage planning", version: "1.0.0")?
+    if yaml {
+        return spec.yaml()
+    }
     spec.json()
 }
 
@@ -86,8 +89,12 @@ struct Options {
     /// Listen on this loopback port.
     port: Option[UInt16],
 
-    /// Write the OpenAPI document to standard output.
+    /// Write the OpenAPI document as JSON to standard output.
+    @cli.option(conflicts: export_yaml)
     export_openapi: Bool = false,
+
+    /// Write the same OpenAPI document as YAML.
+    export_yaml: Bool = false,
 
     /// Publish the specification at /openapi.json.
     docs: Bool = false,
@@ -108,9 +115,9 @@ fn main() -> Result[UInt8, AppError] {
 }
 
 fn run(sink options: Options) -> Result[UInt8, AppError] {
-    let { port, export_openapi, docs } = options
-    if export_openapi {
-        defer let spec = document() else |error| {
+    let { port, export_openapi, export_yaml, docs } = options
+    if export_openapi || export_yaml {
+        defer let spec = document(yaml: export_yaml) else |error| {
             error.release()
             return .Err(.Document)
         }
@@ -118,7 +125,7 @@ fn run(sink options: Options) -> Result[UInt8, AppError] {
         return .Ok(0)
     }
     let address = port else {
-        io.eprintln("Supply --port to serve the API or --export-openapi to write the document.")
+        io.eprintln("Supply --port to serve the API or --export-openapi or --export-yaml to write the document.")
         return .Ok(64)
     }
     if !docs {

@@ -1941,8 +1941,11 @@ on `/chunks` share one path entry.
 
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea
-fn document() -> Result[String[mem.SystemAllocator], openapi.Error] {
+fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.Error] {
     defer let spec = openapi.generate[StorageDescribe[Disk]](title: "Storage planning", version: "1.0.0")?
+    if yaml {
+        return spec.yaml()
+    }
     spec.json()
 }
 ```
@@ -1991,6 +1994,7 @@ the same document without opening a socket.
 
 ```sh
 linea run examples/storage_plan.lin -- --export-openapi > openapi.json
+linea run examples/storage_plan.lin -- --export-yaml > openapi.yaml
 ```
 
 The example serves the specification alone. For an interactive reference,
