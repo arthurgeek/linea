@@ -301,7 +301,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # The address-sanitized transcript job reached 75 minutes while still
+    # compiling serially after the examples. Preserve its single walker.
+    timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}
     strategy:
       fail-fast: false
       matrix:
