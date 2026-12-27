@@ -1634,9 +1634,14 @@ const Renderer = struct {
             };
             return error.ComponentRequirementFailed;
         }
-        const owned = try name.toOwnedSlice(self.gpa);
-        errdefer self.gpa.free(owned);
-        try self.unique_names.put(self.gpa, owned, rank orelse 0);
+        // Once inserted, the member owns this key even if the schema
+        // contribution fails. The index makes its own arena-backed copy.
+        const owned = inserted: {
+            const key = try name.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(key);
+            try self.unique_names.put(self.gpa, key, rank orelse 0);
+            break :inserted key;
+        };
         try self.schemas.add(self.schema_key, .{
             .source = if (item == .none) field.name else self.ast.exprMain(item),
             .name = owned,
@@ -1664,13 +1669,23 @@ const Renderer = struct {
         };
     }
 
-    fn literalOrder(self: *Renderer, a: ExprId, b: ExprId) ?std.math.Order {
-        const left = self.literalNumber(a) orelse return null;
-        const right = self.literalNumber(b) orelse return null;
-        if (!std.math.isFinite(left) or !std.math.isFinite(right)) return null;
+    fn ordered(self: *Renderer, a: ExprId, b: ExprId, strict: bool) RenderError!bool {
+        if (a == .none or b == .none) return true;
+        const left_value = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, a);
+        const right_value = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, b);
+        if (left_value == .integer and right_value == .integer) {
+            return if (strict) left_value.integer < right_value.integer else left_value.integer <= right_value.integer;
+        }
+
+        // Float widths may still depend on the generated call. Only decide
+        // at expansion when the two possible widths give the same order.
+        const left = self.literalNumber(a) orelse return true;
+        const right = self.literalNumber(b) orelse return true;
+        if (!std.math.isFinite(left) or !std.math.isFinite(right)) return true;
         const wide = std.math.order(left, right);
         const narrow = std.math.order(@as(f32, @floatCast(left)), @as(f32, @floatCast(right)));
-        return if (wide == narrow) wide else null;
+        if (wide != narrow) return true;
+        return wide != .gt and !(strict and wide == .eq and self.identicalLiteral(a, b));
     }
 
     fn identicalLiteral(self: *Renderer, a: ExprId, b: ExprId) bool {
@@ -1748,14 +1763,16 @@ const Renderer = struct {
             .component_ordered => ordered: {
                 const left = try self.selectedValue(state, plan.annotation);
                 const right = try self.selectedValue(state, plan.other);
-                const order = self.literalOrder(left, right) orelse break :ordered 1;
-                break :ordered @intFromBool(order != .gt and
-                    !(order == .eq and plan.strict and self.identicalLiteral(left, right)));
+                break :ordered @intFromBool(try self.ordered(left, right, plan.strict));
             },
             .component_matches_literal => matched: {
                 const value = try self.selectedValue(state, plan.annotation);
                 if (value == .none) break :matched 0;
                 const expected = ast.call(plan.expression).args[1];
+                if (ast.exprTag(expected) == .bool_literal) {
+                    const folded = try constfold.foldConstant(self.gpa, ast, self.names, self.folded, value);
+                    break :matched @intFromBool(folded == .truth and folded.truth == ast.boolIsTrue(expected));
+                }
                 break :matched @intFromBool(ast.exprTag(value) == ast.exprTag(expected) and
                     std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
             },

@@ -6,12 +6,14 @@ struct Cache {
     value: String,
 }
 
+let omit: Bool = false
+
 @derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
 struct Record {
     id: UInt64,
     @json.skip
     cache: Cache = Cache { value = String.new() },
-    @json.field(omit_empty: false)
+    @json.field(omit_empty: omit)
     enabled: Bool = false,
 }
 

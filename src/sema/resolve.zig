@@ -20599,8 +20599,7 @@ fn resolveOnly(gpa: std.mem.Allocator, ctx: struct { ast: *const Ast, generated_
 
 test "slow: generated sources survive resolution and release partial expansion on allocation failure" {
     try slow_tests.skipUnlessRun();
-    const gpa = testing.allocator;
-    const source: Source = .{ .path = "linea-derive-0.lin", .text =
+    try checkDeriveAllocations(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
         \\    fn value(_self: Self) -> UInt8 { 7 }
@@ -20611,7 +20610,33 @@ test "slow: generated sources survive resolution and release partial expansion o
         \\    let mark: Mark = .{ value = 1 }
         \\    Structural.value(mark)
         \\}
-    };
+    );
+}
+
+test "slow: unique schema names have one owner at every allocation failure" {
+    try slow_tests.skipUnlessRun();
+    try checkDeriveAllocations(
+        \\trait Structural { fn value(self: Self) -> UInt8 }
+        \\template impl Structural where reflect.target: struct {
+        \\    fn value(_self: Self) -> UInt8 {
+        \\        for field in reflect.product.components {
+        \\            field.require_unique(field.name, "duplicate field", "use a distinct name")
+        \\        }
+        \\        7
+        \\    }
+        \\}
+        \\@derive(Structural)
+        \\struct Mark { value: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let mark: Mark = .{ value = 1 }
+        \\    Structural.value(mark)
+        \\}
+    );
+}
+
+fn checkDeriveAllocations(text: []const u8) !void {
+    const gpa = testing.allocator;
+    const source: Source = .{ .path = "linea-derive-0.lin", .text = text };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var sink = Sink.init(arena.allocator());

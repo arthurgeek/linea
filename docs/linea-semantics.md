@@ -4068,8 +4068,11 @@ a function with `@annotation(field)`, `@annotation(product)` or
 `@annotation(both)` for a field or product, or `@annotation(sum)` for an enum. Its parameters declare the argument names, types and
 defaults. An `Option[T]` parameter admits omission and checks a supplied
 expression against `T`. An omitted optional parameter has no selected value.
-An array with a symbolic length can take its length from a literal. A
-parameter depending on the annotated field's type is checked in the
+Each site instantiates the annotation signature once. Supplied values,
+including tuple elements and array lengths, settle shared parameters
+together. The checker verifies their bounds even when a template only
+queries presence. A structural name selected as a field name is not a
+value argument. A parameter depending on the annotated field's type is checked in the
 generated consuming operation, which supplies the context for its values.
 A dependent array or tuple literal must still have its declared shape.
 Check the closed parts of its type even if the template only tests presence.
@@ -4112,7 +4115,8 @@ argument, `at: component.annotation_name(...)`, `at: component.annotation(...)`
 or `at: component.default`, places the diagnostic at the selected argument
 or default. `component.matches_literal(value, literal)` compares a selected
 annotation value or field default with a Boolean or variant literal. It
-compares the written expression's kind and spelling without evaluating it.
+uses the folded truth value for a Boolean and the written spelling for
+a variant. A Boolean expression that cannot be folded does not match.
 An absent expression does not match. A component name and an annotation name may be
 compared using `==` or `!=`. In a product component loop,
 `reflect.product.has_field(name)` checks for a field whose declared name

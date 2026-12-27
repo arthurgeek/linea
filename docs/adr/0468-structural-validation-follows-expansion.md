@@ -21,7 +21,10 @@ of supplied expressions. The annotation does not execute the function.
 
 An `Option[T]` schema parameter permits omission. A supplied value is
 checked against its payload type, including the inferred length of an
-array literal. When the payload depends on a field type, the generated
+array literal. One annotation site shares its type and length arguments
+across every supplied expression. Check inferred bounds at that site
+independently of whether a template reads the value or only its presence.
+When the payload depends on a field type, the generated
 operation supplies that type context. A structural name selector can
 resolve a sibling field without evaluating the name as an expression.
 

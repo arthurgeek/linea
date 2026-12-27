@@ -19360,6 +19360,11 @@ const Checker = struct {
             const declaration = self.res.declaredBy(binding);
             if (self.ast.annotationTarget(declaration) == null) continue;
             const params = self.ast.declParams(declaration);
+            // One annotation is one instantiation, even when the template
+            // only queries presence or visits the arguments separately.
+            const parameters = try self.gpa.alloc(TypeId, self.ast.declTypeParams(declaration).len);
+            defer self.gpa.free(parameters);
+            @memset(parameters, .poison);
             const supplied = try self.gpa.alloc(bool, params.len);
             defer self.gpa.free(supplied);
             @memset(supplied, false);
@@ -19388,7 +19393,15 @@ const Checker = struct {
                     .source = .{ .written = .{ .reference = written, .within = declaration } },
                     .reason = .annotation,
                 };
-                try self.checkAnnotationArgument(declaration, argument.value, want);
+                try self.checkAnnotationArgument(declaration, parameters, argument.value, want);
+            }
+            if (parameters.len != 0) {
+                for (parameters) |*ty| {
+                    if (ty.* == .poison) continue;
+                    try self.forceLeaves(ty.*, null);
+                    ty.* = try self.builder.resolveOpen(ty.*, &self.open_types);
+                }
+                try self.checkArgumentBounds(declaration, parameters, null, site.namespace);
             }
             for (params, supplied, 0..) |param, provided, index| {
                 if (provided or param.default != .none or self.optionalAnnotationParameter(try self.parameterType(declaration, index))) continue;
@@ -19400,13 +19413,19 @@ const Checker = struct {
     /// A field-dependent argument can leave a type or length open until
     /// the generated member is checked. The enclosing shape and all closed
     /// components are already known, even for a presence-only consumer.
-    fn checkAnnotationArgument(self: *Checker, declaration: DeclId, id: ExprId, expected: Expected) std.mem.Allocator.Error!void {
+    fn checkAnnotationArgument(self: *Checker, declaration: DeclId, parameters: []TypeId, id: ExprId, expected: Expected) std.mem.Allocator.Error!void {
         var want = expected;
         if (self.builder.get(want.ty) == .array and self.ast.exprTag(id) == .array_literal) {
             const array = self.builder.get(want.ty).array;
             const entries = self.ast.call(id).args;
             if (self.builder.arrayCount(array.length) == null) {
-                want = want.withType(try self.builder.arrayOf(array.element, @intCast(entries.len)));
+                const length = try self.builder.lengthOf(@intCast(entries.len));
+                var clash: ?Clash = null;
+                if (!try self.settle(array.length, length, declaration, parameters, &clash)) {
+                    try self.sink.addError(.t_mismatch, self.ast.fileOfExpr(id), self.ast.exprSpan(id), "use the same length for both arrays", "annotation arguments disagree on their shared array length");
+                    return;
+                }
+                want = want.withType(try self.builder.arrayOfLength(array.element, length));
             }
             if (self.mentionsAnyParameter(array.element)) {
                 if (self.builder.arrayCount(array.length)) |count| {
@@ -19415,7 +19434,7 @@ const Checker = struct {
                         return;
                     }
                 }
-                for (entries) |entry| try self.checkAnnotationArgument(declaration, entry, want.withType(array.element));
+                for (entries) |entry| try self.checkAnnotationArgument(declaration, parameters, entry, want.withType(array.element));
                 return;
             }
         }
@@ -19423,7 +19442,18 @@ const Checker = struct {
             _ = try self.check(id, want);
             return;
         }
-        if (self.builder.get(want.ty) == .parameter) return;
+        // Structural selectors are resolved by the consuming template. An
+        // unqualified case can also need the generated field's type.
+        if (self.ast.exprTag(id) == .name_ref and self.res.targetOf(id) == .none) return;
+        if (self.builder.get(want.ty) == .parameter) {
+            const param = self.builder.get(want.ty).parameter;
+            const known = if (param.owner == declaration.index() and param.index < parameters.len) parameters[param.index] else .poison;
+            if (known != .poison and !try self.builder.mentionsOpen(known)) {
+                _ = try self.check(id, want.withType(known));
+                return;
+            }
+            if (self.contextualConstructor(id)) return;
+        }
         if (self.builder.instanceOf(want.ty)) |instance| {
             if (self.builder.isTupleDecl(instance.decl) and self.ast.exprTag(id) == .tuple_literal) {
                 const entries = self.ast.call(id).args;
@@ -19432,7 +19462,7 @@ const Checker = struct {
                     // Checking an entry can add instances and move this slice.
                     var types: [node.max_tuple_arity]TypeId = undefined;
                     @memcpy(types[0..components.len], components);
-                    for (entries, types[0..entries.len]) |entry, ty| try self.checkAnnotationArgument(declaration, entry, want.withType(ty));
+                    for (entries, types[0..entries.len]) |entry, ty| try self.checkAnnotationArgument(declaration, parameters, entry, want.withType(ty));
                     return;
                 }
             }
@@ -19442,15 +19472,11 @@ const Checker = struct {
         // type so a constant cannot conceal an incompatible closed component.
         const actual = try self.check(id, null);
         if (actual == .poison or actual == .never) return;
-        const parameters = try self.gpa.alloc(TypeId, self.ast.declTypeParams(declaration).len);
-        defer self.gpa.free(parameters);
-        @memset(parameters, .poison);
         var clash: ?Clash = null;
-        if (try self.settle(want.ty, actual, declaration, parameters, &clash)) {
-            const resolved = try self.builder.substitute(want.ty, declaration.index(), parameters);
-            if (try self.meet(actual, resolved, self.literalSite(id))) return;
-        }
-        _ = try self.reportMismatch(id, actual, want, "use the shape declared by this annotation");
+        const settled = try self.settle(want.ty, actual, declaration, parameters, &clash);
+        const resolved = try self.builder.substitute(want.ty, declaration.index(), parameters);
+        if (settled and try self.meet(actual, resolved, self.literalSite(id))) return;
+        _ = try self.reportMismatch(id, actual, want.withType(resolved), "use the shape declared by this annotation");
     }
 
     fn optionalAnnotationParameter(self: *Checker, ty: TypeId) bool {

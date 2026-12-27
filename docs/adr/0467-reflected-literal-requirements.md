@@ -16,9 +16,11 @@ place a diagnostic on its default.
 
 Inside a product template, `component.matches_literal(value, literal)`
 selects a field default or an annotation argument. The second operand is a
-Boolean or variant literal. The predicate compares the written expression
-kind and spelling. An absent expression gives false. This check does not
-evaluate an expression or replace the ordinary type check of a copied value.
+Boolean or variant literal. For Boolean arguments the predicate uses the
+constant evaluator, including for references to named constants. For variants
+it compares the written expression kind and spelling. An absent expression
+or a Boolean that cannot be folded gives false. The ordinary type check of
+a copied value still applies.
 
 A field requirement may select a default or an annotation value as its
 diagnostic location. The library chooses the condition and the message.

@@ -1,0 +1,8 @@
+error[T-Mismatch]: expected `UInt64`, found `Str`
+ --> tests/construction_derive/typed_annotation_shared_nested/main.lin:7:51
+  |
+7 |     @tags.pair(first: (UInt64(1), true), second: ["wrong"])
+  |                                                   ^^^^^^^ expected `UInt64`, found `Str`
+ ::: tests/construction_derive/typed_annotation_shared_nested/tags/tags.lin
+2 | pub fn pair[T](first: (T, Bool), second: [T; 1]) {
+  |                                          ------ expected because of this annotation
