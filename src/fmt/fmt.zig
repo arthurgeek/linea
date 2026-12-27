@@ -1619,6 +1619,10 @@ const Printer = struct {
                     try self.write("reflect.components");
                     try self.writeBounds(self.ast.boundsIn(requirement.bounds));
                 },
+                .discardable => {
+                    try self.write("reflect.discardable: ");
+                    try self.write(self.ast.tokenText(requirement.fallback));
+                },
                 .derived_supertraits => try self.write("reflect.supertraits: derived"),
                 .target => {
                     try self.write("reflect.target: ");

@@ -1,0 +1,9 @@
+error[T-Derive]: `Entry` cannot derive `Finish` because component type `String[mem.SystemAllocator]` is not discardable and does not implement `Finish`
+  --> tests/construction_derive/discardable_fallback_owned.lin:23:9
+   |
+11 | template impl Finish where reflect.components: Finish, reflect.discardable: ignore {
+   |                                                ------ the template requires `Finish` or a discardable component
+23 | @derive(Finish, Release)
+   |         ^^^^^^ implement `Finish` for `String[mem.SystemAllocator]`, or write this implementation by hand
+25 |     owned: String,
+   |     ----- this component has type `String[mem.SystemAllocator]`

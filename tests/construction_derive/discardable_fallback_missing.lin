@@ -1,0 +1,31 @@
+import std.io
+
+trait Finish {
+    fn finish(sink self: Self)
+}
+
+fn _ignore[T: Discardable](sink _: T) {
+    io.println("unused").unwrap()
+}
+
+template impl Finish where reflect.components: Finish, reflect.discardable: missing {
+    fn finish(sink self: Self) {
+        match self {
+            reflect.case => {
+                for component in reflect.components.reversed {
+                    Finish.finish(component.of(self))
+                }
+            },
+        }
+    }
+}
+
+@derive(Finish, Release)
+struct Entry {
+    owned: String,
+}
+
+fn main() -> UInt8 {
+    defer let _entry = Entry { owned = String.new() }
+    0
+}

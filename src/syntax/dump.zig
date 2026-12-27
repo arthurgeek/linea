@@ -254,6 +254,7 @@ fn dumpDecl(
                     try dumpBound(w, ast, b);
                 }
             },
+            .discardable => try w.print("where reflect.discardable : {s}", .{ast.tokenText(requirement.fallback)}),
             .derived_supertraits => try w.writeAll("where reflect.supertraits : derived"),
             .target => try w.print("where reflect.target : {s}", .{requirement.target_shape.spelling()}),
         }

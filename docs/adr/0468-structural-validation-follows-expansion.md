@@ -34,6 +34,12 @@ can use case names as strings. A tagged array stores the case name first
 and its payload in declaration order. Decode each element with the target
 allocator and settle partial results before reporting an error.
 
+A single-operation template can name an alternative for discardable
+components through `reflect.discardable`. The template selects the function.
+The checker proves discardability under the derive's environment, prefers
+declared evidence and checks the selected alternative as an ordinary call.
+The Release template supplies its own discard operation through this rule.
+
 Record metadata use as expansion visits a selected branch. Track annotation
 sites, selected arguments and defaults independently. The union of the
 observations of all derives accounts for a product's metadata.

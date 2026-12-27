@@ -10412,7 +10412,19 @@ const Resolver = struct {
         self.generic = template;
 
         var seen_target = false;
+        var seen_fallback = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .discardable) {
+                const binding = self.namedHere(requirement.fallback);
+                if (seen_fallback or binding == .none or self.kindOf(binding) != .function) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.fallback), self.ast.tokenSpan(requirement.fallback), "name one function in this module", "a discardable fallback must be unique and callable");
+                } else {
+                    self.reached(requirement.fallback, binding);
+                    self.bindings.items[binding.index()].used = true;
+                }
+                seen_fallback = true;
+                continue;
+            }
             if (requirement.kind == .target) {
                 if (seen_target) {
                     try self.sink.addError(.t_template, self.program.ast.fileOf(requirement.selector), self.program.ast.tokenSpan(requirement.selector), "state one target shape", "a template declares its target shape once");

@@ -728,9 +728,11 @@ pub const TemplateRequirement = struct {
     selector: TokenId,
     bounds: BoundRange = BoundRange.empty,
     target_shape: TargetShape = .struct_,
+    fallback: TokenId = .none,
 
     pub const Kind = enum {
         components,
+        discardable,
         derived_supertraits,
         target,
     };

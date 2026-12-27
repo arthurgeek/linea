@@ -3904,6 +3904,15 @@ instantiation of a declaration that implements the trait for no arguments at
 all, such as `items: Vec[T, A]` for `Equatable`, would leave an implementation
 that never applies, so the derive is [T-Derive] at that field.
 
+A template for a single-operation trait may additionally name a function
+with `reflect.discardable: function` when its component requirement names the
+same trait without arguments. This selects an alternative for a component
+whose type is discardable and lacks evidence for that trait under the
+derive's constraints. The selected call is checked against the ordinary
+function signature, including its ownership contract. A component with
+declared evidence uses the trait operation. The fallback cannot satisfy
+a requirement for a component that owes settlement.
+
 A derived `Release` settles each component, the last component first. Each
 component is decided once, at the derive, under the derive's own constraints:
 the type's written bounds for a request with no clause, and the environment a

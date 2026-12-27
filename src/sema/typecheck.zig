@@ -1706,8 +1706,6 @@ fn typecheckInternal(
         }
     }
 
-    c.release_discard = program.libraryDeclIn("release", "discard") orelse .none;
-
     // The structural supplier belongs to the library's actual Release contract.
     // Source traits with the same spelling do not acquire closure implementations.
     if (program.libraryDeclIn("release", "Release")) |trait| {
@@ -6341,15 +6339,9 @@ const Checker = struct {
     /// Generated implementation headers retained as poisoned lookup evidence
     /// while their member bodies are skipped for semantic recovery.
     suppressed_generated_implementations: std.AutoHashMapUnmanaged(DeclId, void) = .empty,
-    /// Records the components a derived `Release` discards rather than
-    /// releases. Each is discardable and not proven to implement `Release`
-    /// under the derive's own constraints. The key is the generated
-    /// implementation, the case and the component.
-    discarded_components: std.AutoHashMapUnmanaged(DiscardedComponent, void) = .empty,
-    /// Holds `release.discard`, which a discarded component's generated
-    /// release call runs instead. It is `.none` in a program without the
-    /// library.
-    release_discard: DeclId = .none,
+    /// A template may supply a fallback for a discardable component that
+    /// lacks the requested evidence. Keep the selected declarations by site.
+    discarded_components: std.AutoHashMapUnmanaged(DiscardedComponent, Fallback) = .empty,
     /// Exact generated member bodies skipped by the shared module/root walk.
     suppressed_generated_bodies: std.ArrayList(DeclId) = .empty,
     /// The declarations each token owns, and the ones inside each extent.
@@ -25815,7 +25807,7 @@ const Checker = struct {
         } else if (try self.valuesBeforeAnOperation(id, expected)) |refused| return refused;
 
         const target = self.res.targetOf(c.callee);
-        if (self.discardedRelease(id, target)) |discard| return self.checkCallOf(id, discard, c.args, .named, expected, &.{});
+        if (self.componentFallback(id, target)) |discard| return self.checkCallOf(id, discard, c.args, .named, expected, &.{});
         if (target != .none and self.res.kindOf(target) == .type_parameter) {
             return self.checkConversion(id, self.namespaceType(target), expected);
         }
@@ -35238,6 +35230,7 @@ const Checker = struct {
                 checked[requirement_index] = row;
                 const requirement_valid = switch (requirement.kind) {
                     .components => try self.validateTemplateRequirement(template, requirement, row),
+                    .discardable => try self.validateDiscardableFallback(template, requirement),
                     .derived_supertraits => try self.validateDerivedSupertraitRequirement(template, requirement),
                     .target => true,
                 };
@@ -35245,6 +35238,36 @@ const Checker = struct {
             }
             if (!template_valid) try self.invalid_templates.put(self.gpa, template, {});
         }
+    }
+
+    const Fallback = struct { trait: DeclId, member: DeclId, function: DeclId };
+
+    fn fallbackFor(self: *const Checker, template: DeclId) ?Fallback {
+        for (self.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind != .discardable) continue;
+            const binding = self.res.writtenAt(requirement.fallback);
+            if (binding == .none or self.res.kindOf(binding) != .function) return null;
+            const trait = traitAt(self.ast, self.res, self.ast.declTrait(template)) orelse return null;
+            var signatures = self.res.signatures.of(self.ast, trait);
+            const member = signatures.next() orelse return null;
+            if (signatures.next() != null) return null;
+            return .{ .trait = trait, .member = member, .function = self.res.declaredBy(binding) };
+        }
+        return null;
+    }
+
+    fn validateDiscardableFallback(self: *Checker, template: DeclId, requirement: node.TemplateRequirement) !bool {
+        if (self.res.writtenAt(requirement.fallback) == .none) return false;
+        if (self.fallbackFor(template)) |fallback| {
+            for (self.ast.templateRequirements(template)) |entry| {
+                if (entry.kind != .components) continue;
+                for (self.ast.boundsIn(entry.bounds)) |bound| {
+                    if (bound.kind == .named and bound.named.args.len() == 0 and traitAt(self.ast, self.res, bound.named.name) == fallback.trait) return true;
+                }
+            }
+        }
+        try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "require the template's single-operation trait on components and name a fallback function", "a discardable fallback needs one component operation");
+        return false;
     }
 
     fn validateDerivedSupertraitRequirement(
@@ -35732,7 +35755,7 @@ const Checker = struct {
             self.generic = outer_generic;
         }
 
-        try self.withdrawDiscardableReleaseRequirements();
+        try self.withdrawDiscardableRequirements();
         for (0..self.program.generatedImplementationCount()) |implementation_index| {
             const implementation_id: GeneratedImplementationId = .at(@intCast(implementation_index));
             const descriptor = self.program.generatedImplementation(implementation_id);
@@ -35837,22 +35860,9 @@ const Checker = struct {
         };
     }
 
-    /// Withdraws the `Release` requirement a `derive(Release)` with no clause places
-    /// on each discardable component, for every derive before any derive's
-    /// release or discard choice is made. The choice for one derive asks
-    /// whether another type implements `Release`, and the answer depends on
-    /// the requirements the other derive keeps. Withdrawal depends only on the
-    /// component's capability, which no implementation changes, so it can be
-    /// finished first; the choices made afterwards then read final
-    /// requirements, and declaration order cannot change them.
-    ///
-    /// The withdrawal is sound for every discardable component: the derive
-    /// either discards it, or proves `Release` for it under the type's own
-    /// bounds, which already holds for every instantiation.
-    ///
-    /// **Bound:** one pass over the component requirement rows.
-    fn withdrawDiscardableReleaseRequirements(self: *Checker) std.mem.Allocator.Error!void {
-        const release = self.builder.closure_release orelse return;
+    /// Withdraw conditional evidence before choosing any fallback. This
+    /// lets a component use its own derived implementation when available.
+    fn withdrawDiscardableRequirements(self: *Checker) std.mem.Allocator.Error!void {
         var changed = false;
         for (0..self.program.generatedImplementationCount()) |implementation_index| {
             const implementation_id: GeneratedImplementationId = .at(@intCast(implementation_index));
@@ -35862,7 +35872,7 @@ const Checker = struct {
             const row_index = self.row_of_impl[descriptor.generated_impl.index()];
             if (row_index == impl_of_none) continue;
             const implementation = self.implementations[row_index];
-            if (implementation.trait != release.trait.index()) continue;
+            const fallback = self.fallbackFor(descriptor.template) orelse continue;
             const target_arguments = try self.sink.arena.dupe(TypeId, self.builder.appliedTo(implementation.ty));
             self.current = self.program.moduleOf(descriptor.generated_impl);
             for (self.program.componentRequirements(implementation_id)) |row| {
@@ -35871,12 +35881,12 @@ const Checker = struct {
                 const bound_index: usize = @intCast(@intFromEnum(row.bound));
                 const bound = self.ast.boundsIn(requirement.bounds)[bound_index];
                 if (!self.checked_template_requirements[row.requirement.index()][bound_index].valid) break;
-                if ((traitAt(self.ast, self.res, bound.named.name) orelse continue) != release.trait) continue;
+                if ((traitAt(self.ast, self.res, bound.named.name) orelse continue) != fallback.trait) continue;
                 const raw = try self.componentType(descriptor, row);
                 const held = try self.builder.substitute(raw, descriptor.target.index(), target_arguments);
                 if (held == .poison) break;
                 if (!try self.builder.meetsCapabilityWithin(descriptor.target, raw, .discardable)) continue;
-                if (try self.withdrawFieldRelease(row_index, held, release.trait)) changed = true;
+                if (try self.withdrawFieldRequirement(row_index, held, fallback.trait)) changed = true;
             }
         }
         if (changed) self.builder.invalidateImplementationLookup();
@@ -35949,15 +35959,8 @@ const Checker = struct {
         component: u32,
     };
 
-    /// Decides whether a derived `Release` discards this component, and records
-    /// the component when it does. A component is discarded when its type is
-    /// discardable and not proven to implement `Release` under the derive's
-    /// own constraints: the type's written bounds for a request with no clause,
-    /// or the environment a `where` clause writes. The decision is made once
-    /// here, so every instantiation settles the component the same way. Every
-    /// request with no clause has already withdrawn the `Release`
-    /// requirement on its discardable components, so the answer reads final
-    /// requirements.
+    /// Prefer declared evidence under the requested environment. A fallback
+    /// is available only when the compiler proves the component discardable.
     fn settlesByDiscard(
         self: *Checker,
         descriptor: expanded_mod.GeneratedImplementation,
@@ -35967,9 +35970,9 @@ const Checker = struct {
         raw: TypeId,
         held: TypeId,
     ) std.mem.Allocator.Error!bool {
-        const release = self.builder.closure_release orelse return false;
-        if (self.implementations[row_index].trait != release.trait.index()) return false;
-        if ((traitAt(self.ast, self.res, bound.named.name) orelse return false) != release.trait) return false;
+        const fallback = self.fallbackFor(descriptor.template) orelse return false;
+        if (self.implementations[row_index].trait != fallback.trait.index()) return false;
+        if ((traitAt(self.ast, self.res, bound.named.name) orelse return false) != fallback.trait) return false;
         // A request with no clause decides under the type's own bounds, and
         // one stating its environment under the environment it writes, which
         // the generated header holds.
@@ -35979,19 +35982,19 @@ const Checker = struct {
         const outer = self.generic;
         defer self.generic = outer;
         self.generic = scope;
-        if (try self.dischargesDeclared(subject, release.trait, &.{})) return false;
+        if (try self.dischargesDeclared(subject, fallback.trait, &.{})) return false;
         if (!try self.builder.meetsCapabilityWithin(scope, subject, .discardable)) return false;
         try self.discarded_components.put(self.gpa, .{
             .implementation = descriptor.generated_impl,
             .case = @intFromEnum(row.case),
             .component = @intFromEnum(row.component),
-        }, {});
+        }, fallback);
         return true;
     }
 
-    /// Removes `Release` from the requirements an implementation places on
+    /// Removes conditional evidence from the requirements an implementation places on
     /// `subject`, and returns whether any requirement named it.
-    fn withdrawFieldRelease(self: *Checker, row_index: u32, subject: TypeId, release: DeclId) std.mem.Allocator.Error!bool {
+    fn withdrawFieldRequirement(self: *Checker, row_index: u32, subject: TypeId, trait: DeclId) std.mem.Allocator.Error!bool {
         var changed = false;
         const implementation = &self.implementations[row_index];
         const predicates: []types_mod.Predicate = @constCast(implementation.predicates);
@@ -35999,13 +36002,13 @@ const Checker = struct {
             if (predicate.subject != subject) continue;
             var kept: usize = 0;
             for (predicate.demand.traits) |required| {
-                if (required.trait != release) kept += 1;
+                if (required.trait != trait) kept += 1;
             }
             if (kept == predicate.demand.traits.len) continue;
             const traits = try self.gpa.alloc(types_mod.BoundTrait, kept);
             var at: usize = 0;
             for (predicate.demand.traits) |required| {
-                if (required.trait == release) continue;
+                if (required.trait == trait) continue;
                 traits[at] = required;
                 at += 1;
             }
@@ -36016,15 +36019,11 @@ const Checker = struct {
         return changed;
     }
 
-    /// Returns `release.discard` for the call a derived `Release` makes to
-    /// release a component it discards, so the call is checked as a call to
-    /// `release.discard` instead.
-    fn discardedRelease(self: *const Checker, id: ExprId, callee: BindingId) ?DeclId {
-        if (self.discarded_components.count() == 0) return null;
-        const release = self.builder.closure_release orelse return null;
-        if (callee == .none or self.res.kindOf(callee) != .function or self.res.declaredBy(callee) != release.member) return null;
-        const discard = self.release_discard;
-        if (discard == .none or self.generic == .none) return null;
+    /// The alternative is checked as an ordinary call. Only the selected
+    /// trait member in the generated component body can use it.
+    fn componentFallback(self: *const Checker, id: ExprId, callee: BindingId) ?DeclId {
+        if (self.discarded_components.count() == 0 or self.generic == .none) return null;
+        if (callee == .none or self.res.kindOf(callee) != .function) return null;
         const implementation = self.builder.view().implementationIdOf(self.generic) orelse return null;
         const origin = self.program.generatedOriginAt(self.ast.fileOfExpr(id), self.ast.exprSpan(id)) orelse return null;
         const component = origin.component_ordinal orelse return null;
@@ -36033,7 +36032,8 @@ const Checker = struct {
             .case = if (origin.case_ordinal) |case| @intFromEnum(case) else 0,
             .component = @intFromEnum(component),
         };
-        return if (self.discarded_components.contains(key)) discard else null;
+        const fallback = self.discarded_components.get(key) orelse return null;
+        return if (self.res.declaredBy(callee) == fallback.member) fallback.function else null;
     }
 
     fn templateRequiresDerivedSupertraits(self: *const Checker, template: DeclId) ?node.TemplateRequirement {
@@ -36168,7 +36168,7 @@ const Checker = struct {
         const derive_trait = self.ast.deriveTrait(descriptor.derive_trait).ref.name;
         const required = try self.builder.spellInstance(self.ast.tokenText(bound.named.name), checked.args);
         defer self.gpa.free(required);
-        const settles = if (self.builder.closure_release) |release| traitAt(self.ast, self.res, bound.named.name) == release.trait else false;
+        const settles = if (self.fallbackFor(descriptor.template)) |fallback| traitAt(self.ast, self.res, bound.named.name) == fallback.trait else false;
         const message = try std.fmt.allocPrint(
             self.sink.arena,
             "`{s}` cannot derive `{s}` because component type `{s}` {s} `{s}`",
@@ -36186,7 +36186,7 @@ const Checker = struct {
             .{(try self.typeName(held))},
         );
         const requirement_message = if (settles)
-            "a derived `Release` releases each component or discards a discardable one"
+            try std.fmt.allocPrint(self.sink.arena, "the template requires `{s}` or a discardable component", .{required})
         else
             try std.fmt.allocPrint(
                 self.sink.arena,

@@ -440,6 +440,11 @@ module.exports = grammar({
           sep1($.bound, '+'),
         ),
         seq(
+          field('discardable', alias('discardable', $.identifier)),
+          ':',
+          field('fallback', $.identifier),
+        ),
+        seq(
           field('supertraits', alias('supertraits', $.identifier)),
           ':',
           field('evidence', alias('derived', $.identifier)),

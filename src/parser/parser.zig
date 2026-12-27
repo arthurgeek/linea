@@ -5237,6 +5237,8 @@ const Parser = struct {
                 .components
             else if (std.mem.eql(u8, selector_text, "components"))
                 .components
+            else if (std.mem.eql(u8, selector_text, "discardable"))
+                .discardable
             else if (std.mem.eql(u8, selector_text, "supertraits"))
                 .derived_supertraits
             else if (std.mem.eql(u8, selector_text, "target"))
@@ -5248,6 +5250,7 @@ const Parser = struct {
 
             var bounds = node.BoundRange.empty;
             var target_shape: node.TemplateRequirement.TargetShape = .struct_;
+            var fallback: TokenId = .none;
             if (self.cursor.eat(.colon) != null) switch (kind) {
                 .components => {
                     const bound_start = self.builder.boundMark();
@@ -5257,6 +5260,7 @@ const Parser = struct {
                         bounds = try self.parseBoundList(bound_start);
                     }
                 },
+                .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),
                 .target => {
                     const shape = self.cursor.current();
                     if (self.cursor.eat(.keyword_struct) != null) {
@@ -5293,6 +5297,7 @@ const Parser = struct {
                 .selector = selector,
                 .bounds = bounds,
                 .target_shape = target_shape,
+                .fallback = fallback,
             });
 
             if (self.cursor.eat(.comma) == null) break;
