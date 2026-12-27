@@ -15,13 +15,13 @@ pub trait Procedure {
 }
 
 /// One typed path value, decoded by the existing Path extractor.
-@annotation(field)
+@annotation(component)
 pub fn get(path: Str) {
     let _ = borrow path
 }
 
 /// A JSON request body decoded in the request arena.
-@annotation(field)
+@annotation(component)
 pub fn post(path: Str) {
     let _ = borrow path
 }
@@ -96,6 +96,104 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
                     Operation.register(component.of(self), &router)?
                 }
             },
+        }
+        .Ok(router)
+    }
+}
+
+/// Preserve a method's input and result types and the input's lifetime
+/// when the result can borrow it, as with a slice of a path parameter.
+@(copyable, derive(Release))
+struct ApiMethod[I, O] {
+    handler: fn(input: I) -> O where carries(input),
+}
+
+pub fn api_method[I, O](handler: fn(input: I) -> O where carries(input)) -> ApiMethod[I, O] where carries(handler) {
+    .{ handler = copy(handler) }
+}
+
+impl[I, O] JsonTransform for ApiMethod[I, O] {
+    type Input = I
+    type Output = O
+
+    fn transform(self: Self, input: I) -> O where carries(input), borrows(input) {
+        (self.handler)(input)
+    }
+}
+
+// A trait's implementation supplies the handler directly. The endpoint owns
+// only the callable and finishes serialization before releasing its argument.
+@(copyable, derive(Release))
+struct PathToJson[F] {
+    transform: F,
+}
+
+impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for PathToJson[F] where F.Input: ParamValue + Release, F.Output: json_format.Encode + Release {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        defer let input: F.Input = values.only() else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        defer let output = self.transform.transform(input)
+        json(request, output)
+    }
+}
+
+pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, path: Str, transform: F) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: json_format.Encode + Release, carries(), retains(router: router, transform) {
+    defer let pattern = fmt.render_owned("GET {path}") else |failure| {
+        return .Err(.Allocation(failure))
+    }
+    Router.route(&router, pattern.view(), PathToJson[F] { transform = copy(transform) })
+}
+
+pub fn register_post[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, path: Str, transform: F) -> Result[(), RouteError] where F.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, F.Output: json_format.Encode + Release, carries(), retains(router: router, transform) {
+    defer let pattern = fmt.render_owned("POST {path}") else |failure| {
+        return .Err(.Allocation(failure))
+    }
+    Router.route(&router, pattern.view(), json_to_json(copy(transform)))
+}
+
+template impl Api where reflect.target: trait {
+    fn contract() -> Self {
+        .{}
+    }
+
+    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+        let _ = borrow self
+        defer var router = Router.new()
+        for method in reflect.product.components {
+            method.require(method.has_annotation(get) != method.has_annotation(post), "an operation needs exactly one HTTP method", "choose get or post")
+            method.require(method.parameter_count == 1, "this operation needs one parameter", "declare a single path value or JSON body")
+            if method.has_annotation(get) {
+                method.require_text(
+                    method.annotation(get, "path"),
+                    "a GET operation needs one path parameter matching its method argument",
+                    "use the parameter name for the complete captured segment",
+                    prefix: "/",
+                    forbid: "\0?# ",
+                    one_span: [r"{", r"}"],
+                    span_name: method.parameter_name,
+                    separated_by: "/",
+                    reject_parts: ["//", r"...}"],
+                )
+                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                register_get(&router, method.annotation(get, "path"), api_method(method.implementation))?
+            } else {
+                method.require_text(
+                    method.annotation(post, "path"),
+                    "a POST operation needs a literal path",
+                    "use an absolute path without parameters",
+                    prefix: "/",
+                    forbid: r"{} ?#",
+                    reject_parts: ["//", "\0"],
+                )
+                method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
+                register_post(&router, method.annotation(post, "path"), api_method(method.implementation))?
+            }
         }
         .Ok(router)
     }

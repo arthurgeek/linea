@@ -125,61 +125,16 @@ fn bearer_name(sink header: Option[Str]) -> Option[Str] where carries(.Some: hea
     .Some(name)
 }
 
-// A handler names what it needs as parameters, and the router builds each one
-// from the request before calling it. The first, `inout ctx`, is what the
-// serving task lends; the rest are extractors, read in the order they are written, and the
-// request comes last. When an extractor refuses, the router answers the
-// request with its error and does not call the handler: 401 without a caller,
-// then the refusals of the body. The router releases each extractor, last
-// first, when the handler returns. `http.Request` and `http.Response` name the
-// system allocator the server carves each request's arena from, unless a
-// handler is written for another. What a handler allocates through
-// `request.allocator()` lives in that arena until the response is written.
-//
-// `http.Request` is a carrier, so the answer may borrow from the request. The
-// caller's name and the message's text are views into it.
-fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] {
-    let said = message.text.view()
-    ctx.logger.info("echoing a message", log.field("caller", caller.name).and("bytes", said.length()))
-    // The addition runs on the task that owns the `App`, so no echo that
-    // another task answers at the same time is lost.
-    ctx.app.call(|inout app: App| app.echoed += 1)
-    // `http.json` encodes the answer into the arena, escaping any quote.
-    http.json(request, Echo { to = copy(caller.name), echo = said })
-}
-
 // `greet` answers with a `Greeting`, which `derive(json.Encode)` encodes.
 @derive(json.Encode)
 struct Greeting {
     hello: Str,
 }
 
-// `http.Path[Str]` reads the route's only path value, `{name}`, which the
-// router has percent-decoded, and `.value` is the text.
-fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] {
-    ctx.logger.info("greeting", log.field("name", name.value))
-    // `http.json` encodes the greeting, escaping any quote in the name.
-    http.json(request, Greeting { hello = copy(name.value) })
-}
-
 // `Stats` is the answer to GET /stats, such as `{"echoed":2}`.
 @derive(json.Encode)
 struct Stats {
     echoed: UInt64,
-}
-
-// `stats` reads the count `echo` keeps in the shared state. The call answers
-// the count, a copy the owning task hands back.
-fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
-    let _ = borrow incoming
-    let echoed = ctx.app.call(|inout app: App| app.echoed)
-    http.json(request, Stats { echoed })
-}
-
-// `health` does not use the state, so it does not ask for it.
-fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
-    let _ = borrow incoming
-    http.text(request, "ok")
 }
 
 // `Signup` is the form POST /signup expects, a browser's `<form>` posts as
@@ -197,46 +152,84 @@ struct Signed {
     age: UInt32,
 }
 
-// `signup` reads a form body by field name. `http.Form[T]` answers 415 for a
-// body sent as anything but a form, and 400 for one that is not
-// percent-encoded UTF-8 or a field it cannot read, naming the field, exactly
-// as `http.Query` answers those mistakes in a query.
-fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] {
-    // The form is lent, so `copy` takes the name's view out of it for the answer.
-    let name = copy(form.value.name)
-    let age = form.value.age
-    ctx.logger.info("signed up", log.field("name", name).and("age", age))
-    http.json(request, Signed { signed_up = name, age })
+// A handler names what it needs as parameters, and the router builds each one
+// from the request before calling it. The first, `inout ctx`, is what the
+// serving task lends; the rest are extractors, read in the order they are written, and the
+// request comes last. When an extractor refuses, the router answers the
+// request with its error and does not call the handler: 401 without a caller,
+// then the refusals of the body. The router releases each extractor, last
+// first, when the handler returns. `http.Request` and `http.Response` name the
+// system allocator the server carves each request's arena from, unless a
+// handler is written for another. What a handler allocates through
+// `request.allocator()` lives in that arena until the response is written.
+//
+// `http.Request` is a carrier, so the answer may borrow from the request. The
+// caller's name and the message's text are views into it.
+@derive(http.RoutesIn[Ctx, mem.SystemAllocator])
+trait EchoService {
+    @http.route("POST /echo")
+    fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    // `http.Path[Str]` reads the route's only path value, `{name}`, which the
+    // router has percent-decoded, and `.value` is the text.
+    @http.route(r"GET /greet/{name}")
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    @http.route("GET /stats")
+    fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+
+    // `signup` reads a form body by field name. `http.Form[T]` answers 415 for a
+    // body sent as anything but a form, and 400 for one that is not
+    // percent-encoded UTF-8 or a field it cannot read, naming the field, exactly
+    // as `http.Query` answers those mistakes in a query.
+    @http.route("POST /signup")
+    fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
+
+    @http.route("GET /health")
+    fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
 }
 
-alias MessageHandler = fn(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] where carries(request)
-alias GreetingHandler = fn(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
-alias StatisticsHandler = fn(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
-alias RegistrationHandler = fn(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] where carries(request)
-alias CheckHandler = fn(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming)
+struct EchoApplication {}
 
-@derive(http.RoutesIn[Ctx, mem.SystemAllocator])
-struct EchoService {
-    @http.route("POST /echo")
-    message: MessageHandler,
-    @http.route(r"GET /greet/{name}")
-    greeting: GreetingHandler,
-    @http.route("GET /stats")
-    statistics: StatisticsHandler,
-    @http.route("POST /signup")
-    registration: RegistrationHandler,
-    @http.route("GET /health")
-    check: CheckHandler,
+impl EchoService for EchoApplication {
+    fn echo(inout ctx: Ctx, caller: Caller, message: Message, request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        let said = message.text.view()
+        ctx.logger.info("echoing a message", log.field("caller", caller.name).and("bytes", said.length()))
+        // The addition runs on the task that owns the `App`, so no echo that
+        // another task answers at the same time is lost.
+        ctx.app.call(|inout app: App| app.echoed += 1)
+        // `http.json` encodes the answer into the arena, escaping any quote.
+        http.json(request, Echo { to = copy(caller.name), echo = said })
+    }
+
+    fn greet(inout ctx: Ctx, name: http.Path[Str], request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        ctx.logger.info("greeting", log.field("name", name.value))
+        // `http.json` encodes the greeting, escaping any quote in the name.
+        http.json(request, Greeting { hello = copy(name.value) })
+    }
+
+    fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+        let _ = borrow incoming
+        let echoed = ctx.app.call(|inout app: App| app.echoed)
+        http.json(request, Stats { echoed })
+    }
+
+    fn signup(inout ctx: Ctx, form: http.Form[Signup], request: http.Request) -> Result[http.Response, http.Error] where carries(request) {
+        // The form is lent, so `copy` takes the name's view out of it for the answer.
+        let name = copy(form.value.name)
+        let age = form.value.age
+        ctx.logger.info("signed up", log.field("name", name).and("age", age))
+        http.json(request, Signed { signed_up = name, age })
+    }
+
+    fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+        let _ = borrow incoming
+        http.text(request, "ok")
+    }
 }
 
 fn routed() -> Result[http.Router[Ctx], http.RouteError] {
-    let service = EchoService {
-        message = echo,
-        greeting = greet,
-        statistics = stats,
-        registration = signup,
-        check = health,
-    }
+    let service: EchoServiceRoutesIn[EchoApplication] = .{}
     service.router_in(mem.system())
 }
 

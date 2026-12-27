@@ -4,7 +4,7 @@ import std.mem
 import std.testing
 
 /// Method and path of a route in a derived group.
-@annotation(field)
+@annotation(component)
 pub fn route(pattern: Str) {
     let _ = borrow pattern
 }
@@ -240,6 +240,33 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
                     Router.route(&routes, endpoint.annotation(route, "pattern"), copy(endpoint.of(self)))?
                 }
             },
+        }
+        .Ok(routes)
+    }
+}
+
+template impl[S, P: Allocator] RoutesIn[S, P] where
+    reflect.target: trait,
+{
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator) {
+        defer var routes: Router[S, P] = Router.new_in(allocator)
+        let _ = borrow self
+        for endpoint in reflect.product.components {
+            endpoint.require_text(
+                endpoint.annotation(route, "pattern"),
+                "invalid route pattern",
+                "use an optional supported method and an absolute path with a final remainder only",
+                prefix: route_prefixes,
+                reject_parts: ["//", r"{}", r"{...}", r"...}/"],
+            )
+            endpoint.require_unique(
+                endpoint.annotation(route, "pattern"),
+                "duplicate route pattern",
+                "choose a different method or path",
+                delimiters: [r"{", r"}"],
+                preserve_suffix: "...",
+            )
+            Router.route(&routes, endpoint.annotation(route, "pattern"), endpoint.implementation)?
         }
         .Ok(routes)
     }

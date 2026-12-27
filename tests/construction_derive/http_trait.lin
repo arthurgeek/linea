@@ -1,0 +1,70 @@
+import std.http
+import std.openapi
+import std.json
+
+use http.Api
+use openapi.Document
+
+@derive(http.Api, openapi.Document)
+pub trait ArtifactCatalog {
+    @http.get(path: r"/artifacts/{artifact_id}/checksum")
+    fn checksum(artifact_id: Str) -> Str
+
+    @http.get(path: r"/artifacts/{artifact_id}/size")
+    fn size_bytes(artifact_id: Str) -> UInt64
+
+    @http.post(path: "/artifacts")
+    fn create(size: UInt64) -> UInt64
+}
+
+struct Catalog {}
+
+impl ArtifactCatalog for Catalog {
+    fn checksum(artifact_id: Str) -> Str {
+        let _ = borrow artifact_id
+        "abc"
+    }
+
+    fn size_bytes(artifact_id: Str) -> UInt64 {
+        artifact_id.length()
+    }
+
+    fn create(size: UInt64) -> UInt64 {
+        size + 1
+    }
+}
+
+fn main() -> UInt8 {
+    let spec_source: ArtifactCatalogDocument[Catalog] = .{}
+    defer let document = spec_source.document("Catalog", "1.0.0").unwrap()
+    defer let spec = json.parse(document.view()).unwrap()
+    let paths = spec.get("paths").unwrap()
+    let operation = paths.get(r"/artifacts/{artifact_id}/size").unwrap().get("get").unwrap()
+    if operation.get("operationId").unwrap().as_str().unwrap() != "size_bytes" {
+        return 4
+    }
+    let service: ArtifactCatalogApi[Catalog] = .{}
+    defer var router = service.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var docs = exchange.request("GET", "/openapi.json").unwrap()
+    let served = openapi.serve(docs.request(), document.view()).unwrap()
+    if served.text().unwrap() != document.view() || served.header("Content-Type").unwrap() != "application/json" {
+        return 5
+    }
+    defer var lookup = exchange.request("GET", "/artifacts/a%20b/size").unwrap()
+    let size = &lookup.send(&router).unwrap()
+    if size.text().unwrap() != "3" {
+        return 1
+    }
+    defer var checksum = exchange.request("GET", "/artifacts/a/checksum").unwrap()
+    let answer = &checksum.send(&router).unwrap()
+    if answer.text().unwrap() != r#""abc""# {
+        return 2
+    }
+    defer var post = exchange.request("POST", "/artifacts", body: "9", content_type: "application/json").unwrap()
+    let created = &post.send(&router).unwrap()
+    if created.text().unwrap() != "10" {
+        return 3
+    }
+    0
+}

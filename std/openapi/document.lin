@@ -1,0 +1,174 @@
+import std.http
+import std.json
+import std.mem
+
+use http.get
+use http.post
+
+/// Serve the already-rendered document without running derivation or
+/// rebuilding a schema in the request handler.
+pub fn serve[P: Allocator](request: http.Request[P], document: Str) -> Result[http.Response[P], http.Error[P]] where carries(request) {
+    var response = http.text(request, document)?
+    &response.set_header("Content-Type", "application/json")?
+    .Ok(response)
+}
+
+/// A document is built outside request execution. The same bytes can be
+/// exported to a file or served by an endpoint.
+pub alias Output = String[mem.SystemAllocator]
+pub alias Error = json.EncodeError[mem.Oom]
+
+/// Both the server and documentation select the same method, path and
+/// concrete callable from the service declaration.
+pub trait Document {
+    fn document(self: Self, title: Str, version: Str) -> Result[Output, Error] where carries()
+}
+
+@(copyable, derive(Release))
+struct Operation {
+    name: Str,
+    description: Str,
+    path: Str,
+    method: Str,
+    write: fn(inout encoder: json.Encoder, inout writer: Output, path: Str, method: Str) -> Result[(), Error] where carries(.Err: writer),
+}
+
+@derive(Release)
+pub struct Description {
+    title: Str,
+    version: Str,
+    operations: Vec[Operation, mem.SystemAllocator],
+}
+
+impl Description {
+    pub fn new(title: Str, version: Str) -> Self where carries(title, version) {
+        .{ title = copy(title), version = copy(version), operations = Vec.new() }
+    }
+
+    pub fn operation[I: json.Schema, O: json.Schema](inout self: Self, name: Str, description: Str, path: Str, method: Str, handler: fn(input: I) -> O where carries(input)) -> Result[(), Error] where carries(), retains(self: self, name, description, path, method) {
+        let _ = borrow handler
+        let operation: Operation = .{
+            name = copy(name),
+            description = copy(description),
+            path = copy(path),
+            method = copy(method),
+            write = describe[I, O],
+        }
+        &self.operations.push(operation).settled()?
+        .Ok(())
+    }
+
+    pub fn render(self: Self) -> Result[Output, Error] where carries() {
+        defer var output = String.new()
+        var encoder = json.Encoder.new()
+        &encoder.begin_object(&output)?
+        member(&encoder, &output, "openapi", "3.1.1")?
+        &encoder.key(&output, "info")?
+        &encoder.begin_object(&output)?
+        member(&encoder, &output, "title", self.title)?
+        member(&encoder, &output, "version", self.version)?
+        &encoder.end_object(&output)?
+        &encoder.key(&output, "paths")?
+        &encoder.begin_object(&output)?
+        for index in UInt64(0)..self.operations.length() {
+            let path = copy(self.operations[index].path)
+            var seen = false
+            for previous in UInt64(0)..index {
+                if self.operations[previous].path == path {
+                    seen = true
+                }
+            }
+            if !seen {
+                &encoder.key(&output, path)?
+                &encoder.begin_object(&output)?
+                for item in index..self.operations.length() {
+                    let operation = copy(self.operations[item])
+                    if operation.path == path {
+                        &encoder.key(&output, operation.method)?
+                        &encoder.begin_object(&output)?
+                        member(&encoder, &output, "operationId", operation.name)?
+                        if operation.description.length() != 0 {
+                            member(&encoder, &output, "description", operation.description)?
+                        }
+                        (operation.write)(&encoder, &output, path, operation.method)?
+                        &encoder.end_object(&output)?
+                    }
+                }
+                &encoder.end_object(&output)?
+            }
+        }
+        &encoder.end_object(&output)?
+        &encoder.end_object(&output)?
+        &encoder.finish[mem.Oom]()?
+        .Ok(output)
+    }
+}
+
+fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: Str) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    &encoder.string(&writer, value)
+}
+
+fn content[T: json.Schema](inout encoder: json.Encoder, inout writer: Output, direction: json.SchemaDirection) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, "content")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "application/json")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    &encoder.value(&writer, json.SchemaOf[T] { direction })?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)
+}
+
+fn describe[I: json.Schema, O: json.Schema](inout encoder: json.Encoder, inout writer: Output, path: Str, method: Str) -> Result[(), Error] where carries(.Err: writer) {
+    if method == "get" {
+        let (_, capture) = path.split_once(r"{") else {
+            return .Err(.InvalidState)
+        }
+        let (name, _) = capture.split_once(r"}") else {
+            return .Err(.InvalidState)
+        }
+        &encoder.key(&writer, "parameters")?
+        &encoder.begin_array(&writer)?
+        &encoder.begin_object(&writer)?
+        member(&encoder, &writer, "name", name)?
+        member(&encoder, &writer, "in", "path")?
+        &encoder.key(&writer, "required")?
+        &encoder.boolean(&writer, true)?
+        &encoder.key(&writer, "schema")?
+        &encoder.value(&writer, json.SchemaOf[I] { direction = .Input })?
+        &encoder.end_object(&writer)?
+        &encoder.end_array(&writer)?
+    } else {
+        &encoder.key(&writer, "requestBody")?
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "required")?
+        &encoder.boolean(&writer, true)?
+        content[I](&encoder, &writer, .Input)?
+        &encoder.end_object(&writer)?
+    }
+    &encoder.key(&writer, "responses")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "200")?
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "description", "Successful response")?
+    content[O](&encoder, &writer, .Output)?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)
+}
+
+template impl Document where reflect.target: trait {
+    fn document(self: Self, title: Str, version: Str) -> Result[Output, Error] where carries() {
+        let _ = borrow self
+        defer var description = Description.new(title, version)
+        for method in reflect.product.components {
+            method.require(method.has_annotation(get) != method.has_annotation(post), "an operation needs exactly one HTTP method", "choose get or post")
+            if method.has_annotation(get) {
+                &description.operation(method.name, method.documentation, method.annotation(get, "path"), "get", method.implementation)?
+            } else {
+                &description.operation(method.name, method.documentation, method.annotation(post, "path"), "post", method.implementation)?
+            }
+        }
+        description.render()
+    }
+}
