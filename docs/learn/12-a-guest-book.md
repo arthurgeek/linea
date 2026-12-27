@@ -765,7 +765,7 @@ let fixed_files: UInt64 = 32
 | Other runtime descriptors and spare room | 32 |
 | Total | 296 |
 
-`main` raises the process's soft limit toward its hard limit, then checks this
+`run` raises the process's soft limit toward its hard limit, then checks this
 estimate before opening the database or the loop:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
@@ -777,11 +777,11 @@ estimate before opening the database or the loop:
     let files_needed = database_files + connection_budget * files_per_connection + serving_carriers * files_per_carrier + fixed_files
     let open_files = process.raise_open_file_limit() else |error| {
         io.eprintln("guest-book: cannot raise the open-file limit: {error}")
-        return 1
+        return .Ok(1)
     }
     if open_files < files_needed {
         io.eprintln("guest-book: serving needs {files_needed} open files, and this process may open {open_files}; raise the hard limit with `ulimit -H -n`")
-        return 1
+        return .Ok(1)
     }
 ```
 A hard limit below the estimate stops startup:
@@ -934,11 +934,12 @@ help and usage through the standard argument parser:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
-fn main() -> UInt8 {
-    defer let options = match cli.parse[Options]() {
-        Run(arguments) => arguments,
-        Exit(status) => return status,
-    }
+fn main() -> Result[UInt8, Never] {
+    cli.run[Options, Never](run)
+}
+
+fn run(sink arguments: Options) -> Result[UInt8, Never] {
+    defer let options = arguments
     let port = options.port
     let logger = log.to_stderr(minimum: .Info)
     // One database owner keeps its connection and write-ahead log open.
@@ -948,11 +949,11 @@ fn main() -> UInt8 {
     let files_needed = database_files + connection_budget * files_per_connection + serving_carriers * files_per_carrier + fixed_files
     let open_files = process.raise_open_file_limit() else |error| {
         io.eprintln("guest-book: cannot raise the open-file limit: {error}")
-        return 1
+        return .Ok(1)
     }
     if open_files < files_needed {
         io.eprintln("guest-book: serving needs {files_needed} open files, and this process may open {open_files}; raise the hard limit with `ulimit -H -n`")
-        return 1
+        return .Ok(1)
     }
     let path = database_path()
     // Initialize, use and close SQLite on one system-thread task. Idle HTTP
@@ -961,12 +962,12 @@ fn main() -> UInt8 {
     defer let database = Store.open(path) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
-        return 1
+        return .Ok(1)
     }
     let client = database.client()
     let execution = io.Loop.open(carriers: serving_carriers) else |error| {
         io.eprintln("guest-book: {error}")
-        return 1
+        return .Ok(1)
     }
     // The factory copies a restricted client for each serving task. The
     // HTTP server joins those tasks before database's deferred close runs.
@@ -981,9 +982,9 @@ fn main() -> UInt8 {
     let _ = http.listen_and_serve(net.Address.loopback(port), serving, limits: limits(), on: execution) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
-        return 1
+        return .Ok(1)
     }
-    0
+    .Ok(0)
 }
 ```
 
