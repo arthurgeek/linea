@@ -10,3 +10,6 @@ options:
   --jobs <value>                    the most links fetched at once (automatic by default)
   -h, --help                        show help
   --generate-completions <shell>    generate shell completions (fish, bash, zsh)
+
+expected values:
+  --jobs: value in 1..=18446744073709551615

@@ -10,6 +10,11 @@ struct Counting {
     left: Int64,
 }
 
+@(opaque, copyable)
+struct Str {
+    bytes: std.mem.Slice[UInt8],
+}
+
 @(copyable, derive(Equatable, Debug, Release))
 pub enum WriteFailureKind {
     Underlying,
@@ -75,11 +80,6 @@ pub struct IoError {
     category: std.io.core.IoCategory,
     code: std.option.Option[Int32],
     progress: UInt64,
-}
-
-@(opaque, copyable)
-struct Str {
-    bytes: std.mem.Slice[UInt8],
 }
 
 @(opaque, copyable)
