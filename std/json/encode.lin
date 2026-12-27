@@ -8,9 +8,15 @@ import std.testing
 @copyable
 pub struct JsonAnnotation {}
 
+/// Use lower camel case for unrenamed fields of this record.
+@annotation(product)
+pub fn camel_case() {}
+
 pub let field = JsonAnnotation {}
 
-pub let skip = JsonAnnotation {}
+/// Omit this field from the wire representation.
+@annotation(field)
+pub fn skip() {}
 
 use collections.Map
 
@@ -82,12 +88,36 @@ impl[T, A: Allocator] EmptyMember for Vec[T, A] {
     }
 }
 
+/// A pair of typed conversions between a domain value and its JSON wire
+/// type. The encoder can borrow from the domain value for the duration of
+/// the write. The decoder takes ownership of the decoded wire value.
+@(opaque, copyable, derive(Release))
+struct FieldCodec[T, W] {
+    encode: fn(value: T) -> W where carries(value),
+    decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire),
+}
+
+pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W] {
+    .{ encode = copy(encode), decode = copy(decode) }
+}
+
+impl[T, V: Encode + Release] FieldCodec[T, V] {
+    pub fn write[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, value: T) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+        let convert = copy(self.encode)
+        defer let wire = convert(value)
+        Encoder.key(&encoder, &writer, name)?
+        Encoder.value(&encoder, &writer, wire)
+    }
+}
+
 // Derived encoding writes members in declaration order.
 template impl Encode where
     reflect.target: struct,
     reflect.components: Encode,
 {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        reflect.product.exclude_bounds(skip)
+        reflect.product.exclude_bounds(field, "codec")
         Encoder.begin_object(&encoder, &writer)?
         match read self {
             reflect.case => {
@@ -96,13 +126,25 @@ template impl Encode where
                         component.require(!component.has_annotation(field), "a skipped field has no wire name", "remove the field's wire metadata")
                     } else {
                         let name: Str = if component.has_annotation(field, "rename") {
-                            component.require_unique(component.annotation_name(field, "rename"), "duplicate JSON field name", "choose a different wire name")
+                            component.require_unique(component.annotation(field, "rename"), "duplicate JSON field name", "choose a different wire name")
                             component.annotation(field, "rename")
+                        } else if reflect.product.has_annotation(camel_case) {
+                            component.require_unique(component.camel_name, "duplicate JSON field name", "choose a different wire name")
+                            component.camel_name
                         } else {
                             component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
                             component.name
                         }
-                        if component.has_annotation(field, "omit_empty") {
+                        if component.has_annotation(field, "codec") {
+                            let adapter = component.annotation(field, "codec")
+                            if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
+                                if !component.annotation(field, "omit_empty") || !EmptyMember.empty_member(component.of(self)) {
+                                    adapter.write(&encoder, &writer, name, component.of(self))?
+                                }
+                            } else {
+                                adapter.write(&encoder, &writer, name, component.of(self))?
+                            }
+                        } else if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
                             Encoder.member(&encoder, &writer, name, component.of(self), omit_empty: component.annotation(field, "omit_empty"))?
                         } else {
                             Encoder.key(&encoder, &writer, name)?

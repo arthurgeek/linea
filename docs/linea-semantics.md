@@ -4044,13 +4044,19 @@ type argument. Neither predicate compares the arguments of the named
 declaration. A product exposes
 `reflect.product.documentation` as its declaration's documentation.
 
-A site annotation names a module constant and supplies positional or named
-expression arguments. Qualify the constant through an import, its alias or
+A site annotation names a schema declaration or a module constant and
+supplies positional or named expression arguments. A library can mark
+a function with `@annotation(field)`, `@annotation(product)` or
+`@annotation(both)`. Its parameters declare the argument names, types and
+defaults. The target restriction and argument list are checked at the
+site. The schema function is never called by the annotation. An omitted
+argument with a default can be read by its parameter name. Presence and
+count selectors describe arguments actually written. Qualify the declaration through an import, its alias or
 the declaring module's own name. The resolved declaration is unique on its
 site and named argument keys are unique. A type-only product or component
 selects metadata with `has_annotation(declaration, key?)`,
 `annotation(declaration, key?)` or `annotation_count(declaration, key?)`.
-The selector names the same constant through normal name resolution. The
+The selector names the same declaration through normal name resolution. The
 optional key is a literal identifier spelling known to expansion.
 An absent key selects the
 annotation itself for presence and its positional argument for value access.
@@ -4060,6 +4066,10 @@ is refused. `component.annotation_name` instead reads a name or string,
 including a bare name that has no lexical binding. A value selector still
 requires a lexically resolved value. Each site and each supplied argument
 must be selected by an applicable derive or construction order selector.
+Only the branches actually expanded count. An unkeyed presence check
+acknowledges the site. A keyed check selects only that argument. Reading
+one field's default does not account for another field's default. The
+observations of every applicable derive on the product are combined.
 
 Within a structural product component loop, `component.require(condition,
 message, label)` evaluates a descriptor condition using the same rules as a
@@ -4080,7 +4090,11 @@ annotation name and compares the decoded spelling.
 
 A product component may also use `component.require_unique(name, message,
 label)`. The first argument selects the component's name, an annotation name
-or an annotation argument containing literal names. A list contributes each
+or an annotation argument containing constant names. A string literal can
+also supply a fixed key. A value selector uses the folded value, including
+through aliases and module imports. An explicit name selector reads the
+declared spelling. A value that cannot be resolved during expansion is
+refused. A list contributes each
 name separately. The template member shares one set across its selected
 branches and fields. An already selected spelling fails with [T-Derive] at
 the later occurrence. The other arguments supply the diagnostic text. The
@@ -4088,7 +4102,31 @@ message or label may include `{name}` in a raw literal to identify the repeated 
 An optional `group:` identifier string selects an independent set.
 A literal `prefix:` is prepended to each name, including one selected by
 `component.kebab_name`. An `element:` integer selects a zero-based tuple
-position from each supplied element. No runtime name set is constructed.
+position from each supplied element. The optional pair `delimiters:` removes
+text inside the two literal delimiters for comparison. A literal
+`preserve_suffix:` retains a matching suffix inside each span. The original
+value is still available to the generated implementation.
+
+`component.include_schema()` incorporates the selected field's structural
+contributions for the same trait in declaration order. A handwritten group
+continues to use the library's ordinary runtime checks. Nested conflicts
+point to both declarations. A literal `nested:` may supply a different
+message for an inherited collision. A numeric `rank:` permits repeated
+keys in nondecreasing rank order. No runtime name set is constructed.
+
+`reflect.product.has_field(name, without: marker)` admits a field only if
+it lacks that annotation. With `via: marker, key: "name"` it instead tests
+whether the named argument on that field refers back to the current field.
+The product itself may use `reflect.product.require` with a product
+annotation as the diagnostic anchor. Both the product and a component may
+use `require_text(value, message, label)` on an annotation argument.
+Optional literal restrictions specify a prefix, minimum or maximum scalar
+count, forbidden bytes, rejected spellings and tuple element projection.
+
+A product template can use `reflect.product.exclude_bounds(marker, key?)`
+to omit its structural component requirements for fields selected by an
+annotation or argument. This applies to the whole template. The generated
+body still has to type-check and settle every owned value.
 
 Copied defaults and annotation expressions retain source bindings through
 expansion and are checked as ordinary generated expressions. The descriptor

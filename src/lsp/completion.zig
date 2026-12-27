@@ -253,6 +253,76 @@ pub fn forPosition(
     } };
 }
 
+/// Use the same resolved declaration as expansion. When a member has
+/// not been written yet, enumerate visible schemas in the imported module.
+fn annotationCompletions(
+    gpa: std.mem.Allocator,
+    program: *const program_mod.Program,
+    res: *const Resolution,
+    field: bool,
+    range: node.AnnotationRange,
+    offset: u32,
+) !?[]const Item {
+    const ast = &program.ast;
+    for (ast.siteAnnotations(range)) |site| {
+        const span = ast.rangeSpan(site.tokens);
+        if (offset < ast.tokenSpan(site.namespace).end or offset > span.end) continue;
+        var offered: std.ArrayList(Item) = .empty;
+        errdefer {
+            free(gpa, offered.items);
+        }
+        if (site.name == .none or offset <= ast.tokenSpan(site.name).end) {
+            const module = res.writtenAt(site.namespace);
+            if (module == .none or res.kindOf(module) != .module) return null;
+            const writing = res.moduleOfFile(ast.fileOf(site.namespace));
+            const target = program.get(writing).importedBy(res.importOf(module));
+            if (target == .none) return null;
+            var reachable: std.ArrayList(BindingId) = .empty;
+            defer reachable.deinit(gpa);
+            try res.reachableThrough(gpa, program, target, writing, &reachable);
+            for (reachable.items) |binding| {
+                if (res.kindOf(binding) != .function) continue;
+                const declaration = res.declaredBy(binding);
+                const permitted = ast.annotationTarget(declaration) orelse continue;
+                if (permitted != .both and (permitted == .field) != field) continue;
+                const name = ast.declName(declaration);
+                const header = exports.headerSpan(ast, declaration).slice(ast.partOf(name).source);
+                const label = try gpa.dupe(u8, ast.tokenText(name));
+                errdefer gpa.free(label);
+                const detail = try gpa.dupe(u8, header);
+                errdefer gpa.free(detail);
+                try offered.append(gpa, .{ .label = label, .kind = .Function, .detail = detail });
+            }
+        } else {
+            const binding = res.writtenAt(site.name);
+            if (binding == .none or res.kindOf(binding) != .function) return null;
+            const declaration = res.declaredBy(binding);
+            if (ast.annotationTarget(declaration) == null) return null;
+            const params = ast.declParams(declaration);
+            const used = try gpa.alloc(bool, params.len);
+            defer gpa.free(used);
+            @memset(used, false);
+            for (ast.annotationArguments(site), 0..) |arg, ordinal| {
+                if (arg.value == .none) continue;
+                const expr = ast.exprSpan(arg.value);
+                if (offset >= expr.start and offset <= expr.end) return null;
+                if (arg.name != .none and offset <= ast.tokenSpan(arg.name).end) continue;
+                if (reflection.parameterIndex(ast, declaration, arg, ordinal)) |index| used[index] = true;
+            }
+            for (params, used) |param, already| {
+                if (already) continue;
+                const label = try gpa.dupe(u8, ast.paramSpelling(param));
+                errdefer gpa.free(label);
+                const insert = try std.fmt.allocPrint(gpa, "{s}: ", .{label});
+                errdefer gpa.free(insert);
+                try offered.append(gpa, .{ .label = label, .kind = .Field, .insertText = insert });
+            }
+        }
+        return try offered.toOwnedSlice(gpa);
+    }
+    return null;
+}
+
 /// The same answer, at a byte offset and over the recordings themselves.
 ///
 /// The pieces rather than an `Analysis`, so a caller that already checked the
@@ -275,6 +345,13 @@ pub fn atOffset(
     const ast = &program.ast;
     if (insideText(ast, file, offset)) return &.{};
     const in = res.moduleOfFile(file);
+    const annotation_owner = cursors.declarationAt(ast, file, offset);
+    if (annotation_owner != .none and ast.declTag(annotation_owner) == .struct_) {
+        if (try annotationCompletions(gpa, program, res, false, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
+        for (ast.declFields(annotation_owner)) |field| {
+            if (try annotationCompletions(gpa, program, res, true, field.annotations, offset)) |items| return items;
+        }
+    }
     const attribute = attributeContext(ast, file, offset);
     if (attribute == .trait_arguments) return &.{};
     if (attribute == .items) {
@@ -3581,6 +3658,35 @@ const namespace_program =
 fn offeredAfter(gpa: std.mem.Allocator, text: []const u8, written: []const u8) ![]const []const u8 {
     const dot = std.mem.indexOf(u8, written, ".").? + 1;
     return offeredAt(gpa, text, std.mem.indexOf(u8, text, written).? + dot);
+}
+
+test "annotation completion uses the library signature and hides supplied names" {
+    const gpa = testing.allocator;
+    const schema =
+        \\@annotation(field)
+        \\pub fn marker(text: Str, active: Bool = true) {
+        \\    let _ = borrow text
+        \\    let _ = active
+        \\}
+    ;
+    const source =
+        \\import tags
+        \\struct Record {
+        \\    @tags.marker("one", active: true)
+        \\    item: UInt64,
+        \\}
+        \\fn main() -> UInt8 { let _ = Record { item = 1 }; 0 }
+    ;
+    var checked = try analysis_mod.of(testing.allocator, testing.allocator, test_library.get(), &.{
+        .{ .path = "main.lin", .text = source },
+        .{ .path = "tags/tags.lin", .text = schema },
+    }, "main.lin");
+    defer checked.deinit();
+    const offset = std.mem.indexOf(u8, source, "active: true").?;
+    const items = try offeredIn(gpa, &checked, checked.program.primaryFile(), offset);
+    defer free(gpa, items);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings("active", items[0].label);
 }
 
 test "transparent observation completion offers real referent fields" {

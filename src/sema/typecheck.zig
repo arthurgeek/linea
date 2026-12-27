@@ -49,6 +49,7 @@ const DeclId = node.DeclId;
 const ExprId = node.ExprId;
 const StmtId = node.StmtId;
 const resolve_mod = @import("resolve.zig");
+const reflection = @import("reflection.zig");
 const Resolution = resolve_mod.Resolution;
 const BindingId = resolve_mod.BindingId;
 const types_mod = @import("types.zig");
@@ -1671,6 +1672,7 @@ fn typecheckInternal(
         try c.ensureConstant(b);
     }
     try c.reportWaitingLengths();
+    try c.checkAnnotations();
 
     c.callable_defaults_ready = true;
     for (c.callable_default_sites) |site| {
@@ -19344,6 +19346,42 @@ const Checker = struct {
         return .planned;
     }
 
+    /// Check supplied expressions in the target's module against the
+    /// annotation declaration's ordinary parameter types.
+    fn checkAnnotations(self: *Checker) !void {
+        const previous = self.current;
+        defer self.current = previous;
+        for (0..self.ast.declCount()) |i| {
+            const target = DeclId.at(@intCast(i));
+            if (self.ast.declTag(target) != .struct_) continue;
+            self.current = self.program.moduleOf(target);
+            try self.checkAnnotationRange(self.ast.declAnnotationRange(target));
+            for (self.ast.declFields(target)) |field| try self.checkAnnotationRange(field.annotations);
+        }
+    }
+
+    fn checkAnnotationRange(self: *Checker, range: node.AnnotationRange) !void {
+        for (self.ast.siteAnnotations(range)) |site| {
+            const binding = self.res.writtenAt(site.name);
+            if (binding == .none or self.res.kindOf(binding) != .function) continue;
+            const declaration = self.res.declaredBy(binding);
+            if (self.ast.annotationTarget(declaration) == null) continue;
+            const params = self.ast.declParams(declaration);
+            for (self.ast.annotationArguments(site), 0..) |argument, ordinal| {
+                if (argument.value == .none) continue;
+                const index = reflection.parameterIndex(self.ast, declaration, argument, ordinal) orelse continue;
+                const written = params[index].written;
+                const want: Expected = .{
+                    .ty = try self.parameterType(declaration, index),
+                    .at = self.locOfWritten(written),
+                    .source = .{ .written = .{ .reference = written, .within = declaration } },
+                    .reason = .annotation,
+                };
+                _ = try self.check(argument.value, want);
+            }
+        }
+    }
+
     /// A constant's initializer supplies its type unless an annotation
     /// constrains it, and must be a constant expression.
     ///
@@ -24637,7 +24675,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.refinement_text or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.refinement_text or d == raw.refinement_data or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24682,7 +24720,7 @@ const Checker = struct {
         if (self.raw_accesses.erasure(d)) return self.validErasureSignature(d);
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
-        if (d == raw.type_identity or d == raw.refinement_text) {
+        if (d == raw.type_identity or d == raw.refinement_text or d == raw.refinement_data) {
             const parameters = self.ast.declTypeParams(d);
             const ps = self.ast.declParams(d);
             if (self.ast.declVisibility(d) != .private or parameters.len != 1 or
@@ -24693,6 +24731,9 @@ const Checker = struct {
             const result = try self.declaredResultType(d);
             if (d == raw.type_identity) {
                 if (result != .u64) return false;
+            } else if (d == raw.refinement_data) {
+                const data = self.builder.get(result);
+                if (data != .array or data.array.element != .u64 or self.builder.arrayCount(data.array.length) != 4) return false;
             } else {
                 const str_decl = self.str_decl orelse return false;
                 if (self.builder.view().declOfType(result) != str_decl) return false;
@@ -35703,6 +35744,7 @@ const Checker = struct {
                 argument_sets.deinit(self.gpa);
             }
             for (self.program.componentRequirements(implementation_id)) |row| {
+                if (row.excluded) continue;
                 const requirement = self.ast.template_requirements[row.requirement.index()];
                 const bound_index: usize = @intCast(@intFromEnum(row.bound));
                 const bound = self.ast.boundsIn(requirement.bounds)[bound_index];
@@ -35794,6 +35836,7 @@ const Checker = struct {
             const target_arguments = try self.sink.arena.dupe(TypeId, self.builder.appliedTo(implementation.ty));
             self.current = self.program.moduleOf(descriptor.generated_impl);
             for (self.program.componentRequirements(implementation_id)) |row| {
+                if (row.excluded) continue;
                 const requirement = self.ast.template_requirements[row.requirement.index()];
                 const bound_index: usize = @intCast(@intFromEnum(row.bound));
                 const bound = self.ast.boundsIn(requirement.bounds)[bound_index];

@@ -1,0 +1,10 @@
+error[T-Reflection]: supply each annotation parameter once
+ --> tests/construction_derive/third_party_annotation_duplicate/main.lin:4:30
+  |
+4 |     @tags.label("one", text: "two")
+  |                              ^^^^^ this annotation argument is repeated
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/third_party_annotation_duplicate/main.lin:4:6
+  |
+4 |     @tags.label("one", text: "two")
+  |      ^^^^ this annotation has no consumer

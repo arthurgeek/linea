@@ -1,0 +1,25 @@
+trait Defaults {
+    fn number() -> UInt64
+}
+
+template impl Defaults where reflect.target: struct {
+    fn number() -> UInt64 {
+        for field in reflect.product.components {
+            if field.boolean && field.has_default {
+                let _ = field.default
+            }
+        }
+        0
+    }
+}
+
+@derive(Defaults)
+struct Record {
+    enabled: Bool = true,
+    count: UInt64 = 5,
+}
+
+fn main() -> UInt8 {
+    let _ = Record.number()
+    0
+}

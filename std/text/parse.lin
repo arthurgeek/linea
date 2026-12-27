@@ -29,6 +29,11 @@ pub trait Parse {
     fn parse(text: Str) -> Result[Self, ParseError] where carries()
 }
 
+/// The effective inclusive range and nominal and underlying type identities.
+pub fn refinement[T]() -> Option[mem.IntegerRefinement] where carries() {
+    mem.type_refinement[T]()
+}
+
 /// The static integer refinement of a concrete type, if declared.
 pub fn refinement_expectation[T]() -> Option[Str] where carries() {
     let expected = mem.type_refinement_text[T]()

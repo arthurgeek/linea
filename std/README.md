@@ -1135,12 +1135,21 @@ fn echo(inout app: App, caller: Caller, message: Message, request: http.Request)
 }
 ```
 
+For a concrete integer refinement, \`text.refinement[T]()\` returns the
+effective inclusive bounds and type witnesses. Each bound has a
+\`negative\` flag and a \`UInt64\` magnitude. The \`nominal_is[U]()\` and
+\`base_is[U]()\` queries distinguish a named wrapper from its underlying
+integer type. The textual expectation remains available for diagnostics.
+
 A stateless route group can derive `http.Routes` on a struct of copyable
 endpoints. Annotate each field with its pattern, for example
 `@http.route("GET /health")`. Calling `group.router()` builds the ordinary
 router and returns a `RouteError` on failed registration. The derive catches
-repeated pattern spellings. Registration checks the pattern syntax and
-equivalent routes using the router's existing rules.
+repeated patterns, including captures with different names. Registration
+checks the pattern syntax with the router's existing rules. For a group
+that shares state or uses a caller-supplied allocator, derive
+`http.RoutesIn[S, P]` and call `group.router_in(allocator)`. Both forms
+copy the reusable endpoints into the router.
 
 `derive(http.Params)` fills a struct field by field from the values of the
 same names. Use `@http.param(name: "page-size")` to select a different

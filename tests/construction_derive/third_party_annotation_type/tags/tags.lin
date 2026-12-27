@@ -1,0 +1,5 @@
+@annotation(field)
+pub fn label(text: Str, enabled: Bool = true) {
+    let _ = borrow text
+    let _ = enabled
+}

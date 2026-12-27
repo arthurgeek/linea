@@ -157,6 +157,9 @@ pub const ComponentRequirement = struct {
     bound: RequirementBoundOrdinal,
     case: CaseOrdinal = @enumFromInt(0),
     component: ComponentOrdinal,
+    /// A product template excluded this field by annotation. Keep the
+    /// original row coordinates even for a conditionally omitted bound.
+    excluded: bool = false,
 };
 
 /// Complete immutable generated paths and buffers owned by an expanded
@@ -931,6 +934,7 @@ pub const ExpandedProgram = struct {
                         for (source.boundsIn(requirement.bounds), 0..) |_, bound_index| {
                             if (row_index >= implementation.requirements.end) return error.InvalidComponentRequirement;
                             const row = requirements[row_index];
+                            if (row.excluded and source.declTag(implementation.target) != .struct_) return error.InvalidComponentRequirement;
                             if (row.implementation != implementation_id or
                                 row.requirement.index() != requirement_index or
                                 @intFromEnum(row.bound) != bound_index or

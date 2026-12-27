@@ -1,0 +1,4 @@
+@copyable
+pub struct Annotation {}
+
+pub let flag = Annotation {}

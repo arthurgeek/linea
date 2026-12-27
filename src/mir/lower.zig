@@ -7017,7 +7017,7 @@ const Lowerer = struct {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
             return self.emit(.constant, .u64, span, .{ .constant = try self.mono.typeWitness(settled[0]) });
         }
-        if (d == self.library.raw.refinement_text) {
+        if (d == self.library.raw.refinement_text or d == self.library.raw.refinement_data) {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
             // Use the same folded inclusive intervals as checked construction.
             // An ordinary nominal wrapper inherits its base's restriction.
@@ -7033,6 +7033,25 @@ const Lowerer = struct {
                     } else interval;
                 }
                 nominal = typing.get(nominal).newtype.base;
+            }
+            if (d == self.library.raw.refinement_data) {
+                // Magnitudes retain the entire unsigned domain. Separate
+                // sign bits also cover the most negative signed value.
+                var words: [4]u64 = .{ 0, 0, 0, 0 };
+                if (bounds) |interval| {
+                    words[0] = 1 | (@as(u64, @intFromBool(interval.lo < 0)) << 1) |
+                        (@as(u64, @intFromBool(interval.hi < 0)) << 2);
+                    words[1] = @intCast(@abs(interval.lo));
+                    words[2] = @intCast(@abs(interval.hi));
+                    words[3] = try self.mono.typeWitness(nominal);
+                }
+                const base = try self.baseFor(ty, span, null);
+                for (words, 0..) |word, i| {
+                    const at = try self.fieldAddr(base, .u64, @intCast(i * self.types().strideOf(.u64)), .at(@intCast(i)), span);
+                    const value = try self.emit(.constant, .u64, span, .{ .constant = word });
+                    try self.writeThrough(at, .u64, value, span);
+                }
+                return base;
             }
             const blob = if (bounds) |interval| resolved: {
                 const message = try std.fmt.allocPrint(self.gpa, "value in {d}..={d}", .{ interval.lo, interval.hi });

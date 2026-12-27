@@ -1285,6 +1285,13 @@ const Printer = struct {
         try self.flushCommentsBefore(item.name);
         if (self.alreadyCopied(item.name)) return;
         try self.write(self.ast.tokenText(item.name));
+        if (item.kind == .annotation) {
+            const target = item.annotation_target orelse return;
+            try self.write("(");
+            try self.write(@tagName(target));
+            try self.write(")");
+            return;
+        }
         if (item.kind != .derive) return;
         const count = self.retainedAttributeTraits(item);
         const open = self.firstAt(item.name, .l_paren);

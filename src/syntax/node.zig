@@ -646,9 +646,12 @@ pub const DeriveClause = struct {
     }
 };
 
-pub const AttributeItemKind = enum(u8) { opaque_, linear, copyable, carrier, unshareable, shareable, derive, unknown };
+pub const AttributeItemKind = enum(u8) { opaque_, linear, copyable, carrier, unshareable, shareable, derive, annotation, unknown };
+
+pub const AnnotationTarget = enum { field, product, both };
 
 pub const AttributeItem = struct {
+    annotation_target: ?AnnotationTarget = null,
     kind: AttributeItemKind,
     name: TokenId,
     tokens: TokenRange,

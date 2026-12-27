@@ -1,0 +1,13 @@
+import std.json
+
+@derive(Release, json.Encode)
+struct Record {
+    id: UInt64,
+    @json.field(rename: "i\u{64}")
+    internal_id: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { id = 1, internal_id = 2 }
+    0
+}

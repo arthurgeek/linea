@@ -1,0 +1,16 @@
+import std.json
+import names
+
+let wire_name: Str = names.key
+
+@derive(Release, json.Encode)
+struct Record {
+    id: UInt64,
+    @json.field(rename: wire_name)
+    internal_id: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _record = Record { id = 1, internal_id = 2 }
+    0
+}

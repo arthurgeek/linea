@@ -3,7 +3,11 @@ import std.fmt
 import std.mem
 import std.testing
 
-pub let route = HttpAnnotation {}
+/// Method and path of a route in a derived group.
+@annotation(field)
+pub fn route(pattern: Str) {
+    let _ = borrow pattern
+}
 
 use mem.Closure
 
@@ -163,13 +167,19 @@ pub alias ServiceRouter = Router[(), mem.SystemAllocator]
 // A route group builds one router from reusable endpoints. Registration
 // uses the same endpoint contracts, pattern parser and failure cleanup as
 // an explicit series of route calls.
+/// Endpoints retained by a reusable group must be independently copyable
+/// and support the same settlement contract as Router.route.
+pub trait ReusableEndpoint: Copyable + Release {}
+
+impl[H: Copyable + Release] ReusableEndpoint for H {}
+
 pub trait Routes {
     fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self)
 }
 
 template impl Routes where
     reflect.target: struct,
-    reflect.components: Endpoint[(), mem.SystemAllocator] + Release,
+    reflect.components: Endpoint[(), mem.SystemAllocator] + ReusableEndpoint,
 {
     fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
         defer var routes: ServiceRouter = Router.new()
@@ -182,9 +192,46 @@ template impl Routes where
                         "write @http.route with a method and path",
                     )
                     endpoint.require_unique(
-                        endpoint.annotation_name(route),
+                        endpoint.annotation(route),
                         "duplicate route pattern",
                         "choose a different method or path",
+                        delimiters: [r"{", r"}"],
+                        preserve_suffix: "...",
+                    )
+                    Router.route(&routes, endpoint.annotation(route), copy(endpoint.of(self)))?
+                }
+            },
+        }
+        .Ok(routes)
+    }
+}
+
+/// Build a reusable route group for a particular state and allocator.
+/// The endpoints are copied into the router, which owns those copies.
+pub trait RoutesIn[S, P: Allocator] {
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator)
+}
+
+template impl[S, P: Allocator] RoutesIn[S, P] where
+    reflect.target: struct,
+    reflect.components: Endpoint[S, P] + ReusableEndpoint,
+{
+    fn router_in(self: Self, allocator: P) -> Result[Router[S, P], RouteError] where carries(.Ok: self, allocator) {
+        defer var routes: Router[S, P] = Router.new_in(allocator)
+        match read self {
+            reflect.case => {
+                for endpoint in reflect.components {
+                    endpoint.require(
+                        endpoint.annotation_count(route) == 1,
+                        "a route needs one pattern",
+                        "write @http.route with a method and path",
+                    )
+                    endpoint.require_unique(
+                        endpoint.annotation(route),
+                        "duplicate route pattern",
+                        "choose a different method or path",
+                        delimiters: [r"{", r"}"],
+                        preserve_suffix: "...",
                     )
                     Router.route(&routes, endpoint.annotation(route), copy(endpoint.of(self)))?
                 }

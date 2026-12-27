@@ -1,0 +1,33 @@
+import std.json as wire
+import std.mem
+
+@derive(Release, wire.Encode, wire.Decode[mem.SystemAllocator])
+@wire.camel_case
+struct Record {
+    @wire.field(aliases: ["previous_name"])
+    user_name: String,
+    @wire.field(rename: "total")
+    item_count: UInt64 = 2,
+    @wire.field(omit_empty: true)
+    detail_text: Option[String] = .None,
+    @wire.skip
+    cached_count: UInt64 = 0,
+}
+
+fn main() -> UInt8 {
+    defer let record = wire.decode[Record](r#"{"previous_name":"Ana"}"#).unwrap()
+    defer var result = String.new()
+    wire.encode(&result, record).unwrap()
+    if result.view() != r#"{"userName":"Ana","total":2}"# {
+        return 1
+    }
+    defer let round_trip = wire.decode[Record](result.view()).unwrap()
+    if round_trip.user_name.view() != "Ana" || round_trip.item_count != 2 {
+        return 2
+    }
+    defer let duplicate = wire.decode[Record](r#"{"previous_name":"Ana","userName":null}"#)
+    if duplicate.is_ok() {
+        return 3
+    }
+    0
+}

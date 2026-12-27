@@ -1,0 +1,18 @@
+import tags
+
+use tags.Labels
+
+@derive(tags.Labels)
+struct Record {
+    @tags.label("one", enabled: false)
+    first: UInt64,
+    @tags.label(text: "two")
+    second: UInt64,
+}
+
+fn main() -> UInt8 {
+    if Record.label_text() != "two" {
+        return 1
+    }
+    0
+}

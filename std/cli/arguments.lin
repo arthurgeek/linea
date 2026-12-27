@@ -10,21 +10,43 @@ import std.testing
 @copyable
 pub struct ArgumentAnnotation {}
 
-pub let command = ArgumentAnnotation {}
+/// Executable name, introductory help and version text.
+@annotation(product)
+pub fn command(name: Str = "", about: Str = "", version: Str = "") {
+    let _ = borrow name
+    let _ = borrow about
+    let _ = borrow version
+}
 
-pub let about = ArgumentAnnotation {}
+/// Help for an argument or its enclosing command.
+@annotation(both)
+pub fn about(text: Str) {
+    let _ = borrow text
+}
 
-pub let version = ArgumentAnnotation {}
+/// Version text printed for a command.
+@annotation(product)
+pub fn version(text: Str) {
+    let _ = borrow text
+}
 
 pub let option = ArgumentAnnotation {}
 
 pub let positional = ArgumentAnnotation {}
 
-pub let choice = ArgumentAnnotation {}
+/// Use the field's enumerated choices.
+@annotation(field)
+pub fn choice(enabled: Bool = true) {
+    let _ = enabled
+}
 
-pub let flatten = ArgumentAnnotation {}
+/// Include a nested argument group's fields in the enclosing command.
+@annotation(field)
+pub fn flatten() {}
 
-pub let subcommand = ArgumentAnnotation {}
+/// Select the command enum carried by this field.
+@annotation(field)
+pub fn subcommand() {}
 
 // Declarative argument records use the ordinary typed Command parser.
 // Field types select option or positional behavior; the generated field name
@@ -885,7 +907,7 @@ struct ArgumentMatches[phantom T] {
     custom_failure: Bool,
     child_checked: Bool,
     ancestor_checked: Bool,
-    identity: UInt64,
+    identity: Option[mem.ProcessIdentity],
     expected: UInt64,
     decoded: UInt64,
 }
@@ -953,7 +975,7 @@ impl[T] ArgumentMatches[T] {
         if command.identity != self.identity || self.matches.identity != self.identity {
             return .Err(.InvalidValue("deferred argument match belongs to another schema"))
         }
-        let key = FieldKey { identity = self.identity, name = copy(name), kind }
+        let key = FieldKey { identity = copy(self.identity), name = copy(name), kind }
         let index = command.typed_index(key) else {
             return .Ok(.None)
         }
@@ -1091,10 +1113,26 @@ impl[R] ArgumentMatches[R] {
 
 template impl Arguments where reflect.target: struct {
     fn register(inout command: ArgumentCommand) -> Result[UInt64, CliError] where carries() {
+        if reflect.product.has_annotation(cli.command) {
+            reflect.product.require(
+                reflect.product.has_annotation(cli.command, "name") || reflect.product.has_annotation(cli.command, "about") || reflect.product.has_annotation(cli.command, "version"),
+                "CLI record metadata needs a value",
+                "supply a name, about or version text",
+            )
+        }
         if reflect.product.has_annotation(cli.command, "name") {
+            reflect.product.require_text(reflect.product.annotation(cli.command, "name"), "CLI command name must be nonempty text", "choose a valid executable spelling", minimum: 1, forbid: "\0")
             describe_inline_command(&command, name: .Some(reflect.product.annotation(cli.command, "name")))
         }
         if reflect.product.has_annotation(about) {
+            if reflect.product.has_annotation(cli.command, "about") {
+                reflect.product.require(
+                    !reflect.product.has_annotation(cli.command, "about"),
+                    "CLI record metadata is already declared",
+                    "choose one value for each key",
+                    at: reflect.product.annotation(cli.command, "about"),
+                )
+            }
             describe_inline_command(&command, about: reflect.product.annotation(about))
         } else if reflect.product.has_annotation(cli.command, "about") {
             describe_inline_command(&command, about: reflect.product.annotation(cli.command, "about"))
@@ -1102,8 +1140,18 @@ template impl Arguments where reflect.target: struct {
             describe_inline_command(&command, about: reflect.product.documentation)
         }
         if reflect.product.has_annotation(version) {
+            if reflect.product.has_annotation(cli.command, "version") {
+                reflect.product.require(
+                    !reflect.product.has_annotation(cli.command, "version"),
+                    "CLI record metadata is already declared",
+                    "choose one value for each key",
+                    at: reflect.product.annotation(cli.command, "version"),
+                )
+            }
+            reflect.product.require_text(reflect.product.annotation(version), "CLI version must be nonempty single-line text", "choose a version string", minimum: 1, forbid: "\0\r\n")
             describe_inline_version(&command, reflect.product.annotation(version))
         } else if reflect.product.has_annotation(cli.command, "version") {
+            reflect.product.require_text(reflect.product.annotation(cli.command, "version"), "CLI version must be nonempty single-line text", "choose a version string", minimum: 1, forbid: "\0\r\n")
             describe_inline_version(&command, reflect.product.annotation(cli.command, "version"))
         }
         register_argument_group[Self](&command)
@@ -1129,6 +1177,7 @@ template impl Arguments where reflect.target: struct {
                     "a flattened CLI field is a required argument record",
                     "put optionality on the record's leaf fields",
                 )
+                component.include_schema()
                 let fields = register_flattened_arguments[component.Type](&command)?
                 if fields > UInt64.max - count {
                     return .Err(.InvalidValue("flattened argument count exceeds the schema range"))
@@ -1146,9 +1195,38 @@ template impl Arguments where reflect.target: struct {
                     "subcommands cannot combine option or positional metadata",
                     "put options and positionals on the command case's argument record",
                 )
+                component.require_unique(
+                    "command",
+                    "a CLI record declares more than one subcommand group",
+                    "choose one command field",
+                    group: "commands",
+                    nested: "flattened CLI schema declares more than one subcommand group",
+                )
                 register_inline_command[component.Type](&command)?
             } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
+                component.require(
+                    !component.has_annotation(option) || !component.has_annotation(positional),
+                    "a CLI field cannot be both an option and a positional",
+                    "conflicting argument declaration",
+                )
+                if component.has_annotation(option) {
+                    component.require(
+                        !component.has_annotation(option, "long") || component.annotation_count(option) == 0,
+                        "a CLI field declares its long option twice",
+                        "choose one spelling",
+                    )
+                    component.require(
+                        !(component.has_annotation(option, "min") && component.has_annotation(option, "min_exclusive")) && !(component.has_annotation(option, "max") && component.has_annotation(option, "max_exclusive")),
+                        "each CLI range boundary must be declared once",
+                        "choose an inclusive or exclusive boundary",
+                    )
+                }
                 if component.has_annotation(positional) {
+                    component.require(
+                        !(component.has_annotation(positional, "min") && component.has_annotation(positional, "min_exclusive")) && !(component.has_annotation(positional, "max") && component.has_annotation(positional, "max_exclusive")),
+                        "each CLI range boundary must be declared once",
+                        "choose an inclusive or exclusive boundary",
+                    )
                     component.require(
                         !component.has_default || (component.optional && component.matches_literal(component.default, .None)),
                         "a positional cannot have a field default",
@@ -1174,6 +1252,142 @@ template impl Arguments where reflect.target: struct {
                         "an optional CLI field defaults to None",
                         "use a required field with a typed default for another value",
                         at: component.default,
+                    )
+                }
+                if component.has_annotation(option, "min") {
+                    component.require(
+                        component.finite(component.annotation(option, "min")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(option, "min"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min"), component.default),
+                        "CLI default is outside its minimum",
+                        "choose a default in the declared range",
+                        at: component.default,
+                    )
+                }
+                if component.has_annotation(option, "min_exclusive") {
+                    component.require(
+                        component.finite(component.annotation(option, "min_exclusive")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(option, "min_exclusive"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min_exclusive"), component.default, strict: true),
+                        "CLI default is outside its minimum",
+                        "choose a default in the declared range",
+                        at: component.default,
+                    )
+                }
+                if component.has_annotation(option, "max") {
+                    component.require(
+                        component.finite(component.annotation(option, "max")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(option, "max"),
+                    )
+                    component.require(
+                        component.ordered(component.default, component.annotation(option, "max")),
+                        "CLI default is outside its maximum",
+                        "choose a default in the declared range",
+                        at: component.default,
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min"), component.annotation(option, "max")),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(option, "max"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min_exclusive"), component.annotation(option, "max"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(option, "max"),
+                    )
+                }
+                if component.has_annotation(option, "max_exclusive") {
+                    component.require(
+                        component.finite(component.annotation(option, "max_exclusive")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(option, "max_exclusive"),
+                    )
+                    component.require(
+                        component.ordered(component.default, component.annotation(option, "max_exclusive"), strict: true),
+                        "CLI default is outside its maximum",
+                        "choose a default in the declared range",
+                        at: component.default,
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min"), component.annotation(option, "max_exclusive"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(option, "max_exclusive"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(option, "min_exclusive"), component.annotation(option, "max_exclusive"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(option, "max_exclusive"),
+                    )
+                }
+                if component.has_annotation(positional, "min") {
+                    component.require(
+                        component.finite(component.annotation(positional, "min")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(positional, "min"),
+                    )
+                }
+                if component.has_annotation(positional, "min_exclusive") {
+                    component.require(
+                        component.finite(component.annotation(positional, "min_exclusive")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(positional, "min_exclusive"),
+                    )
+                }
+                if component.has_annotation(positional, "max") {
+                    component.require(
+                        component.finite(component.annotation(positional, "max")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(positional, "max"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(positional, "min"), component.annotation(positional, "max")),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(positional, "max"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(positional, "min_exclusive"), component.annotation(positional, "max"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(positional, "max"),
+                    )
+                }
+                if component.has_annotation(positional, "max_exclusive") {
+                    component.require(
+                        component.finite(component.annotation(positional, "max_exclusive")),
+                        "CLI range bound must be finite",
+                        "nonfinite range boundary",
+                        at: component.annotation(positional, "max_exclusive"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(positional, "min"), component.annotation(positional, "max_exclusive"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(positional, "max_exclusive"),
+                    )
+                    component.require(
+                        component.ordered(component.annotation(positional, "min_exclusive"), component.annotation(positional, "max_exclusive"), strict: true),
+                        "CLI range is empty or inverted",
+                        "choose compatible lower and upper bounds",
+                        at: component.annotation(positional, "max_exclusive"),
                     )
                 }
                 if component.has_annotation(option, "consistent_aliases") {
@@ -1275,10 +1489,16 @@ template impl Arguments where reflect.target: struct {
                     component.documentation
                 }
                 if component.has_annotation(positional) {
-                    if component.annotation_count(positional) == 0 {
-                        component.require_unique(component.name, r"positional '{name}' is already declared", "choose a unique CLI positional name")
+                    if component.optional {
+                        component.require_unique("order", "required CLI positional follows an optional positional", "put required arguments before optional arguments", group: "order", rank: 1, nested: "required CLI positional follows an optional positional in a flattened schema")
                     } else {
-                        component.require_unique(component.annotation(positional), r"positional '{name}' is already declared", "choose a unique CLI positional name")
+                        component.require_unique("order", "required CLI positional follows an optional positional", "put required arguments before optional arguments", group: "order", rank: 0, nested: "required CLI positional follows an optional positional in a flattened schema")
+                    }
+                    if component.annotation_count(positional) == 0 {
+                        component.require_unique(component.name, r"positional '{name}' is already declared", "choose a unique CLI positional name", group: "positional", nested: r"flattened CLI positional '{name}' is already declared")
+                    } else {
+                        component.require_text(component.annotation(positional), "invalid CLI positional name", "a positional name is nonempty text", minimum: 1, forbid: "\0")
+                        component.require_unique(component.annotation(positional), r"positional '{name}' is already declared", "choose a unique CLI positional name", group: "positional", nested: r"flattened CLI positional '{name}' is already declared")
                     }
                     if component.annotation_count(positional) == 2 {
                         let names: [Str; 2] = component.annotation(positional)
@@ -1321,21 +1541,26 @@ template impl Arguments where reflect.target: struct {
                         }
                     }
                 } else {
+                    component.require_unique(component.name, r"field identity '{name}' is already declared", "choose a unique field name", group: "identity", nested: r"flattened CLI field identity '{name}' is already declared")
                     let long: Str = if component.has_annotation(option, "long") {
-                        component.require_unique(component.annotation(option, "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                        component.require_text(component.annotation(option, "long"), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"])
+                        component.require_unique(component.annotation(option, "long"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
                         component.annotation(option, "long")
                     } else if component.annotation_count(option) == 1 {
-                        component.require_unique(component.annotation(option), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                        component.require_text(component.annotation(option), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"])
+                        component.require_unique(component.annotation(option), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
                         component.annotation(option)
                     } else {
-                        component.require_unique(component.kebab_name, r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", prefix: "--")
+                        component.require_unique(component.kebab_name, r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared", prefix: "--")
                         "--{component.kebab_name}"
                     }
                     if component.has_annotation(option, "short") {
-                        component.require_unique(component.annotation(option, "short"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch")
+                        component.require_text(component.annotation(option, "short"), "invalid CLI switch spelling", "write one character after a dash", prefix: "-", minimum: 2, maximum: 2, forbid: "\0", reject: ["--", "-h"])
+                        component.require_unique(component.annotation(option, "short"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared")
                     }
                     if component.has_annotation(option, "aliases") {
-                        component.require_unique(component.annotation(option, "aliases"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", element: 0)
+                        component.require_text(component.annotation(option, "aliases"), "invalid CLI switch spelling", "write a nonempty long name after two dashes, without '='", prefix: "--", minimum: 3, forbid: "\0=", reject: ["--help", "--complete", "--generate-completions"], element: 0)
+                        component.require_unique(component.annotation(option, "aliases"), r"switch '{name}' is already declared", "choose a unique CLI switch spelling", group: "switch", nested: r"flattened CLI switch '{name}' is already declared", element: 0)
                     }
                     let short: Option[Str] = if component.has_annotation(option, "short") {
                         .Some(component.annotation(option, "short"))
@@ -1409,7 +1634,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "conflicts")) && component.annotation_name(option, "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "conflicts"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "conflicts"), without: subcommand) && component.annotation_name(option, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(option, "conflicts"),
@@ -1417,9 +1642,15 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "requires")) && component.annotation_name(option, "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "requires"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "requires"), without: subcommand) && component.annotation_name(option, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
+                        at: component.annotation_name(option, "requires"),
+                    )
+                    component.require(
+                        !reflect.product.has_field(component.annotation_name(option, "requires"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(option, "requires"), via: positional, key: "conflicts"),
+                        "contradictory CLI field relationships",
+                        "the referenced argument conflicts with this field",
                         at: component.annotation_name(option, "requires"),
                     )
                     if component.has_annotation(option, "conflicts") {
@@ -1433,9 +1664,15 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(option, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(option, "together_with")) && component.annotation_name(option, "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(option, "together_with"), without: flatten) && reflect.product.has_field(component.annotation_name(option, "together_with"), without: subcommand) && component.annotation_name(option, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
+                        at: component.annotation_name(option, "together_with"),
+                    )
+                    component.require(
+                        !reflect.product.has_field(component.annotation_name(option, "together_with"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(option, "together_with"), via: positional, key: "conflicts"),
+                        "contradictory CLI field relationships",
+                        "the referenced argument conflicts with this field",
                         at: component.annotation_name(option, "together_with"),
                     )
                     if component.has_annotation(option, "conflicts") {
@@ -1449,7 +1686,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(positional, "conflicts") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "conflicts")) && component.annotation_name(positional, "conflicts") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "conflicts"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "conflicts"), without: subcommand) && component.annotation_name(positional, "conflicts") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "conflicts"),
@@ -1463,7 +1700,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(positional, "requires") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "requires")) && component.annotation_name(positional, "requires") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "requires"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "requires"), without: subcommand) && component.annotation_name(positional, "requires") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "requires"),
@@ -1472,6 +1709,12 @@ template impl Arguments where reflect.target: struct {
                         component.annotation_count(positional) != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
+                        at: component.annotation_name(positional, "requires"),
+                    )
+                    component.require(
+                        !reflect.product.has_field(component.annotation_name(positional, "requires"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(positional, "requires"), via: positional, key: "conflicts"),
+                        "contradictory CLI field relationships",
+                        "the referenced argument conflicts with this field",
                         at: component.annotation_name(positional, "requires"),
                     )
                     if component.has_annotation(positional, "conflicts") {
@@ -1485,7 +1728,7 @@ template impl Arguments where reflect.target: struct {
                 }
                 if component.has_annotation(positional, "together_with") {
                     component.require(
-                        reflect.product.has_field(component.annotation_name(positional, "together_with")) && component.annotation_name(positional, "together_with") != component.name,
+                        reflect.product.has_field(component.annotation_name(positional, "together_with"), without: flatten) && reflect.product.has_field(component.annotation_name(positional, "together_with"), without: subcommand) && component.annotation_name(positional, "together_with") != component.name,
                         "CLI relationship must name a different declared field",
                         "unknown or self-dependent argument",
                         at: component.annotation_name(positional, "together_with"),
@@ -1494,6 +1737,12 @@ template impl Arguments where reflect.target: struct {
                         component.annotation_count(positional) != 2,
                         "a grouped positional cannot declare another relationship",
                         "the two fields already form one all-or-nothing group",
+                        at: component.annotation_name(positional, "together_with"),
+                    )
+                    component.require(
+                        !reflect.product.has_field(component.annotation_name(positional, "together_with"), via: option, key: "conflicts") && !reflect.product.has_field(component.annotation_name(positional, "together_with"), via: positional, key: "conflicts"),
+                        "contradictory CLI field relationships",
+                        "the referenced argument conflicts with this field",
                         at: component.annotation_name(positional, "together_with"),
                     )
                     if component.has_annotation(positional, "conflicts") {
@@ -1717,7 +1966,7 @@ pub fn register_empty_command[I: CommandInfo](inout command: ArgumentCommand, na
 }
 
 fn check_command_match(matches: ArgumentRawMatches) -> Result[UInt64, CliError] where carries() {
-    if matches.identity == 0 || matches.is_help() {
+    if matches.identity.is_none() || matches.is_help() {
         return .Err(.InvalidValue("subcommand has no accepted argument schema"))
     }
     match read matches.argument_fields {
@@ -1728,7 +1977,7 @@ fn check_command_match(matches: ArgumentRawMatches) -> Result[UInt64, CliError] 
 
 pub fn decode_command_case[T: Arguments + Release](matches: ArgumentRawMatches) -> Result[T, CliError] where carries(.Err: matches) {
     let expected = check_command_match(matches)?
-    var child = ArgumentMatches[T] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = matches.identity, expected, decoded = 0 }
+    var child = ArgumentMatches[T] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(matches.identity), expected, decoded = 0 }
     let decoded = decode_arguments(&child) else |error| {
         return match read error {
             Allocation(reason) => .Err(.Allocation(reason)),
@@ -1894,7 +2143,7 @@ impl[R] ArgumentMatches[R] {
             custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
-            identity = sub.matches.identity,
+            identity = copy(sub.matches.identity),
             expected,
             decoded = 0,
         }
@@ -1973,7 +2222,7 @@ fn decode_optional_scoped_command[E: Commands + Release, R](inout matches: Argum
 }
 
 fn decode_raw_command[E: Commands + Release](matches: ArgumentRawMatches) -> Result[E, CliError] where carries(.Err: matches) {
-    var scope = ArgumentMatches[()] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = matches.identity, expected = 1, decoded = 0 }
+    var scope = ArgumentMatches[()] { matches = borrow matches, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(matches.identity), expected = 1, decoded = 0 }
     let decoded = decode_scoped_command[E, ()](&scope) else |error| {
         return .Err(rebind_command_error(matches, error, 0))
     }
@@ -2292,7 +2541,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
-            identity = self.command.identity,
+            identity = copy(self.command.identity),
             expected = self.fields,
             decoded = 0,
         }
@@ -2356,7 +2605,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             custom_failure = false,
             child_checked = false,
             ancestor_checked = false,
-            identity = self.command.identity,
+            identity = copy(self.command.identity),
             expected = self.fields,
             decoded = 0,
         }
@@ -2627,7 +2876,7 @@ test "deferred inline decoding proves exact type and cannot commit a parse refus
 
     var cursor = ArgCursor.from_slice(invalid.as_slice())
     defer let parsed = command.parse_inline(&cursor).unwrap()
-    var decoder = ArgumentMatches[()] { matches = borrow parsed, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var decoder = ArgumentMatches[()] { matches = borrow parsed, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(command.identity), expected = 1, decoded = 0 }
     let wrong = &decoder.inline_value[Float64]("count")
     testing.assert(match read wrong { Err(InvalidValue(_)) => true, _ => false }, "deferred decoder accepted an unrelated field type")?
     let invalid_value = &decoder.inline_value[UInt64]("count")
@@ -2640,18 +2889,18 @@ test "deferred inline decoding proves exact type and cannot commit a parse refus
     let valid = ["--count", "42"]
     var good = ArgCursor.from_slice(valid.as_slice())
     defer let accepted = command.parse_inline(&good).unwrap()
-    var completed = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var completed = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow command), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(command.identity), expected = 1, decoded = 0 }
     testing.assert_eq((&completed.inline_value[UInt64]("count")).unwrap(), UInt64(42), "typed inline value changed")?
     testing.assert(completed.finish().is_ok(), "validated inline record was not published")?
 
-    var detached = ArgumentMatches[()] { matches = borrow accepted, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var detached = ArgumentMatches[()] { matches = borrow accepted, command = .None, validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(command.identity), expected = 1, decoded = 0 }
     testing.assert((&detached.inline_value[UInt64]("count")).is_err(), "deferred decode accepted a missing schema")?
     detached.decoded = 1
     testing.assert(detached.finish().is_err(), "a deferred record with no schema was published")?
 
     defer var foreign = Command.new("foreign")
     let _ = inline_option[UInt64](&foreign, "count", "--count", about: "", short: .None, global: false).unwrap()
-    var mismatched = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow foreign), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = command.identity, expected = 1, decoded = 0 }
+    var mismatched = ArgumentMatches[()] { matches = borrow accepted, command = .Some(borrow foreign), validated_until = 0, depth = 0, failure_depth = .None, mixed_scope = false, custom_failure = false, child_checked = false, ancestor_checked = false, identity = copy(command.identity), expected = 1, decoded = 0 }
     testing.assert((&mismatched.inline_value[UInt64]("count")).is_err(), "deferred decode accepted a foreign schema")?
     mismatched.decoded = 1
     testing.assert(mismatched.finish().is_err(), "a deferred record with a foreign schema was published")

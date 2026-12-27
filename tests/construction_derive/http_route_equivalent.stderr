@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate route pattern
+ --> tests/construction_derive/http_route_equivalent.lin:9:17
+  |
+9 |     @http.route(r"GET /items/{other}")
+  |                 ^^^^^^^^^^^^^^^^^^^^^ choose a different method or path

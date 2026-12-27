@@ -1,0 +1,25 @@
+import std.text
+
+type Signed = Int64 where it in -4..8
+
+type Wrapped = Signed
+
+type Wide = UInt64 where it in 1..=18446744073709551615
+
+fn main() -> UInt8 {
+    let interval = text.refinement[Wrapped]().unwrap()
+    if !interval.nominal_is[Wrapped]() || interval.nominal_is[Signed]() || !interval.base_is[Int64]() {
+        return 1
+    }
+    if !interval.lower.negative || interval.lower.magnitude != 4 || interval.upper.negative || interval.upper.magnitude != 7 {
+        return 2
+    }
+    let wide = text.refinement[Wide]().unwrap()
+    if wide.lower.negative || wide.lower.magnitude != 1 || wide.upper.negative || wide.upper.magnitude != UInt64.max {
+        return 3
+    }
+    if text.refinement[UInt64]().is_some() {
+        return 4
+    }
+    0
+}

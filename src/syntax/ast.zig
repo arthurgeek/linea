@@ -766,6 +766,15 @@ pub const Ast = struct {
         return self.annotation_arguments[annotation.arguments.start..annotation.arguments.end];
     }
 
+    pub fn annotationTarget(self: *const Ast, id: DeclId) ?node.AnnotationTarget {
+        for (self.declAttributeGroups(id)) |group| {
+            for (self.attributeItems(group)) |item| {
+                if (item.kind == .annotation) return item.annotation_target;
+            }
+        }
+        return null;
+    }
+
     pub fn declAttributeGroups(self: *const Ast, id: DeclId) []const node.AttributeGroup {
         return self.attributeGroups(self.declAttributeGroupRange(id));
     }

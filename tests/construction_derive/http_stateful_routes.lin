@@ -1,0 +1,42 @@
+import std.http
+import std.mem
+
+use http.RoutesIn
+
+alias Storage = mem.TestHandle[mem.SystemAllocator]
+
+fn visit(inout visits: UInt64, request: http.Request[Storage], inout body: http.RequestBody[Storage]) -> Result[http.Response[Storage], http.Error[Storage]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
+    visits += 1
+    http.text(request, "ok")
+}
+
+alias Visit = fn(inout visits: UInt64, request: http.Request[Storage], inout body: http.RequestBody[Storage]) -> Result[http.Response[Storage], http.Error[Storage]] where carries(request), borrows(body), retains(body: body)
+
+@derive(http.RoutesIn[UInt64, Storage])
+struct Service {
+    @http.route("GET /visit")
+    handler: Visit,
+}
+
+fn main() -> UInt8 {
+    defer let log = mem.TestAllocator.open(mem.system()).unwrap()
+    let service = Service { handler = visit }
+    var visits = UInt64(0)
+    {
+        let built: Result[http.Router[UInt64, Storage], http.RouteError] = service.router_in(log.handle())
+        defer var router = built.unwrap()
+        defer let exchange = http.TestExchange.open_in(log.handle())
+        for _ in 0..2 {
+            defer var request = exchange.request("GET", "/visit").unwrap()
+            let response = &request.send_to(&router, &visits).unwrap()
+            if response.text().unwrap() != "ok" {
+                return 1
+            }
+        }
+    }
+    if visits != 2 || log.acquired() == 0 || !log.all_disposed() {
+        return 2
+    }
+    0
+}

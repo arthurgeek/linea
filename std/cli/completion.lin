@@ -398,7 +398,7 @@ impl[A: Allocator] Command[A] {
             }
             return false
         }
-        let key = FieldKey { identity = self.identity, name = copy(name), kind }
+        let key = FieldKey { identity = copy(self.identity), name = copy(name), kind }
         for read constraint in self.constraints {
             if match read constraint.relationship { Exclusive => true, Together => false, Requires => false } {
                 let first = self.field_key(constraint.first)

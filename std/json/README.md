@@ -269,6 +269,10 @@ returning `.Ignore` accepts additional members. Nested record types select
 their own policies. Parsing still checks every member, including duplicate
 names and invalid syntax.
 
+Use `@json.camel_case` on the record to translate field names to lower
+camel case. An explicit rename takes precedence. Constant wire names
+and aliases are compared by their decoded values during expansion.
+
 Use `@json.field(rename: "wire_id")` on a field to select its JSON member
 name for encoding and decoding. Missing-member and default handling use the
 wire name. On an Option field, `@json.field(omit_empty: true)` omits None
@@ -287,11 +291,19 @@ always uses that name. The existing unknown-member policy still applies.
 The derived decoder checks canonical names and aliases together during
 derivation. Two fields cannot claim the same spelling. Mark local state with
 `@json.skip` to omit it from the object. A derived decoder requires a field
-default for that state and uses it on construction. A supplied member with
+default for that state and uses it on construction. A skipped field
+requires neither an encoder nor a decoder. An explicit `omit_empty: false`
+requires no `EmptyMember` implementation.
+
+Use `@json.field(codec: json.codec[Domain, Wire](encode, decode))` for an
+individual field. The two functions map the domain value to an encodable
+wire value and consume the decoded wire value to produce the domain value
+or a `json.DecodeReason`. The decoder retains the member's error path.
+The same rename, alias and missing-member rules apply. A supplied member with
 the skipped field's name is still subject to the object's unknown-field policy.
 
-A derived field with a declared default uses that default when its JSON member
-is absent. Present members are always decoded normally, including explicit
+A derived field with a declared default evaluates that expression exactly
+once when its JSON member is absent. Present members are always decoded normally, including explicit
 `null`, and an invalid value still reports its decoding error. Without a
 declared default, an absent Option field becomes None, as does an explicit
 `null`. Other built-in targets report MissingField. Handwritten decoders can

@@ -46,6 +46,8 @@ template impl[A: Allocator] Decode[A] where
     reflect.components: Decode[A],
 {
     fn decode[B: Allocator](value: Value[B], allocator: A) -> Result[Self, DecodeError[A]] {
+        reflect.product.exclude_bounds(skip)
+        reflect.product.exclude_bounds(field, "codec")
         defer var fields = ObjectDecoder.open_in(allocator, value, unknown: object_policy[Self]())?
         let result: Self = reflect.construct(
             reflect.product,
@@ -56,8 +58,11 @@ template impl[A: Allocator] Decode[A] where
                     component.default
                 } else {
                     let canonical: Str = if component.has_annotation(field, "rename") {
-                        component.require_unique(component.annotation_name(field, "rename"), "duplicate JSON field name", "choose a different wire name")
+                        component.require_unique(component.annotation(field, "rename"), "duplicate JSON field name", "choose a different wire name")
                         component.annotation(field, "rename")
+                    } else if reflect.product.has_annotation(camel_case) {
+                        component.require_unique(component.camel_name, "duplicate JSON field name", "choose a different wire name")
+                        component.camel_name
                     } else {
                         component.require_unique(component.name, "duplicate JSON field name", "choose a different wire name")
                         component.name
@@ -69,7 +74,17 @@ template impl[A: Allocator] Decode[A] where
                         canonical
                     }
                     if component.has_default {
-                        ObjectDecoder.field_or(&fields, value, name, component.default)?
+                        if value.get(name).is_none() {
+                            component.default
+                        } else if component.has_annotation(field, "codec") {
+                            let adapter = component.annotation(field, "codec")
+                            ObjectDecoder.field_as(&fields, value, name, adapter)?
+                        } else {
+                            ObjectDecoder.field(&fields, value, name)?
+                        }
+                    } else if component.has_annotation(field, "codec") {
+                        let adapter = component.annotation(field, "codec")
+                        ObjectDecoder.field_as(&fields, value, name, adapter)?
                     } else {
                         ObjectDecoder.field(&fields, value, name)?
                     }
@@ -809,6 +824,16 @@ impl[A: Allocator] ObjectDecoder[A] {
                 }
                 return .Ok(value)
             },
+        }
+    }
+
+    // Use the same member tracking and wire-name errors as field().
+    pub fn field_as[T: Release, V: Decode[A], B: Allocator](inout self: Self, object: Value[B], name: Str, adapter: FieldCodec[T, V]) -> Result[T, DecodeError[A]] where carries(.Ok: self), carries(.Err: self) {
+        let wire: V = &self.field(object, name)?
+        let convert = copy(adapter.decode)
+        match convert(wire) {
+            Ok(value) => .Ok(value),
+            Err(reason) => .Err(DecodeError.at_field_in(DecodeError.failure_in(self.allocator, reason), self.allocator, name)),
         }
     }
 

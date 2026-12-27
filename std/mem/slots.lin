@@ -134,6 +134,24 @@ extern fn slot_relocate_rows[T, A: Allocator](inout destination: Storage[T, A], 
 // arguments are supplied by the intrinsic, never by a source expression.
 extern fn linea_storage_relocate_rows(destination: UInt64, destination_extent: UInt64, source: UInt64, source_extent: UInt64, live: UInt64, size: UInt64) -> UInt8
 
+// Equality-only identity for a resource within this process. A claim
+// never returns zero and no resource can turn a number into an identity.
+// Exhaustion leaves the counter at its limit and yields None.
+@(opaque, copyable, derive(Release, Equatable, Debug))
+struct ProcessIdentity {
+    value: UInt64,
+}
+
+extern fn linea_claim_identity() -> UInt64
+
+internal fn claim_identity() -> Option[ProcessIdentity] where carries() {
+    let value = linea_claim_identity()
+    if value == 0 {
+        return .None
+    }
+    .Some(.{ value })
+}
+
 // A type identity is an equality-only process-local witness. It neither
 // stores a value of its type nor denotes an address. Library subsystems use
 // it to confirm an independently supplied type agrees with registration.
@@ -144,11 +162,53 @@ struct TypeIdentity {
 
 extern fn slot_type_identity[T](shape: SlotType[T]) -> UInt64
 
+extern fn slot_refinement_data[T](shape: SlotType[T]) -> [UInt64; 4] where carries()
+
 extern fn slot_refinement_text[T](shape: SlotType[T]) -> Str where carries()
 
 internal fn type_identity[T]() -> TypeIdentity where carries() {
     let shape: SlotType[T] = .Type
     .{ identity = slot_type_identity(shape) }
+}
+
+/// Exact inclusive integer bounds. A magnitude can hold UInt64.max
+/// even when a signed representation of the same width could not.
+@(copyable, derive(Release, Equatable))
+pub struct IntegerBound {
+    negative: Bool,
+    magnitude: UInt64,
+}
+
+@(copyable, derive(Release, Equatable))
+pub struct IntegerRefinement {
+    lower: IntegerBound,
+    upper: IntegerBound,
+    nominal: TypeIdentity,
+    base: TypeIdentity,
+}
+
+impl IntegerRefinement {
+    pub fn base_is[T](self: Self) -> Bool {
+        self.base == type_identity[T]()
+    }
+
+    pub fn nominal_is[T](self: Self) -> Bool {
+        self.nominal == type_identity[T]()
+    }
+}
+
+internal fn type_refinement[T]() -> Option[IntegerRefinement] where carries() {
+    let shape: SlotType[T] = .Type
+    let data = slot_refinement_data(shape)
+    if data[0] == 0 {
+        return .None
+    }
+    .Some(.{
+        lower = .{ negative = data[0] & 2 != 0, magnitude = data[1] },
+        upper = .{ negative = data[0] & 4 != 0, magnitude = data[2] },
+        nominal = type_identity[T](),
+        base = .{ identity = data[3] },
+    })
 }
 
 // A constant description of the concrete nominal refinements, or empty text

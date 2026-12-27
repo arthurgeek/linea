@@ -1,0 +1,15 @@
+import std.http
+
+let wire_name: Str = "size"
+
+@derive(http.Params)
+struct Page {
+    size: UInt16,
+    @http.param(name: wire_name)
+    limit: UInt16,
+}
+
+fn main() -> UInt8 {
+    let _record: Option[Page] = .None
+    0
+}

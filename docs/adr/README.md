@@ -453,6 +453,7 @@ ones most likely to be superseded as the compiler grows.
 | [0465](0465-unique-reflected-names.md) | Unique reflected names | Accepted; extends 0464 |
 | [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450 |
 | [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443 |
+| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted |
 
 ## Open questions
 

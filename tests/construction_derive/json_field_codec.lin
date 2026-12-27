@@ -1,0 +1,46 @@
+import std.json
+import std.mem
+
+@(copyable, derive(Release))
+struct Switch { enabled: Bool }
+
+fn as_number(value: Switch) -> UInt8 {
+    if value.enabled {
+        1
+    } else {
+        0
+    }
+}
+
+fn as_switch(sink wire: UInt8) -> Result[Switch, json.DecodeReason] {
+    if wire > 1 {
+        return .Err(.InvalidValue)
+    }
+    .Ok(Switch { enabled = wire == 1 })
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+struct Settings {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec[Switch, UInt8](as_number, as_switch))
+    active: Switch = Switch { enabled = false },
+}
+
+fn main() -> UInt8 {
+    defer let decoded = json.decode[Settings](r#"{"old":1}"#).unwrap()
+    defer var text = String.new()
+    json.encode(&text, decoded).unwrap()
+    if !decoded.active.enabled || text.view() != r#"{"enabled":1}"# {
+        return 1
+    }
+    defer let absent = json.decode[Settings](r#"{}"#).unwrap()
+    if absent.active.enabled {
+        return 2
+    }
+    for invalid in [r#"{"enabled":2}"#, r#"{"old":null}"#, r#"{"enabled":0,"old":1}"#] {
+        defer let result = json.decode[Settings](invalid)
+        if result.is_ok() {
+            return 3
+        }
+    }
+    0
+}

@@ -945,6 +945,9 @@ const Parser = struct {
                     .struct_, .enum_, .newtype => true,
                     else => false,
                 };
+                if (attributes.annotation != .none and self.builder.decls.items(.tag)[d.index()] != .function) {
+                    try self.reportAt(.s_entry, attributes.annotation, "an annotation schema declares a function signature", "place this attribute before a function");
+                }
                 if (attributes.recognized and !type_target) {
                     try self.reportAt(.s_entry, attributes.first, "attributes attach only to a type declaration", "place them before a struct, enum, or newtype");
                 }
@@ -1060,6 +1063,7 @@ const Parser = struct {
         /// Whether any item named a closed attribute. An attribute that named
         /// nothing is already reported, so its target is not judged again.
         recognized: bool = false,
+        annotation: TokenId = .none,
         saw_linear: bool = false,
         saw_copyable: bool = false,
         /// The `carrier` item, where one was written.
@@ -1113,6 +1117,7 @@ const Parser = struct {
                 const item_at = self.cursor.current();
                 var kind: node.AttributeItemKind = .unknown;
                 var traits = node.DeriveTraitRange.empty;
+                var annotation_target: ?node.AnnotationTarget = null;
                 if (self.cursor.eat(.keyword_opaque) != null) {
                     kind = .opaque_;
                     if (result.sealed) try self.reportAt(.s_entry, item_at, "an attribute is written once", "remove the repeated `opaque`");
@@ -1139,6 +1144,20 @@ const Parser = struct {
                     kind = .shareable;
                     if (result.shareable != .none) try self.reportAt(.s_entry, item_at, "an attribute is written once", "remove the repeated `shareable`");
                     if (result.shareable == .none) result.shareable = item_at;
+                } else if (self.cursor.at(.identifier) and std.mem.eql(u8, self.cursor.textOf(item_at), "annotation")) {
+                    kind = .annotation;
+                    if (result.annotation != .none) try self.reportAt(.s_entry, item_at, "an annotation schema has one target declaration", "remove the repeated attribute");
+                    result.annotation = item_at;
+                    _ = self.cursor.advance();
+                    if (self.cursor.eat(.l_paren) != null) {
+                        const target = self.cursor.current();
+                        if (self.cursor.at(.identifier)) {
+                            annotation_target = std.meta.stringToEnum(node.AnnotationTarget, self.cursor.textOf(target));
+                            _ = self.cursor.advance();
+                        }
+                        if (self.cursor.eat(.r_paren) == null) try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "close the annotation target");
+                    }
+                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "write annotation(field), annotation(product) or annotation(both)");
                 } else if (self.cursor.eat(.keyword_derive) != null) {
                     kind = .derive;
                     const binders_open = if (self.cursor.at(.l_bracket)) self.cursor.current() else TokenId.none;
@@ -1167,9 +1186,10 @@ const Parser = struct {
                         while (!self.cursor.atEnd() and !self.cursor.at(.comma) and !self.cursor.at(.r_paren) and !self.atDeclaration()) _ = self.cursor.advance();
                     }
                 }
-                if (kind != .unknown) result.recognized = true;
+                if (kind != .unknown and kind != .annotation) result.recognized = true;
                 try self.builder.addAttributeItem(.{
                     .kind = kind,
+                    .annotation_target = annotation_target,
                     .name = item_at,
                     .tokens = .{ .start = item_at, .end = self.cursor.current() },
                     .derive_traits = traits,

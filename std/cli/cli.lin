@@ -9,8 +9,6 @@ import std.text
 use text.Parse
 pub use text.Choice
 
-extern fn linea_claim_identity() -> UInt64
-
 // An ArgCursor walks command-line arguments in order without copying them.
 // Process arguments start at index 1, after the executable path; a slice
 // starts at index 0.
@@ -281,7 +279,7 @@ pub struct PositionalDef {
 // process-local identity is not a pointer and survives moving a command.
 @(opaque, copyable, derive(Release, Debug, Equatable))
 struct FieldKey {
-    identity: UInt64,
+    identity: Option[mem.ProcessIdentity],
     name: Str,
     kind: FieldKind,
 }
@@ -591,7 +589,7 @@ struct ChoiceAliasReceipt {
 // matched subcommand, if any, whose matches hold the next level down.
 @derive(Release)
 pub struct Matches[A: Allocator = mem.SystemAllocator] {
-    identity: UInt64,
+    identity: Option[mem.ProcessIdentity],
     argument_fields: Option[UInt64],
     deferred_values: Bool,
     deferred_ancestor: Bool,
@@ -610,7 +608,7 @@ pub struct Matches[A: Allocator = mem.SystemAllocator] {
 // Build empty matches in `allocator`.
 fn empty_matches[A: Allocator](allocator: A, help_requested: Bool) -> Matches[A] where carries(allocator) {
     .{
-        identity = 0,
+        identity = .None,
         argument_fields = .None,
         deferred_values = false,
         deferred_ancestor = false,
@@ -729,7 +727,7 @@ impl[A: Allocator] Matches[A] {
     }
 
     fn owns(self: Self, key: FieldKey) -> Bool {
-        self.identity != 0 && key.identity == self.identity
+        self.identity.is_some() && key.identity == self.identity
     }
 
     /// Read a registered field with its declared type. Absence is explicit.
@@ -1009,7 +1007,7 @@ impl[A: Allocator] Matches[A] {
         var flags: Vec[Str] = Vec.new()
         &flags.push("verbose").unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1085,7 +1083,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "format", flag = "--format", value = .Some("json"), supplied = true }).unwrap()
         &options.push(.{ name = "output", flag = "--output", value = .None, supplied = false }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1122,7 +1120,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "user_opt", flag = "--user-opt", value = .Some("yes"), supplied = true }).unwrap()
         &options.push(.{ name = "def_opt", flag = "--def-opt", value = .Some("default"), supplied = false }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1166,7 +1164,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "include", flag = "--include", value = .Some("foo"), supplied = true }).unwrap()
         &options.push(.{ name = "include", flag = "--include", value = .Some("bar"), supplied = true }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1202,7 +1200,7 @@ impl[A: Allocator] Matches[A] {
         var positionals: Vec[PositionalMatch] = Vec.new()
         &positionals.push(.{ name = "target", value = "main.lin" }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1238,7 +1236,7 @@ impl[A: Allocator] Matches[A] {
         &positionals.push(.{ name = "message", value = "hello" }).unwrap()
         &positionals.push(.{ name = "message", value = "world" }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1279,7 +1277,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "count", flag = "--count", value = .Some("many"), supplied = true }).unwrap()
         &options.push(.{ name = "limit", flag = "--limit", value = .None, supplied = false }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1335,7 +1333,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "timeout", flag = "--timeout", value = .Some("30"), supplied = true }).unwrap()
         &options.push(.{ name = "retries", flag = "--retries", value = .Some("x"), supplied = true }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1373,7 +1371,7 @@ impl[A: Allocator] Matches[A] {
         &positionals.push(.{ name = "count", value = "5" }).unwrap()
         &positionals.push(.{ name = "id", value = "abc" }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1419,7 +1417,7 @@ impl[A: Allocator] Matches[A] {
         var positionals: Vec[PositionalMatch] = Vec.new()
         &positionals.push(.{ name = "file", value = "main.lin" }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1455,7 +1453,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "name", flag = "--name", value = .Some("linea"), supplied = true }).unwrap()
         &options.push(.{ name = "owner", flag = "--owner", value = .None, supplied = false }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1495,7 +1493,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "level", flag = "--level", value = .Some("10"), supplied = true }).unwrap()
         &options.push(.{ name = "depth", flag = "--depth", value = .Some("deep"), supplied = true }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1545,7 +1543,7 @@ impl[A: Allocator] Matches[A] {
         &options.push(.{ name = "speed", flag = "--speed", value = .Some("50"), supplied = true }).unwrap()
         &options.push(.{ name = "mode", flag = "--mode", value = .None, supplied = false }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1620,7 +1618,7 @@ impl[A: Allocator] Matches[A] {
         var subcommands: Vec[SubcommandMatch] = Vec.new()
         &subcommands.push(.{ name = "init", matches = empty_matches(mem.system(), false) }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1653,7 +1651,7 @@ impl[A: Allocator] Matches[A] {
         var subcommands: Vec[SubcommandMatch] = Vec.new()
         &subcommands.push(.{ name = "start", matches = empty_matches(mem.system(), false) }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1685,7 +1683,7 @@ impl[A: Allocator] Matches[A] {
         var sub_flags: Vec[Str] = Vec.new()
         &sub_flags.push("all").unwrap()
         let sub_matches: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -1703,7 +1701,7 @@ impl[A: Allocator] Matches[A] {
         var subcommands: Vec[SubcommandMatch] = Vec.new()
         &subcommands.push(.{ name = "clean", matches = sub_matches }).unwrap()
         defer let m: Matches = .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             deferred_values = false,
             deferred_ancestor = false,
@@ -2442,7 +2440,7 @@ fn append_option_row[A: Allocator](inout out: String[A], option: OptionDef, widt
 // report it.
 @derive(Release)
 pub struct Command[A: Allocator = mem.SystemAllocator] {
-    identity: UInt64,
+    identity: Option[mem.ProcessIdentity],
     argument_fields: Option[UInt64],
     argument_type: Option[mem.TypeIdentity],
     scoped_commands: Bool,
@@ -2485,7 +2483,7 @@ impl[A: Allocator] Command[A] {
     // until a flag, option, positional or subcommand is added.
     pub fn new_in(allocator: A, name: Str, about: Str = "", version: Option[Str] = .None) -> Self where carries(allocator, name, about, version) {
         .{
-            identity = 0,
+            identity = .None,
             argument_fields = .None,
             argument_type = .None,
             scoped_commands = false,
@@ -2536,27 +2534,27 @@ impl[A: Allocator] Command[A] {
         }
     }
 
-    fn typed_identity(inout self: Self) -> Result[UInt64, CliError] where carries() {
-        if self.identity == 0 {
-            &self.accept_identity(linea_claim_identity())?
+    fn typed_identity(inout self: Self) -> Result[Option[mem.ProcessIdentity], CliError] where carries() {
+        if self.identity.is_none() {
+            &self.accept_identity(mem.claim_identity())?
         }
-        .Ok(self.identity)
+        .Ok(copy(self.identity))
     }
 
-    fn accept_identity(inout self: Self, identity: UInt64) -> Result[(), CliError] where carries() {
-        if identity == 0 {
+    fn accept_identity(inout self: Self, identity: Option[mem.ProcessIdentity]) -> Result[(), CliError] where carries() {
+        if identity.is_none() {
             return .Err(.InvalidValue("command identities exhausted"))
         }
-        self.identity = identity
+        self.identity = copy(identity)
         .Ok(())
     }
 
     test "command identity exhaustion refuses the field without publishing zero" {
         defer var command = Command.new("demo")
-        let refused = &command.accept_identity(0)
-        testing.assert(refused.is_err() && command.identity == 0, "exhaustion published an identity")?
+        let refused = &command.accept_identity(.None)
+        testing.assert(refused.is_err() && command.identity.is_none(), "exhaustion published an identity")?
         let field = &command.typed_option[UInt64]("count", "--count").unwrap()
-        testing.assert(command.identity != 0, "a subsequent valid claim did not establish identity")?
+        testing.assert(command.identity.is_some(), "a subsequent valid claim did not establish identity")?
         testing.assert_eq(field.key().identity, command.identity, "field identity diverged from command")?
     }
 
@@ -2872,7 +2870,7 @@ impl[A: Allocator] Command[A] {
     /// a complete list whose spellings round-trip through its declared type.
     pub fn choices[T: Choice + Parse + Equatable + Release](inout self: Self, field: Field[T]) -> Result[(), CliError] where carries() {
         let key = field.key()
-        if self.identity == 0 || key.identity != self.identity || key.kind == .Flag {
+        if self.identity.is_none() || key.identity != self.identity || key.kind == .Flag {
             return .Err(.InvalidValue("choices require a typed argument of this command"))
         }
         let index = self.typed_index(key) else {
@@ -2988,7 +2986,7 @@ impl[A: Allocator] Command[A] {
                 copy(name)
             },
         }
-        if self.identity == 0 || self.name_count(effective) != 1 || self.fixed_alias_index(effective).is_some() {
+        if self.identity.is_none() || self.name_count(effective) != 1 || self.fixed_alias_index(effective).is_some() {
             return .Err(.InvalidValue("an argument relationship must name a unique field of this command"))
         }
         match self.find_field(effective, .Flag) {
@@ -3024,7 +3022,7 @@ impl[A: Allocator] Command[A] {
     }
 
     fn field_slot(self: Self, key: FieldKey) -> Option[FieldSlot] where carries() {
-        if self.identity == 0 || self.identity != key.identity {
+        if self.identity.is_none() || self.identity != key.identity {
             return .None
         }
         self.find_field(key.name, key.kind)
@@ -3036,7 +3034,7 @@ impl[A: Allocator] Command[A] {
             Option => copy(self.options[slot.index].name),
             Positional => copy(self.positionals[slot.index].name),
         }
-        .{ identity = self.identity, name, kind = slot.kind }
+        .{ identity = copy(self.identity), name, kind = slot.kind }
     }
 
     fn apply_named_constraints(inout self: Self) -> Result[(), CliError] where carries() {
@@ -3138,7 +3136,7 @@ impl[A: Allocator] Command[A] {
             },
             None => (),
         }
-        if self.identity == 0 {
+        if self.identity.is_none() {
             return .Ok(())
         }
         for read f in self.flags {
@@ -4043,7 +4041,7 @@ impl[A: Allocator] Command[A] {
         // Every deeper command has settled, so this command's matches are the
         // last ones recorded.
         defer var matches = &state.found.pop().unwrap()
-        matches.identity = self.identity
+        matches.identity = copy(self.identity)
         matches.argument_fields = copy(self.argument_fields)
         matches.help_requested = help_here
         matches.requested_version = if version_here {

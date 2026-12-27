@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate JSON field name
+ --> tests/construction_derive/json_camel_collision.lin:7:25
+  |
+7 |     @json.field(rename: "userName")
+  |                         ^^^^^^^^^^ choose a different wire name

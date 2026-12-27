@@ -1,0 +1,10 @@
+error[T-Reflection]: supply a parameter declared by the annotation
+ --> tests/construction_derive/third_party_annotation_name/main.lin:4:38
+  |
+4 |     @tags.label(text: "one", active: true)
+  |                                      ^^^^ unknown annotation argument
+error[T-Reflection]: derive a structural trait that consumes this annotation
+ --> tests/construction_derive/third_party_annotation_name/main.lin:4:6
+  |
+4 |     @tags.label(text: "one", active: true)
+  |      ^^^^ this annotation has no consumer

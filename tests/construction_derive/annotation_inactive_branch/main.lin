@@ -1,0 +1,29 @@
+import tags
+
+trait Labels {
+    fn label() -> Str
+}
+
+template impl Labels where reflect.target: struct {
+    fn label() -> Str {
+        for field in reflect.product.components {
+            if field.boolean {
+                if field.has_annotation(tags.flag, "label") {
+                    return field.annotation(tags.flag, "label")
+                }
+            }
+        }
+        ""
+    }
+}
+
+@derive(Labels)
+struct Record {
+    @tags.flag(label: "count")
+    count: UInt64,
+}
+
+fn main() -> UInt8 {
+    let _ = Record.label()
+    0
+}

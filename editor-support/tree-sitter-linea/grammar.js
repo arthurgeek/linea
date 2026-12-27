@@ -116,7 +116,9 @@ module.exports = grammar({
 
     attribute_group: $ => seq('(', commaSep1($._attribute_item), ')'),
 
-    _attribute_item: $ => choice($.policy_attribute, $.derive_attribute),
+    _attribute_item: $ => choice($.policy_attribute, $.derive_attribute, $.annotation_attribute),
+
+    annotation_attribute: $ => seq('annotation', '(', choice('field', 'product', 'both'), ')'),
 
     policy_attribute: _ => choice('opaque', 'linear', 'copyable', 'carrier', 'unshareable', 'shareable'),
 
