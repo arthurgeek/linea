@@ -44,6 +44,8 @@ impl Components {
             let id = index.references.length()
             let input = if operation.transport.source == .Body {
                 &index.record(operation.input, id, .Input)?
+            } else if operation.transport.source == .PathBody {
+                &index.record(*operation.input.at(1).unwrap(), id, .Input)?
             } else {
                 .None
             }
@@ -114,7 +116,11 @@ impl Components {
                     &encoder.key(&writer, name.view())?
                     let operation = borrow operations[entry.operation]
                     match read entry.position {
-                        Input => &encoder.value(&writer, operation.input)?,
+                        Input => if operation.transport.source == .PathBody {
+                            &encoder.value(&writer, *operation.input.at(1).unwrap())?
+                        } else {
+                            &encoder.value(&writer, operation.input)?
+                        },
                         Output => &encoder.value(&writer, operation.output)?,
                         Failure => match read operation.failure {
                             Some(failure) => &encoder.value(&writer, failure.body)?,

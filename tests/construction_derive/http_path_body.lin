@@ -1,0 +1,71 @@
+import std.http
+import std.json
+import std.openapi
+import std.mem
+
+use http.Api
+
+@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]], json.Schema)
+struct Stock {
+    quantity: UInt64,
+}
+
+@derive(http.Api, openapi.Describe)
+trait Inventory {
+    @http.put(path: r"/stock/{sku}", status: 201)
+    fn store(sku: Str, body: Stock) -> UInt64
+
+    @http.patch(path: r"/stock/{sku}")
+    fn adjust(sku: Str, change: Stock) -> UInt64
+
+    @http.post(path: r"/stock/{sku}/reserve")
+    fn reserve(sku: Str, request: Stock) -> UInt64
+}
+
+struct Store {}
+
+impl Inventory for Store {
+    fn store(sku: Str, body: Stock) -> UInt64 {
+        sku.length() + body.quantity
+    }
+
+    fn adjust(sku: Str, change: Stock) -> UInt64 {
+        sku.length() + change.quantity
+    }
+
+    fn reserve(sku: Str, request: Stock) -> UInt64 {
+        sku.length() + request.quantity
+    }
+}
+
+fn main() -> UInt8 {
+    let client: InventoryContract = http.Contract.contract()
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let target = client.store.target(("a/b", Stock { quantity = 5 })).unwrap()
+    defer let request = client.store.request(origin, ("a/b", Stock { quantity = 5 })).unwrap()
+    if target.view() != "/stock/a%2Fb" || request.url() != "https://example.test/stock/a%2Fb" {
+        return 1
+    }
+    let server: InventoryApi[Store] = http.Api.contract()
+    defer var router = server.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var incoming = exchange.request("PUT", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
+    defer var invalid = exchange.request("PATCH", target.view(), body: r#"{"quantity":-1}"#, content_type: "application/json").unwrap()
+    if !http.expect_response(&incoming.send(&router), .Created, body: .Some("8")).is_ok() || !http.expect_handler_error(&invalid.send(&router), .UnprocessableContent).is_ok() {
+        return 2
+    }
+    defer let spec = openapi.generate[InventoryDescribe](title: "Inventory", version: "1").unwrap()
+    defer let rendered = spec.json().unwrap()
+    defer let doc = json.parse(rendered.view()).unwrap()
+    let route = doc.get("paths").unwrap().get(r"/stock/{sku}").unwrap()
+    let operation = route.get("put").unwrap()
+    let parameter = operation.get("parameters").unwrap().at(0).unwrap()
+    if parameter.get("name").unwrap().as_str().unwrap() != "sku" || parameter.get("in").unwrap().as_str().unwrap() != "path" || parameter.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 3
+    }
+    let body = operation.get("requestBody").unwrap().get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
+    if body.get("$ref").unwrap().as_str().unwrap() != "#/components/schemas/Schema0" || doc.get("components").unwrap().get("schemas").unwrap().get("Schema0").unwrap().get("properties").unwrap().get("quantity").is_none() {
+        return 4
+    }
+    0
+}

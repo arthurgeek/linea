@@ -5,6 +5,7 @@ import std.json
 import std.mem
 
 pub use http.Contract
+pub use http.get
 pub use http.post
 pub use http.put
 pub use http.patch
@@ -266,6 +267,22 @@ impl Document {
         &self.add_operation[O](name, description, transport, json.Value.null())
     }
 
+    pub fn path_body[A: http.ParamSchema, B: json.Schema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+        let transport = method.descriptor()?
+        if transport.source != .PathBody {
+            return .Err(.InvalidState)
+        }
+        defer var bytes = String.new()
+        var encoder = json.Encoder.new()
+        &encoder.begin_array(&bytes)?
+        A.describe_parameter(&encoder, &bytes)?
+        B.describe(&encoder, &bytes, .Input)?
+        &encoder.end_array(&bytes)?
+        &encoder.finish[mem.Oom]()?
+        let input = json.parse(bytes.view())?
+        &self.add_operation[O](name, description, transport, input)
+    }
+
     pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
         if transport.source != .Path && transport.source != .Query && transport.source != .PathQuery {
@@ -477,7 +494,7 @@ fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, name: Str,
 
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: writer) {
     let transport = copy(operation.transport)
-    if transport.source == .Path || transport.source == .Query || transport.source == .PathQuery {
+    if transport.source == .Path || transport.source == .Query || transport.source == .PathQuery || transport.source == .PathBody {
         &encoder.key(&writer, "parameters")?
         &encoder.begin_array(&writer)?
         if transport.source != .Query {
@@ -487,14 +504,14 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             let (name, _) = capture.split_once(r"}") else {
                 return .Err(.InvalidState)
             }
-            let schema = if transport.source == .PathQuery {
+            let schema = if transport.source == .PathQuery || transport.source == .PathBody {
                 operation.input.at(0).unwrap()
             } else {
                 borrow operation.input
             }
             parameter_entry(&encoder, &writer, name, "path", true, schema)?
         }
-        if transport.source != .Path {
+        if transport.source == .Query || transport.source == .PathQuery {
             let schema = if transport.source == .PathQuery {
                 operation.input.at(1).unwrap()
             } else {
@@ -503,12 +520,18 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             parameter_entry(&encoder, &writer, copy(transport.query_name).unwrap(), "query", transport.required, schema)?
         }
         &encoder.end_array(&writer)?
-    } else if operation.transport.source == .Body {
+    }
+    if transport.source == .Body || transport.source == .PathBody {
         &encoder.key(&writer, "requestBody")?
         &encoder.begin_object(&writer)?
         &encoder.key(&writer, "required")?
         &encoder.boolean(&writer, true)?
-        content(&encoder, &writer, operation.input, components.reference(refs.input))?
+        let schema = if transport.source == .PathBody {
+            operation.input.at(1).unwrap()
+        } else {
+            borrow operation.input
+        }
+        content(&encoder, &writer, *schema, components.reference(refs.input))?
         &encoder.end_object(&writer)?
     }
     &encoder.key(&writer, "responses")?
@@ -544,6 +567,8 @@ template impl Describe where reflect.target: trait, reflect.implementation: none
         for method in reflect.product.components {
             if method.parameter_count == 0 {
                 &document.empty(method.name, method.documentation, method.projected(Contract, borrow bindings))?
+            } else if method.parameter_count == 2 && !method.has_annotation(get) {
+                &document.path_body(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else if method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) {
                 &document.operation(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else {

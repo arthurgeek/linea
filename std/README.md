@@ -1183,6 +1183,11 @@ For a mutable context use `http.StatefulApi[State]` with a leading
 and attach state with `http.with_state`.
 The shared client and OpenAPI companions exclude the state. HTTP Boolean
 parameters use `true` and `false`, including inside `Option[Bool]`.
+For POST, PUT and PATCH a method can take a captured path value followed
+by a JSON body. For example, `@http.put(path: r"/stock/{sku}")` binds
+`fn store(sku: Str, body: Stock) -> UInt64`. The client accepts the tuple
+`(sku, body)` and the OpenAPI description uses the transport schema for
+`sku` and the JSON input schema for `Stock`.
 
 A JSON field codec describes its wire type by default. Use a refined wire
 type for a restricted range. For a legacy conversion that performs its own

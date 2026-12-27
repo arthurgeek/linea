@@ -1961,6 +1961,9 @@ trait Meter {
     @http.post(path: "/add")
     fn add(inout state: Counter, amount: UInt64) -> UInt64
 
+    @http.patch(path: r"/scale/{factor}")
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
     @http.get(path: r"/next/{amount}")
     fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
 }
@@ -1974,6 +1977,13 @@ number 4 to `/add` changes the total to 5. A subsequent request for
 factory passed to `http.serve` return `http.with_state(counter, router)`.
 Each handler owns its own state. Use shared storage when all connections
 need to see the same updates.
+
+For a POST, PUT or PATCH with two arguments, the first matches the
+captured path segment and the second is the JSON body. In the meter
+example, `PATCH /scale/2` with the JSON number `1` multiplies the total
+by 2 and adds 1. The client builds this request from `(UInt64(2), UInt64(1))`.
+The document lists `factor` as a required path parameter and the offset
+as a required JSON request body.
 
 OpenAPI describes the operations in a form that tools can read. The document
 gives the path parameter its inclusive bounds of 1 and 1000000. The JSON

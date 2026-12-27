@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Api)
+pub trait Inventory {
+    @http.put(path: r"/stock/{other}")
+    fn store(sku: Str, amount: UInt64) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

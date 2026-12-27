@@ -17,6 +17,9 @@ trait Meter {
     @http.post(path: "/add")
     fn add(inout state: Counter, amount: UInt64) -> UInt64
 
+    @http.patch(path: r"/scale/{factor}")
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
     @http.get(path: r"/next/{amount}")
     fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
 }
@@ -34,6 +37,11 @@ impl Meter for Counting {
 
     fn add(inout state: Counter, amount: UInt64) -> UInt64 {
         state.total += amount
+        state.total
+    }
+
+    fn scale(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64 {
+        state.total = state.total * factor + offset
         state.total
     }
 
@@ -57,6 +65,10 @@ fn main() -> UInt8 {
     }
     if &scaled.send_to(&router, &counter).unwrap().text().unwrap() != "15" {
         return 3
+    }
+    defer var patched = exchange.request("PATCH", "/scale/2", body: "1", content_type: "application/json").unwrap()
+    if &patched.send_to(&router, &counter).unwrap().text().unwrap() != "11" || counter.total != 11 {
+        return 4
     }
     defer let spec = openapi.generate[MeterDescribe](title: "Meter", version: "1").unwrap()
     defer let body = spec.json().unwrap()
