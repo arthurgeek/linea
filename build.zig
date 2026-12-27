@@ -3676,6 +3676,8 @@ pub fn build(b: *std.Build) void {
         .makeFn = checkTheDocumentation,
     });
 
+    b.step("docs-check", "Check the decision index, language rules and library documentation").dependOn(documentation_gates);
+
     const suites = .{
         .{ test_roots.Suite.full, "test", "Run unit tests and the conformance suite" },
         .{ test_roots.Suite.corpus, "test-corpus", "Run the complete corpus and generated programs with coverage floors (skipped with test-filter)" },
