@@ -1,0 +1,14 @@
+import std.openapi
+import std.openapi.exporter
+import std.http
+
+@derive(openapi.Describe)
+trait Catalog {
+    @openapi.details(summary: "Inventory", tags: ["products"])
+    @http.get(path: "/items")
+    fn list() -> UInt64
+}
+
+fn main() -> Result[UInt8, exporter.Error] {
+    exporter.run[CatalogDescribe]()
+}

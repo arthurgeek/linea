@@ -9,6 +9,14 @@ pub use http.post
 pub use http.put
 pub use http.patch
 
+/// Describe a published operation without changing its HTTP binding.
+@annotation(method)
+pub fn details[let n: UInt64](tags: Option[[Str; n]], summary: Str = "", deprecated: Bool = false) {
+    let _ = borrow summary
+    let _ = borrow tags
+    let _ = borrow deprecated
+}
+
 /// Use a local Scalar browser bundle. The configured paths are escaped
 /// as HTML attributes, never interpolated into executable JavaScript.
 pub fn scalar(script: Str, script_path: Str = "/docs/scalar.js") -> http.UiAssets where carries(script, script_path) {
@@ -78,6 +86,9 @@ impl[T: json.Schema, E: http.DomainFailure + json.Schema] ResponseSchema for Res
 pub struct Operation {
     name: Str,
     description: Str,
+    summary: Str,
+    tags: Vec[Output, mem.SystemAllocator],
+    deprecated: Bool,
     transport: http.OperationInfo,
     input: json.Value[mem.SystemAllocator],
     output: json.Value[mem.SystemAllocator],
@@ -108,7 +119,7 @@ struct Document {
     version: Str,
     description: Str,
     operations: Vec[Operation, mem.SystemAllocator],
-    names: collections.Map[Str, (), mem.SystemAllocator],
+    names: collections.Map[Str, UInt64, mem.SystemAllocator],
     shapes: collections.Map[String[mem.SystemAllocator], UInt64, mem.SystemAllocator],
     paths: Vec[PathGroup, mem.SystemAllocator],
 }
@@ -160,6 +171,27 @@ impl Document {
     /// A borrowed view cannot invalidate the name or route indexes.
     pub fn operations(self: Self) -> mem.Slice[Operation] where borrows(self) {
         self.operations.as_slice()
+    }
+
+    /// Replace documentation for one operation. The operation ID and route
+    /// remain the index keys. Build the replacement before publishing it.
+    pub fn annotate(inout self: Self, name: Str, summary: Str, tags: mem.Slice[Str], deprecated: Bool = false) -> Result[(), Error] where carries(), retains(self: self, summary) {
+        let slot = self.names.get(name) else {
+            return .Err(.InvalidState)
+        }
+        let index = *slot
+        defer var labels: Vec[Output, mem.SystemAllocator] = Vec.new()
+        &labels.reserve(tags.length())?
+        for tag in copy(tags) {
+            if tag.length() == 0 {
+                return .Err(.InvalidState)
+            }
+            &labels.push(tag.to_owned()?).unwrap()
+        }
+        mem.exchange(&self.operations[index].tags, labels).release()
+        self.operations[index].summary = copy(summary)
+        self.operations[index].deprecated = deprecated
+        .Ok(())
     }
 
     /// A description builds against a separate document. A refusal during
@@ -247,6 +279,9 @@ impl Document {
         &self.append_operation(Operation {
             name = copy(name),
             description = copy(description),
+            summary = "",
+            tags = Vec.new(),
+            deprecated = false,
             transport = copy(transport),
             input,
             output = success,
@@ -281,7 +316,7 @@ impl Document {
         if group == self.paths.length() {
             &self.paths.reserve(1)?
         }
-        &self.names.insert(copy(name), ()).settled()?.release()
+        &self.names.insert(copy(name), index).settled()?.release()
         if group == self.paths.length() {
             let inserted = &self.shapes.insert(shape, group).settled() else |reason| {
                 &self.names.remove(name).release()
@@ -351,6 +386,21 @@ fn write_operation(inout encoder: json.Encoder, inout output: Output, operation:
     &encoder.key(&output, method)?
     &encoder.begin_object(&output)?
     member(&encoder, &output, "operationId", operation.name)?
+    if operation.summary.length() != 0 {
+        member(&encoder, &output, "summary", operation.summary)?
+    }
+    if operation.tags.length() != 0 {
+        &encoder.key(&output, "tags")?
+        &encoder.begin_array(&output)?
+        for read tag in operation.tags {
+            &encoder.string(&output, tag.view())?
+        }
+        &encoder.end_array(&output)?
+    }
+    if operation.deprecated {
+        &encoder.key(&output, "deprecated")?
+        &encoder.boolean(&output, true)?
+    }
     if operation.description.length() != 0 {
         member(&encoder, &output, "description", operation.description)?
     }
@@ -462,6 +512,15 @@ template impl Describe where reflect.target: trait, reflect.implementation: none
                 &document.operation(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else {
                 &document.parameter(method.name, method.documentation, method.projected(Contract, borrow bindings))?
+            }
+            if method.has_annotation(details) {
+                if method.has_annotation(details, "tags") {
+                    let tags = method.annotation(details, "tags")
+                    &document.annotate(method.name, method.annotation(details, "summary"), tags.as_slice(), deprecated: method.annotation(details, "deprecated"))?
+                } else {
+                    let tags: [Str; 0] = []
+                    &document.annotate(method.name, method.annotation(details, "summary"), tags.as_slice(), deprecated: method.annotation(details, "deprecated"))?
+                }
             }
         }
         .Ok(())

@@ -80,7 +80,11 @@ fn main() -> UInt8 {
     }
     defer var document = openapi.generate[FirstDescribe](title: "Products", version: "1").unwrap()
     &document.empty("list", "", http.bind_empty[UInt64]("/inventory")).unwrap()
+    &document.annotate("list", "Inventory", ["stock"].as_slice()).unwrap()
     defer let before = document.json().unwrap()
+    if &document.annotate("list", "Bad replacement", ["bad", ""].as_slice()).is_ok() || &document.annotate("missing", "Missing", ["stock"].as_slice()).is_ok() {
+        return 10
+    }
     defer let result = &document.add[SecondDescribe]()
     defer let after = document.json().unwrap()
     if before.view() != after.view() {

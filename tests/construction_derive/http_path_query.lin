@@ -6,13 +6,22 @@ use http.Api
 
 @derive(http.Api, openapi.Describe)
 trait Catalog {
+    @openapi.details(summary: "Size by unit", tags: ["items", "storage"], deprecated: true)
     @http.get(path: r"/items/{id}/size")
     fn size(id: UInt64, unit: Option[Str]) -> UInt64
+
+    @openapi.details(summary: "Service health")
+    @http.get(path: "/health")
+    fn health() -> Bool
 }
 
 struct Store {}
 
 impl Catalog for Store {
+    fn health() -> Bool {
+        true
+    }
+
     fn size(id: UInt64, unit: Option[Str]) -> UInt64 {
         id + copy(unit).unwrap_or("").length()
     }
@@ -45,7 +54,20 @@ fn main() -> UInt8 {
     defer let spec = openapi.generate[CatalogDescribe](title: "Catalog", version: "1").unwrap()
     defer let bytes = spec.json().unwrap()
     defer let root = json.parse(bytes.view()).unwrap()
-    let parameters = root.get("paths").unwrap().get(r"/items/{id}/size").unwrap().get("get").unwrap().get("parameters").unwrap()
+    let paths = root.get("paths").unwrap()
+    let operation = paths.get(r"/items/{id}/size").unwrap().get("get").unwrap()
+    if operation.get("summary").unwrap().as_str().unwrap() != "Size by unit" || !operation.get("deprecated").unwrap().as_bool().unwrap() {
+        return 7
+    }
+    let tags = operation.get("tags").unwrap()
+    if tags.at(0).unwrap().as_str().unwrap() != "items" || tags.at(1).unwrap().as_str().unwrap() != "storage" {
+        return 8
+    }
+    let health = paths.get("/health").unwrap().get("get").unwrap()
+    if health.get("tags").is_some() || health.get("deprecated").is_some() || health.get("summary").unwrap().as_str().unwrap() != "Service health" {
+        return 9
+    }
+    let parameters = operation.get("parameters").unwrap()
     let path = parameters.at(0).unwrap()
     let query = parameters.at(1).unwrap()
     if path.get("name").unwrap().as_str().unwrap() != "id" || !path.get("required").unwrap().as_bool().unwrap() || path.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "integer" {

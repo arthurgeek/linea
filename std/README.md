@@ -1160,6 +1160,13 @@ body continues to use `json.Schema`. Inspect the borrowed
 `document.operations()` view or add a service with `document.add[Description]()`.
 Composition rejects duplicate operation names and paths differing only in
 capture names. A failed addition leaves the document intact.
+Use `@openapi.details(summary: "List stock", tags: ["inventory"], deprecated: true)`
+to describe an operation. `Document.annotate` changes the same documentation
+by operation ID, leaving its route and schemas intact.
+Import `std.openapi.exporter` for a standalone command. A main function
+can return `exporter.run[StorageDescribe]()` with `Result[UInt8, exporter.Error]`.
+Supply `--title` and `--version`, optionally `--yaml` and `--output`. File
+publication uses atomic create-new semantics.
 
 A JSON field codec describes its wire type by default. Use a refined wire
 type for a restricted range. For a legacy conversion that performs its own

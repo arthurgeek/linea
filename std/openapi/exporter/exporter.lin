@@ -1,0 +1,57 @@
+import std.openapi
+import std.cli
+import std.fs
+import std.io
+
+/// A standalone export command only needs the service's description.
+@derive(Release, cli.Arguments)
+@cli.command(name: "openapi-export", about: "Export a service contract without starting a server.")
+struct Options {
+    /// API title.
+    @cli.option
+    title: String,
+    /// API version.
+    @cli.option
+    version: String,
+    /// Write YAML instead of JSON.
+    yaml: Bool = false,
+    /// Write a new file instead of standard output.
+    output: Option[fs.OwnedPath],
+}
+
+@derive(Release, Display)
+pub enum Error {
+    @display("Could not generate the OpenAPI document.")
+    Document,
+    @display("{0}")
+    Write(@from fs.FsFailure),
+    @display("{0}")
+    Output(@from io.IoError),
+}
+
+fn export_service[T: openapi.Describe](sink options: Options) -> Result[UInt8, Error] {
+    defer let args = options
+    defer let document = openapi.generate[T](title: args.title.view(), version: args.version.view()) else |error| {
+        error.release()
+        return .Err(.Document)
+    }
+    let encoded = if args.yaml {
+        document.yaml()
+    } else {
+        document.json()
+    }
+    defer let bytes = encoded else |error| {
+        error.release()
+        return .Err(.Document)
+    }
+    match read args.output {
+        Some(path) => fs.save_atomic(path.view(), bytes.view().as_bytes(), .CreateNew)?,
+        None => io.print(bytes.view())?,
+    }
+    .Ok(0)
+}
+
+/// Select a service by its generated companion in a standalone entry point.
+pub fn run[T: openapi.Describe]() -> Result[UInt8, Error] {
+    cli.run[Options, Error](export_service[T])
+}

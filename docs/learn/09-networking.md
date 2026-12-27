@@ -2019,6 +2019,30 @@ linea run examples/storage_plan.lin -- --export-openapi > openapi.json
 linea run examples/storage_plan.lin -- --export-yaml > openapi.yaml
 ```
 
+A standalone exporter needs only the service trait and its description.
+The `std.openapi.exporter` command handles the arguments and writes a new
+file when you pass `--output`. Omit the path to write to standard output.
+The optional `--yaml` switch selects YAML. The summary and tags below
+appear on the operation in both formats.
+
+<!-- guide: check the export command needs a title and version -->
+```linea
+import std.openapi
+import std.openapi.exporter
+import std.http
+
+@derive(openapi.Describe)
+trait Catalog {
+    @openapi.details(summary: "Inventory", tags: ["products"])
+    @http.get(path: "/items")
+    fn list() -> UInt64
+}
+
+fn main() -> Result[UInt8, exporter.Error] {
+    exporter.run[CatalogDescribe]()
+}
+```
+
 The example serves the specification alone. For an interactive reference,
 bundle Scalar's browser script alongside your application and pass
 `ui: .Some(openapi.scalar(embed("scalar.js")))` to `openapi.docs`. With
