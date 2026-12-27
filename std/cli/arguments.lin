@@ -1824,38 +1824,34 @@ template impl Arguments where reflect.target: struct {
                         )
                     }
                 }
-                if component.has_annotation(option, "conflicts") {
-                    component.require(
-                        !reflect.product.common_source(
-                            component.annotation_name(option, "conflicts"),
-                            via: [option, positional],
-                            key: ["requires", "together_with"],
-                            symmetric: "together_with",
-                        ),
-                        "contradictory CLI field relationships",
-                        "a field would require both conflicting arguments",
-                        at: component.annotation_name(option, "conflicts"),
-                    )
-                }
-                if component.has_annotation(positional, "conflicts") {
-                    component.require(
-                        !reflect.product.common_source(
-                            component.annotation_name(positional, "conflicts"),
-                            via: [option, positional],
-                            key: ["requires", "together_with"],
-                            symmetric: "together_with",
-                        ),
-                        "contradictory CLI field relationships",
-                        "a field would require both conflicting arguments",
-                        at: component.annotation_name(positional, "conflicts"),
-                    )
-                }
                 inline_relationships(
                     &command,
                     component.name,
                     conflicts: if component.has_annotation(option, "conflicts") {
+                        component.require(
+                            !reflect.product.common_source(
+                                component.annotation_name(option, "conflicts"),
+                                via: [option, positional],
+                                key: ["requires", "together_with"],
+                                symmetric: "together_with",
+                            ),
+                            "contradictory CLI field relationships",
+                            "a field would require both conflicting arguments",
+                            at: component.annotation_name(option, "conflicts"),
+                        )
                         .Some(component.annotation_name(option, "conflicts"))
                     } else if component.has_annotation(positional, "conflicts") {
+                        component.require(
+                            !reflect.product.common_source(
+                                component.annotation_name(positional, "conflicts"),
+                                via: [option, positional],
+                                key: ["requires", "together_with"],
+                                symmetric: "together_with",
+                            ),
+                            "contradictory CLI field relationships",
+                            "a field would require both conflicting arguments",
+                            at: component.annotation_name(positional, "conflicts"),
+                        )
                         .Some(component.annotation_name(positional, "conflicts"))
                     } else {
                         .None
