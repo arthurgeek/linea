@@ -149,6 +149,28 @@ const Sanitize = enum {
 /// sources are copied beside the generated file so that each `@embedFile` is
 /// an ordinary relative path -- which is also what makes the compiler rebuild
 /// when one of them changes.
+/// Ship the authoring references in the same installation as the compiler.
+fn installAuthoringGuide(b: *std.Build) void {
+    const install = b.getInstallStep();
+    for ([_][]const u8{ "std", "docs/learn", "skills/linea" }) |directory| {
+        install.dependOn(&b.addInstallDirectory(.{
+            .source_dir = b.path(directory),
+            .install_dir = .prefix,
+            .install_subdir = b.fmt("share/linea/{s}", .{directory}),
+        }).step);
+    }
+    const semantics = "docs/linea-semantics.md";
+    install.dependOn(&b.addInstallFile(b.path(semantics), b.fmt("share/linea/{s}", .{semantics})).step);
+    for ([_][]const u8{
+        "tests/construction_derive/structured_refinement.lin",
+        "tests/construction_derive/http_contract.lin",
+        "tests/mem/owner_borrows/try_cannot_return_an_observation_of_local_storage.lin",
+        "tests/patterns/an_empty_refinement_leaves_its_matches_unjudged.lin",
+    }) |recipe| {
+        install.dependOn(&b.addInstallFile(b.path(recipe), b.fmt("share/linea/recipes/{s}", .{std.fs.path.basename(recipe)})).step);
+    }
+}
+
 fn libraryManifest(b: *std.Build) std.Build.LazyPath {
     const wf = b.addWriteFiles();
 
@@ -2562,6 +2584,7 @@ pub fn build(b: *std.Build) void {
     } else null;
     runtime.addFileArg(rustls.archive);
     checked_runtime.addFileArg(rustls.archive);
+    installAuthoringGuide(b);
     const runtime_installs = [_]*std.Build.Step{
         &b.addInstallLibFile(runtime_archive, runtime_symbols.archive_name).step,
         &b.addInstallLibFile(checked_runtime_archive, runtime_symbols.checked_archive_name).step,

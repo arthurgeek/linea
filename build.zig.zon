@@ -21,6 +21,7 @@
         "build",
         "src",
         "std",
+        "skills",
         "runtime",
         "docs",
         "tests",
