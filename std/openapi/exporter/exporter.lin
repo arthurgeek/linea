@@ -2,6 +2,8 @@ import std.openapi
 import std.cli
 import std.fs
 import std.io
+import std.fmt
+import std.testing
 
 /// A standalone export command only needs the service's description.
 @derive(Release, cli.Arguments)
@@ -21,8 +23,8 @@ struct Options {
 
 @derive(Release, Display)
 pub enum Error {
-    @display("Could not generate the OpenAPI document.")
-    Document,
+    @display("Could not generate the OpenAPI document. {0}")
+    Document(@from openapi.Error),
     @display("{0}")
     Write(@from fs.FsFailure),
     @display("{0}")
@@ -31,18 +33,11 @@ pub enum Error {
 
 fn export_service[T: openapi.Describe](sink options: Options) -> Result[UInt8, Error] {
     defer let args = options
-    defer let document = openapi.generate[T](title: args.title.view(), version: args.version.view()) else |error| {
-        error.release()
-        return .Err(.Document)
-    }
-    let encoded = if args.yaml {
-        document.yaml()
+    defer let document = openapi.generate[T](title: args.title.view(), version: args.version.view())?
+    defer let bytes = if args.yaml {
+        document.yaml()?
     } else {
-        document.json()
-    }
-    defer let bytes = encoded else |error| {
-        error.release()
-        return .Err(.Document)
+        document.json()?
     }
     match read args.output {
         Some(path) => fs.save_atomic(path.view(), bytes.view().as_bytes(), .CreateNew)?,
@@ -54,4 +49,25 @@ fn export_service[T: openapi.Describe](sink options: Options) -> Result[UInt8, E
 /// Select a service by its generated companion in a standalone entry point.
 pub fn run[T: openapi.Describe]() -> Result[UInt8, Error] {
     cli.run[Options, Error](export_service[T])
+}
+
+struct RefusedDocument {}
+
+impl openapi.Describe for RefusedDocument {
+    fn describe(inout document: openapi.Document) -> Result[(), openapi.Error] {
+        let _ = borrow document
+        .Err(.Allocation(.Exhausted))
+    }
+}
+
+test "the export command preserves the document failure" {
+    let options = Options { title = "Catalog".to_owned().unwrap(), version = "1".to_owned().unwrap(), yaml = false, output = .None }
+    defer let result = export_service[RefusedDocument](options)
+    match read result {
+        Err(failure) => {
+            defer let message = fmt.render_owned(failure).unwrap()
+            testing.assert_eq(message.view(), "Could not generate the OpenAPI document. out of memory while building the document", "the export command lost the allocation error")
+        },
+        Ok(_) => testing.assert(false, "a refused document was exported"),
+    }
 }

@@ -56,6 +56,23 @@ pub enum Error {
     InvalidState,
 }
 
+impl Display for Error {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        match read self {
+            Encoding(problem) => match read problem {
+                Writer(_) => &w.write_str("out of memory while writing the document"),
+                InvalidState => &w.write_str("invalid JSON encoder state"),
+                DepthLimit => &w.write_str("schema exceeds the JSON nesting limit"),
+                NonFiniteNumber => &w.write_str("a schema contains a non-finite number"),
+            },
+            Allocation(_) => &w.write_str("out of memory while building the document"),
+            Parsing(problem) => "invalid schema ({problem})".fmt(&w),
+            Route(problem) => problem.fmt(&w),
+            InvalidState => &w.write_str("inconsistent operation or duplicate identifier"),
+        }
+    }
+}
+
 @derive(Release)
 pub struct FailureSchema {
     code: http.FailureCode,
