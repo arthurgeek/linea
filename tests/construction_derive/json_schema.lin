@@ -4,14 +4,28 @@ import std.mem
 @derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
 type Id = UInt64 where it in 1..=18446744073709551615
 
+let initial_count: UInt64 = 8
+
+fn computed() -> UInt64 {
+    42
+}
+
 @derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
 @json.camel_case
 struct Record {
     @json.field(rename: "key", aliases: ["id"])
     key_id: Id,
     display_name: Option[String[mem.SystemAllocator]],
+    page_size: UInt64 = initial_count,
+    enabled: Bool = false,
+    calculated: UInt64 = computed(),
     @json.skip
     private: UInt64 = 0,
+}
+
+@derive(Release, json.Schema)
+struct Settings {
+    mode: Str = "new",
 }
 
 @derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
@@ -34,10 +48,19 @@ fn main() -> UInt8 {
     if properties.get("id").is_none() || properties.get("key").is_none() || properties.get("displayName").is_none() || properties.get("private").is_some() {
         return 2
     }
+    if properties.get("pageSize").unwrap().get("default").unwrap().as_uint64().unwrap() != 8 || properties.get("enabled").unwrap().get("default").unwrap().as_bool().unwrap() {
+        return 5
+    }
+    defer var settings = String.new()
+    json.schema[Settings, String[mem.SystemAllocator]](&settings, direction: .Input).unwrap()
+    defer let settings_schema = json.parse(settings.view()).unwrap()
+    if settings_schema.get("properties").unwrap().get("mode").unwrap().get("default").unwrap().as_str().unwrap() != "new" || properties.get("calculated").unwrap().get("default").is_some() {
+        return 6
+    }
     defer var encoded = String.new()
     json.schema[Record, String[mem.SystemAllocator]](&encoded).unwrap()
     defer let emitted = json.parse(encoded.view()).unwrap()
-    if emitted.get("properties").unwrap().get("id").is_some() {
+    if emitted.get("properties").unwrap().get("id").is_some() || emitted.get("properties").unwrap().get("pageSize").unwrap().get("default").is_some() {
         return 3
     }
     defer var event = String.new()

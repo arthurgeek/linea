@@ -15828,9 +15828,16 @@ const Resolver = struct {
             try context.metadata.append(self.gpa, check);
             return true;
         }
-        if (component and (std.mem.eql(u8, name, "matches_literal") or std.mem.eql(u8, name, "finite") or std.mem.eql(u8, name, "ordered"))) {
-            const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "finite")) .component_finite else if (std.mem.eql(u8, name, "ordered")) .component_ordered else .component_matches_literal;
-            const count: usize = if (kind == .component_finite) 1 else 2;
+        if (component and (std.mem.eql(u8, name, "matches_literal") or std.mem.eql(u8, name, "finite") or std.mem.eql(u8, name, "is_constant") or std.mem.eql(u8, name, "ordered"))) {
+            const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "finite"))
+                .component_finite
+            else if (std.mem.eql(u8, name, "is_constant"))
+                .component_is_constant
+            else if (std.mem.eql(u8, name, "ordered"))
+                .component_ordered
+            else
+                .component_matches_literal;
+            const count: usize = if (kind == .component_finite or kind == .component_is_constant) 1 else 2;
             const names = self.ast.callNames(id);
             if (context.target_shape != .struct_ or self.ast.callMarked(id) or call.args.len < count or
                 call.args.len > count + @as(usize, @intFromBool(kind == .component_ordered)) or
@@ -16276,7 +16283,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_is_constant, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;

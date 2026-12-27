@@ -1189,6 +1189,11 @@ by a JSON body. For example, `@http.put(path: r"/stock/{sku}")` binds
 `(sku, body)` and the OpenAPI description uses the transport schema for
 `sku` and the JSON input schema for `Stock`.
 
+Input schemas include a field's `default` when its initializer folds to
+a constant and the field has an encoder. Runtime initializers are never
+called to generate a schema. Fields with custom codecs use the codec's
+wire schema. Output schemas describe the emitted value.
+
 A JSON field codec describes its wire type by default. Use a refined wire
 type for a restricted range. For a legacy conversion that performs its own
 checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and

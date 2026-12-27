@@ -4190,7 +4190,11 @@ name and reports the template's message and label. A satisfied requirement
 expands to unit and has no runtime validation work. An optional fourth
 argument, `at: component.annotation_name(...)`, `at: component.annotation(...)`
 or `at: component.default`, places the diagnostic at the selected argument
-or default. `component.matches_literal(value, literal)` compares a selected
+or default. `component.is_constant(value)` asks whether an annotation value
+or field default folds to a value during expansion. It answers false for
+an absent expression, a computation that needs execution or a constant
+expression without a value. The test never runs the initializer.
+`component.matches_literal(value, literal)` compares a selected
 annotation value or field default with a Boolean or variant literal. It
 uses the folded truth value for a Boolean and the written spelling for
 a variant. A Boolean expression that cannot be folded does not match.
