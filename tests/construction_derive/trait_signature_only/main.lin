@@ -1,0 +1,33 @@
+import provider
+
+use provider.Count
+use provider.Inspect
+
+@derive(provider.Count[UInt64])
+trait Search {
+    fn ready() -> Bool
+
+    fn find(id: UInt64, color: Str) -> Str
+}
+
+// An explicit request for the leaf of the same dependency chain must
+// share its companion with the parameterized consumer.
+@derive(provider.Count[UInt64], provider.Inspect)
+trait Catalog {
+    fn find(id: UInt64, color: Str) -> Str
+}
+
+fn main() -> UInt8 {
+    let inspect: SearchInspect = Inspect.inspect()
+    let (id, color) = copy(inspect.find.input)
+    let count: SearchCount = .{}
+    if id != 7 || color != "blue" || count.count(UInt64(1)) != 2 {
+        return 1
+    }
+    let catalog: CatalogCount = .{}
+    let published: CatalogInspect = Inspect.inspect()
+    if catalog.count(UInt64(1)) != 2 || published.find.input.0 != 7 {
+        return 2
+    }
+    0
+}

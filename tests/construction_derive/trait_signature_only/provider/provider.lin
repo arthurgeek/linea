@@ -1,9 +1,9 @@
 @copyable
-struct Signature[I, phantom O] {
+pub struct Signature[I, phantom O] {
     input: I,
 }
 
-trait Inspect {
+pub trait Inspect {
     fn inspect() -> Self
 }
 
@@ -31,7 +31,7 @@ template impl Inspect where
     }
 }
 
-trait Access {
+pub trait Access {
     fn access() -> Self
 
     fn total(self: Self) -> UInt64
@@ -59,7 +59,7 @@ template impl Access where reflect.target: trait, reflect.implementation: none {
     }
 }
 
-trait Count[T] {
+pub trait Count[T] {
     fn count(self: Self, _value: T) -> UInt64
 }
 
@@ -67,23 +67,6 @@ template impl[T] Count[T] where reflect.target: trait, reflect.implementation: n
     fn count(self: Self, _value: T) -> UInt64 {
         let _ = borrow self
         let access = reflect.product.projected(Access, Access.access())
-        access.total()
+        Access.total(access)
     }
-}
-
-@derive(Count[UInt64])
-trait Search {
-    fn ready() -> Bool
-
-    fn find(id: UInt64, color: Str) -> Str
-}
-
-fn main() -> UInt8 {
-    let inspect: SearchInspect = Inspect.inspect()
-    let (id, color) = copy(inspect.find.input)
-    let count: SearchCount = .{}
-    if id != 7 || color != "blue" || count.count(UInt64(1)) != 2 {
-        return 1
-    }
-    0
 }
