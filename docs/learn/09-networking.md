@@ -1982,6 +1982,16 @@ schemas use the names the codecs read and write. The request uses
 fields are `byte_count` and `padding_bytes`. The GET and POST operations
 on `/chunks` share one path entry.
 
+When middleware checks bearer tokens, put `@openapi.bearer` on each
+protected method. The document lists `bearerAuth` under
+`components.securitySchemes` and references it in those operations.
+Authentication still belongs to the service or its middleware.
+
+If two operations return the same record, the exported document can write
+its schema once in `components.schemas` and link to it with `$ref`.
+For a record whose decoder accepts legacy field names, the input and
+output schemas differ. The exporter keeps those contracts separate.
+
 A method can return `Result[Plan, E]` when the service has a domain error.
 Give `E` a JSON codec and implement `http.DomainFailure` to choose its
 failure status. The server writes the error body at that status, and

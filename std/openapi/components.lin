@@ -1,0 +1,131 @@
+import std.collections
+import std.json
+import std.mem
+
+// A schema ID is assigned by first use, independent of hash table order.
+@(copyable, derive(Release))
+enum SchemaPosition {
+    Input,
+    Output,
+    Failure,
+}
+
+@(copyable, derive(Release))
+struct SchemaUse {
+    operation: UInt64,
+    position: SchemaPosition,
+    count: UInt64,
+}
+
+@(copyable, derive(Release))
+struct References {
+    input: Option[UInt64],
+    output: Option[UInt64],
+    failure: Option[UInt64],
+}
+
+@derive(Release)
+struct Components {
+    names: collections.Map[Output, UInt64, mem.SystemAllocator],
+    schemas: Vec[SchemaUse, mem.SystemAllocator],
+    references: Vec[References, mem.SystemAllocator],
+    bearer: Bool,
+    shared: Bool,
+}
+
+impl Components {
+    fn collect(operations: mem.Slice[Operation]) -> Result[Self, Error] where carries() {
+        defer var index: Self = .{ names = collections.Map.new(), schemas = Vec.new(), references = Vec.new(), bearer = false, shared = false }
+        &index.references.reserve(operations.length())?
+        for read operation in operations {
+            if operation.bearer {
+                index.bearer = true
+            }
+            let id = index.references.length()
+            let input = if operation.transport.source == .Body {
+                &index.record(operation.input, id, .Input)?
+            } else {
+                .None
+            }
+            let output = &index.record(operation.output, id, .Output)?
+            let failure = match read operation.failure {
+                Some(error) => &index.record(error.body, id, .Failure)?,
+                None => .None,
+            }
+            &index.references.push(.{ input, output, failure }).unwrap()
+        }
+        .Ok(index)
+    }
+
+    fn record(inout self: Self, schema: json.Value[mem.SystemAllocator], operation: UInt64, position: SchemaPosition) -> Result[Option[UInt64], Error] where carries(), retains(self: self) {
+        // Keep small scalar schemas inline.
+        if schema.get("properties").is_none() && schema.get("oneOf").is_none() && schema.get("items").is_none() {
+            return .Ok(.None)
+        }
+        defer let key = json.render(schema)?
+        let found = self.names.get(key.view())
+        if found.is_some() {
+            let id = *found.unwrap()
+            self.schemas[id].count += 1
+            self.shared = true
+            return .Ok(.Some(id))
+        }
+        let id = self.schemas.length()
+        &self.schemas.reserve(1)?
+        &self.names.insert(key, id).settled()?.release()
+        &self.schemas.push(SchemaUse { operation, position, count = 1 }).unwrap()
+        .Ok(.Some(id))
+    }
+
+    fn reference(self: Self, id: Option[UInt64]) -> Option[UInt64] {
+        let index = copy(id) else {
+            return .None
+        }
+        if self.schemas[index].count > 1 {
+            return .Some(index)
+        }
+        .None
+    }
+
+    fn write(self: Self, inout encoder: json.Encoder, inout writer: Output, operations: mem.Slice[Operation]) -> Result[(), Error] where carries(.Err: writer) {
+        if !self.shared && !self.bearer {
+            return .Ok(())
+        }
+        &encoder.key(&writer, "components")?
+        &encoder.begin_object(&writer)?
+        if self.bearer {
+            &encoder.key(&writer, "securitySchemes")?
+            &encoder.begin_object(&writer)?
+            &encoder.key(&writer, "bearerAuth")?
+            &encoder.begin_object(&writer)?
+            member(&encoder, &writer, "type", "http")?
+            member(&encoder, &writer, "scheme", "bearer")?
+            &encoder.end_object(&writer)?
+            &encoder.end_object(&writer)?
+        }
+        if self.shared {
+            &encoder.key(&writer, "schemas")?
+            &encoder.begin_object(&writer)?
+            for id in UInt64(0)..self.schemas.length() {
+                let entry = copy(self.schemas[id])
+                if entry.count > 1 {
+                    defer var name = String.new()
+                    "Schema{id}".fmt(&name)?
+                    &encoder.key(&writer, name.view())?
+                    let operation = borrow operations[entry.operation]
+                    match read entry.position {
+                        Input => &encoder.value(&writer, operation.input)?,
+                        Output => &encoder.value(&writer, operation.output)?,
+                        Failure => match read operation.failure {
+                            Some(failure) => &encoder.value(&writer, failure.body)?,
+                            None => return .Err(.InvalidState),
+                        },
+                    }
+                }
+            }
+            &encoder.end_object(&writer)?
+        }
+        &encoder.end_object(&writer)?
+        .Ok(())
+    }
+}

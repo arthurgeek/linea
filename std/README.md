@@ -1163,6 +1163,15 @@ capture names. A failed addition leaves the document intact.
 Use `@openapi.details(summary: "List stock", tags: ["inventory"], deprecated: true)`
 to describe an operation. `Document.annotate` changes the same documentation
 by operation ID, leaving its route and schemas intact.
+Use `@openapi.bearer` to document a bearer token required by an operation.
+The document declares `bearerAuth` once, even when multiple services use it.
+The service or its middleware must enforce the requirement.
+JSON and YAML exports share repeated object, array and alternative schemas
+under `components.schemas`. The first occurrence determines the identifier.
+The complete wire schema determines equality, so an input schema that
+accepts extra properties or aliases stays separate from a stricter output.
+The operations view exposes the full schemas for inspection.
+
 Import `std.openapi.exporter` for a standalone command. A main function
 can return `exporter.run[StorageDescribe]()` with `Result[UInt8, exporter.Error]`.
 Supply `--title` and `--version`, optionally `--yaml` and `--output`. File

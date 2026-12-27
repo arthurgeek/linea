@@ -17,6 +17,10 @@ pub fn details[let n: UInt64](tags: Option[[Str; n]], summary: Str = "", depreca
     let _ = borrow deprecated
 }
 
+/// Document a bearer credential enforced by the service or its middleware.
+@annotation(method)
+pub fn bearer() {}
+
 /// Use a local Scalar browser bundle. The configured paths are escaped
 /// as HTML attributes, never interpolated into executable JavaScript.
 pub fn scalar(script: Str, script_path: Str = "/docs/scalar.js") -> http.UiAssets where carries(script, script_path) {
@@ -89,6 +93,7 @@ pub struct Operation {
     summary: Str,
     tags: Vec[Output, mem.SystemAllocator],
     deprecated: Bool,
+    bearer: Bool,
     transport: http.OperationInfo,
     input: json.Value[mem.SystemAllocator],
     output: json.Value[mem.SystemAllocator],
@@ -171,6 +176,15 @@ impl Document {
     /// A borrowed view cannot invalidate the name or route indexes.
     pub fn operations(self: Self) -> mem.Slice[Operation] where borrows(self) {
         self.operations.as_slice()
+    }
+
+    /// Change one operation's security requirement by its published ID.
+    pub fn require_bearer(inout self: Self, name: Str, required: Bool = true) -> Result[(), Error] where carries() {
+        let slot = self.names.get(name) else {
+            return .Err(.InvalidState)
+        }
+        self.operations[*slot].bearer = required
+        .Ok(())
     }
 
     /// Replace documentation for one operation. The operation ID and route
@@ -282,6 +296,7 @@ impl Document {
             summary = "",
             tags = Vec.new(),
             deprecated = false,
+            bearer = false,
             transport = copy(transport),
             input,
             output = success,
@@ -343,6 +358,7 @@ impl Document {
     }
 
     pub fn json(self: Self) -> Result[Output, Error] where carries() {
+        defer let components = Components.collect(self.operations.as_slice())?
         defer var output = String.new()
         var encoder = json.Encoder.new()
         &encoder.begin_object(&output)?
@@ -362,19 +378,21 @@ impl Document {
             &encoder.begin_object(&output)?
             for slot in copy(group.slots) {
                 if slot.is_some() {
-                    write_operation(&encoder, &output, self.operations[slot.unwrap()])?
+                    let id = slot.unwrap()
+                    write_operation(&encoder, &output, self.operations[id], components, components.references[id])?
                 }
             }
             &encoder.end_object(&output)?
         }
         &encoder.end_object(&output)?
+        components.write(&encoder, &output, self.operations.as_slice())?
         &encoder.end_object(&output)?
         &encoder.finish[mem.Oom]()?
         .Ok(output)
     }
 }
 
-fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation) -> Result[(), Error] where carries(.Err: output) {
+fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: output) {
     let method = match read operation.transport.method {
         Get => "get",
         Post => "post",
@@ -401,10 +419,20 @@ fn write_operation(inout encoder: json.Encoder, inout output: Output, operation:
         &encoder.key(&output, "deprecated")?
         &encoder.boolean(&output, true)?
     }
+    if operation.bearer {
+        &encoder.key(&output, "security")?
+        &encoder.begin_array(&output)?
+        &encoder.begin_object(&output)?
+        &encoder.key(&output, "bearerAuth")?
+        &encoder.begin_array(&output)?
+        &encoder.end_array(&output)?
+        &encoder.end_object(&output)?
+        &encoder.end_array(&output)?
+    }
     if operation.description.length() != 0 {
         member(&encoder, &output, "description", operation.description)?
     }
-    describe(&encoder, &output, operation)?
+    describe(&encoder, &output, operation, components, refs)?
     &encoder.end_object(&output)?
     .Ok(())
 }
@@ -415,13 +443,21 @@ fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: S
     .Ok(())
 }
 
-fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(.Err: writer) {
+fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[UInt64]) -> Result[(), Error] where carries(.Err: writer) {
     &encoder.key(&writer, "content")?
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, "application/json")?
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, "schema")?
-    &encoder.value(&writer, schema)?
+    if reference.is_some() {
+        defer var path = String.new()
+        "#/components/schemas/Schema{copy(reference).unwrap()}".fmt(&path)?
+        &encoder.begin_object(&writer)?
+        member(&encoder, &writer, "$ref", path.view())?
+        &encoder.end_object(&writer)?
+    } else {
+        &encoder.value(&writer, schema)?
+    }
     &encoder.end_object(&writer)?
     &encoder.end_object(&writer)?
     .Ok(())
@@ -439,7 +475,7 @@ fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, name: Str,
     .Ok(())
 }
 
-fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation) -> Result[(), Error] where carries(.Err: writer) {
+fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: writer) {
     let transport = copy(operation.transport)
     if transport.source == .Path || transport.source == .Query || transport.source == .PathQuery {
         &encoder.key(&writer, "parameters")?
@@ -472,7 +508,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         &encoder.begin_object(&writer)?
         &encoder.key(&writer, "required")?
         &encoder.boolean(&writer, true)?
-        content(&encoder, &writer, operation.input)?
+        content(&encoder, &writer, operation.input, components.reference(refs.input))?
         &encoder.end_object(&writer)?
     }
     &encoder.key(&writer, "responses")?
@@ -482,7 +518,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     &encoder.key(&writer, success_key.view())?
     &encoder.begin_object(&writer)?
     member(&encoder, &writer, "description", "Successful response")?
-    content(&encoder, &writer, operation.output)?
+    content(&encoder, &writer, operation.output, components.reference(refs.output))?
     &encoder.end_object(&writer)?
     match read operation.failure {
         Some(failure) => {
@@ -493,7 +529,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             &encoder.key(&writer, key.view())?
             &encoder.begin_object(&writer)?
             member(&encoder, &writer, "description", status.reason())?
-            content(&encoder, &writer, failure.body)?
+            content(&encoder, &writer, failure.body, components.reference(refs.failure))?
             &encoder.end_object(&writer)?
         },
         None => {},
@@ -512,6 +548,9 @@ template impl Describe where reflect.target: trait, reflect.implementation: none
                 &document.operation(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else {
                 &document.parameter(method.name, method.documentation, method.projected(Contract, borrow bindings))?
+            }
+            if method.has_annotation(bearer) {
+                &document.require_bearer(method.name)?
             }
             if method.has_annotation(details) {
                 if method.has_annotation(details, "tags") {
