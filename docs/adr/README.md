@@ -250,7 +250,7 @@ true of a different implementation.
 | [0188](0188-the-unit-value-is-written-as-its-type.md) | The unit value is written as its type is, `()` | Accepted; supersedes the unit-expression clause of 0140 |
 | [0223](0223-a-function-returning-nothing-writes-no-result.md) | A function returning nothing writes no result | Accepted |
 | [0178](0178-a-constant-is-a-static-place.md) | A constant is a static place | Accepted; supersedes the materialization clause of 0140; extends 0123 and 0147; extended by 0227 |
-| [0141](0141-json-documents-own-bounded-trees-and-number-tokens.md) | JSON documents own bounded trees and validated number tokens | Accepted; same-allocator `from_value` sentence superseded by 0286; extended by 0292 and 0417 |
+| [0141](0141-json-documents-own-bounded-trees-and-number-tokens.md) | JSON documents own bounded trees and validated number tokens | Accepted; same-allocator `from_value` sentence superseded by 0286; enum mapping restriction superseded by 0468; extended by 0292 and 0417 |
 | [0286](0286-a-document-decodes-into-any-allocator.md) | A JSON document decodes into an allocator of its own | Accepted; supersedes the same-allocator `from_value` sentence of 0141 |
 | [0292](0292-json-lines-are-read-lazily-one-bounded-line-at-a-time.md) | JSON Lines are read lazily, one bounded line at a time, and a failed line is an item | Accepted; extends 0141 |
 | [0417](0417-json-records-select-decode-policies.md) | JSON records select decode policies | Accepted; extends 0141 |
@@ -453,7 +453,7 @@ ones most likely to be superseded as the compiler grows.
 | [0465](0465-unique-reflected-names.md) | Unique reflected names | Accepted; extends 0464 |
 | [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450 |
 | [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443 |
-| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted |
+| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424 and supersedes the enum mapping restriction in 0141 |
 
 ## Open questions
 

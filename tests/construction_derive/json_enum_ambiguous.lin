@@ -1,0 +1,11 @@
+import std.json
+
+@derive(json.Encode)
+@json.string_enum
+@json.tagged
+enum Bad { Invalid }
+
+fn main() -> UInt8 {
+    let _value: Bad = .Invalid
+    0
+}

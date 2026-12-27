@@ -320,10 +320,17 @@ A newtype may derive Encode and Decode when its base implements the correspondin
 codec. The derived codec uses the base's JSON representation and missing-member
 policy. Decoding checks the ordinary nominal constructor's refinement, returning
 `OutOfRange` when the decoded base value fails that check. Base errors are
-preserved. Enums require handwritten codecs to choose their wire representation.
-Field renaming uses the
-explicit member name given to `ObjectDecoder.field`, `required` or `optional`;
-derived codecs use declared field names. See the complete
+preserved.
+
+Choose exactly one representation when deriving an enum codec.
+`@json.string_enum` uses the exact case name as a JSON string and requires
+payloadless cases. `@json.tagged` uses an array with the case name first
+and the payload in declaration order. The decoder rejects unknown names,
+missing or extra elements and invalid payloads. An error decoding an element
+records its array index. Earlier owned elements are released on failure.
+Use handwritten codecs for application-specific tags and other layouts.
+
+See the complete
 [settings program](../../examples/json_settings.lin). Its `--service` mode uses
 one record for derived CLI and JSON decoding. It resolves declared defaults,
 then JSON, then environment values and finally explicitly supplied CLI options.

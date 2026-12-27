@@ -1,0 +1,5 @@
+error[T-Derive]: JSON enums require one wire representation
+ --> tests/construction_derive/json_enum_ambiguous.lin:6:6
+  |
+6 | enum Bad { Invalid }
+  |      ^^^ select string_enum or tagged

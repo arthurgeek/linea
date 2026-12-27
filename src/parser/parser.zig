@@ -1157,7 +1157,7 @@ const Parser = struct {
                         }
                         if (self.cursor.eat(.r_paren) == null) try self.reportAt(.s_paren, self.cursor.current(), "expected `)`", "close the annotation target");
                     }
-                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "write annotation(field), annotation(product) or annotation(both)");
+                    if (annotation_target == null) try self.reportAt(.s_entry, item_at, "an annotation declares its permitted targets", "write annotation(field), annotation(product), annotation(sum) or annotation(both)");
                 } else if (self.cursor.eat(.keyword_derive) != null) {
                     kind = .derive;
                     const binders_open = if (self.cursor.at(.l_bracket)) self.cursor.current() else TokenId.none;

@@ -1,0 +1,27 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Common {
+    @cli.option
+    count: UInt64 = 0,
+}
+
+@derive(Release, cli.Arguments)
+struct Group {
+    @cli.flatten
+    common: Common,
+}
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.flatten
+    first: Group,
+    @cli.flatten
+    second: Group,
+}
+
+fn main() -> UInt8 {
+    let common = Common { count = 0 }
+    defer let _options = Options { first = Group { common = common }, second = Group { common = Common { count = 0 } } }
+    0
+}

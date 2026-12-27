@@ -1,8 +1,8 @@
-error[T-Derive]: this trait has no structural template for an `enum` target
- --> tests/json_typed/encode_enum_refused.lin:3:14
+error[T-Derive]: JSON enums require one wire representation
+ --> tests/json_typed/encode_enum_refused.lin:4:6
   |
-3 | @derive(json.Encode)
-  |              ^^^^^^ derive this trait for a declaration kind supported by its templates
+4 | enum Choice { First(UInt8), Second }
+  |      ^^^^^^ select string_enum or tagged
 error[T-Bound]: `T` requires `Encode`, and `Choice` does not implement it
  --> tests/json_typed/encode_enum_refused.lin:9:10
   |

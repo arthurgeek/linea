@@ -4047,15 +4047,21 @@ declaration. A product exposes
 A site annotation names a schema declaration or a module constant and
 supplies positional or named expression arguments. A library can mark
 a function with `@annotation(field)`, `@annotation(product)` or
-`@annotation(both)`. Its parameters declare the argument names, types and
-defaults. The target restriction and argument list are checked at the
-site. The schema function is never called by the annotation. An omitted
+`@annotation(both)` for a field or product, or `@annotation(sum)` for an enum. Its parameters declare the argument names, types and
+defaults. An `Option[T]` parameter admits omission and checks a supplied
+expression against `T`. An omitted optional parameter has no selected value.
+An array with a symbolic length can take its length from a literal. A
+parameter depending on the annotated field's type is checked in the
+generated consuming operation, which supplies the context for its values.
+The target restriction and argument list are checked at the site. The
+schema function is never called by the annotation. An omitted
 argument with a default can be read by its parameter name. Presence and
 count selectors describe arguments actually written. Qualify the declaration through an import, its alias or
 the declaring module's own name. The resolved declaration is unique on its
 site and named argument keys are unique. A type-only product or component
 selects metadata with `has_annotation(declaration, key?)`,
 `annotation(declaration, key?)` or `annotation_count(declaration, key?)`.
+An enum template uses the same selectors and `require` on `reflect.sum` for its declaration.
 The selector names the same declaration through normal name resolution. The
 optional key is a literal identifier spelling known to expansion.
 An absent key selects the

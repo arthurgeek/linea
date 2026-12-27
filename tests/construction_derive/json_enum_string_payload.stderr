@@ -1,0 +1,5 @@
+error[T-Derive]: a string enum cannot carry a payload
+ --> tests/construction_derive/json_enum_string_payload.lin:5:6
+  |
+5 | enum Bad { Invalid(UInt64) }
+  |      ^^^ use a tagged representation

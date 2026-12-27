@@ -19353,7 +19353,7 @@ const Checker = struct {
         defer self.current = previous;
         for (0..self.ast.declCount()) |i| {
             const target = DeclId.at(@intCast(i));
-            if (self.ast.declTag(target) != .struct_) continue;
+            if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) continue;
             self.current = self.program.moduleOf(target);
             try self.checkAnnotationRange(self.ast.declAnnotationRange(target));
             for (self.ast.declFields(target)) |field| try self.checkAnnotationRange(field.annotations);
@@ -19367,19 +19367,49 @@ const Checker = struct {
             const declaration = self.res.declaredBy(binding);
             if (self.ast.annotationTarget(declaration) == null) continue;
             const params = self.ast.declParams(declaration);
+            const supplied = try self.gpa.alloc(bool, params.len);
+            defer self.gpa.free(supplied);
+            @memset(supplied, false);
             for (self.ast.annotationArguments(site), 0..) |argument, ordinal| {
                 if (argument.value == .none) continue;
                 const index = reflection.parameterIndex(self.ast, declaration, argument, ordinal) orelse continue;
-                const written = params[index].written;
+                supplied[index] = true;
+                var written = params[index].written;
+                var ty = try self.parameterType(declaration, index);
+                if (self.optionalAnnotationParameter(ty)) {
+                    const instance = self.builder.instanceOf(ty).?;
+                    ty = self.builder.argsOf(instance)[0];
+                    const arguments = self.ast.typeArgs(written.args);
+                    if (arguments.len == 1) written = arguments[0];
+                }
+                if (self.builder.get(ty) == .array and self.ast.exprTag(argument.value) == .array_literal) {
+                    const array = self.builder.get(ty).array;
+                    if (self.builder.arrayCount(array.length) == null and !self.mentionsAnyParameter(array.element)) {
+                        ty = try self.builder.arrayOf(array.element, @intCast(self.ast.call(argument.value).args.len));
+                    }
+                }
+                if (self.mentionsAnyParameter(ty)) {
+                    // The consuming member specializes the dependent expression
+                    // against its actual field type, including contextual literals.
+                    continue;
+                }
                 const want: Expected = .{
-                    .ty = try self.parameterType(declaration, index),
+                    .ty = ty,
                     .at = self.locOfWritten(written),
                     .source = .{ .written = .{ .reference = written, .within = declaration } },
                     .reason = .annotation,
                 };
                 _ = try self.check(argument.value, want);
             }
+            for (params, supplied, 0..) |param, provided, index| {
+                if (provided or param.default != .none or self.optionalAnnotationParameter(try self.parameterType(declaration, index))) continue;
+                try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(site.name), self.ast.rangeSpan(site.tokens), "supply the required argument", "missing annotation argument `{s}`", .{self.ast.tokenText(param.name)});
+            }
         }
+    }
+
+    fn optionalAnnotationParameter(self: *Checker, ty: TypeId) bool {
+        return self.option_decl != null and self.builder.view().declOfType(ty) == self.option_decl and self.builder.instanceOf(ty) != null;
     }
 
     /// A constant's initializer supplies its type unless an annotation

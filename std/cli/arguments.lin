@@ -6,10 +6,6 @@ import std.mem
 import std.text
 import std.testing
 
-// The declaration identifies the annotation. Only structural templates read its arguments.
-@copyable
-pub struct ArgumentAnnotation {}
-
 /// Executable name, introductory help and version text.
 @annotation(product)
 pub fn command(name: Str = "", about: Str = "", version: Str = "") {
@@ -30,9 +26,67 @@ pub fn version(text: Str) {
     let _ = borrow text
 }
 
-pub let option = ArgumentAnnotation {}
+/// Named switch, value constraints, shortcuts and relationships to sibling fields.
+@annotation(field)
+pub fn option[Bound, Value, Name, let n: UInt64](
+    spelling: Option[Str],
+    long: Option[Str],
+    short: Option[Str],
+    about: Option[Str],
+    global: Option[Bool],
+    choice: Option[Bool],
+    consistent_aliases: Option[Bool],
+    aliases: Option[[(Str, Value); n]],
+    min: Option[Bound],
+    min_exclusive: Option[Bound],
+    max: Option[Bound],
+    max_exclusive: Option[Bound],
+    conflicts: Option[Name],
+    requires: Option[Name],
+    together_with: Option[Name],
+) {
+    let _ = borrow spelling
+    let _ = borrow long
+    let _ = borrow short
+    let _ = borrow about
+    let _ = borrow global
+    let _ = borrow choice
+    let _ = borrow consistent_aliases
+    let _ = borrow aliases
+    let _ = borrow min
+    let _ = borrow min_exclusive
+    let _ = borrow max
+    let _ = borrow max_exclusive
+    let _ = borrow conflicts
+    let _ = borrow requires
+    let _ = borrow together_with
+}
 
-pub let positional = ArgumentAnnotation {}
+/// A single positional name or a pair, with value constraints and relationships.
+@annotation(field)
+pub fn positional[Spelling, Bound, Name](
+    spelling: Option[Spelling],
+    about: Option[Str],
+    choice: Option[Bool],
+    min: Option[Bound],
+    min_exclusive: Option[Bound],
+    max: Option[Bound],
+    max_exclusive: Option[Bound],
+    conflicts: Option[Name],
+    requires: Option[Name],
+    together_with: Option[Name],
+) {
+    let _ = borrow spelling
+    let _ = borrow about
+    let _ = borrow choice
+    let _ = borrow min
+    let _ = borrow min_exclusive
+    let _ = borrow max
+    let _ = borrow max_exclusive
+    let _ = borrow conflicts
+    let _ = borrow requires
+    let _ = borrow together_with
+}
 
 /// Use the field's enumerated choices.
 @annotation(field)

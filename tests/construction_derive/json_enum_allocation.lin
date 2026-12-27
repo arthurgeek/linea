@@ -1,0 +1,46 @@
+import std.json
+import std.mem
+import std.testing
+
+@derive(Release, json.Decode[A])
+@json.tagged
+enum Message[A: Allocator] {
+    Text(String[A], String[A]),
+    Empty,
+}
+
+alias Handle = testing.TestHandle[mem.SystemAllocator]
+
+fn main() -> UInt8 {
+    defer let document = json.parse(r#"["Text","first","second"]"#).unwrap()
+    defer let baseline = testing.TestAllocator.open(mem.system()).unwrap()
+    {
+        let decoded: Result[Message[Handle], json.DecodeError[Handle]] = json.from_value_in(baseline.handle(), document)
+        defer let result = decoded.unwrap()
+        if match read result { Text(a, b) => a.view() != "first" || b.view() != "second", _ => true } {
+            return 1
+        }
+    }
+    let attempts = baseline.attempts()
+    if attempts < 2 || !baseline.all_disposed() {
+        return 2
+    }
+    for index in UInt64(1)..(attempts + 1) {
+        defer let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(index)).unwrap()
+        let decoded: Result[Message[Handle], json.DecodeError[Handle]] = json.from_value_in(log.handle(), document)
+        let failed = match decoded {
+            Ok(result) => {
+                result.release()
+                false
+            },
+            Err(error) => {
+                defer error.release()
+                match read error { Allocation => true, _ => false }
+            },
+        }
+        if !failed || !log.all_disposed() {
+            return 3
+        }
+    }
+    0
+}

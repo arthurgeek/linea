@@ -57,7 +57,7 @@ pub const Index = struct {
             if (!group.value_ptr.includes) continue;
             var check: Check = .{ .ast = ast, .sink = sink, .gpa = gpa };
             defer check.deinit();
-            try check.walk(self, group.key_ptr.*, .none);
+            _ = try check.walk(self, group.key_ptr.*, .none);
         }
     }
 };
@@ -67,12 +67,17 @@ const Origin = struct {
     group: TokenId,
 };
 
+const Summary = struct {
+    first: ?Fact = null,
+    nested: ?Fact = null,
+};
+
 const Check = struct {
     ast: *const Ast,
     sink: *Sink,
     gpa: std.mem.Allocator,
     active: std.AutoHashMapUnmanaged(node.DeclId, void) = .empty,
-    visited: std.AutoHashMapUnmanaged(node.DeclId, void) = .empty,
+    visited: std.AutoHashMapUnmanaged(node.DeclId, Summary) = .empty,
     names: std.StringHashMapUnmanaged(Origin) = .empty,
     orders: std.StringHashMapUnmanaged(Origin) = .empty,
 
@@ -83,33 +88,48 @@ const Check = struct {
         self.orders.deinit(self.gpa);
     }
 
-    fn walk(self: *Check, index: *const Index, key: Key, group: TokenId) std.mem.Allocator.Error!void {
-        const entries = index.groups.get(key) orelse return;
-        // A product can appear twice through two different fields. Replay
-        // its immediate facts to diagnose that collision, but never walk
-        // a shared subtree twice within a single enclosing group.
+    fn walk(self: *Check, index: *const Index, key: Key, group: TokenId) std.mem.Allocator.Error!?Fact {
+        const entries = index.groups.get(key) orelse return null;
         const active = try self.active.getOrPut(self.gpa, key.target);
-        if (active.found_existing) return;
+        if (active.found_existing) return null;
         defer _ = self.active.remove(key.target);
-        const first_visit = !(try self.visited.getOrPut(self.gpa, key.target)).found_existing;
+
+        // A shared product can contain only includes. Keep a witness for its
+        // descendants so another path cannot hide a duplicate leaf. Each
+        // include follows its child at most once within this enclosing schema.
+        const previous = self.visited.get(key.target);
+        var summary: Summary = previous orelse .{};
         for (entries.entries.items) |entry| switch (entry) {
             .include => |child| {
-                if (first_visit) try self.walk(index, .{ .target = child.target, .trait = key.trait }, if (group == .none) child.field else group);
+                if (previous != null) continue;
+                const leaf = try self.walk(index, .{ .target = child.target, .trait = key.trait }, if (group == .none) child.field else group);
+                if (summary.nested == null) summary.nested = leaf;
             },
             .fact => |fact| {
-                const current: Origin = .{ .fact = fact, .group = group };
-                const table = if (fact.rank == null) &self.names else &self.orders;
-                const slot = try table.getOrPut(self.gpa, fact.name);
-                if (slot.found_existing) {
-                    const previous = slot.value_ptr.*;
-                    if (fact.rank == null or fact.rank.? < previous.fact.rank.?) {
-                        if (previous.group != group) try self.report(previous, current);
-                        continue;
-                    }
-                }
-                slot.value_ptr.* = current;
+                if (summary.first == null and fact.rank == null) summary.first = fact;
+                try self.record(fact, group);
             },
         };
+        if (previous == null) {
+            try self.visited.put(self.gpa, key.target, summary);
+        } else if (summary.nested) |leaf| {
+            try self.record(leaf, group);
+        }
+        return summary.first orelse summary.nested;
+    }
+
+    fn record(self: *Check, fact: Fact, group: TokenId) !void {
+        const current: Origin = .{ .fact = fact, .group = group };
+        const table = if (fact.rank == null) &self.names else &self.orders;
+        const slot = try table.getOrPut(self.gpa, fact.name);
+        if (slot.found_existing) {
+            const previous = slot.value_ptr.*;
+            if (fact.rank == null or fact.rank.? < previous.fact.rank.?) {
+                if (previous.group != group) try self.report(previous, current);
+                return;
+            }
+        }
+        slot.value_ptr.* = current;
     }
 
     fn report(self: *Check, first: Origin, second: Origin) !void {

@@ -62,16 +62,20 @@ pub fn forPosition(
 
     const res = &checked.semantics.res;
     const binding = res.writtenAt(found.token);
-    if (binding != .none and res.kindOf(binding) == .function) {
-        const declaration = res.declaredBy(binding);
-        if (ast.annotationTarget(declaration) != null) {
-            const header = exports.headerSpan(ast, declaration);
-            const text = header.slice(ast.partOf(ast.declName(declaration)).source);
-            return .{
-                .contents = .{ .markup_content = .{ .kind = .plaintext, .value = try gpa.dupe(u8, text) } },
-                .range = positions.rangeOf(part.source, ast.tokenSpan(found.token), encoding),
-            };
-        }
+    const source_name = checked.uses.sourceNameAt(found.token);
+    const annotation = if (binding != .none and res.kindOf(binding) == .function)
+        res.declaredBy(binding)
+    else if (source_name != .none and source_name != found.token)
+        checked.cursors.declarationAt(ast, ast.fileOf(source_name), ast.tokenSpan(source_name).start)
+    else
+        @import("../syntax/node.zig").DeclId.none;
+    if (annotation != .none and ast.annotationTarget(annotation) != null) {
+        const header = exports.headerSpan(ast, annotation);
+        const text = header.slice(ast.partOf(ast.declName(annotation)).source);
+        return .{
+            .contents = .{ .markup_content = .{ .kind = .plaintext, .value = try gpa.dupe(u8, text) } },
+            .range = positions.rangeOf(part.source, ast.tokenSpan(found.token), encoding),
+        };
     }
 
     // A written type is a token rather than an expression -- an annotation, a
@@ -731,7 +735,7 @@ test "annotation hover includes declared types and defaults" {
     const source =
         \\import tags
         \\struct Record {
-        \\    @tags.marker("one")
+        \\    @tags.marker("one", active: false)
         \\    item: UInt64,
         \\}
         \\fn main() -> UInt8 { let _ = Record { item = 1 }; 0 }
@@ -745,6 +749,10 @@ test "annotation hover includes declared types and defaults" {
     const text = try told(testing.allocator, &checked, source, offset);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.indexOf(u8, text, "active: Bool = true") != null);
+    const key = std.mem.indexOf(u8, source, "active: false").?;
+    const argument = try told(testing.allocator, &checked, source, key);
+    defer testing.allocator.free(argument);
+    try testing.expectEqualStrings(text, argument);
 }
 
 test "inferred array lengths expose concrete types in hover" {

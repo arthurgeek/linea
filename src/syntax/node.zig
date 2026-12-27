@@ -648,7 +648,16 @@ pub const DeriveClause = struct {
 
 pub const AttributeItemKind = enum(u8) { opaque_, linear, copyable, carrier, unshareable, shareable, derive, annotation, unknown };
 
-pub const AnnotationTarget = enum { field, product, both };
+pub const AnnotationTarget = enum {
+    field,
+    product,
+    sum,
+    both,
+
+    pub fn permits(self: AnnotationTarget, site: AnnotationTarget) bool {
+        return self == site or (self == .both and site != .sum);
+    }
+};
 
 pub const AttributeItem = struct {
     annotation_target: ?AnnotationTarget = null,

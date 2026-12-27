@@ -1,0 +1,13 @@
+error[T-Derive]: write this CLI switch as a literal Bool
+ --> tests/construction_derive/inline_cli_typed_argument.lin:5:25
+  |
+5 |     @cli.option(global: 1)
+  |                         ^ schema policy must be known during derivation
+error[T-Mismatch]: expected `Bool`, found `Int64`
+  --> tests/construction_derive/inline_cli_typed_argument.lin:5:25
+   |
+5  |     @cli.option(global: 1)
+   |                         ^ expected `Bool`, found `Int64`
+  ::: std/cli/arguments.lin
+36 |     global: Option[Bool],
+   |                    ---- expected because of this annotation

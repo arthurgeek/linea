@@ -259,7 +259,7 @@ fn annotationCompletions(
     gpa: std.mem.Allocator,
     program: *const program_mod.Program,
     res: *const Resolution,
-    field: bool,
+    site_target: node.AnnotationTarget,
     range: node.AnnotationRange,
     offset: u32,
 ) !?[]const Item {
@@ -284,7 +284,7 @@ fn annotationCompletions(
                 if (res.kindOf(binding) != .function) continue;
                 const declaration = res.declaredBy(binding);
                 const permitted = ast.annotationTarget(declaration) orelse continue;
-                if (permitted != .both and (permitted == .field) != field) continue;
+                if (!permitted.permits(site_target)) continue;
                 const name = ast.declName(declaration);
                 const header = exports.headerSpan(ast, declaration).slice(ast.partOf(name).source);
                 const label = try gpa.dupe(u8, ast.tokenText(name));
@@ -346,10 +346,11 @@ pub fn atOffset(
     if (insideText(ast, file, offset)) return &.{};
     const in = res.moduleOfFile(file);
     const annotation_owner = cursors.declarationAt(ast, file, offset);
-    if (annotation_owner != .none and ast.declTag(annotation_owner) == .struct_) {
-        if (try annotationCompletions(gpa, program, res, false, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
+    if (annotation_owner != .none and (ast.declTag(annotation_owner) == .struct_ or ast.declTag(annotation_owner) == .enum_)) {
+        const target: node.AnnotationTarget = if (ast.declTag(annotation_owner) == .enum_) .sum else .product;
+        if (try annotationCompletions(gpa, program, res, target, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
         for (ast.declFields(annotation_owner)) |field| {
-            if (try annotationCompletions(gpa, program, res, true, field.annotations, offset)) |items| return items;
+            if (try annotationCompletions(gpa, program, res, .field, field.annotations, offset)) |items| return items;
         }
     }
     const attribute = attributeContext(ast, file, offset);

@@ -4527,7 +4527,7 @@ fn resolveInternal(
                             if (field.default_value != .none) try r.expr(field.default_value);
                             try r.resolveAnnotationValues(field.annotations, .field);
                         }
-                        try r.resolveAnnotationValues(ast.declAnnotationRange(d), .product);
+                        try r.resolveAnnotationValues(ast.declAnnotationRange(d), if (ast.declTag(d) == .enum_) .sum else .product);
                         for (ast.declVariants(d)) |variant| {
                             const fields = ast.variantFields(variant);
                             for (fields) |field| {
@@ -11626,7 +11626,7 @@ const Resolver = struct {
     /// and argument separately, so unrelated derives can share a product
     /// without silently accepting a misspelled key on another field.
     fn hasUnsettledSiteMetadata(self: *const Resolver, target: DeclId) bool {
-        if (self.ast.declTag(target) != .struct_) return false;
+        if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) return false;
         if (self.ast.declAnnotationRange(target).len() != 0) return true;
         for (self.ast.declFields(target)) |field| {
             if (field.default_value != .none or field.annotations.len() != 0) return true;
@@ -11655,7 +11655,7 @@ const Resolver = struct {
     }
 
     fn reportUnconsumedSiteMetadata(self: *Resolver, target: DeclId, consumer: reflection.SiteConsumer) !void {
-        if (self.ast.declTag(target) != .struct_) return;
+        if (self.ast.declTag(target) != .struct_ and self.ast.declTag(target) != .enum_) return;
         try self.reportUnconsumedAnnotations(self.ast.declAnnotationRange(target), consumer);
         for (self.ast.declFields(target)) |field| {
             try self.reportUnconsumedAnnotations(field.annotations, consumer);
@@ -11925,15 +11925,6 @@ const Resolver = struct {
                                 try self.sink.addError(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "construct structs or an active enum case", "this target does not provide the selected product");
                                 shape_matches = false;
                                 break;
-                            }
-                            if (construction.selector == .empty_case) {
-                                for (self.program.ast.declVariants(target)) |variant| {
-                                    if (self.program.ast.variantFields(variant).len == 0) continue;
-                                    try self.sink.addErrorFmt(.t_reflection, self.program.ast.fileOf(entry.ref.name), self.program.ast.tokenSpan(entry.ref.name), "use `reflect.construct(variant, ...)` for payload-bearing cases", "a static case value requires a payload-free enum; `{s}` has a payload", .{self.program.ast.tokenText(variant.name)});
-                                    shape_matches = false;
-                                    break;
-                                }
-                                if (!shape_matches) break;
                             }
                         }
                     }
@@ -12520,6 +12511,11 @@ const Resolver = struct {
                         checked_option_qualifier,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
+                            representable = false;
+                            break;
+                        },
+                        error.PayloadCaseValue => {
+                            try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(entry.ref.name), self.ast.tokenSpan(entry.ref.name), "use `reflect.construct(variant, ...)` for payload-bearing cases", "a static case value requires a payload-free enum; `{s}` has a payload", .{self.ast.tokenText(rejection.?.field)});
                             representable = false;
                             break;
                         },
@@ -15308,7 +15304,7 @@ const Resolver = struct {
                 try self.sink.addError(.n_duplicate, self.ast.fileOf(annotation.namespace), self.ast.rangeSpan(annotation.tokens), "this annotation is already declared", "an annotation identity is unique on its declaration");
             }
             if (self.ast.annotationTarget(declaration)) |permitted| {
-                if (permitted != .both and permitted != target) {
+                if (!permitted.permits(target)) {
                     try self.sink.addError(.t_reflection, self.ast.fileOf(annotation.name), self.ast.rangeSpan(annotation.tokens), "this annotation is not allowed here", "use the target declared by its schema");
                 }
                 const params = self.ast.declParams(declaration);
@@ -15323,12 +15319,10 @@ const Resolver = struct {
                     };
                     if (supplied[index]) try self.reportReflection(arg.value, "supply each annotation parameter once", "this annotation argument is repeated");
                     supplied[index] = true;
+                    if (self.ast.exprTag(arg.value) == .name_ref and
+                        reflection.inferredArgument(self.ast, declaration, params[index].written) and
+                        self.lookupName(self.ast.tokenName(self.ast.exprMain(arg.value))) == null) continue;
                     try self.expr(arg.value);
-                }
-                for (params, supplied) |param, provided| {
-                    if (!provided and param.default == .none) {
-                        try self.sink.addErrorFmt(.t_reflection, self.ast.fileOf(annotation.name), self.ast.rangeSpan(annotation.tokens), "supply the required argument", "missing annotation argument `{s}`", .{self.ast.tokenText(param.name)});
-                    }
                 }
                 continue;
             }
@@ -15371,7 +15365,8 @@ const Resolver = struct {
         if (self.ast.exprTag(call.callee) != .field) return false;
         const receiver = self.ast.unaryOperand(call.callee);
         const name = self.ast.tokenText(self.ast.exprMain(call.callee));
-        const product = self.isReflectionField(receiver, "product");
+        const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
+        const product = self.isReflectionField(receiver, "product") or sum;
         const component = if (context.active_loop) |loop|
             self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_)
         else
@@ -15620,7 +15615,7 @@ const Resolver = struct {
             return true;
         }
         if (std.mem.eql(u8, name, "require")) {
-            if (context.target_shape != .struct_ or call.args.len < 3 or call.args.len > 4 or self.ast.callMarked(id) or
+            if ((!sum and context.target_shape != .struct_) or call.args.len < 3 or call.args.len > 4 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[1]) != .str_literal or self.ast.exprTag(call.args[2]) != .str_literal)
             {
                 try self.reportReflection(id, "write `component.require(condition, message, label)` with two literal strings", "a field requirement needs a static condition and diagnostic text");
@@ -15679,7 +15674,7 @@ const Resolver = struct {
             .component_annotation_name
         else
             return false;
-        if (context.target_shape != .struct_ or call.args.len < 1 or call.args.len > 2 or self.ast.callMarked(id)) {
+        if ((!sum and context.target_shape != .struct_) or (sum and kind == .product_exclude_bounds) or call.args.len < 1 or call.args.len > 2 or self.ast.callMarked(id)) {
             try self.reportReflection(id, "select product metadata with an annotation constant and an optional key", "annotation access requires a structural product");
             return true;
         }

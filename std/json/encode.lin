@@ -4,19 +4,35 @@ import std.collections
 import std.hash
 import std.testing
 
-// The declaration identifies the annotation. Only structural templates read its arguments.
-@copyable
-pub struct JsonAnnotation {}
-
 /// Use lower camel case for unrenamed fields of this record.
 @annotation(product)
 pub fn camel_case() {}
 
-pub let field = JsonAnnotation {}
+/// Wire spelling, decoding aliases and an optional field-specific codec.
+@annotation(field)
+pub fn field[T, W, let n: UInt64](
+    rename: Option[Str],
+    omit_empty: Option[Bool],
+    aliases: Option[[Str; n]],
+    codec: Option[FieldCodec[T, W]],
+) {
+    let _ = borrow rename
+    let _ = borrow omit_empty
+    let _ = borrow aliases
+    let _ = borrow codec
+}
 
 /// Omit this field from the wire representation.
 @annotation(field)
 pub fn skip() {}
+
+/// Serialize a payloadless enum as its case name.
+@annotation(sum)
+pub fn string_enum() {}
+
+/// Serialize a case as an array containing the name and its payload in declaration order.
+@annotation(sum)
+pub fn tagged() {}
 
 use collections.Map
 
@@ -107,6 +123,35 @@ impl[T, V: Encode + Release] FieldCodec[T, V] {
         defer let wire = convert(value)
         Encoder.key(&encoder, &writer, name)?
         Encoder.value(&encoder, &writer, wire)
+    }
+}
+
+template impl Encode where
+    reflect.target: enum,
+    reflect.components: Encode,
+{
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        reflect.sum.require(
+            reflect.sum.has_annotation(string_enum) != reflect.sum.has_annotation(tagged),
+            "JSON enums require one wire representation",
+            "select string_enum or tagged",
+        )
+        match read self {
+            reflect.case => {
+                if reflect.sum.has_annotation(string_enum) {
+                    reflect.sum.require(reflect.case.component_count == 0, "a string enum cannot carry a payload", "use a tagged representation")
+                    Encoder.string(&encoder, &writer, reflect.case.name)?
+                } else {
+                    Encoder.begin_array(&encoder, &writer)?
+                    Encoder.string(&encoder, &writer, reflect.case.name)?
+                    for component in reflect.components {
+                        Encoder.value(&encoder, &writer, component.of(self))?
+                    }
+                    Encoder.end_array(&encoder, &writer)?
+                }
+            },
+        }
+        .Ok(())
     }
 }
 

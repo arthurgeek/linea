@@ -1,0 +1,33 @@
+import std.json
+import std.mem
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+@json.string_enum
+enum Color { Red, Blue }
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator])
+@json.tagged
+enum Event {
+    Reset,
+    Paint(String, Color),
+}
+
+fn main() -> UInt8 {
+    defer let event = json.decode[Event](r#"["Paint","blue sky","Blue"]"#).unwrap()
+    defer var result = String.new()
+    json.encode(&result, event).unwrap()
+    if result.view() != r#"["Paint","blue sky","Blue"]"# {
+        return 1
+    }
+    defer let empty = json.decode[Event](r#"["Reset"]"#).unwrap()
+    if match read empty { Reset => false, _ => true } {
+        return 2
+    }
+    for input in [r#"["Paint","white"]"#, r#"["Paint","white",0]"#, r#"["Reset",1]"#, r#"["Other"]"#, "[]", "null"] {
+        defer let invalid = json.decode[Event](input)
+        if invalid.is_ok() {
+            return 3
+        }
+    }
+    0
+}

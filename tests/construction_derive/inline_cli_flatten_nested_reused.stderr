@@ -1,0 +1,7 @@
+error[T-Derive]: flattened CLI field identity 'count' is already declared
+  --> tests/construction_derive/inline_cli_flatten_nested_reused.lin:20:5
+   |
+18 |     first: Group,
+   |     ----- the enclosing schema already declares this argument here
+20 |     second: Group,
+   |     ^^^^^^ this flattened schema conflicts with the earlier declaration

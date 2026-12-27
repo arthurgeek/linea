@@ -23,6 +23,7 @@ pub const RenderError = std.mem.Allocator.Error || error{
     ComponentPlaceOutsideLoop,
     MissingAnnotationValue,
     ComponentRequirementFailed,
+    PayloadCaseValue,
 };
 
 pub const ReflectedCasePlan = struct {
@@ -237,6 +238,20 @@ pub const SiteConsumer = struct {
         self.defaults.deinit(gpa);
     }
 };
+
+/// A type parameter in a schema describes a value whose concrete type is
+/// inferred by the consuming operation. This also admits structural names
+/// with no lexical binding, which are checked by the name selector.
+pub fn inferredArgument(ast: *const Ast, declaration: DeclId, written: node.TypeRef) bool {
+    if (written.kind != .named) return false;
+    for (ast.declTypeParams(declaration)) |param| {
+        if (ast.tokenName(param.name) == ast.tokenName(written.name)) return true;
+    }
+    for (ast.typeArgs(written.args)) |argument| {
+        if (inferredArgument(ast, declaration, argument)) return true;
+    }
+    return false;
+}
 
 /// A typed site uses the declaration's parameter order and names. Legacy
 /// constants have no signature and continue to select the written keys.
@@ -1169,7 +1184,10 @@ const Renderer = struct {
         };
         if (!plan.selector.admits(self.ast.declTag(self.target))) return error.UnsupportedReflectionTarget;
         if (plan.selector == .empty_case) {
-            if (try self.componentCount(case) != 0) return error.UnsupportedReflectionTarget;
+            if (try self.componentCount(case) != 0) {
+                self.rejection.* = .{ .field = self.ast.declVariants(self.target)[ordinalIndex(case)].name, .message = .none, .label = .none };
+                return error.PayloadCaseValue;
+            }
             const origin = try self.beginOrigin(plan.call, .{ .case = case });
             try self.append(self.ast.tokenText(self.ast.declName(self.target)));
             try self.append(".");

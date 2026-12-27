@@ -1,6 +1,6 @@
 # 468. Structural validation follows expansion
 
-Accepted.
+Accepted. Extends 0424 and supersedes the handwritten enum mapping requirement in 0141.
 
 ## Context
 
@@ -13,10 +13,26 @@ syntax cannot establish which inputs were used or which names were emitted.
 
 A library may declare a site schema through an ordinary function signature
 marked with `@annotation(field)`, `@annotation(product)` or
-`@annotation(both)`. Resolve the declaration through the same import path
+`@annotation(both)` for products and fields, or `@annotation(sum)` for an enum. Resolve the declaration through the same import path
 as an annotation constant. The signature supplies the parameter names,
 types and defaults. Validate placement, required arguments and the types
 of supplied expressions. The annotation does not execute the function.
+
+An `Option[T]` schema parameter permits omission. A supplied value is
+checked against its payload type, including the inferred length of an
+array literal. When the payload depends on a field type, the generated
+operation supplies that type context. A structural name selector can
+resolve a sibling field without evaluating the name as an expression.
+
+Expose declaration metadata on `reflect.sum` for enum templates. Validate a
+static case value only where the selected branch constructs it. This lets
+a template use a payloadless representation and a payload-bearing one
+without weakening the check on active case values.
+
+JSON enum codecs require an explicit representation. A payloadless enum
+can use case names as strings. A tagged array stores the case name first
+and its payload in declaration order. Decode each element with the target
+allocator and settle partial results before reporting an error.
 
 Record metadata use as expansion visits a selected branch. Track annotation
 sites, selected arguments and defaults independently. The union of the
