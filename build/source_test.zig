@@ -178,7 +178,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const sanitize = try workflowJob(workflow, "sanitize");
-    try testing.expectEqualStrings("timeout-minutes: 75", try onlyLineWith(sanitize, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: ${{ matrix.part == 'transcripts' && 120 || 75 }}", try onlyLineWith(sanitize, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, sanitize, "run: .github/scripts/resource-log.sh start") != null);
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
@@ -217,6 +217,7 @@ test "both Linux fiber ABIs execute strict kernel completion regressions" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const fibers = try workflowJob(workflow, "fibers");
+    try testing.expectEqualStrings("timeout-minutes: 90", try onlyLineWith(fibers, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, fibers, "runner: [ubuntu-24.04, ubuntu-24.04-arm]") != null);
     try testing.expectEqualStrings(
         "run: nix develop --command zig build test-native-task test-native-fiber-scale test-native-net test-native-process test-native-clock test-fiber-completion-backend -Drelease",

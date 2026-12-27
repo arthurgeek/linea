@@ -972,8 +972,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.fibers == 'run' && !github.event.pull_request.draft }}
     runs-on: ${{ matrix.runner }}
-    # A cold ARM64 runner builds the native and conformance tools before testing.
-    timeout-minutes: ${{ matrix.runner == 'ubuntu-24.04-arm' && 90 || 45 }}
+    # Both cold runners build the native and conformance tools. On x86-64
+    # the native checks took 25 minutes and the public API walk was still
+    # running when the 45-minute job limit expired.
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
