@@ -273,7 +273,7 @@ true of a different implementation.
 | [0142](0142-construction-derives-expand-to-ordinary-source.md) | Construction derives expand to ordinary source | Accepted; partially supersedes 0081 and 0113; extends 0047 and 0087; extended by 0419, 0422, 0425 and 0450; attached-derive predicate clause superseded by 0165; derive-binder clauses superseded by 0303; one-template clause superseded by 0424 |
 | [0419](0419-type-only-product-components-expand-without-a-subject.md) | Type-only product components expand without a subject | Accepted; extends 0113 and 0142; extended by 0423, 0425 and 0430 |
 | [0422](0422-checked-newtype-construction-supports-derived-parsing.md) | Checked newtype construction supports derived parsing | Accepted; extends 0142; extended by 0424 and 0428 |
-| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422 |
+| [0424](0424-structural-templates-may-select-disjoint-declaration-shapes.md) | Structural templates may select disjoint declaration shapes | Accepted; partially supersedes 0113 and 0142; extends 0422; extended by 0468 |
 | [0425](0425-type-only-sum-cases-expand-without-a-subject.md) | Type-only sum cases expand without a subject | Accepted; extends 0142 and 0419; extended by 0428 and 0430 |
 | [0430](0430-structural-reflection-exposes-documentation-text.md) | Structural reflection exposes declaration documentation | Accepted; extends 0419, 0425 and 0428; extended by 0431; extended by 0437; extended by 0443 |
 | [0143](0143-checked-decimal-conversion-uses-integer-rounding.md) | Checked decimal conversion uses bounded integer rounding | Accepted; extended by 0249 |
