@@ -4182,7 +4182,11 @@ expansion and are checked as ordinary generated expressions. The descriptor
 has no runtime representation. Struct-level CLI metadata and field CLI
 metadata require the canonical `std.cli.Arguments` derive. It checks literal
 schema spellings and statically decidable range contradictions, then emits
-ordinary typed registration and decoding calls. A bare `@cli.subcommand`
+ordinary typed registration and decoding calls. For range ordering, integer
+constants compare exactly. A floating literal with an explicit primitive
+type is rounded once at that width before comparing it, even when reached
+through another constant. A literal whose width still depends on the
+generated call cannot establish an order that differs across widths. A bare `@cli.subcommand`
 selects a command enum or optional command enum as the record's one child
 group. It cannot combine option or positional metadata. An optional command
 may default to None. A field's documentation

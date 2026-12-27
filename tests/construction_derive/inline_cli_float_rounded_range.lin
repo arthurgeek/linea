@@ -1,0 +1,16 @@
+import std.cli
+
+let lower: Float32 = 1.00000001
+
+let upper: Float32 = 1.0
+
+@derive(Release, cli.Arguments)
+struct Options {
+    @cli.option("--steps", min_exclusive: lower, max: upper)
+    steps: Float32,
+}
+
+fn main() -> UInt8 {
+    let _ = Options { steps = 5.0 }
+    0
+}

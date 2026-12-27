@@ -14943,6 +14943,13 @@ const Resolver = struct {
     fn constantInitialiser(self: *Resolver, d: DeclId) !void {
         const init_expr = self.ast.declInit(d);
         if (init_expr == ExprId.none) return;
+        const written = self.ast.withoutTypeGroups(self.ast.declReturnRef(d));
+        if (written.kind == .named) {
+            const head = self.throughAlias(self.writtenBindingAt(written.name));
+            if (self.builtinOf(head)) |ty| if (ty.floatBits()) |bits| {
+                try constfold.noteDeclaredFloat(&self.folded, self.gpa, self.ast, d, bits);
+            };
+        }
         const mark = self.visible.items.len;
         defer self.popLocalsTo(mark);
         self.generic = d;

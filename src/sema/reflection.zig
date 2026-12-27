@@ -1677,15 +1677,23 @@ const Renderer = struct {
             return if (strict) left_value.integer < right_value.integer else left_value.integer <= right_value.integer;
         }
 
+        if (left_value == .floating and right_value == .floating) {
+            const left: f64 = @bitCast(left_value.floating);
+            const right: f64 = @bitCast(right_value.floating);
+            return if (strict) left < right else left <= right;
+        }
+
         // Float widths may still depend on the generated call. Only decide
         // at expansion when the two possible widths give the same order.
-        const left = self.literalNumber(a) orelse return true;
-        const right = self.literalNumber(b) orelse return true;
+        const left = if (left_value == .floating) @as(f64, @bitCast(left_value.floating)) else self.literalNumber(a) orelse return true;
+        const right = if (right_value == .floating) @as(f64, @bitCast(right_value.floating)) else self.literalNumber(b) orelse return true;
         if (!std.math.isFinite(left) or !std.math.isFinite(right)) return true;
         const wide = std.math.order(left, right);
-        const narrow = std.math.order(@as(f32, @floatCast(left)), @as(f32, @floatCast(right)));
+        const narrow_left = if (left_value == .floating) left else @as(f64, @as(f32, @floatCast(left)));
+        const narrow_right = if (right_value == .floating) right else @as(f64, @as(f32, @floatCast(right)));
+        const narrow = std.math.order(narrow_left, narrow_right);
         if (wide != narrow) return true;
-        return wide != .gt and !(strict and wide == .eq and self.identicalLiteral(a, b));
+        return wide != .gt and !(strict and wide == .eq and (left_value == .floating or right_value == .floating or self.identicalLiteral(a, b)));
     }
 
     fn identicalLiteral(self: *Renderer, a: ExprId, b: ExprId) bool {

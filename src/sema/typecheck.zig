@@ -5137,43 +5137,8 @@ fn asksForSomething(ast: *const Ast, d: node.DeclId) bool {
     return ast.declBody(d) == ExprId.none;
 }
 
-/// Why a float type cannot hold a literal.
-const FloatLiteralRefusal = enum {
-    /// The literal rounds to an infinity.
-    too_large,
-    /// The literal is not zero and rounds to zero.
-    rounds_to_zero,
-};
-
-/// A float literal rounded once, to nearest with ties to even, at the width
-/// of the type it has, and whether that type refuses it. Every binary32 value
-/// is exact in binary64, so the rounded value is carried as an `f64` either
-/// way. Null where the text is not a finished literal, which the lexer has
-/// already reported.
-///
-/// This is the one place a float literal is rounded. A type holds a literal
-/// when its rounded value is finite and is zero only if the literal is:
-/// inexact rounding is admitted, since `0.1` is inexact in every binary format.
-fn roundFloatLiteral(text: []const u8, bits: u8) ?struct { value: f64, refusal: ?FloatLiteralRefusal } {
-    const value: f64 = switch (bits) {
-        32 => std.fmt.parseFloat(f32, text) catch return null,
-        64 => std.fmt.parseFloat(f64, text) catch return null,
-        else => unreachable,
-    };
-    if (!std.math.isFinite(value)) return .{ .value = value, .refusal = .too_large };
-    if (value == 0 and writesNonzeroDigit(text)) return .{ .value = value, .refusal = .rounds_to_zero };
-    return .{ .value = value, .refusal = null };
-}
-
-/// Whether a float literal's significand has a nonzero digit, so that it
-/// denotes a value other than zero whatever its exponent.
-fn writesNonzeroDigit(text: []const u8) bool {
-    for (text) |c| {
-        if (c == 'e' or c == 'E') return false;
-        if (c >= '1' and c <= '9') return true;
-    }
-    return false;
-}
+const FloatLiteralRefusal = constfold.FloatLiteralRefusal;
+const roundFloatLiteral = constfold.roundFloatLiteral;
 
 /// Whether a value of this type is reached by address rather than held in a
 /// register.
