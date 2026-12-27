@@ -1096,7 +1096,7 @@ its four address bytes.
 ### Describing a record before its values exist
 
 A library can supply its own structural template. A trait can have one unrestricted
-recipe or separate recipes explicitly selecting struct, enum or newtype targets.
+recipe or separate recipes selecting a struct, enum, newtype or trait.
 A type-only component loop
 can read a struct's field names, ordinals and types before a value of that
 struct has been constructed. In this example, each field type contributes
@@ -1184,6 +1184,88 @@ The declared name, its ASCII lowercase form and ordinal remain metadata
 through expansion. For cases with components, another type-only loop over
 `reflect.components` within the case describes their written types, and
 `reflect.construct(variant, recipe, finalization)` constructs that variant.
+
+### Defining a typed annotation in a library
+
+The [field labels example](../../examples/field-labels/main.lin) has two
+modules. The library declares a field annotation and a template that uses it
+to choose a heading. The application imports the library and supplies the
+labels for its own fields.
+
+`@annotation(field)` makes the function signature a schema for metadata on
+fields. A label must supply `text` as a `Str`. The optional `visible` argument
+is a `Bool` and defaults to `true`. Applying the annotation checks the
+arguments without calling the function. The template can use the same
+declaration by its ordinary name.
+
+`labels/labels.lin`:
+```linea
+@annotation(field)
+pub fn label(text: Str, visible: Bool = true) {
+    let _ = borrow text
+    let _ = borrow visible
+}
+
+pub trait Labels {
+    fn heading() -> Str
+}
+
+template impl Labels where reflect.target: struct {
+    fn heading() -> Str {
+        for field in reflect.product.components {
+            if field.has_annotation(label) {
+                field.require_unique(field.annotation(label, "text"), "duplicate label", "choose a different label")
+                if field.annotation(label, "visible") {
+                    return field.annotation(label, "text")
+                }
+            }
+        }
+        ""
+    }
+}
+```
+
+The template walks fields in declaration order. `has_annotation(label)`
+checks whether a field carries the annotation. The keyed selector
+`annotation(label, "text")` reads either a positional argument or the
+argument named `text`. The selector for `visible` also reads the declared
+default when the caller omits it. Here the first visible label becomes the
+heading. A record without a visible label has an empty heading.
+
+`main.lin`:
+```linea
+import std.io
+import labels
+
+use labels.Labels
+
+@derive(Labels)
+struct Reading {
+    @labels.label("Temperature")
+    degrees: Int64,
+    @labels.label(text: "Sensor", visible: false)
+    serial: UInt64,
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(Reading.heading())?
+    .Ok(0)
+}
+```
+
+```text
+Temperature
+```
+
+The uniqueness check runs during expansion, including for a hidden label.
+Change the second label to `@labels.label(text: "Temperature", visible: false)`
+and the derive reports a duplicate at that argument. A field carrying a
+label still needs a derive that reads it. The compiler also checks the
+annotation's target, argument names and types.
+
+A template can also walk the methods of a trait. The
+[storage service](09-networking.md#a-typed-http-service-and-its-openapi-document)
+uses that form to build a router and a typed client from the same signatures.
 
 ### When to write it by hand
 

@@ -1,0 +1,17 @@
+import std.io
+import labels
+
+use labels.Labels
+
+@derive(Labels)
+struct Reading {
+    @labels.label("Temperature")
+    degrees: Int64,
+    @labels.label(text: "Sensor", visible: false)
+    serial: UInt64,
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println(Reading.heading())?
+    .Ok(0)
+}
