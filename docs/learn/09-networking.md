@@ -2002,8 +2002,12 @@ bundle Scalar's browser script alongside your application and pass
 `ui: .Some(openapi.scalar(embed("scalar.js")))` to `http.Docs.new`. With
 the default paths, `/docs` loads `/docs/scalar.js` and reads
 `/openapi.json` from the same server. The application supplies the script,
-so the page can load offline. To use a different UI or a custom specification
-path, supply your own `http.UiAssets` with HTML that points to that path.
+so the page can load offline. Set `path` and `spec_path` on `http.Docs.new`
+and `script_path` on `openapi.scalar` to customize the URLs. The page uses
+the same URLs the router publishes. A custom `http.UiAssets` can supply a
+fixed `http.UiPage.Html` or a `http.UiPage.Render` function that accepts
+both paths. If any route conflicts, the router publishes none of the new
+documentation routes.
 
 ### Percent-encoding text for a URL
 

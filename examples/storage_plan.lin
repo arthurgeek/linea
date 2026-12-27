@@ -168,12 +168,19 @@ test "documentation can serve a local UI without a CDN" {
     let api: StorageApi[Disk] = http.Api.contract()
     defer var routes = api.router().unwrap()
     let bundle = r"window.Scalar = {}"
-    let ui = openapi.scalar(bundle)
-    http.Docs.new(spec.view(), ui: .Some(copy(ui))).install(&routes).unwrap()
+    let ui = openapi.scalar(bundle, script_path: "/assets/scalar.js")
+    http.Docs.new(spec.view(), path: "/reference", spec_path: "/api/schema.json", ui: .Some(ui)).install(&routes).unwrap()
 
     defer let exchange = http.TestExchange.open()
-    defer var page = exchange.request("GET", "/docs").unwrap()
-    http.expect_response(&page.send(&routes), .Ok, body: .Some(copy(ui.html)), content_type: .Some("text/html; charset=utf-8"))?
-    defer var script = exchange.request("GET", "/docs/scalar.js").unwrap()
+    {
+        defer var page = exchange.request("GET", "/reference").unwrap()
+        let response = &page.send(&routes).unwrap()
+        let html = response.text().unwrap()
+        testing.assert(html.find(r#"data-spec="/api/schema.json""#).is_some(), "the UI used the wrong specification")?
+        testing.assert(html.find(r#"src="/assets/scalar.js""#).is_some(), "the UI used the wrong bundle")?
+    }
+    defer var document = exchange.request("GET", "/api/schema.json").unwrap()
+    http.expect_response(&document.send(&routes), .Ok, body: .Some(spec.view()), content_type: .Some("application/json"))?
+    defer var script = exchange.request("GET", "/assets/scalar.js").unwrap()
     http.expect_response(&script.send(&routes), .Ok, body: .Some(bundle), content_type: .Some("application/javascript"))
 }

@@ -36,7 +36,19 @@ struct Response[P: Allocator = mem.SystemAllocator] {
 // is sent.
 enum Body[P: Allocator] {
     Held(Vec[UInt8, mem.Handle[P]]),
+    Borrowed(BorrowedBody[P]),
     Streamed(Stream[P]),
+}
+
+// A handler lends immutable bytes for the duration of the exchange.
+// The arena is needed only when a test explicitly records a copy.
+struct BorrowedBody[P: Allocator] {
+    bytes: mem.Slice[UInt8],
+    arena: mem.Handle[P],
+}
+
+fn borrowed_body[P: Allocator](request: Request[P], bytes: mem.Slice[UInt8]) -> Response[P] where carries(request, bytes) {
+    .{ answer = .Ok, headers = ResponseHeaders.new_in(request.allocator()), content = .Borrowed(.{ bytes = copy(bytes), arena = request.allocator() }) }
 }
 
 // A streamed body is written by `produce` after the head is sent. The closure
@@ -388,6 +400,7 @@ impl[P: Allocator] Response[P] {
     pub fn body(self: Self) -> Option[mem.Slice[UInt8]] where borrows(.Some: self) {
         match read self.content {
             Held(bytes) => .Some(bytes.as_slice()),
+            Borrowed(asset) => .Some(copy(asset.bytes)),
             Streamed(_) => .None,
         }
     }
@@ -458,6 +471,11 @@ impl[P: Allocator] Response[P] {
         let Response { answer: _, headers: _, content } = self
         let stream = match content {
             Held(bytes) => return .Ok(bytes),
+            Borrowed(asset) => {
+                var recorded: Vec[UInt8, mem.Handle[P]] = Vec.new_in(asset.arena)
+                &recorded.append_slice(asset.bytes)?
+                return .Ok(recorded)
+            },
             Streamed(stream) => stream,
         }
         let recorded: Vec[UInt8, mem.Handle[P]] = Vec.new_in(stream.request.allocator())
@@ -786,6 +804,7 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
         KeepAlive(_) => if head_only || answer.is_bodyless() {
             match read content {
                 Held(bytes) => .KeepAlive(bytes.length()),
+                Borrowed(asset) => .KeepAlive(asset.bytes.length()),
                 Streamed(_) => if head_only {
                     .Head
                 } else {
@@ -793,7 +812,11 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
                 },
             }
         } else {
-            match read content { Held(bytes) => .KeepAlive(bytes.length()), Streamed(_) => .Http }
+            match read content {
+                Held(bytes) => .KeepAlive(bytes.length()),
+                Borrowed(asset) => .KeepAlive(asset.bytes.length()),
+                Streamed(_) => .Http,
+            }
         },
         Http => .Http,
         Head => .Head,
@@ -808,10 +831,8 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
         return .Ok(())
     }
     match content {
-        Held(bytes) => match io.write_all(&body, bytes.as_slice()) {
-            Ok(_) => .Ok(()),
-            Err(failure) => .Err(.Io(failure.into())),
-        },
+        Held(bytes) => write_bytes(&body, bytes.as_slice()),
+        Borrowed(asset) => write_bytes(&body, asset.bytes),
         Streamed(stream) => match produce_into(&body, stream) {
             Ok(_) => .Ok(()),
             Err(error) => match read body.failure {
@@ -819,6 +840,13 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
                 None => .Err(.Stream(error)),
             },
         },
+    }
+}
+
+fn write_bytes[P: Allocator](inout body: BodyWriter[P], bytes: mem.Slice[UInt8]) -> Result[(), WriteError[P]] where carries(.Err: body) {
+    match io.write_all(&body, bytes) {
+        Ok(_) => .Ok(()),
+        Err(failure) => .Err(.Io(failure.into())),
     }
 }
 

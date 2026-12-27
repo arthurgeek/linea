@@ -1,19 +1,26 @@
 import std.collections
 import std.http
+import std.html
 import std.json
 import std.mem
 
 pub use http.Api
 pub use http.post
 
-/// Serve a local Scalar browser bundle alongside the default specification.
-/// The bundle is supplied by the application and served from the same origin.
-pub fn scalar(script: Str) -> http.UiAssets where carries(script) {
-    .{
-        html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>API reference</title></head><body><div id="app"></div><script src="/docs/scalar.js"></script><script>Scalar.createApiReference('#app', {url: '/openapi.json'})</script></body></html>"#,
-        script = copy(script),
-        script_path = "/docs/scalar.js",
-    }
+/// Use a local Scalar browser bundle. The configured paths are escaped
+/// as HTML attributes, never interpolated into executable JavaScript.
+pub fn scalar(script: Str, script_path: Str = "/docs/scalar.js") -> http.UiAssets where carries(script, script_path) {
+    .{ page = .Render(scalar_page), script = copy(script), script_path = copy(script_path) }
+}
+
+fn scalar_page(spec_path: Str, script_path: Str) -> Result[Output, mem.Oom] where carries() {
+    defer var page = String.new()
+    &page.append(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>API reference</title></head><body><div id="app" data-spec=""#)?
+    html.escaped(spec_path).fmt(&page)?
+    &page.append(r#""></div><script src=""#)?
+    html.escaped(script_path).fmt(&page)?
+    &page.append(r#""></script><script>Scalar.createApiReference('#app', {url: document.getElementById('app').dataset.spec})</script></body></html>"#)?
+    .Ok(page)
 }
 
 /// Install the JSON representation on an existing router.

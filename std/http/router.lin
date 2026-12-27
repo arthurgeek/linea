@@ -15,6 +15,21 @@ use mem.Closure
 // the response it returns may carry what the request holds.
 alias Route[S = (), P: Allocator = mem.SystemAllocator] = fn(inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body)
 
+@derive(Release)
+enum RegisteredRoute[S, P: Allocator] {
+    Dynamic(Closure[Route[S, P], P]),
+    Static(StaticContent),
+}
+
+impl[S, P: Allocator] RegisteredRoute[S, P] {
+    fn answer(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where borrows(self), carries(request), borrows(body), retains(body: body) {
+        match read self {
+            Dynamic(handler) => handler(&state, request, &body),
+            Static(asset) => asset.response(request),
+        }
+    }
+}
+
 // A `MethodTable` holds the handlers registered at one pattern shape: one per
 // named method, and one for the pattern that names no method. Each is an index
 // into the router's handlers.
@@ -145,7 +160,7 @@ struct Walk {
 struct Router[S = (), P: Allocator = mem.SystemAllocator] {
     allocator: P,
     nodes: Vec[Node[P], P],
-    handlers: Vec[Closure[Route[S, P], P], P],
+    handlers: Vec[RegisteredRoute[S, P], P],
     // `patterns` holds each handler's pattern path as a range of `paths`.
     patterns: Vec[Span, P],
     paths: String[P],
@@ -362,7 +377,7 @@ impl[S, P: Allocator] Router[S, P] {
             return .Err(refused)
         }
         let kept = Closure.open_in(self.allocator, handler)?
-        let index = &self.add_handler(slot.path, kept)?
+        let index = &self.add_handler(slot.path, .Dynamic(kept))?
         &self.nodes[slot.node].exact.register(slot.method, index)
         .Ok(())
     }
@@ -517,7 +532,7 @@ impl[S, P: Allocator] Router[S, P] {
 
     // Store `handler` and its pattern path, and return its index. A refused
     // allocation releases `handler`.
-    fn add_handler(inout self: Self, path: Str, sink handler: Closure[Route[S, P], P]) -> Result[UInt64, RouteError] where carries(), retains(self: handler) {
+    fn add_handler(inout self: Self, path: Str, sink handler: RegisteredRoute[S, P]) -> Result[UInt64, RouteError] where carries(), retains(self: handler) {
         let span = store_part(&self.paths, path) else |reason| {
             handler.release()
             return .Err(.Allocation(reason))
@@ -724,7 +739,7 @@ impl[S, P: Allocator] Handler[S, P] for Router[S, P] {
                 let span = copy(self.patterns[index])
                 let pattern = stored_part(self.paths.view(), span)
                 if pattern.find(r"{").is_none() {
-                    return (self.handlers[index])(&state, request, &body)
+                    return self.handlers[index].answer(&state, request, &body)
                 }
                 // The values of the request answered last are dropped, and
                 // their storage is kept for these.
@@ -739,7 +754,7 @@ impl[S, P: Allocator] Handler[S, P] for Router[S, P] {
                 }
                 // Every recorded name and value is UTF-8, so the whole is.
                 let matched = Str.from_bytes(self.matched.as_slice()).unwrap()
-                return (self.handlers[index])(&state, request.routed(matched, self.fields.as_slice()), &body)
+                return self.handlers[index].answer(&state, request.routed(matched, self.fields.as_slice()), &body)
             },
             Unmatched => .Err(error(request, .NotFound, "not found")),
             WrongMethod(table) => {
