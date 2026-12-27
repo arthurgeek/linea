@@ -1061,6 +1061,9 @@ const Renderer = struct {
     fn caseName(self: *const Renderer, case: CaseOrdinal) []const u8 {
         return switch (self.ast.declTag(self.target)) {
             .struct_, .newtype => self.ast.tokenText(self.ast.declName(self.target)),
+            // A trait template matches the generated companion, whose name
+            // and implementation parameter are supplied by the enclosing impl.
+            .trait_ => "Self",
             .enum_ => self.ast.tokenText(self.ast.declVariants(self.target)[ordinalIndex(case)].name),
             else => unreachable,
         };

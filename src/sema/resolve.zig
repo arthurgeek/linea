@@ -15555,7 +15555,7 @@ const Resolver = struct {
         const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
         const product = self.isReflectionField(receiver, "product") or sum;
         const component = if (context.active_loop) |loop|
-            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_)
+            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_)
         else
             false;
         if (!product and !component) return false;

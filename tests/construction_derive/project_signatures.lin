@@ -4,9 +4,26 @@ struct Signature[I, phantom O] {
 
 trait Describe {
     fn describe() -> Self
+
+    fn fields(self: Self) -> UInt64
 }
 
 template impl Describe where reflect.target: trait, reflect.project: Signature {
+    fn fields(self: Self) -> UInt64 {
+        var count = UInt64(0)
+        match read self {
+            reflect.case => {
+                for method in reflect.components {
+                    let _ = borrow method.of(self)
+                    if method.parameter_name == "name" || method.parameter_name == "id" {
+                        count += 1
+                    }
+                }
+            },
+        }
+        count
+    }
+
     fn describe() -> Self {
         reflect.construct(
             reflect.product,
@@ -44,7 +61,7 @@ impl Query for Local {
 
 fn main() -> UInt8 {
     let signatures: QueryDescribe[Local] = Describe.describe()
-    if signatures.length.sample != "sample" || signatures.exists.sample != 42 {
+    if signatures.length.sample != "sample" || signatures.exists.sample != 42 || signatures.fields() != 2 {
         return 1
     }
     0
