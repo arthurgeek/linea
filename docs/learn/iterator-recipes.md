@@ -396,12 +396,14 @@ A map does not remember which key came first. When there may be many
 services, the first insertion records the number of keys seen so far as its
 ordinal. Subsequent checks update the value and retain that ordinal. The
 input decoder already owns the service name, so a new tally transfers it to
-the map and an existing tally releases the incoming name.
+the map and an existing tally releases the incoming name. The decoder
+accepts either `ms` or `duration_ms` for the `duration` field.
 
 <!-- guide: excerpt examples/uptime_report.lin -->
 ```linea
 fn record[A: Allocator, K: Allocator](inout tallies: collections.Map[String[K], Tally, A], sink check: Check[K]) -> Result[(), mem.Oom] where retains(tallies: check) {
-    let Check { service, ok, ms } = check
+    let Check { service, ok, duration } = check
+    let ms = duration
     defer service.release()
     let failed = if ok {
         UInt64(0)
