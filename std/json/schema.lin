@@ -222,7 +222,10 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
         &encoder.end_object(&writer)?
         &encoder.key(&writer, "allOf")?
         &encoder.begin_array(&writer)?
-        &encoder.boolean(&writer, true)?
+        // Keep an empty product valid and use an object even for the
+        // identity schema, which some OpenAPI readers expect in allOf.
+        &encoder.begin_object(&writer)?
+        &encoder.end_object(&writer)?
         for component in reflect.product.components {
             if !component.has_annotation(skip) {
                 let name: Str = if component.has_annotation(field, "rename") {

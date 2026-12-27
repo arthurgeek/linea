@@ -939,6 +939,37 @@ test "typed encoding rejects invalid custom codec sequences" {
     }
 }
 
+/// A parsed tree can participate in a typed encoding without losing the
+/// original number tokens or bypassing the encoder's container checks.
+impl[A: Allocator] Encode for Value[A] {
+    fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        match read self.node {
+            Null => &encoder.null(&writer),
+            Boolean(flag) => &encoder.boolean(&writer, flag),
+            Number(number) => {
+                &encoder.before_value(&writer)?
+                encoded_write(&encoder, &writer.write_str(number.text()))
+            },
+            String(string) => &encoder.string(&writer, string.view()),
+            Array(values) => {
+                &encoder.begin_array(&writer)?
+                for read child in values {
+                    &encoder.value(&writer, child)?
+                }
+                &encoder.end_array(&writer)
+            },
+            Object(values) => {
+                &encoder.begin_object(&writer)?
+                for entry in values.entries() {
+                    &encoder.key(&writer, entry.key.view())?
+                    &encoder.value(&writer, entry.value)?
+                }
+                &encoder.end_object(&writer)
+            },
+        }
+    }
+}
+
 impl Encode for Bool {
     fn encode[W: Writer](self: Self, inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
         &encoder.boolean(&writer, self)

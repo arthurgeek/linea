@@ -1,0 +1,73 @@
+import std.net
+
+/// Local assets for a documentation page. The application supplies the
+/// bundle, so neither the server nor the browser needs an external CDN.
+@(copyable, derive(Release))
+pub struct UiAssets {
+    html: Str,
+    script: Str,
+    script_path: Str,
+}
+
+/// Opt-in publication of a rendered contract. The application keeps the
+/// document and any bundled UI assets alive for the duration of serving.
+@(copyable, derive(Release))
+pub struct Docs {
+    document: Str,
+    spec_path: Str,
+    path: Str,
+    ui: Option[UiAssets],
+}
+
+impl Docs {
+    pub fn new(document: Str, spec_path: Str = "/openapi.json", path: Str = "/docs", ui: Option[UiAssets] = .None) -> Self where carries(document, spec_path, path, ui) {
+        .{ document = copy(document), spec_path = copy(spec_path), path = copy(path), ui = copy(ui) }
+    }
+
+    pub fn install[S, P: Allocator](self: Self, inout router: Router[S, P]) -> Result[(), RouteError] where carries(), retains(router: router, self) {
+        publish_content(&router, self.spec_path, self.document, "application/json")?
+        if self.ui.is_some() {
+            let ui = copy(self.ui).unwrap()
+            publish_content(&router, self.path, ui.html, "text/html; charset=utf-8")?
+            publish_content(&router, ui.script_path, ui.script, "application/javascript")?
+        }
+        .Ok(())
+    }
+}
+
+@(copyable, derive(Release))
+struct StaticContent {
+    bytes: Str,
+    media_type: Str,
+}
+
+impl[S, P: Allocator] Endpoint[S, P] for StaticContent {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
+        var response = text(request, self.bytes)?
+        &response.set_header("Content-Type", self.media_type)?
+        .Ok(response)
+    }
+}
+
+fn publish_content[S, P: Allocator](inout router: Router[S, P], path: Str, bytes: Str, media_type: Str) -> Result[(), RouteError] where carries(), retains(router: router, bytes, media_type) {
+    defer let pattern = String.from_parts(["GET ", copy(path)].as_slice()) else |failure| {
+        return .Err(.Allocation(failure))
+    }
+    Router.route(&router, pattern.view(), StaticContent { bytes = copy(bytes), media_type = copy(media_type) })
+}
+
+/// Build one router per serving task. Applications that omit docs never
+/// construct a document or register documentation endpoints.
+pub fn serve_api[A: Api + Discardable](address: net.Address, docs: Option[Docs] = .None) -> Result[(), ListenAndServeError[RouteError]] where carries() {
+    let make = [docs] || -> Result[ServiceRouter, RouteError] where borrows(docs) {
+        let api = A.contract()
+        defer var routes = api.router()?
+        if docs.is_some() {
+            copy(docs).unwrap().install(&routes)?
+        }
+        .Ok(routes)
+    }
+    listen_and_serve(address, make)
+}
