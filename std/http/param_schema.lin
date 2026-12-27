@@ -30,6 +30,12 @@ impl[T: Integer + ParamValue] ParamSchema for T {
     }
 }
 
+impl ParamSchema for Bool {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[Bool, W](&encoder, &writer, .Input)
+    }
+}
+
 impl ParamSchema for Float32 {
     fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
         json_format.schema_describe[Float32, W](&encoder, &writer, .Input)

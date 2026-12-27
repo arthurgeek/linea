@@ -1943,6 +1943,38 @@ accepts both `/items/7/size` and `/items/7/size?unit=bytes`. The client's
 operation lists the required integer path value and optional string query
 separately.
 
+For a service that updates application state, derive
+`http.StatefulApi[Counter]` and put `inout state: Counter` first on each
+method. The router supplies the state. The client and the document see
+only the arguments that travel over HTTP.
+
+<!-- guide: excerpt tests/construction_derive/http_stateful_api.lin -->
+```linea
+@derive(http.StatefulApi[Counter], openapi.Describe)
+trait Meter {
+    @http.get(path: "/total")
+    fn total(inout state: Counter) -> UInt64
+
+    @http.query(path: "/scaled")
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64
+
+    @http.post(path: "/add")
+    fn add(inout state: Counter, amount: UInt64) -> UInt64
+
+    @http.get(path: r"/next/{amount}")
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
+}
+```
+
+The [meter example](../../tests/construction_derive/http_stateful_api.lin)
+builds the router with `http.stateful_router[Counter, MeterStatefulApi[Counting]]()`
+and sends requests to the same counter. Starting from 1, posting the JSON
+number 4 to `/add` changes the total to 5. A subsequent request for
+`/scaled?factor=3` returns 15. To serve the router, have the handler
+factory passed to `http.serve` return `http.with_state(counter, router)`.
+Each handler owns its own state. Use shared storage when all connections
+need to see the same updates.
+
 OpenAPI describes the operations in a form that tools can read. The document
 gives the path parameter its inclusive bounds of 1 and 1000000. The JSON
 schemas use the names the codecs read and write. The request uses

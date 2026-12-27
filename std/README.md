@@ -1168,6 +1168,13 @@ can return `exporter.run[StorageDescribe]()` with `Result[UInt8, exporter.Error]
 Supply `--title` and `--version`, optionally `--yaml` and `--output`. File
 publication uses atomic create-new semantics.
 
+For a mutable context use `http.StatefulApi[State]` with a leading
+`inout state: State` in each method. Build a router with
+`http.stateful_router[Counter, MeterStatefulApi[Counting]]()`
+and attach state with `http.with_state`.
+The shared client and OpenAPI companions exclude the state. HTTP Boolean
+parameters use `true` and `false`, including inside `Option[Bool]`.
+
 A JSON field codec describes its wire type by default. Use a refined wire
 type for a restricted range. For a legacy conversion that performs its own
 checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and

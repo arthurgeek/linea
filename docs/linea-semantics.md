@@ -3910,6 +3910,13 @@ for one parameter or the tuple of parameter types in declaration order
 for several. The second is the result type. Packing requires
 `reflect.project` and may be stated once.
 
+A trait template can instead state `reflect.parameters: inputs`. It omits
+a leading `inout` parameter from the projected input, the parameter count,
+indexed parameter types and the parameter traversal. All remaining
+parameters retain their relative order. The implementation callable still
+receives the complete signature. This mode is also available to templates
+that only traverse a signature and do not declare a projection.
+
 Inside a trait product traversal or construction recipe,
 `for parameter in method.parameters`
 walks the method's declared parameters in source order. A method with no

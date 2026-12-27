@@ -5252,7 +5252,7 @@ const Parser = struct {
 
             const selector = self.cursor.current();
             const selector_text = self.cursor.textOf(selector);
-            const kind: node.TemplateRequirement.Kind = if (self.cursor.eat(.identifier) == null)
+            var kind: node.TemplateRequirement.Kind = if (self.cursor.eat(.identifier) == null)
                 .components
             else if (std.mem.eql(u8, selector_text, "components"))
                 .components
@@ -5293,10 +5293,14 @@ const Parser = struct {
                         try self.reportAt(.s_name, mode, "expected `none`", "a signature-only companion has no implementation parameter");
                     }
                 },
-                .packed_parameters => {
+                .packed_parameters, .packed_inputs => {
                     const mode = self.cursor.current();
-                    if (self.cursor.eat(.identifier) == null or !std.mem.eql(u8, self.cursor.textOf(mode), "packed")) {
-                        try self.reportAt(.s_name, mode, "expected `packed`", "pack the projected parameters into one type argument");
+                    if (self.cursor.eat(.identifier) == null) {
+                        try self.reportAt(.s_name, mode, "expected `packed` or `inputs`", "choose which parameters to project");
+                    } else if (std.mem.eql(u8, self.cursor.textOf(mode), "inputs")) {
+                        kind = .packed_inputs;
+                    } else if (!std.mem.eql(u8, self.cursor.textOf(mode), "packed")) {
+                        try self.reportAt(.s_name, mode, "expected `packed` or `inputs`", "choose which parameters to project");
                     }
                 },
                 .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),

@@ -212,18 +212,8 @@ impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiRe
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
         let _ = borrow body
-        let path = request.path_params() else {
-            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
-        }
-        defer let key: A = path.only() else |refusal| {
-            return .Err(refused_path(request, refusal))
-        }
-        let query = request.query_params() else {
-            return .Err(error(request, .BadRequest, "the query is not percent-encoded UTF-8"))
-        }
-        defer let filter: B = query.field(self.query_name) else |refusal| {
-            return .Err(refused_query(request, refusal))
-        }
+        defer let key: A = parameter_input(request, .None)?
+        defer let filter: B = parameter_input(request, .Some(copy(self.query_name)))?
         defer let output = (self.handler)(key, filter)
         output.respond(request, self.success)
     }
@@ -239,6 +229,27 @@ pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: 
     Router.route(&router, pattern.view(), PathQueryToJson[A, B, O] { handler = copy(handler), query_name = name, success = info.success.as_status() })
 }
 
+fn parameter_input[I: ParamValue, P: Allocator](request: Request[P], query_name: Option[Str]) -> Result[I, Error[P]] where carries(request) {
+    let input: I = if query_name.is_some() {
+        let values = request.query_params() else {
+            return .Err(error(request, .BadRequest, "the query is not percent-encoded UTF-8"))
+        }
+        let found: I = values.field(copy(query_name).unwrap()) else |refusal| {
+            return .Err(refused_query(request, refusal))
+        }
+        found
+    } else {
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        let found: I = values.only() else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        found
+    }
+    .Ok(input)
+}
+
 @(copyable, derive(Release))
 struct ParameterToJson[F] {
     success: Status,
@@ -250,23 +261,7 @@ impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for ParameterTo
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
         let _ = borrow body
-        defer let input: F.Input = if self.query_name.is_some() {
-            let values = request.query_params() else {
-                return .Err(error(request, .BadRequest, "the query is not percent-encoded UTF-8"))
-            }
-            let found: F.Input = values.field(copy(self.query_name).unwrap()) else |refusal| {
-                return .Err(refused_query(request, refusal))
-            }
-            found
-        } else {
-            let values = request.path_params() else {
-                return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
-            }
-            let found: F.Input = values.only() else |refusal| {
-                return .Err(refused_path(request, refusal))
-            }
-            found
-        }
+        defer let input: F.Input = parameter_input(request, self.query_name)?
         defer let output = self.transform.transform(input)
         output.respond(request, self.success)
     }
@@ -527,7 +522,7 @@ pub trait Contract {
     fn contract() -> Self
 }
 
-template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: packed {
+template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: inputs {
     fn contract() -> Self {
         for method in reflect.product.components {
             method.require(
@@ -686,7 +681,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
     }
 }
 
-template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: packed {
+template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: inputs {
     fn contract() -> Self {
         let bindings = reflect.product.projected(Contract, Contract.contract())
         reflect.construct(

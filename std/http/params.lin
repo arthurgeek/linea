@@ -26,7 +26,7 @@ impl ParamValues {
     // which value the client meant is ambiguous; every by-name reading goes
     // through here, so none can take the first of a repeated name. The scan
     // is bounded by the number of values.
-    pub fn get(self: Self, name: Str) -> Result[Option[Str], ParamError] where carries(self, name) {
+    pub fn get(self: Self, name: Str) -> Result[Option[Str], ParamError] where carries(.Ok: self), carries(.Err: self, name) {
         var found: Option[Str] = .None
         for entry in copy(self.fields) {
             if stored_part(self.stored, entry.name) == name {
@@ -69,7 +69,7 @@ impl ParamValues {
     // `T`'s missing value, such as `None` for an `Option`, or an error when
     // `T` has none. A value named twice is the error `get` gives, and a value
     // `T` cannot be read from is an error that says why.
-    pub fn field[T: ParamValue](self: Self, name: Str) -> Result[T, ParamError] where carries(self, name) {
+    pub fn field[T: ParamValue](self: Self, name: Str) -> Result[T, ParamError] where carries(.Ok: self), carries(.Err: self, name) {
         let found = self.get(name)?
         match found {
             Some(text) => read_value(name, text),
@@ -125,7 +125,7 @@ impl ParamValues {
 }
 
 // Read `text`, the value named `name`, as a `T`.
-fn read_value[T: ParamValue](name: Str, text: Str) -> Result[T, ParamError] where carries(text, name) {
+fn read_value[T: ParamValue](name: Str, text: Str) -> Result[T, ParamError] where carries(.Ok: text), carries(.Err: text, name) {
     let parsed: Result[T, strings.ParseError] = ParamValue.from_param(text)
     match parsed {
         Ok(value) => .Ok(value),
@@ -208,6 +208,22 @@ default impl[T: strings.Parse] ParamValue for T {
     }
 
     fn missing() -> Option[Self] {
+        .None
+    }
+}
+
+impl ParamValue for Bool {
+    fn from_param(text: Str) -> Result[Bool, strings.ParseError] where carries(.Ok: text) {
+        if text == "true" {
+            return .Ok(true)
+        }
+        if text == "false" {
+            return .Ok(false)
+        }
+        .Err(.Syntax(0))
+    }
+
+    fn missing() -> Option[Bool] {
         .None
     }
 }
@@ -343,6 +359,12 @@ template impl FromPath where
     reflect.components: strings.Parse,
 {
     fn from_path(values: ParamValues) -> Result[Self, ParamError] where carries(values) {
+        values.only()
+    }
+}
+
+impl FromPath for Bool {
+    fn from_path(values: ParamValues) -> Result[Bool, ParamError] where carries(values) {
         values.only()
     }
 }

@@ -1,0 +1,115 @@
+import std.mem
+import std.fmt
+import std.json as json_format
+
+pub alias StatefulRouter[S] = Router[S, mem.SystemAllocator]
+
+/// A request borrows the application's mutable state for its whole call.
+/// The state is not an argument on the wire.
+pub trait StatefulApi[S] {
+    fn contract() -> Self
+
+    fn router(self: Self) -> Result[StatefulRouter[S], RouteError] where carries(self)
+}
+
+/// Build the server companion without supplying an instance of the state.
+pub fn stateful_router[S, A: StatefulApi[S] + Discardable]() -> Result[StatefulRouter[S], RouteError] where carries() {
+    let api = A.contract()
+    let built: Result[StatefulRouter[S], RouteError] = api.router()
+    built
+}
+
+template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: inputs {
+    fn contract() -> Self {
+        let bindings = reflect.product.projected(Contract, Contract.contract())
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let operation = copy(method.projected(Contract, borrow bindings))
+                operation
+            },
+            {},
+        )
+    }
+
+    fn router(self: Self) -> Result[StatefulRouter[S], RouteError] where carries(self) {
+        defer var router: StatefulRouter[S] = Router.new()
+        match read self {
+            reflect.case => {
+                for method in reflect.components {
+                    let operation = method.of(self).descriptor()?
+                    if method.parameter_count == 0 {
+                        register_stateful_empty(&router, operation, method.implementation)?
+                    } else if method.parameter_count == 2 {
+                        register_stateful_pair(&router, operation, method.implementation)?
+                    } else if method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) {
+                        register_stateful_body(&router, operation, method.implementation)?
+                    } else {
+                        register_stateful_parameter(&router, operation, method.implementation)?
+                    }
+                }
+            },
+        }
+        .Ok(router)
+    }
+}
+
+// All adapters share the validated transport descriptor and the ordinary
+// request decoders. Only the callable receives the mutable state.
+fn stateful_pattern(operation: OperationInfo) -> Result[String, RouteError] where carries() {
+    let pattern = fmt.render_owned("{operation.method.token()} {operation.path}") else |failure| {
+        return .Err(.Allocation(failure))
+    }
+    .Ok(pattern)
+}
+
+pub fn register_stateful_empty[S, O: ApiResponse + Release](inout router: StatefulRouter[S], sink operation: OperationInfo, sink handler: fn(inout state: S) -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    defer let pattern = stateful_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            let _ = borrow body
+            defer let output = handler(&state)
+            output.respond(request, operation.success.as_status())
+        },
+    )
+}
+
+pub fn register_stateful_parameter[S, I: ParamValue + Release, O: ApiResponse + Release](inout router: StatefulRouter[S], sink operation: OperationInfo, sink handler: fn(inout state: S, input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    defer let pattern = stateful_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            let _ = borrow body
+            defer let input: I = parameter_input(request, operation.query_name)?
+            defer let output = handler(&state, input)
+            output.respond(request, operation.success.as_status())
+        },
+    )
+}
+
+pub fn register_stateful_body[S, I: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + Release](inout router: StatefulRouter[S], sink operation: OperationInfo, sink handler: fn(inout state: S, input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    defer let pattern = stateful_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            defer let input = read_json_body[mem.SystemAllocator, I](request, &body)?
+            defer let output = handler(&state, input)
+            output.respond(request, operation.success.as_status())
+        },
+    )
+}
+
+pub fn register_stateful_pair[S, A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release](inout router: StatefulRouter[S], sink operation: OperationInfo, sink handler: fn(inout state: S, key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    defer let pattern = stateful_pattern(operation)?
+    &router.route_raw(
+        pattern.view(),
+        [sink operation, sink handler] |inout state, request, inout body| {
+            let _ = borrow body
+            defer let key: A = parameter_input(request, .None)?
+            defer let filter: B = parameter_input(request, operation.query_name)?
+            defer let output = handler(&state, key, filter)
+            output.respond(request, operation.success.as_status())
+        },
+    )
+}

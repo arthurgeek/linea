@@ -1626,6 +1626,7 @@ const Printer = struct {
                 .derived_supertraits => try self.write("reflect.supertraits: derived"),
                 .signature_only => try self.write("reflect.implementation: none"),
                 .packed_parameters => try self.write("reflect.parameters: packed"),
+                .packed_inputs => try self.write("reflect.parameters: inputs"),
                 .project => {
                     try self.write("reflect.project: ");
                     try self.write(self.ast.tokenText(requirement.projection));

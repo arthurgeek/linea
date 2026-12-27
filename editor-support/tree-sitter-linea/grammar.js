@@ -448,7 +448,7 @@ module.exports = grammar({
         seq(
           field('parameters', alias('parameters', $.identifier)),
           ':',
-          field('mode', alias('packed', $.identifier)),
+          field('mode', choice(alias('packed', $.identifier), alias('inputs', $.identifier))),
         ),
         seq(
           field('project', alias('project', $.identifier)),

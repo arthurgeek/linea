@@ -10434,6 +10434,13 @@ const Resolver = struct {
         var seen_signature_only = false;
         var seen_packed = false;
         for (self.program.ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .packed_inputs) {
+                if (seen_packed or StructuralTemplateKey.forTemplate(self.ast, .none, template).shape != .trait_) {
+                    try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.parameters: inputs` once on a trait template", "input selection applies to a trait signature");
+                }
+                seen_packed = true;
+                continue;
+            }
             if (requirement.kind == .packed_parameters) {
                 if (seen_packed or !hasTemplateRequirement(self.ast, template, .project)) {
                     try self.sink.addError(.t_template, self.ast.fileOf(requirement.selector), self.ast.tokenSpan(requirement.selector), "state `reflect.parameters: packed` once with `reflect.project`", "packing applies to a signature projection");
@@ -12655,12 +12662,13 @@ const Resolver = struct {
                     for (self.ast.templateRequirements(template_plan.template)) |requirement| {
                         if (requirement.kind != .project) continue;
                         const projection = self.ast.tokenText(requirement.projection);
-                        const pack = hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
+                        const inputs = hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs);
+                        const pack = inputs or hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
                         for (self.ast.declFields(target)) |field| {
                             try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
                             if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
                             try text.print(self.gpa, "{s}[", .{projection});
-                            const parameters = self.ast.declParams(field.signature);
+                            const parameters = reflection.signatureParameters(self.ast, field.signature, inputs);
                             const tuple = pack and parameters.len != 1;
                             if (tuple) try text.append(self.gpa, '(');
                             for (parameters, 0..) |parameter, position| {
@@ -12760,6 +12768,7 @@ const Resolver = struct {
                         component_shapes,
                         &rejection,
                         checked_option_qualifier,
+                        hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs),
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
                             representable = false;

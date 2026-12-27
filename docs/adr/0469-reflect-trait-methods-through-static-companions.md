@@ -36,6 +36,12 @@ The optional `reflect.parameters: packed` form projects the input as
 one type, using unit, a single parameter type or a tuple. This lets
 the same descriptor represent operations of different arities.
 
+For a service with mutable context, `reflect.parameters: inputs` packs
+only the arguments supplied by the caller. It skips a leading `inout`
+parameter in the count, indexing and traversal as well as in the
+projection. The actual implementation signature still includes the context.
+This selection can also be used in a traversal without a projection.
+
 A type-only product traversal visits signatures. A nested walk over
 `method.parameters` visits every declared parameter in order, including
 the written type and passing convention. A template can select

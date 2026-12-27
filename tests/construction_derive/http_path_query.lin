@@ -13,6 +13,9 @@ trait Catalog {
     @openapi.details(summary: "Service health")
     @http.get(path: "/health")
     fn health() -> Bool
+
+    @http.query(path: "/inventory")
+    fn inventory(active: Option[Bool]) -> Bool
 }
 
 struct Store {}
@@ -20,6 +23,10 @@ struct Store {}
 impl Catalog for Store {
     fn health() -> Bool {
         true
+    }
+
+    fn inventory(active: Option[Bool]) -> Bool {
+        copy(active).unwrap_or(false)
     }
 
     fn size(id: UInt64, unit: Option[Str]) -> UInt64 {
@@ -55,6 +62,16 @@ fn main() -> UInt8 {
     defer let bytes = spec.json().unwrap()
     defer let root = json.parse(bytes.view()).unwrap()
     let paths = root.get("paths").unwrap()
+    defer let enabled = client.inventory.target(Option.Some(true)).unwrap()
+    defer var status = exchange.request("GET", enabled.view()).unwrap()
+    defer var malformed = exchange.request("GET", "/inventory?active=1").unwrap()
+    if enabled.view() != "/inventory?active=true" || &status.send(&routes).unwrap().text().unwrap() != "true" || !http.expect_handler_error(&malformed.send(&routes), .BadRequest).is_ok() {
+        return 10
+    }
+    let active = paths.get("/inventory").unwrap().get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
+    if active.get("required").unwrap().as_bool().unwrap() || active.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "boolean" {
+        return 11
+    }
     let operation = paths.get(r"/items/{id}/size").unwrap().get("get").unwrap()
     if operation.get("summary").unwrap().as_str().unwrap() != "Size by unit" || !operation.get("deprecated").unwrap().as_bool().unwrap() {
         return 7

@@ -502,7 +502,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     .Ok(())
 }
 
-template impl Describe where reflect.target: trait, reflect.implementation: none {
+template impl Describe where reflect.target: trait, reflect.implementation: none, reflect.parameters: inputs {
     fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
         let bindings = reflect.product.projected(Contract, Contract.contract())
         for method in reflect.product.components {

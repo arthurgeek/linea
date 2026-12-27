@@ -744,6 +744,7 @@ pub const TemplateRequirement = struct {
         derived_supertraits,
         signature_only,
         packed_parameters,
+        packed_inputs,
         project,
         target,
     };

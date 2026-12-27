@@ -1,0 +1,70 @@
+import std.http
+import std.openapi
+import std.json
+
+struct Counter {
+    total: UInt64,
+}
+
+@derive(http.StatefulApi[Counter], openapi.Describe)
+trait Meter {
+    @http.get(path: "/total")
+    fn total(inout state: Counter) -> UInt64
+
+    @http.query(path: "/scaled")
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64
+
+    @http.post(path: "/add")
+    fn add(inout state: Counter, amount: UInt64) -> UInt64
+
+    @http.get(path: r"/next/{amount}")
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64
+}
+
+struct Counting {}
+
+impl Meter for Counting {
+    fn total(inout state: Counter) -> UInt64 {
+        state.total
+    }
+
+    fn scaled(inout state: Counter, factor: UInt64) -> UInt64 {
+        state.total * factor
+    }
+
+    fn add(inout state: Counter, amount: UInt64) -> UInt64 {
+        state.total += amount
+        state.total
+    }
+
+    fn next(inout state: Counter, amount: UInt64, bonus: Option[UInt64]) -> UInt64 {
+        state.total + amount + copy(bonus).unwrap_or(0)
+    }
+}
+
+fn main() -> UInt8 {
+    let client: MeterContract = http.Contract.contract()
+    defer let target = client.next.target((UInt64(2), Option.Some(UInt64(3)))).unwrap()
+    defer var router = http.stateful_router[Counter, MeterStatefulApi[Counting]]().unwrap()
+    var counter = Counter { total = 1 }
+    defer let exchange = http.TestExchange.open()
+    defer var add = exchange.request("POST", "/add", body: "4", content_type: "application/json").unwrap()
+    defer var next = exchange.request("GET", target.view()).unwrap()
+    defer var total = exchange.request("GET", "/total").unwrap()
+    defer var scaled = exchange.request("GET", "/scaled?factor=3").unwrap()
+    if &add.send_to(&router, &counter).unwrap().text().unwrap() != "5" || &next.send_to(&router, &counter).unwrap().text().unwrap() != "10" || &total.send_to(&router, &counter).unwrap().text().unwrap() != "5" {
+        return 1
+    }
+    if &scaled.send_to(&router, &counter).unwrap().text().unwrap() != "15" {
+        return 3
+    }
+    defer let spec = openapi.generate[MeterDescribe](title: "Meter", version: "1").unwrap()
+    defer let body = spec.json().unwrap()
+    defer let parsed = json.parse(body.view()).unwrap()
+    let paths = parsed.get("paths").unwrap()
+    let parameters = paths.get(r"/next/{amount}").unwrap().get("get").unwrap().get("parameters").unwrap()
+    if parameters.elements().unwrap().length() != 2 || paths.get("/total").unwrap().get("get").unwrap().get("parameters").is_some() {
+        return 2
+    }
+    0
+}
