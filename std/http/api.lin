@@ -101,7 +101,7 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
     }
 }
 
-impl[A: Procedure] Operation for Get[A] where A.Input: FromPath + Display + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+impl[A: Procedure] Operation for Get[A] where A.Input: ParamValue + fmt.CanonicalText + Equatable + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
     fn at(path: Str) -> Self where carries(path) {
         .{ path = copy(path) }
     }
@@ -127,12 +127,17 @@ impl[A: Procedure] Operation for Post[A] where A.Input: json_format.Decode[mem.H
     }
 }
 
-impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Get[A] where A.Input: FromPath + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
+impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Get[A] where A.Input: ParamValue + Release, A.Output: json_format.Encode + Release, A.Failure: Release {
     fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
         let _ = borrow self
         let _ = borrow state
         let _ = borrow body
-        defer let input = request.extract[Path[A.Input]]()?
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        defer let input: A.Input = values.only() else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
         defer let result = A.run(input)
         mapped_json_result(request, result, A.status)
     }
@@ -155,6 +160,15 @@ pub enum OperationError {
     Status(Status),
 }
 
+// Only a scheme and authority can precede a contract path. In particular,
+// a query or fragment must never absorb an operation's path.
+fn contract_origin(text: Str) -> Result[Origin, ClientError] where carries(.Ok: text) {
+    let origin = Origin.parse(text) else |_| {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(origin)
+}
+
 fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink request: ClientRequest, max_bytes: UInt64) -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
     let response = &client.send(request) else |error| {
         return .Err(.Transport(error))
@@ -170,7 +184,7 @@ fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.
     }
 }
 
-impl[A: Procedure] Get[A] where A.Input: Display, A.Output: json_format.Decode[mem.SystemAllocator] {
+impl[A: Procedure] Get[A] where A.Input: ParamValue + fmt.CanonicalText + Equatable + Release, A.Output: json_format.Decode[mem.SystemAllocator] {
     /// Render and escape one captured segment, preserving the static path.
     pub fn target(self: Self, input: A.Input) -> Result[String[mem.SystemAllocator], ClientError] {
         let (prefix, rest) = self.path.split_once(r"{") else {
@@ -182,8 +196,17 @@ impl[A: Procedure] Get[A] where A.Input: Display, A.Output: json_format.Decode[m
         if name.length() == 0 || name.ends_with("...") || !prefix.ends_with("/") || suffix.find(r"{").is_some() {
             return .Err(.InvalidRequest)
         }
-        defer let value = fmt.render_owned("{input}") else |_| {
+        defer var value = String.new()
+        if fmt.CanonicalText.write_canonical(input, &value).is_err() {
             return .Err(.Allocation)
+        }
+        // The canonical spelling must survive the same parser used by the
+        // server. Human-readable display alone makes no such promise.
+        defer let decoded: A.Input = ParamValue.from_param(value.view()) else |_| {
+            return .Err(.InvalidRequest)
+        }
+        if decoded != input {
+            return .Err(.InvalidRequest)
         }
         if value.length() == 0 || value.view() == "." || value.view() == ".." {
             return .Err(.InvalidRequest)
@@ -195,6 +218,11 @@ impl[A: Procedure] Get[A] where A.Input: Display, A.Output: json_format.Decode[m
     }
 
     pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        let parsed = contract_origin(origin)?
+        self.request_at(parsed, input)
+    }
+
+    pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
         defer let target = self.target(input)?
         ClientRequest.new("GET", "{origin}{target.view()}")
     }
@@ -209,6 +237,11 @@ impl[A: Procedure] Get[A] where A.Input: Display, A.Output: json_format.Decode[m
 
 impl[A: Procedure] Post[A] where A.Input: json_format.Encode, A.Output: json_format.Decode[mem.SystemAllocator] {
     pub fn request(self: Self, origin: Str, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
+        let parsed = contract_origin(origin)?
+        self.request_at(parsed, input)
+    }
+
+    pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
         ClientRequest.new("POST", "{origin}{self.path}")?.with_json(input)
     }
 

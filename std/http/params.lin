@@ -320,8 +320,9 @@ test "a derived params reads each field by its name" {
 // `FromPath` is a type `http.Path` reads from a route's path values. Every
 // `Params` is one, filled by name, and so is each type `std` reads one text
 // value as, which reads the only value the route has, as `Path[UInt64]` does
-// for `/orders/{id}`. A program's own `ParamValue` becomes one with a short
-// `impl http.FromPath` whose `from_path` returns `values.only()`. The
+// for `/orders/{id}`. A nominal scalar can derive `FromPath` alongside
+// `text.Parse`. A custom `ParamValue` can implement `from_path` using
+// `values.only()`. The
 // implementations below follow the `text.Parse` implementations in `std`,
 // so a type `std` makes parse gets one here too.
 pub trait FromPath {
@@ -331,6 +332,18 @@ pub trait FromPath {
 default impl[T: Params] FromPath for T {
     fn from_path(values: ParamValues) -> Result[Self, ParamError] where carries(values) {
         Params.from_params(values)
+    }
+}
+
+/// A nominal scalar uses the same checked parser as a query parameter.
+/// Opting into this derive keeps the structured Params implementation
+/// independent and avoids overlapping blanket implementations.
+template impl FromPath where
+    reflect.target: type,
+    reflect.components: strings.Parse,
+{
+    fn from_path(values: ParamValues) -> Result[Self, ParamError] where carries(values) {
+        values.only()
     }
 }
 

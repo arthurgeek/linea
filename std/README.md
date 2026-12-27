@@ -1151,7 +1151,12 @@ literal POST path. It checks the decoded text, including constant names.
 `Service.contract()` builds the operation descriptors. The same record
 provides `router()`, reverse GET targets and requests for the existing
 client. Each operation's `send` takes a response byte limit and returns a
-typed result. See the [contract fixture](../tests/construction_derive/http_contract.lin).
+typed result. The string form of `request` validates the origin before
+appending a target. Use `request_at` with an already parsed `http.Origin`.
+A GET input implements `ParamValue` and `fmt.CanonicalText`. Its canonical
+path spelling must parse as the same domain value. This allows refined
+identifiers to use their checked parsers independently of their display
+format. See the [contract fixture](../tests/construction_derive/http_contract.lin).
 
 A stateless route group can derive `http.Routes` on a struct of copyable
 endpoints. Annotate each field with its pattern, for example
@@ -1173,8 +1178,10 @@ spelling for a field. The derive rejects duplicate parameter names.
 A field is any `text.Parse` type, such as a number, read by
 parsing its value; `Str`, the value as sent; or an `Option` of one, `None`
 when the request does not name it. `Path` also reads a single value, such as
-`Path[UInt64]` for a route with one `{board}`, from the only value there is;
-every query value has a name, so `Query` reads only a struct. The router has
+`Path[UInt64]` for a route with one `{board}`, from the only value there is.
+For a refined scalar, derive `text.Parse` and `http.FromPath` on the same
+type. The extractor applies the scalar's parser and refinement to that
+one value. Every query value has a name, so `Query` reads only a struct. The router has
 percent-decoded path values, and a query is decoded as an HTML form encodes
 it, `+` for a space. A value that cannot be read is answered 400, naming it:
 `cannot read path value "board" from "next": invalid decimal syntax at byte 0`.

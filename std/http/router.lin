@@ -187,18 +187,18 @@ template impl Routes where
             reflect.case => {
                 for endpoint in reflect.components {
                     endpoint.require(
-                        endpoint.annotation_count(route) == 1,
+                        endpoint.annotation_count(route, "pattern") == 1,
                         "a route needs one pattern",
                         "write @http.route with a method and path",
                     )
                     endpoint.require_unique(
-                        endpoint.annotation(route),
+                        endpoint.annotation(route, "pattern"),
                         "duplicate route pattern",
                         "choose a different method or path",
                         delimiters: [r"{", r"}"],
                         preserve_suffix: "...",
                     )
-                    Router.route(&routes, endpoint.annotation(route), copy(endpoint.of(self)))?
+                    Router.route(&routes, endpoint.annotation(route, "pattern"), copy(endpoint.of(self)))?
                 }
             },
         }
@@ -222,18 +222,18 @@ template impl[S, P: Allocator] RoutesIn[S, P] where
             reflect.case => {
                 for endpoint in reflect.components {
                     endpoint.require(
-                        endpoint.annotation_count(route) == 1,
+                        endpoint.annotation_count(route, "pattern") == 1,
                         "a route needs one pattern",
                         "write @http.route with a method and path",
                     )
                     endpoint.require_unique(
-                        endpoint.annotation(route),
+                        endpoint.annotation(route, "pattern"),
                         "duplicate route pattern",
                         "choose a different method or path",
                         delimiters: [r"{", r"}"],
                         preserve_suffix: "...",
                     )
-                    Router.route(&routes, endpoint.annotation(route), copy(endpoint.of(self)))?
+                    Router.route(&routes, endpoint.annotation(route, "pattern"), copy(endpoint.of(self)))?
                 }
             },
         }

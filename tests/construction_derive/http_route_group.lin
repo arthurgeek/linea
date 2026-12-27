@@ -9,7 +9,7 @@ alias HealthCheck = fn(request: http.Request, inout body: http.RequestBody) -> R
 
 @derive(http.Routes)
 struct Service {
-    @http.route("GET /health")
+    @http.route(pattern: "GET /health")
     check: HealthCheck,
 }
 
