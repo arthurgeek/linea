@@ -10,11 +10,11 @@ pub fn camel_case() {}
 
 /// Wire spelling, decoding aliases and an optional field-specific codec.
 @annotation(field)
-pub fn field[T, W, let n: UInt64](
+pub fn field[T, W, S, let n: UInt64](
     rename: Option[Str],
     omit_empty: Option[Bool],
     aliases: Option[[Str; n]],
-    codec: Option[FieldCodec[T, W]],
+    codec: Option[FieldCodec[T, W, S]],
 ) {
     let _ = borrow rename
     let _ = borrow omit_empty
@@ -108,16 +108,22 @@ impl[T, A: Allocator] EmptyMember for Vec[T, A] {
 /// type. The encoder can borrow from the domain value for the duration of
 /// the write. The decoder takes ownership of the decoded wire value.
 @(opaque, copyable, derive(Release))
-struct FieldCodec[T, W] {
+struct FieldCodec[T, W, phantom S] {
     encode: fn(value: T) -> W where carries(value),
     decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire),
 }
 
-pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W] {
+pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, W] {
     .{ encode = copy(encode), decode = copy(decode) }
 }
 
-impl[T, V: Encode + Release] FieldCodec[T, V] {
+/// Explicitly describe a codec with a schema more specific than its wire type.
+/// The conversion still owns validation. The schema applies to both directions.
+pub fn codec_with_schema[T, W, S: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, S] {
+    .{ encode = copy(encode), decode = copy(decode) }
+}
+
+impl[T, V: Encode + Release, S] FieldCodec[T, V, S] {
     pub fn write[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, value: T) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
         let convert = copy(self.encode)
         defer let wire = convert(value)

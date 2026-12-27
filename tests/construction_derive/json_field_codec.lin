@@ -4,28 +4,57 @@ import std.mem
 @(copyable, derive(Release))
 struct Switch { enabled: Bool }
 
-fn as_number(value: Switch) -> UInt8 {
+@derive(Release, json.Schema, json.Encode, json.Decode[mem.SystemAllocator])
+type SwitchValue = UInt8 where it in 0..=1
+
+fn as_number(value: Switch) -> SwitchValue {
     if value.enabled {
-        1
+        SwitchValue(1)
     } else {
-        0
+        SwitchValue(0)
     }
 }
 
-fn as_switch(sink wire: UInt8) -> Result[Switch, json.DecodeReason] {
-    if wire > 1 {
-        return .Err(.InvalidValue)
-    }
-    .Ok(Switch { enabled = wire == 1 })
+fn as_switch(sink wire: SwitchValue) -> Result[Switch, json.DecodeReason] {
+    let SwitchValue(value) = wire
+    .Ok(Switch { enabled = value == 1 })
 }
 
 @derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
 struct Settings {
-    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec[Switch, UInt8](as_number, as_switch))
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec[Switch, SwitchValue](as_number, as_switch))
+    active: Switch = Switch { enabled = false },
+}
+
+fn to_byte(value: Switch) -> UInt8 {
+    let SwitchValue(number) = as_number(value)
+    number
+}
+
+fn from_byte(sink wire: UInt8) -> Result[Switch, json.DecodeReason] {
+    let value = SwitchValue?(wire) else {
+        return .Err(.InvalidValue)
+    }
+    as_switch(value)
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Legacy {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec_with_schema[Switch, UInt8, SwitchValue](to_byte, from_byte))
     active: Switch = Switch { enabled = false },
 }
 
 fn main() -> UInt8 {
+    defer let legacy = json.decode[Legacy](r#"{"old":1}"#).unwrap()
+    defer var legacy_text = String.new()
+    json.encode(&legacy_text, legacy).unwrap()
+    if legacy_text.view() != r#"{"enabled":1}"# {
+        return 6
+    }
+    defer let refused = json.decode[Legacy](r#"{"enabled":255}"#)
+    if refused.is_ok() {
+        return 7
+    }
     defer let decoded = json.decode[Settings](r#"{"old":1}"#).unwrap()
     defer var text = String.new()
     json.encode(&text, decoded).unwrap()
@@ -45,10 +74,15 @@ fn main() -> UInt8 {
     for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
         defer var schema = String.new()
         json.schema[Settings, String](&schema, direction).unwrap()
+        defer var override = String.new()
+        json.schema[Legacy, String](&override, direction).unwrap()
+        if override.view() != schema.view() {
+            return 8
+        }
         defer let document = json.parse(schema.view()).unwrap()
         let properties = document.get("properties").unwrap()
         let enabled = properties.get("enabled").unwrap()
-        if enabled.get("type").unwrap().as_str().unwrap() != "integer" {
+        if enabled.get("type").unwrap().as_str().unwrap() != "integer" || enabled.get("minimum").unwrap().as_uint64().unwrap() != 0 || enabled.get("maximum").unwrap().as_uint64().unwrap() != 1 {
             return 4
         }
         if properties.get("old").is_some() != (direction == .Input) {

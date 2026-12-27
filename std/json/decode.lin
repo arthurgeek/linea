@@ -890,7 +890,7 @@ impl[A: Allocator] ObjectDecoder[A] {
     }
 
     // Use the same member tracking and wire-name errors as field().
-    pub fn field_as[T: Release, V: Decode[A], B: Allocator](inout self: Self, object: Value[B], name: Str, adapter: FieldCodec[T, V]) -> Result[T, DecodeError[A]] where carries(.Ok: self), carries(.Err: self) {
+    pub fn field_as[T: Release, V: Decode[A], B: Allocator, S](inout self: Self, object: Value[B], name: Str, adapter: FieldCodec[T, V, S]) -> Result[T, DecodeError[A]] where carries(.Ok: self), carries(.Err: self) {
         let wire: V = &self.field(object, name)?
         let convert = copy(adapter.decode)
         match convert(wire) {
