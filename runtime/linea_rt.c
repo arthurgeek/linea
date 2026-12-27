@@ -777,19 +777,19 @@ void linea_storage_extent(unsigned long at, unsigned long len) {
  * success. Refuse malformed geometry before either allocation is touched.
  * Copying an object representation with memcpy does not interpret padding
  * or payload bits, and never duplicates a live owner in the source API. */
-uint8_t linea_storage_relocate_rows(unsigned long destination, unsigned long destination_extent,
-        unsigned long source, unsigned long source_extent, unsigned long live, unsigned long size) {
+uint8_t linea_storage_relocate_rows(unsigned long to, unsigned long destination_extent,
+        unsigned long from, unsigned long source_extent, unsigned long live, unsigned long size) {
     const unsigned long stride = size ? size : 1;
     if (live > (unsigned long)INT64_MAX / stride) return 0;
     const unsigned long bytes = live * stride;
     if (bytes > destination_extent || bytes > source_extent) return 0;
     if (!bytes) return 1;
-    if (!destination || !source || destination % 8 || source % 8 ||
-        destination > UINTPTR_MAX - bytes || source > UINTPTR_MAX - bytes ||
-        (destination < source + bytes && source < destination + bytes)) return 0;
-    linea_storage_extent(source, bytes);
-    linea_storage_extent(destination, bytes);
-    if (size) memcpy((void *)(uintptr_t)destination, (const void *)(uintptr_t)source, bytes);
+    if (!to || !from || to % 8 || from % 8 ||
+        to > UINTPTR_MAX - bytes || from > UINTPTR_MAX - bytes ||
+        (to < from + bytes && from < to + bytes)) return 0;
+    linea_storage_extent(from, bytes);
+    linea_storage_extent(to, bytes);
+    if (size) memcpy((void *)(uintptr_t)to, (const void *)(uintptr_t)from, bytes);
     return 1;
 }
 

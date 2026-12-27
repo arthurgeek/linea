@@ -25,6 +25,7 @@
         "docs",
         "tests",
         "examples",
+        "packages",
         "bench",
         "editor-support",
         ".github",

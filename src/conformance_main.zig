@@ -169,6 +169,9 @@ const Case = struct {
     /// must not. Keeping it out of `files` is what makes both true without a
     /// rule every one of those walks has to remember.
     manifest: ?InMemoryFile = null,
+    /// Sources of separate packages, supplied to the loader but outside the
+    /// example documents that the editor and formatting properties walk.
+    package_sources: []const InMemoryFile = &.{},
     /// The manifests of the libraries a case holds below its root, which its
     /// own manifest may name as dependencies. Kept out of `files` for the
     /// reason the root's manifest is.
@@ -235,10 +238,12 @@ fn nativeOf(c_files: []const InMemoryFile) Native {
 /// caller owns the result.
 fn besideOf(gpa: std.mem.Allocator, case: Case) ![]const InMemoryFile {
     const marking = case.manifest orelse return case.data;
-    const all = try gpa.alloc(InMemoryFile, 1 + case.libraries.len + case.data.len);
+    const all = try gpa.alloc(InMemoryFile, 1 + case.libraries.len + case.package_sources.len + case.data.len);
     all[0] = marking;
     @memcpy(all[1..][0..case.libraries.len], case.libraries);
-    @memcpy(all[1 + case.libraries.len ..], case.data);
+    const extra = all[1 + case.libraries.len ..];
+    @memcpy(extra[0..case.package_sources.len], case.package_sources);
+    @memcpy(extra[case.package_sources.len..], case.data);
     return all;
 }
 
@@ -926,6 +931,10 @@ fn collectCases(gpa: std.mem.Allocator, io: std.Io, root: []const u8, all: []con
 
     for (roots.items, 0..) |d, i| {
         const entry = try displayPath(gpa, root, d);
+        var package_sources: std.ArrayList(InMemoryFile) = .empty;
+        if (manifests[i]) |manifest| {
+            try addPackageInputs(gpa, io, root, entry, manifest, &libraries[i], &package_sources, &c_files[i]);
+        }
         try cases.append(gpa, .{
             .display_path = entry,
             .stem = try goldenStemOfCase(gpa, root, try std.fs.path.join(gpa, &.{ d, "main.lin" })),
@@ -933,6 +942,7 @@ fn collectCases(gpa: std.mem.Allocator, io: std.Io, root: []const u8, all: []con
             .files = try files_of[i].toOwnedSlice(gpa),
             .manifest = manifests[i],
             .libraries = try libraries[i].toOwnedSlice(gpa),
+            .package_sources = try package_sources.toOwnedSlice(gpa),
             .driver = drivers[i],
             .data = try data_of[i].toOwnedSlice(gpa),
             .native = nativeOf(try c_files[i].toOwnedSlice(gpa)),
@@ -940,6 +950,48 @@ fn collectCases(gpa: std.mem.Allocator, io: std.Io, root: []const u8, all: []con
     }
 
     return cases.toOwnedSlice(gpa);
+}
+
+/// A standalone package can sit beside the examples tree. Use the same
+/// manifest walk as the CLI, keeping the checkout-relative spellings that
+/// an in-memory load resolves. Nested libraries are already in the case.
+fn addPackageInputs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    entry: []const u8,
+    manifest: InMemoryFile,
+    libraries: *std.ArrayList(InMemoryFile),
+    sources: *std.ArrayList(InMemoryFile),
+    native: *std.ArrayList(InMemoryFile),
+) !void {
+    if (!std.mem.startsWith(u8, entry, "examples/")) return;
+    const checkout = corpus_layout.split(root).checkout;
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    const listed = try loader.pathsOfRoot(gpa, io, .{
+        .entry = try std.fs.path.join(gpa, &.{ checkout, entry }),
+        .manifest = try std.fs.path.join(gpa, &.{ checkout, manifest.path }),
+        .manifest_text = try gpa.dupe(u8, manifest.text),
+    }, &.{});
+    defer loader.freeListed(gpa, listed);
+    for (listed) |file| {
+        const path = try std.fs.path.relative(gpa, cwd, null, checkout, file.path);
+        if (!std.mem.startsWith(u8, path, "packages/")) continue;
+        if (file.text) |text| {
+            const dependency: InMemoryFile = .{ .path = path, .text = try gpa.dupe(u8, text) };
+            try libraries.append(gpa, dependency);
+            var declared = try loader.declaredGiven(gpa, &.{dependency}, null);
+            defer declared.deinit(gpa);
+            for (declared.native) |source| {
+                try native.append(gpa, .{
+                    .path = try gpa.dupe(u8, source),
+                    .text = try readFileAlloc(io, gpa, try std.fs.path.join(gpa, &.{ checkout, source })),
+                });
+            }
+        } else if (std.mem.endsWith(u8, path, ".lin")) {
+            try sources.append(gpa, .{ .path = path, .text = try readFileAlloc(io, gpa, file.path) });
+        }
+    }
 }
 
 /// Whether a file beneath a directory case is a file the case's program may
@@ -950,6 +1002,38 @@ fn isCaseData(path: []const u8) bool {
     if (std.mem.eql(u8, base, loader.manifest_name) or std.mem.eql(u8, base, driver_name)) return false;
     for (golden_extensions) |ext| if (std.mem.endsWith(u8, base, ext)) return false;
     return true;
+}
+
+test "a separate example package supplies loader inputs and its native source" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "examples/app");
+    try tmp.dir.createDirPath(io, "packages/store");
+    try tmp.dir.createDirPath(io, "packages/unused");
+    try tmp.dir.writeFile(io, .{ .sub_path = "examples/app/main.lin", .data = "import store\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "examples/app/linea.json", .data =
+        \\{"dependencies":{"store":{"path":"../../packages/store","extern":true}}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/store/linea.json", .data =
+        \\{"kind":"library","name":"store","extern":["."],"native":["shim.c"]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/store/store.lin", .data = "pub fn answer() -> UInt8 { 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/store/shim.c", .data = "int answer(void) { return 0; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/unused/unused.lin", .data = "unused\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, "examples", gpa);
+    const cases = try collectCases(gpa, io, root, try collectPaths(gpa, io, root));
+    try testing.expectEqual(@as(usize, 1), cases.len);
+    const case = cases[0];
+    try testing.expectEqual(@as(usize, 1), case.files.len);
+    try testing.expectEqual(@as(usize, 1), case.libraries.len);
+    try testing.expectEqual(@as(usize, 1), case.package_sources.len);
+    try testing.expectEqualStrings("packages/store/store.lin", case.package_sources[0].path);
+    try testing.expectEqualStrings("packages/store/shim.c", case.native.files[0].path);
+    try testing.expectEqual(@as(usize, 4), (try inputsOf(gpa, case)).len);
 }
 
 test "a directory case carries every other file beneath it as data its program may embed" {
