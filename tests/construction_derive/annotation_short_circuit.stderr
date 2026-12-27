@@ -1,0 +1,5 @@
+error[T-Reflection]: use an argument understood by the consuming template
+  --> tests/construction_derive/annotation_short_circuit/main.lin:20:29
+   |
+20 |     @tags.mark(first: true, second: true)
+   |                             ^^^^^^ this annotation argument has no consumer

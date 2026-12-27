@@ -29,8 +29,9 @@ the field name.
 
 The CLI argument template checks switch and optional defaults, the shape of
 paired positionals, choice and global flags, and the constraints on consistent
-aliases. The remaining schema validator continues to check range ordering,
-spellings, command metadata and flattened groups during migration.
+aliases. The argument templates also check literal ranges, spellings,
+command metadata and flattened groups using the structural validation
+rules in [0468](0468-structural-validation-follows-expansion.md).
 
 ## Alternatives considered
 

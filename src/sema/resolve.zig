@@ -15387,6 +15387,32 @@ const Resolver = struct {
         return literal;
     }
 
+    fn resolveSelectors(self: *Resolver, args: []const ExprId) !bool {
+        const markers = reflection.selectorList(self.ast, args, 0);
+        if (markers.len == 0) {
+            try self.reportReflection(args[0], "supply at least one annotation", "empty annotation selector");
+            return false;
+        }
+        for (markers) |marker| {
+            const declaration = try self.annotationDeclaration(marker);
+            if (declaration == .none) return false;
+            try self.annotation_ids.put(self.gpa, self.ast.exprMain(marker), declaration);
+        }
+        if (args.len == 1) return true;
+        const keys = reflection.selectorList(self.ast, args, 1);
+        if (keys.len == 0) {
+            try self.reportReflection(args[1], "supply at least one key", "empty annotation key selector");
+            return false;
+        }
+        for (keys) |key| {
+            if (self.annotationSelectorToken(key) == null) {
+                try self.reportReflection(key, "write a literal identifier", "an annotation key is a compile-time name");
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn delimiterPair(self: *const Resolver, value: ExprId) bool {
         if (self.ast.exprTag(value) != .array_literal) return false;
         const parts = self.ast.call(value).args;
@@ -15451,32 +15477,12 @@ const Resolver = struct {
             const check: MetadataPlan = .{ .expression = id, .kind = .product_has_field, .annotation = descriptors[0].annotation };
             if (call.args.len > 1) {
                 const mode = if (names[1] == .none) "" else self.ast.tokenText(names[1]);
-                const markers = reflection.selectorList(self.ast, call.args, 1);
-                if (markers.len == 0) {
-                    try self.reportReflection(call.args[1], "supply at least one annotation", "empty field lookup filter");
-                    return true;
-                }
-                if (std.mem.eql(u8, mode, "via") and call.args.len == 3 and names[2] != .none and std.mem.eql(u8, self.ast.tokenText(names[2]), "key")) {
-                    const keys = reflection.selectorList(self.ast, call.args, 2);
-                    if (keys.len == 0) {
-                        try self.reportReflection(call.args[2], "supply at least one key", "empty reverse reference");
-                        return true;
-                    }
-                    for (keys) |key| {
-                        if (self.annotationSelectorToken(key) == null) {
-                            try self.reportReflection(key, "write a literal identifier", "a reverse reference needs an annotation key");
-                            return true;
-                        }
-                    }
-                } else if (!std.mem.eql(u8, mode, "without") or call.args.len != 2) {
+                const reverse = std.mem.eql(u8, mode, "via") and call.args.len == 3 and names[2] != .none and std.mem.eql(u8, self.ast.tokenText(names[2]), "key");
+                if (!reverse and (!std.mem.eql(u8, mode, "without") or call.args.len != 2)) {
                     try self.reportReflection(id, "use without: annotation or via: annotation, key: name", "invalid field lookup filter");
                     return true;
                 }
-                for (markers) |marker| {
-                    const declaration = try self.annotationDeclaration(marker);
-                    if (declaration == .none) return true;
-                    try self.annotation_ids.put(self.gpa, self.ast.exprMain(marker), declaration);
-                }
+                if (!try self.resolveSelectors(call.args[1..])) return true;
             }
             try context.metadata.append(self.gpa, check);
             return true;
@@ -15746,18 +15752,25 @@ const Resolver = struct {
             try self.reportReflection(id, "pass the annotation selector positionally", "annotation selectors have no named arguments");
             return true;
         };
-        const declaration = try self.annotationDeclaration(call.args[0]);
-        if (declaration == .none) return true;
-        const key: TokenId = if (call.args.len == 2) self.annotationSelectorToken(call.args[1]) orelse {
-            try self.reportReflection(call.args[1], "write a literal identifier without escapes", "the argument key is a compile-time name");
-            return true;
-        } else .none;
+        const multiple = (kind == .component_has_annotation or kind == .product_has_annotation) and
+            (self.ast.exprTag(call.args[0]) == .array_literal or (call.args.len == 2 and self.ast.exprTag(call.args[1]) == .array_literal));
+        var selector: reflection.AnnotationSelector = .{};
+        if (multiple) {
+            if (!try self.resolveSelectors(call.args)) return true;
+        } else {
+            selector.declaration = try self.annotationDeclaration(call.args[0]);
+            if (selector.declaration == .none) return true;
+            selector.key = if (call.args.len == 2) self.annotationSelectorToken(call.args[1]) orelse {
+                try self.reportReflection(call.args[1], "write a literal identifier without escapes", "the argument key is a compile-time name");
+                return true;
+            } else .none;
+        }
         if (component) {
             context.component_receiver = true;
             defer context.component_receiver = false;
             try self.expr(receiver);
         }
-        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = .{ .declaration = declaration, .key = key } });
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector });
         return true;
     }
 

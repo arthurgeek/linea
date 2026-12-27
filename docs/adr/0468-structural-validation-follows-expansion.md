@@ -1,6 +1,7 @@
 # 468. Structural validation follows expansion
 
-Accepted. Extends 0424 and supersedes the handwritten enum mapping requirement in 0141.
+Accepted. Extends 0424, 0463, 0466 and 0467. Supersedes the handwritten
+enum mapping requirement in 0141.
 
 ## Context
 

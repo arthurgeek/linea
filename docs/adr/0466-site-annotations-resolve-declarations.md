@@ -35,7 +35,9 @@ authors replace namespace and member strings with a reference to the declared
 constant. A project-local library can define an annotation this way without
 a compiler change. Declaration identity determines which template can read
 the arguments. Their allowed shapes and semantics still depend on the
-consumer. The existing CLI schema validator remains during its migration.
+consumer. [0468](0468-structural-validation-follows-expansion.md) extends
+declaration identity to typed annotation signatures. The CLI templates
+supply the static checks through those general reflection operations.
 
 ## Alternatives considered
 

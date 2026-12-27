@@ -1647,17 +1647,29 @@ const Renderer = struct {
         return field.default_value;
     }
 
+    fn observesPresence(self: *Renderer, range: node.AnnotationRange, selector: AnnotationSelector) RenderError!bool {
+        _ = try self.observe(range, selector, false);
+        return annotationPresent(self.ast, self.annotation_ids, range, selector);
+    }
+
+    fn hasAnnotation(self: *Renderer, plan: MetadataPlan, range: node.AnnotationRange) RenderError!bool {
+        if (plan.annotation.declaration != .none) return self.observesPresence(range, plan.annotation);
+        const args = self.ast.call(plan.expression).args;
+        for (selectorList(self.ast, args, 0)) |marker| {
+            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+            if (args.len == 1) {
+                if (try self.observesPresence(range, .{ .declaration = declaration })) return true;
+            } else {
+                for (selectorList(self.ast, args, 1)) |key| {
+                    if (try self.observesPresence(range, .{ .declaration = declaration, .key = self.ast.exprMain(key) })) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn metadataNumber(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!u64 {
         const ast = self.ast;
-        switch (plan.kind) {
-            .component_has_annotation, .component_annotation_count => {
-                _ = try self.observe((try self.componentField(state)).annotations, plan.annotation, plan.kind == .component_annotation_count);
-            },
-            .product_has_annotation, .product_annotation_count => {
-                _ = try self.observe(ast.declAnnotationRange(self.target), plan.annotation, plan.kind == .product_annotation_count);
-            },
-            else => {},
-        }
         return switch (plan.kind) {
             .component_payloadless_enum => @intFromBool(switch ((try self.componentInfo(state)).shape) {
                 .payloadless_enum, .optional_choice => true,
@@ -1690,11 +1702,19 @@ const Renderer = struct {
                     std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
             },
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
-            .component_has_annotation => @intFromBool(annotationPresent(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation)),
-            .component_annotation_count => annotationCount(ast, self.annotation_ids, (try self.componentField(state)).annotations, plan.annotation),
+            .component_has_annotation => @intFromBool(try self.hasAnnotation(plan, (try self.componentField(state)).annotations)),
+            .component_annotation_count => count: {
+                const range = (try self.componentField(state)).annotations;
+                _ = try self.observe(range, plan.annotation, true);
+                break :count annotationCount(ast, self.annotation_ids, range, plan.annotation);
+            },
             .product_has_field => @intFromBool(try self.hasField(plan, state)),
-            .product_has_annotation => @intFromBool(annotationPresent(ast, self.annotation_ids, ast.declAnnotationRange(self.target), plan.annotation)),
-            .product_annotation_count => annotationCount(ast, self.annotation_ids, ast.declAnnotationRange(self.target), plan.annotation),
+            .product_has_annotation => @intFromBool(try self.hasAnnotation(plan, ast.declAnnotationRange(self.target))),
+            .product_annotation_count => count: {
+                const range = ast.declAnnotationRange(self.target);
+                _ = try self.observe(range, plan.annotation, true);
+                break :count annotationCount(ast, self.annotation_ids, range, plan.annotation);
+            },
             else => error.UnsupportedReflectionTarget,
         };
     }

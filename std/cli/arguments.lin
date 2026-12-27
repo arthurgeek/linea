@@ -1294,7 +1294,7 @@ template impl Arguments where reflect.target: struct {
                             "the pair must be supplied together or omitted",
                         )
                         component.require(
-                            !component.has_annotation(choice) && !component.has_annotation(positional, "choice") && !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
+                            !component.has_annotation(choice) && !component.has_annotation(positional, "choice") && !component.has_annotation(positional, ["min", "min_exclusive", "max", "max_exclusive"]),
                             "paired positional metadata cannot constrain one component",
                             "put value constraints in the two component types",
                             at: component.annotation(positional),
@@ -1458,7 +1458,7 @@ template impl Arguments where reflect.target: struct {
                         at: component.annotation(option, "consistent_aliases"),
                     )
                     component.require(
-                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                        !component.has_annotation(option, ["min", "min_exclusive", "max", "max_exclusive"]),
                         "consistent choice aliases cannot combine a numerical range",
                         "use fixed aliases or remove the range",
                         at: component.annotation(option, "consistent_aliases"),
@@ -1507,12 +1507,12 @@ template impl Arguments where reflect.target: struct {
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
+                        !component.has_annotation(positional, ["min", "min_exclusive", "max", "max_exclusive"]),
                         "native path arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                        !component.has_annotation(option, ["min", "min_exclusive", "max", "max_exclusive"]),
                         "native path arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
@@ -1523,12 +1523,12 @@ template impl Arguments where reflect.target: struct {
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation(positional, "min") && !component.has_annotation(positional, "max") && !component.has_annotation(positional, "min_exclusive") && !component.has_annotation(positional, "max_exclusive"),
+                        !component.has_annotation(positional, ["min", "min_exclusive", "max", "max_exclusive"]),
                         "owned text arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
                     component.require(
-                        !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                        !component.has_annotation(option, ["min", "min_exclusive", "max", "max_exclusive"]),
                         "owned text arguments cannot have numeric bounds, fixed aliases or choices",
                         "use a parsed value type for typed constraints",
                     )
@@ -1572,7 +1572,7 @@ template impl Arguments where reflect.target: struct {
                             if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
                                 &command.choices(_field)?
                             }
-                            if component.has_annotation(positional, "min") || component.has_annotation(positional, "min_exclusive") || component.has_annotation(positional, "max") || component.has_annotation(positional, "max_exclusive") {
+                            if component.has_annotation(positional, ["min", "min_exclusive", "max", "max_exclusive"]) {
                                 inline_range[component.Type](
                                     &command,
                                     _field,
@@ -1634,7 +1634,7 @@ template impl Arguments where reflect.target: struct {
                             at: component.default,
                         )
                         component.require(
-                            !component.has_annotation(choice) && !component.has_annotation(option, "choice") && !component.has_annotation(option, "aliases") && !component.has_annotation(option, "min") && !component.has_annotation(option, "max") && !component.has_annotation(option, "min_exclusive") && !component.has_annotation(option, "max_exclusive"),
+                            !component.has_annotation(choice) && !component.has_annotation(option, ["choice", "aliases", "min", "min_exclusive", "max", "max_exclusive"]),
                             "a CLI switch cannot have value aliases, choices or bounds",
                             "use a valued option for typed constraints",
                         )
@@ -1657,7 +1657,7 @@ template impl Arguments where reflect.target: struct {
                         if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
                             &command.choices(_field)?
                         }
-                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
+                        if component.has_annotation(option, ["min", "min_exclusive", "max", "max_exclusive"]) {
                             inline_range[component.Type](
                                 &command,
                                 _field,
@@ -1875,79 +1875,51 @@ template impl Arguments where reflect.target: struct {
                 } else if component.has_annotation(subcommand) {
                     &matches.inline_command()?
                 } else if component.has_default || component.optional || component.has_annotation(option) || component.has_annotation(positional) || component.has_annotation(about) || component.has_annotation(choice) {
-                    if component.has_annotation(positional) {
-                        if component.annotation_count(positional) == 2 {
-                            let names: [Str; 2] = component.annotation(positional)
-                            &matches.inline_pair(names)?
-                        } else {
-                            let name: Str = if component.annotation_count(positional) == 1 {
-                                component.annotation(positional)
-                            } else {
-                                component.name
-                            }
-                            if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
-                                if component.optional {
-                                    &matches.inline_optional_native(name, positional: true)?
-                                } else {
-                                    &matches.inline_native(name, positional: true)?
-                                }
-                            } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
-                                if component.optional {
-                                    &matches.inline_optional_text(name, positional: true)?
-                                } else {
-                                    &matches.inline_text(name, positional: true)?
-                                }
-                            } else {
-                                if component.has_annotation(positional, "min") || component.has_annotation(positional, "min_exclusive") || component.has_annotation(positional, "max") || component.has_annotation(positional, "max_exclusive") {
-                                    if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
-                                        &matches.inline_range_choice_value(name, positional: true)?
-                                    } else {
-                                        &matches.inline_range_value(name, positional: true)?
-                                    }
-                                } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(positional, "choice") {
-                                    &matches.inline_choice_value(name, positional: true)?
-                                } else {
-                                    &matches.inline_value(name, positional: true)?
-                                }
-                            }
-                        }
-                    } else if component.boolean {
+                    if component.has_annotation(positional) && component.annotation_count(positional) == 2 {
+                        let names: [Str; 2] = component.annotation(positional)
+                        &matches.inline_pair(names)?
+                    } else if component.boolean && !component.has_annotation(positional) {
                         &matches.inline_flag(component.name)?
-                    } else if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
-                        if component.optional {
-                            &matches.inline_optional_native(component.name)?
-                        } else {
-                            &matches.inline_native(component.name)?
-                        }
-                    } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
-                        if component.optional {
-                            &matches.inline_optional_text(component.name)?
-                        } else {
-                            &matches.inline_text(component.name)?
-                        }
-                    } else if component.has_default && !component.optional {
-                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
-                                &matches.inline_range_choice_default(component.name)?
-                            } else {
-                                &matches.inline_range_default(component.name)?
-                            }
-                        } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
-                            &matches.inline_choice_default(component.name)?
-                        } else {
-                            &matches.inline_default(component.name)?
-                        }
                     } else {
-                        if component.has_annotation(option, "min") || component.has_annotation(option, "min_exclusive") || component.has_annotation(option, "max") || component.has_annotation(option, "max_exclusive") {
-                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
-                                &matches.inline_range_choice_value(component.name)?
-                            } else {
-                                &matches.inline_range_value(component.name)?
-                            }
-                        } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
-                            &matches.inline_choice_value(component.name)?
+                        let name: Str = if component.annotation_count(positional) == 1 {
+                            component.annotation(positional)
                         } else {
-                            &matches.inline_value(component.name)?
+                            component.name
+                        }
+                        if component.type_head_is(fs.OwnedPath) || (component.optional && component.argument_head_is(fs.OwnedPath)) {
+                            if component.optional {
+                                &matches.inline_optional_native(name, positional: component.has_annotation(positional))?
+                            } else {
+                                &matches.inline_native(name, positional: component.has_annotation(positional))?
+                            }
+                        } else if component.type_head_is(String) || (component.optional && component.argument_head_is(String)) {
+                            if component.optional {
+                                &matches.inline_optional_text(name, positional: component.has_annotation(positional))?
+                            } else {
+                                &matches.inline_text(name, positional: component.has_annotation(positional))?
+                            }
+                        } else if component.has_default && !component.optional && !component.has_annotation(positional) {
+                            if component.has_annotation(option, ["min", "min_exclusive", "max", "max_exclusive"]) {
+                                if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
+                                    &matches.inline_range_choice_default(name)?
+                                } else {
+                                    &matches.inline_range_default(name)?
+                                }
+                            } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation(option, "choice") {
+                                &matches.inline_choice_default(name)?
+                            } else {
+                                &matches.inline_default(name)?
+                            }
+                        } else if component.has_annotation([option, positional], ["min", "min_exclusive", "max", "max_exclusive"]) {
+                            if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation([option, positional], "choice") {
+                                &matches.inline_range_choice_value(name, positional: component.has_annotation(positional))?
+                            } else {
+                                &matches.inline_range_value(name, positional: component.has_annotation(positional))?
+                            }
+                        } else if component.payloadless_enum || component.has_annotation(choice) || component.has_annotation([option, positional], "choice") {
+                            &matches.inline_choice_value(name, positional: component.has_annotation(positional))?
+                        } else {
+                            &matches.inline_value(name, positional: component.has_annotation(positional))?
                         }
                     }
                 } else {

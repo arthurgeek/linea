@@ -35,8 +35,9 @@ when the template selects the enclosing branch.
 Use these mechanisms in the argument template for text and path fields and
 for conflicting metadata on flattened records and subcommands. This replaces
 the named text and path classifiers and the corresponding field checks in
-0443. Validation across fields and groups still uses the existing resolver
-until the library can express those checks.
+0443. Structural checks across fields and groups use the library's
+contributions to the shared expansion index described in
+[0468](0468-structural-validation-follows-expansion.md).
 
 ## Consequences
 

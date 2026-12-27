@@ -448,12 +448,12 @@ ones most likely to be superseded as the compiler grows.
 | [0460](0460-explicit-cli-versions-and-flattened-argument-groups-share-schema.md) | Explicit CLI versions and flattened argument groups share the schema | Accepted; extends 0414 and 0443 |
 | [0461](0461-refinement-expectations-follow-concrete-types.md) | Refinement expectations follow concrete types | Accepted; extends 0414 and 0443 |
 | [0462](0462-site-annotations-name-a-member.md) | Site annotations name a member | Accepted; partially supersedes 0443 and 0450; extended by 0463 and 0466 |
-| [0463](0463-component-requirements-and-type-heads.md) | Component requirements and type heads | Accepted; extends 0462; partially supersedes 0443; extended by 0464 and 0467 |
+| [0463](0463-component-requirements-and-type-heads.md) | Component requirements and type heads | Accepted; extends 0462; partially supersedes 0443; extended by 0464, 0467 and 0468 |
 | [0464](0464-reflected-product-field-names.md) | Reflected product field names | Accepted; extends 0463; partially supersedes 0443; extended by 0465 |
 | [0465](0465-unique-reflected-names.md) | Unique reflected names | Accepted; extends 0464 |
-| [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450 |
-| [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443 |
-| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424 and supersedes the enum mapping restriction in 0141 |
+| [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450; extended by 0468 |
+| [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443; extended by 0468 |
+| [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424, 0463, 0466 and 0467 and supersedes the enum mapping restriction in 0141 |
 
 ## Open questions
 

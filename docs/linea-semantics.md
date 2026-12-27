@@ -4082,6 +4082,10 @@ selects metadata with `has_annotation(declaration, key?)`,
 An enum template uses the same selectors and `require` on `reflect.sum` for its declaration.
 The selector names the same declaration through normal name resolution. The
 optional key is a literal identifier spelling known to expansion.
+For product and component presence checks, a nonempty array of declarations
+or keys selects alternatives. The check visits declarations and then keys
+in written order and stops at the first match. Only visited selectors count
+toward consumption.
 An absent key selects the
 annotation itself for presence and its positional argument for value access.
 Count is zero for no matching argument, one for a scalar expression and the
