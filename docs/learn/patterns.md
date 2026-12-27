@@ -521,7 +521,8 @@ schema checks that the names refer to its own fields before parsing.
 
 An enum deriving `cli.Commands` describes the supported child commands.
 Each case is empty or carries one arguments record, and these records may
-themselves contain a command group.
+themselves contain a command group. The compiler rejects a case named
+`Help` because the library generates that subcommand automatically.
 
 <!-- guide: excerpt tests/construction_derive/commands_derived_schema.lin -->
 ```linea

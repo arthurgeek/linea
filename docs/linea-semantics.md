@@ -4117,8 +4117,10 @@ or default. `component.matches_literal(value, literal)` compares a selected
 annotation value or field default with a Boolean or variant literal. It
 uses the folded truth value for a Boolean and the written spelling for
 a variant. A Boolean expression that cannot be folded does not match.
-An absent expression does not match. A component name and an annotation name may be
-compared using `==` or `!=`. In a product component loop,
+An absent expression does not match. A component name, annotation name or
+active case name, including its lowercase spelling, may be compared with
+another name or a string literal using `==` or `!=`. A sum requirement inside
+a case loop points at the offending case unless it selects a different anchor. In a product component loop,
 `reflect.product.has_field(name)` checks for a field whose declared name
 matches the selected name. The lookup accepts a component name or an
 annotation name and compares the decoded spelling.

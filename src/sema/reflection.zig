@@ -398,7 +398,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             const operands = ast.binary(id);
             const lhs = decidable(ast, operands.lhs, metadata, descriptors) orelse return null;
             if (decidable(ast, operands.rhs, metadata, descriptors) != lhs) return null;
-            if (lhs == .integer and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
+            if (lhs != .boolean and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
             return .boolean;
         },
         .lt, .le, .gt, .ge => {
@@ -409,6 +409,7 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             return .boolean;
         },
         .bool_literal => return .boolean,
+        .str_literal => return .name,
         .int_literal => return if (integerLiteral(ast, id) != null) .integer else null,
         .field, .call => {
             const kind = descriptorKind(id, metadata) orelse return null;
@@ -416,8 +417,8 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
             return switch (kind) {
                 .components_named, .case_has_annotation, .component_finite, .component_ordered, .component_matches_literal, .component_has_default, .component_has_annotation, .product_has_annotation, .product_has_field, .product_common_source, .component_payloadless_enum, .component_boolean, .component_type_head, .component_argument_head, .component_optional => .boolean,
                 .case_ordinal, .component_count, .component_ordinal, .component_annotation_count, .product_annotation_count => .integer,
-                .component_name, .component_annotation_name => .name,
-                .case_name, .case_lower_name, .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
+                .component_name, .component_annotation_name, .case_name, .case_lower_name => .name,
+                .case_documentation, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => null,
             };
         },
         else => return null,
@@ -1356,6 +1357,21 @@ const Renderer = struct {
         return value;
     }
 
+    fn nameOperand(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
+        const operand = self.ast.withoutGroups(id);
+        if (descriptorFor(operand, metadata)) |plan| {
+            if (plan.kind == .case_name or plan.kind == .case_lower_name) {
+                const name = self.caseName(state.case orelse return error.UnsupportedReflectionTarget);
+                if (plan.kind == .case_name) return name;
+                for (name) |byte| try scratch.append(self.gpa, std.ascii.toLower(byte));
+                return scratch.items;
+            }
+            return self.descriptorName(plan, state, scratch);
+        }
+        if (!try self.ast.literalText(self.gpa, scratch, operand)) return error.MissingAnnotationValue;
+        return scratch.items;
+    }
+
     fn descriptorName(self: *Renderer, plan: MetadataPlan, state: RenderState, scratch: *std.ArrayList(u8)) RenderError![]const u8 {
         const field = try self.componentField(state);
         if (plan.kind == .component_name or plan.annotation.declaration == .none) return self.ast.tokenText(field.name);
@@ -1867,8 +1883,12 @@ const Renderer = struct {
                 if (try self.evaluate(args[0], descriptors, state) == 0) {
                     const field = if (plan.product) null else try self.componentField(state);
                     const range = if (field) |f| f.annotations else self.ast.declAnnotationRange(self.target);
+                    const anchor = if (field) |f| f.name else if (state.case != null and self.ast.declTag(self.target) == .enum_)
+                        self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].name
+                    else
+                        self.ast.declName(self.target);
                     self.rejection.* = .{
-                        .field = if (field) |f| f.name else self.ast.declName(self.target),
+                        .field = anchor,
                         .value = if (plan.anchor_default) field.?.default_value else if (plan.annotation.declaration != .none) annotationValue(self.ast, self.annotation_ids, range, plan.annotation) else .none,
                         .message = args[1],
                         .label = args[2],
@@ -2097,18 +2117,16 @@ const Renderer = struct {
             .eq, .ne, .lt, .le, .gt, .ge => |tag| {
                 const operands = self.ast.binary(id);
                 if (tag == .eq or tag == .ne) {
-                    const left = descriptorFor(self.ast.withoutGroups(operands.lhs), metadata);
-                    if (left) |first| {
-                        if (first.kind == .component_name or first.kind == .component_annotation_name) {
-                            const second = descriptorFor(self.ast.withoutGroups(operands.rhs), metadata).?;
-                            var a: std.ArrayList(u8) = .empty;
-                            defer a.deinit(self.gpa);
-                            var b: std.ArrayList(u8) = .empty;
-                            defer b.deinit(self.gpa);
-                            const lhs = try self.descriptorName(first, state, &a);
-                            const rhs = try self.descriptorName(second, state, &b);
-                            return @intFromBool(std.mem.eql(u8, lhs, rhs) == (tag == .eq));
-                        }
+                    const first = self.ast.withoutGroups(operands.lhs);
+                    const kind = descriptorKind(first, metadata);
+                    if (self.ast.exprTag(first) == .str_literal or kind == .case_name or kind == .case_lower_name or kind == .component_name or kind == .component_annotation_name) {
+                        var a: std.ArrayList(u8) = .empty;
+                        defer a.deinit(self.gpa);
+                        var b: std.ArrayList(u8) = .empty;
+                        defer b.deinit(self.gpa);
+                        const lhs = try self.nameOperand(operands.lhs, metadata, state, &a);
+                        const rhs = try self.nameOperand(operands.rhs, metadata, state, &b);
+                        return @intFromBool(std.mem.eql(u8, lhs, rhs) == (tag == .eq));
                     }
                 }
                 const lhs = try self.evaluate(operands.lhs, metadata, state);

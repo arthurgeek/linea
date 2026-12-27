@@ -1,0 +1,16 @@
+import std.cli
+
+@derive(Release, cli.Arguments)
+struct Options {
+    verbose: Bool = false,
+}
+
+@derive(Release, cli.Commands)
+enum Action {
+    Show(Options, Options),
+}
+
+fn main() -> UInt8 {
+    let _ = Action.Show(Options { verbose = false }, Options { verbose = false })
+    0
+}

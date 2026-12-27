@@ -2303,9 +2303,17 @@ template impl Commands where reflect.target: enum, reflect.components: Arguments
     fn register_commands[I: CommandInfo](inout command: ArgumentCommand) -> Result[(), CliError] where carries() {
         begin_command_group(command)?
         for variant in reflect.sum.cases {
-            if variant.component_count > 1 {
-                command_case_shape_error()?
-            } else if variant.component_count == 0 {
+            reflect.sum.require(
+                variant.lower_name != "help",
+                "the help subcommand is reserved",
+                "rename this case to leave help available for the generated command",
+            )
+            reflect.sum.require(
+                variant.component_count <= 1,
+                "a command case has at most one argument record",
+                "group the arguments into a single record",
+            )
+            if variant.component_count == 0 {
                 register_empty_command[I](&command, variant.lower_name, documentation: variant.documentation)?
             } else {
                 for component in reflect.components {

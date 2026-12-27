@@ -44,8 +44,10 @@ boundary without evaluating candidate data.
 An enum deriving `cli.Commands` maps each declaration case to a child
 command. A case has either no components or one record deriving
 `cli.Arguments`. Component types are substituted by the ordinary static
-case traversal. Duplicate canonical names, reserved help names, empty
-groups, and multi-payload cases are refused at schema construction.
+case traversal. A derived command rejects the reserved help name and
+multi-payload cases during expansion at the case declaration. Schema
+construction checks duplicate canonical names, empty groups and dynamically
+registered commands.
 `Subcommands` requires a child selection; `OptionalSubcommands` permits
 omission. The generated help child uses the existing parser's help path.
 Child commands have the same checked identity and registered descriptor

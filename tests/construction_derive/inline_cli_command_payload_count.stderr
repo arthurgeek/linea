@@ -1,0 +1,5 @@
+error[T-Derive]: a command case has at most one argument record
+  --> tests/construction_derive/inline_cli_command_payload_count.lin:10:5
+   |
+10 |     Show(Options, Options),
+   |     ^^^^ group the arguments into a single record
