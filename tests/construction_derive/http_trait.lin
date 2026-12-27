@@ -1,8 +1,24 @@
 import std.http
 import std.openapi
 import std.json
+import std.mem
+import std.net
+import std.session
+import std.task
+import std.fmt
 
 use http.Api
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct MissingArtifact {
+    reason: UInt64,
+}
+
+impl http.DomainFailure for MissingArtifact {
+    fn status() -> http.FailureCode {
+        http.FailureCode(404)
+    }
+}
 
 @derive(http.Api, openapi.Describe)
 pub trait ArtifactCatalog {
@@ -13,13 +29,22 @@ pub trait ArtifactCatalog {
     fn checksum(artifact_id: Str) -> Str
 
     @http.get(path: r"/artifacts/{artifact_id}/size")
-    fn size_bytes(artifact_id: Str) -> UInt64
+    fn size_bytes(artifact_id: Str) -> Result[UInt64, MissingArtifact] where carries(artifact_id)
 
     @http.query(path: "/artifacts")
     fn search(term: Str) -> UInt64
 
-    @http.post(path: "/artifacts")
+    @http.post(path: "/artifacts", status: 201)
     fn create(size: UInt64) -> UInt64
+
+    @http.put(path: "/artifacts")
+    fn replace(size: UInt64) -> UInt64
+
+    @http.patch(path: "/artifacts")
+    fn update(size: UInt64) -> UInt64
+
+    @http.delete(path: r"/artifacts/{id}")
+    fn remove(id: UInt64) -> Bool
 }
 
 struct Catalog {}
@@ -34,8 +59,11 @@ impl ArtifactCatalog for Catalog {
         "abc"
     }
 
-    fn size_bytes(artifact_id: Str) -> UInt64 {
-        artifact_id.length()
+    fn size_bytes(artifact_id: Str) -> Result[UInt64, MissingArtifact] {
+        if artifact_id == "missing" {
+            return .Err(.{ reason = 7 })
+        }
+        .Ok(artifact_id.length())
     }
 
     fn search(term: Str) -> UInt64 {
@@ -45,22 +73,67 @@ impl ArtifactCatalog for Catalog {
     fn create(size: UInt64) -> UInt64 {
         size + 1
     }
+
+    fn replace(size: UInt64) -> UInt64 {
+        size
+    }
+
+    fn update(size: UInt64) -> UInt64 {
+        size + 2
+    }
+
+    fn remove(id: UInt64) -> Bool {
+        id == 7
+    }
 }
 
-// These calls also check the client-side ownership of a borrowed server result.
-fn _lookup(inout client: http.Client, origin: http.Origin, name: Str) -> UInt8 {
+fn make_router() -> Result[http.Router[()], http.RouteError] {
+    let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    server.router()
+}
+
+fn ask(port: UInt16) -> Bool {
+    defer let base = fmt.render_owned("http://127.0.0.1:{port}").unwrap()
+    let origin = http.Origin.parse(base.view()).unwrap()
+    defer var client = http.Client.new()
     let service: ArtifactCatalogContract = http.Contract.contract()
-    defer let result = service.checksum.send(&client, origin, name, max_bytes: 128)
-    if result.is_err() {
-        return 1
+    defer let checksum = service.checksum.send(&client, origin, "a", max_bytes: 128).unwrap()
+    if checksum.view() != "abc" {
+        return false
     }
-    let _size = service.size_bytes.send(&client, origin, name, max_bytes: 128).unwrap()
-    0
+    let created = service.create.send(&client, origin, UInt64(7), max_bytes: 128).unwrap()
+    if created != 8 {
+        return false
+    }
+    defer let answer = service.size_bytes.send(&client, origin, "missing", max_bytes: 128).unwrap()
+    match read answer {
+        Ok(_) => false,
+        Err(missing) => missing.reason == 7,
+    }
+}
+
+fn check_client() -> UInt8 {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let port = listener.local_address().unwrap().port
+    let checking = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(ask(port)).close()
+        },
+    ).unwrap().start()
+    let limits = http.Limits { connections = .Some(1), idle_timeout_ms = 2000, ..http.Limits.default() }
+    http.serve(listener, make_router, limits: limits).unwrap()
+    let (ok, done) = checking.recv()
+    done.close()
+    if ok {
+        0
+    } else {
+        23
+    }
 }
 
 fn main() -> UInt8 {
     defer let schema = openapi.generate[ArtifactCatalogDescribe](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
-    if schema.operations.length() != 5 || schema.operations[0].name != "health" {
+    if schema.operations().length() != 8 || schema.operations()[0].name != "health" {
         return 14
     }
     defer let document = schema.json().unwrap()
@@ -71,16 +144,30 @@ fn main() -> UInt8 {
         return 15
     }
     let operation = paths.get(r"/artifacts/{artifact_id}/size").unwrap().get("get").unwrap()
+    let responses = operation.get("responses").unwrap()
+    let missing = responses.get("404").unwrap().get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
+    if responses.get("200").is_none() || missing.get("properties").unwrap().get("reason").is_none() {
+        return 18
+    }
     if operation.get("operationId").unwrap().as_str().unwrap() != "size_bytes" {
         return 4
     }
     let collection = paths.get("/artifacts").unwrap()
     let parameter = collection.get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
-    if parameter.get("in").unwrap().as_str().unwrap() != "query" || parameter.get("name").unwrap().as_str().unwrap() != "term" || collection.get("post").is_none() {
+    if parameter.get("in").unwrap().as_str().unwrap() != "query" || parameter.get("name").unwrap().as_str().unwrap() != "term" || collection.get("post").unwrap().get("responses").unwrap().get("201").is_none() {
         return 10
+    }
+    if collection.get("put").unwrap().get("requestBody").is_none() || collection.get("patch").unwrap().get("requestBody").is_none() || paths.get(r"/artifacts/{id}").unwrap().get("delete").unwrap().get("parameters").is_none() {
+        return 20
     }
     let service: ArtifactCatalogContract = http.Contract.contract()
     let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let put_request = service.replace.request(origin, UInt64(7)).unwrap()
+    defer let patch_request = service.update.request(origin, UInt64(7)).unwrap()
+    defer let delete_request = service.remove.request(origin, UInt64(7)).unwrap()
+    if put_request.method() != "PUT" || patch_request.method() != "PATCH" || delete_request.method() != "DELETE" || delete_request.url() != "https://example.test/artifacts/7" {
+        return 21
+    }
     defer let health_request = service.health.request(origin, ()).unwrap()
     if health_request.url() != "https://example.test/health" || health_request.method() != "GET" {
         return 16
@@ -128,7 +215,17 @@ fn main() -> UInt8 {
     if !http.expect_handler_error(&repeated.send(&router), .BadRequest).is_ok() {
         return 13
     }
+    defer var put = exchange.request("PUT", "/artifacts", body: "7", content_type: "application/json").unwrap()
+    defer var patch = exchange.request("PATCH", "/artifacts", body: "7", content_type: "application/json").unwrap()
+    defer var delete = exchange.request("DELETE", "/artifacts/7").unwrap()
+    if &put.send(&router).unwrap().text().unwrap() != "7" || &patch.send(&router).unwrap().text().unwrap() != "9" || &delete.send(&router).unwrap().text().unwrap() != "true" {
+        return 22
+    }
     defer var lookup = exchange.request("GET", "/artifacts/a%20b/size").unwrap()
+    defer var absent = exchange.request("GET", "/artifacts/missing/size").unwrap()
+    if !http.expect_response(&absent.send(&router), .NotFound, body: .Some(r#"{"reason":7}"#)).is_ok() {
+        return 19
+    }
     let size = &lookup.send(&router).unwrap()
     if size.text().unwrap() != "3" {
         return 1
@@ -140,8 +237,8 @@ fn main() -> UInt8 {
     }
     defer var post = exchange.request("POST", "/artifacts", body: "9", content_type: "application/json").unwrap()
     let created = &post.send(&router).unwrap()
-    if created.text().unwrap() != "10" {
+    if created.status() != .Created || created.text().unwrap() != "10" {
         return 3
     }
-    0
+    check_client()
 }

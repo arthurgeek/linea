@@ -1,5 +1,6 @@
 import std.json
 import std.mem
+import std.testing
 
 // The JSON tree already bounds nesting. Each container emits its own lines;
 // scalars and empty containers stay on the line with their key or list marker.
@@ -7,7 +8,7 @@ fn write_yaml(inout output: Output, value: json.Value[mem.SystemAllocator], dept
     if value.kind() == .Object && value.members().unwrap().count() != 0 {
         for entry in value.members().unwrap() {
             yaml_indent(&output, depth)?
-            json.encode(&output, entry.key.view())?
+            yaml_string(&output, entry.key.view())?
             &output.append(":")?
             write_yaml(&output, entry.value, depth + 1)?
         }
@@ -19,7 +20,11 @@ fn write_yaml(inout output: Output, value: json.Value[mem.SystemAllocator], dept
         }
     } else {
         &output.append(" ")?
-        json.write(&output, value)?
+        if value.kind() == .String {
+            yaml_string(&output, value.as_str().unwrap())?
+        } else {
+            json.write(&output, value)?
+        }
     }
     if depth == 0 {
         &output.append("\n")?
@@ -35,4 +40,47 @@ fn yaml_indent(inout output: Output, depth: UInt64) -> Result[(), Error] where c
         &output.append("  ")?
     }
     .Ok(())
+}
+
+// YAML readers can normalize these literal characters to line breaks,
+// even inside a double-quoted scalar. Preserve their JSON code points.
+fn yaml_string(inout output: Output, value: Str) -> Result[(), Error] where carries() {
+    let start = output.length()
+    json.encode(&output, value)?
+    let encoded = output.view().slice(start, output.length()).unwrap()
+    if encoded.find("\u{85}").is_none() && encoded.find("\u{2028}").is_none() && encoded.find("\u{2029}").is_none() {
+        return .Ok(())
+    }
+    defer var escaped = String.new()
+    var cursor = UInt64(0)
+    for scalar in encoded.scalars() {
+        let replacement = match read scalar.value {
+            133 => r"\u0085",
+            8232 => r"\u2028",
+            8233 => r"\u2029",
+            _ => continue,
+        }
+        &escaped.append(encoded.slice(cursor, scalar.offset).unwrap())?
+        &escaped.append(replacement)?
+        cursor = scalar.offset + if scalar.value == 133 {
+            2
+        } else {
+            3
+        }
+    }
+    &escaped.append(encoded.slice(cursor, encoded.length()).unwrap())?
+    let _ = &output.truncate(start)
+    &output.append(escaped.view())?
+    .Ok(())
+}
+
+test "YAML keeps numeric keys, empty containers and Unicode line separators" {
+    defer let root = json.parse(r#"{"200":["a\u0085b\u2028c\u2029d",{},[]],"\u0085":"line\nend"}"#).unwrap()
+    defer var output = String.new()
+    write_yaml(&output, root, 0).unwrap()
+    testing.assert(output.view().find(r#""200":"#).is_some(), "a numeric key became a number")?
+    testing.assert(output.view().find(r"a\u0085b\u2028c\u2029d").is_some(), "a line separator changed")?
+    testing.assert(output.view().find(r#""\u0085":"#).is_some(), "a key changed")?
+    testing.assert(output.view().find(r"line\nend").is_some(), "a newline changed")?
+    testing.assert(output.view().find(r"- {}").is_some() && output.view().find("- []").is_some(), "an empty container changed")
 }

@@ -14,6 +14,9 @@ trait First {
 
 @derive(openapi.Describe)
 trait Second {
+    @http.post(path: "/inventory")
+    fn inventory(size: UInt64) -> UInt64
+
     @http.get(path: r"/products/{name}")
     fn lookup(name: Str) -> UInt64
 }
@@ -58,6 +61,17 @@ impl Search for Catalog {
     }
 }
 
+// A custom description may refuse even after it produced valid operations.
+struct Refused {}
+
+impl openapi.Describe for Refused {
+    fn describe(inout document: openapi.Document) -> Result[(), openapi.Error] {
+        &document.empty("one", "", http.bind_empty[UInt64]("/one"))?
+        &document.empty("two", "", http.bind_empty[UInt64]("/two"))?
+        .Err(.Allocation(.Exhausted))
+    }
+}
+
 fn main() -> UInt8 {
     let client: FirstContract = http.Contract.contract()
     defer let target = client.details.target(UInt64(7)).unwrap()
@@ -65,8 +79,14 @@ fn main() -> UInt8 {
         return 8
     }
     defer var document = openapi.generate[FirstDescribe](title: "Products", version: "1").unwrap()
+    &document.empty("list", "", http.bind_empty[UInt64]("/inventory")).unwrap()
+    defer let before = document.json().unwrap()
     defer let result = &document.add[SecondDescribe]()
-    if result.is_ok() || document.operations.length() != 1 {
+    defer let after = document.json().unwrap()
+    if before.view() != after.view() {
+        return 9
+    }
+    if result.is_ok() || document.operations().length() != 2 {
         return 1
     }
     let bad = http.bind_get[UInt64, UInt64](r"/products/item{id}")
@@ -79,6 +99,7 @@ fn main() -> UInt8 {
     if post.descriptor().is_ok() || post_target.is_ok() {
         return 3
     }
+    &document.operation("inventory", "", http.bind_post[UInt64, UInt64]("/inventory")).unwrap()
     &document.add[SearchDescribe]().unwrap()
     let service: SearchContract = http.Contract.contract()
     defer let absent = service.search.target(.None).unwrap()
@@ -97,9 +118,23 @@ fn main() -> UInt8 {
     if &present.send(&router).unwrap().text().unwrap() != "1" {
         return 7
     }
-    let operation = borrow document.operations[1]
+    let operations = document.operations()
+    let operation = borrow operations[3]
     if operation.transport.required || operation.input.get("type").unwrap().as_str().unwrap() != "string" {
         return 5
+    }
+    let count = document.operations().length()
+    let refused = &document.add[Refused]()
+    if refused.is_ok() || document.operations().length() != count {
+        return 9
+    }
+    &document.empty("one", "", http.bind_empty[UInt64]("/one")).unwrap()
+    &document.empty("two", "", http.bind_empty[UInt64]("/two")).unwrap()
+    let numeric = http.bind_get[Option[Float32], UInt64]("/numeric", query_name: .Some("value"))
+    &document.parameter("numeric", "Value", numeric).unwrap()
+    let extended = document.operations()
+    if extended[count + 2].transport.required || extended[count + 2].input.get("type").unwrap().as_str().unwrap() != "number" {
+        return 8
     }
     0
 }

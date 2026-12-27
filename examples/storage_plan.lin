@@ -132,11 +132,11 @@ fn run(sink options: Options) -> Result[UInt8, AppError] {
         http.serve_api[StorageApi[Disk]](net.Address.loopback(address))?
         return .Ok(0)
     }
-    defer let spec = document() else |error| {
+    defer let spec = openapi.docs[StorageDescribe](title: "Storage planning", version: "1.0.0") else |error| {
         error.release()
         return .Err(.Document)
     }
-    http.serve_api[StorageApi[Disk]](net.Address.loopback(address), docs: .Some(http.Docs.new(spec.view())))?
+    http.serve_api[StorageApi[Disk]](net.Address.loopback(address), docs: .Some(spec.view()))?
     .Ok(0)
 }
 
@@ -169,7 +169,8 @@ test "documentation can serve a local UI without a CDN" {
     defer var routes = api.router().unwrap()
     let bundle = r"window.Scalar = {}"
     let ui = openapi.scalar(bundle, script_path: "/assets/scalar.js")
-    http.Docs.new(spec.view(), path: "/reference", spec_path: "/api/schema.json", ui: .Some(ui)).install(&routes).unwrap()
+    defer let publication = openapi.docs[StorageDescribe](title: "Storage planning", version: "1.0.0", path: "/reference", spec_path: "/api/schema.json", ui: .Some(ui)).unwrap()
+    publication.view().install(&routes).unwrap()
 
     defer let exchange = http.TestExchange.open()
     {

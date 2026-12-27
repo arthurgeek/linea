@@ -78,22 +78,23 @@ impl[I, T] JsonTransform for fn(input: I) -> T where carries(input), borrows(inp
 
 @(opaque, copyable, derive(Release))
 struct JsonToJson[F] {
+    success: Status,
     transform: F,
 }
 
 // The decoded Input must implement Decode with the request arena's allocator
 // and Release. Output implements Encode and Release. The endpoint owns the
 // decoded input until serialization and output settlement have completed.
-pub fn json_to_json[F: JsonTransform + Release](sink transform: F) -> JsonToJson[F] where carries(transform) {
-    .{ transform }
+pub fn json_to_json[F: JsonTransform + Release](sink transform: F, status: SuccessCode = SuccessCode(200)) -> JsonToJson[F] where carries(transform) {
+    .{ transform, success = status.as_status() }
 }
 
-impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for JsonToJson[F] where F.Input: json_format.Decode[mem.Handle[P]] + Release, F.Output: json_format.Encode + Release {
+impl[S, P: Allocator, F: JsonTransform + Release] Endpoint[S, P] for JsonToJson[F] where F.Input: json_format.Decode[mem.Handle[P]] + Release, F.Output: ApiResponse + Release {
     fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
         let _ = borrow state
         defer let input = read_json_body[P, F.Input](request, &body)?
         defer let answer = self.transform.transform(input)
-        json(request, answer)
+        answer.respond(request, self.success)
     }
 }
 

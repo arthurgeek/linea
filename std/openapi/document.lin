@@ -6,6 +6,8 @@ import std.mem
 
 pub use http.Contract
 pub use http.post
+pub use http.put
+pub use http.patch
 
 /// Use a local Scalar browser bundle. The configured paths are escaped
 /// as HTML attributes, never interpolated into executable JavaScript.
@@ -41,7 +43,37 @@ pub enum Error {
     InvalidState,
 }
 
-/// A typed operation keeps the HTTP descriptor and the two wire schemas.
+@derive(Release)
+pub struct FailureSchema {
+    code: http.FailureCode,
+    body: json.Value[mem.SystemAllocator],
+}
+
+@derive(Release)
+pub struct Responses {
+    success: json.Value[mem.SystemAllocator],
+    failure: Option[FailureSchema],
+}
+
+pub trait ResponseSchema {
+    fn responses() -> Result[Responses, Error] where carries()
+}
+
+default impl[T: json.Schema] ResponseSchema for T {
+    fn responses() -> Result[Responses, Error] {
+        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None })
+    }
+}
+
+impl[T: json.Schema, E: http.DomainFailure + json.Schema] ResponseSchema for Result[T, E] {
+    fn responses() -> Result[Responses, Error] {
+        defer let success = wire_schema[T](.Output)?
+        let failure = FailureSchema { code = E.status(), body = wire_schema[E](.Output)? }
+        .Ok(.{ success, failure = .Some(failure) })
+    }
+}
+
+/// A typed operation keeps the HTTP descriptor and the wire schemas.
 @derive(Release)
 pub struct Operation {
     name: Str,
@@ -49,16 +81,29 @@ pub struct Operation {
     transport: http.OperationInfo,
     input: json.Value[mem.SystemAllocator],
     output: json.Value[mem.SystemAllocator],
+    failure: Option[FailureSchema],
 }
 
 @(copyable, derive(Release))
 struct PathGroup {
     first: UInt64,
-    second: Option[UInt64],
+    // Each supported method has a single slot, including the first.
+    slots: [Option[UInt64]; 5],
 }
 
-@derive(Release)
-pub struct Document {
+fn method_slot(method: http.Method) -> Option[UInt64] {
+    match read method {
+        Get => .Some(0),
+        Post => .Some(1),
+        Put => .Some(2),
+        Patch => .Some(3),
+        Delete => .Some(4),
+        _ => .None,
+    }
+}
+
+@(opaque, derive(Release))
+struct Document {
     title: Str,
     version: Str,
     description: Str,
@@ -79,6 +124,28 @@ pub fn generate[T: Describe](title: Str, version: Str, description: Str = "") ->
     .Ok(document)
 }
 
+/// The JSON bytes stay alive while a server borrows the publication settings.
+@(opaque, derive(Release))
+struct Documentation {
+    bytes: Output,
+    path: Str,
+    spec_path: Str,
+    ui: Option[http.UiAssets],
+}
+
+impl Documentation {
+    pub fn view(self: Self) -> http.Docs where borrows(self) {
+        http.Docs.new(self.bytes.view(), path: self.path, spec_path: self.spec_path, ui: self.ui)
+    }
+}
+
+/// Generate once, outside the serving tasks. Supply local UI assets to
+/// publish the page as well as the specification.
+pub fn docs[T: Describe](title: Str, version: Str, description: Str = "", path: Str = "/docs", spec_path: Str = "/openapi.json", ui: Option[http.UiAssets] = .None) -> Result[Documentation, Error] where carries(.Ok: path, spec_path, ui) {
+    defer let document = generate[T](title, version, description)?
+    .Ok(.{ bytes = document.json()?, path = copy(path), spec_path = copy(spec_path), ui = copy(ui) })
+}
+
 fn wire_schema[T: json.Schema](direction: json.SchemaDirection) -> Result[json.Value[mem.SystemAllocator], Error] where carries() {
     defer var bytes = String.new()
     json.schema[T, Output](&bytes, direction)?
@@ -90,20 +157,62 @@ impl Document {
         .{ title = copy(title), version = copy(version), description = copy(description), operations = Vec.new(), names = collections.Map.new(), shapes = collections.Map.new(), paths = Vec.new() }
     }
 
-    pub fn add[T: Describe](inout self: Self) -> Result[(), Error] where carries(), retains(self: self) {
-        T.describe(&self)
+    /// A borrowed view cannot invalidate the name or route indexes.
+    pub fn operations(self: Self) -> mem.Slice[Operation] where borrows(self) {
+        self.operations.as_slice()
     }
 
-    pub fn operation[I: json.Schema, O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    /// A description builds against a separate document. A refusal during
+    /// composition rolls back only its own keys, without allocating.
+    pub fn add[T: Describe](inout self: Self) -> Result[(), Error] where carries(), retains(self: self) {
+        defer var staged = Document.new(self.title, self.version, self.description)
+        T.describe(&staged)?
+        let start = self.operations.length()
+        let paths = self.paths.length()
+        let empty: Vec[Operation, mem.SystemAllocator] = Vec.new()
+        defer var pending = mem.exchange(&staged.operations, empty).drain()
+        for operation in &pending {
+            let _ = &self.append_operation(operation) else |reason| {
+                &self.rollback(staged.shapes, start, paths)
+                return .Err(reason)
+            }
+        }
+        .Ok(())
+    }
+
+    fn rollback(inout self: Self, shapes: collections.Map[String[mem.SystemAllocator], UInt64, mem.SystemAllocator], start: UInt64, paths: UInt64) {
+        for entry in shapes.entries() {
+            let index = self.shapes.get(entry.key.view()) else {
+                continue
+            }
+            let group = *index
+            if group >= paths {
+                &self.shapes.remove(entry.key.view()).release()
+            } else {
+                for slot in UInt64(0)..self.paths[group].slots.length() {
+                    if copy(self.paths[group].slots[slot]).unwrap_or(0) >= start {
+                        self.paths[group].slots[slot] = .None
+                    }
+                }
+            }
+        }
+        &self.paths.truncate(paths)
+        while self.operations.length() > start {
+            defer let operation = &self.operations.pop().unwrap()
+            &self.names.remove(operation.name).release()
+        }
+    }
+
+    pub fn operation[I: json.Schema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
-        if transport.method != .Post {
+        if transport.source != .Body {
             return .Err(.InvalidState)
         }
         let input = wire_schema[I](.Input)?
         &self.add_operation[O](name, description, transport, input)
     }
 
-    pub fn empty[O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn empty[O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
         if transport.source != .Empty {
             return .Err(.InvalidState)
@@ -111,7 +220,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, json.Value.null())
     }
 
-    pub fn parameter[I: http.ParamSchema, O: json.Schema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
         if transport.source != .Path && transport.source != .Query {
             return .Err(.InvalidState)
@@ -124,8 +233,26 @@ impl Document {
         &self.add_operation[O](name, description, transport, input)
     }
 
-    fn add_operation[O: json.Schema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input) {
+    fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input) {
         defer input.release()
+        let Responses { success, failure } = O.responses()?
+        &self.append_operation(Operation {
+            name = copy(name),
+            description = copy(description),
+            transport = copy(transport),
+            input,
+            output = success,
+            failure,
+        })
+    }
+
+    fn append_operation(inout self: Self, sink item: Operation) -> Result[(), Error] where carries(), retains(self: item) {
+        defer let operation = item
+        let name = copy(operation.name)
+        let transport = copy(operation.transport)
+        let method = method_slot(transport.method) else {
+            return .Err(.InvalidState)
+        }
         if self.names.get(name).is_some() {
             return .Err(.InvalidState)
         }
@@ -135,14 +262,13 @@ impl Document {
         let group = if found.is_some() {
             let slot = *found.unwrap()
             let previous = borrow self.operations[self.paths[slot].first]
-            if previous.transport.path != transport.path || previous.transport.method == transport.method || self.paths[slot].second.is_some() {
+            if previous.transport.path != transport.path || self.paths[slot].slots[method].is_some() {
                 return .Err(.InvalidState)
             }
             slot
         } else {
             self.paths.length()
         }
-        defer let output = wire_schema[O](.Output)?
         &self.operations.reserve(1)?
         if group == self.paths.length() {
             &self.paths.reserve(1)?
@@ -154,18 +280,12 @@ impl Document {
                 return .Err(.Allocation(reason))
             }
             inserted.release()
-            &self.paths.push(PathGroup { first = index, second = .None }).settled()?
+            &self.paths.push(PathGroup { first = index, slots = [.None, .None, .None, .None, .None] }).settled()?
         } else {
             shape.release()
-            self.paths[group].second = .Some(index)
         }
-        &self.operations.push(Operation {
-            name = copy(name),
-            description = copy(description),
-            transport = copy(transport),
-            input,
-            output,
-        }).settled()?
+        self.paths[group].slots[method] = .Some(index)
+        &self.operations.push(operation).unwrap()
         .Ok(())
     }
 
@@ -197,9 +317,10 @@ impl Document {
         for read group in self.paths {
             &encoder.key(&output, self.operations[group.first].transport.path)?
             &encoder.begin_object(&output)?
-            write_operation(&encoder, &output, self.operations[group.first])?
-            if group.second.is_some() {
-                write_operation(&encoder, &output, self.operations[copy(group.second).unwrap()])?
+            for slot in copy(group.slots) {
+                if slot.is_some() {
+                    write_operation(&encoder, &output, self.operations[slot.unwrap()])?
+                }
             }
             &encoder.end_object(&output)?
         }
@@ -211,10 +332,13 @@ impl Document {
 }
 
 fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation) -> Result[(), Error] where carries(.Err: output) {
-    let method = if operation.transport.method == .Get {
-        "get"
-    } else {
-        "post"
+    let method = match read operation.transport.method {
+        Get => "get",
+        Post => "post",
+        Put => "put",
+        Patch => "patch",
+        Delete => "delete",
+        _ => return .Err(.InvalidState),
     }
     &encoder.key(&output, method)?
     &encoder.begin_object(&output)?
@@ -286,11 +410,27 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     }
     &encoder.key(&writer, "responses")?
     &encoder.begin_object(&writer)?
-    &encoder.key(&writer, "200")?
+    defer var success_key = String.new()
+    "{operation.transport.success.as_status().code()}".fmt(&success_key)?
+    &encoder.key(&writer, success_key.view())?
     &encoder.begin_object(&writer)?
     member(&encoder, &writer, "description", "Successful response")?
     content(&encoder, &writer, operation.output)?
     &encoder.end_object(&writer)?
+    match read operation.failure {
+        Some(failure) => {
+            let status = failure.code.as_status()
+            let code = status.code()
+            defer var key = String.new()
+            "{code}".fmt(&key)?
+            &encoder.key(&writer, key.view())?
+            &encoder.begin_object(&writer)?
+            member(&encoder, &writer, "description", status.reason())?
+            content(&encoder, &writer, failure.body)?
+            &encoder.end_object(&writer)?
+        },
+        None => {},
+    }
     &encoder.end_object(&writer)?
     .Ok(())
 }
@@ -301,7 +441,7 @@ template impl Describe where reflect.target: trait, reflect.implementation: none
         for method in reflect.product.components {
             if method.parameter_count == 0 {
                 &document.empty(method.name, method.documentation, method.projected(Contract, borrow bindings))?
-            } else if method.has_annotation(post) {
+            } else if method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) {
                 &document.operation(method.name, method.documentation, method.projected(Contract, borrow bindings))?
             } else {
                 &document.parameter(method.name, method.documentation, method.projected(Contract, borrow bindings))?

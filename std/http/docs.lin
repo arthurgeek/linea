@@ -151,13 +151,14 @@ test "a documentation conflict publishes none of the new routes" {
         &router.route_raw(r"GET /{id}", first_handler).unwrap()
         &router.route_raw(r"GET /files/{rest...}", first_handler).unwrap()
         let before = router.checkpoint()
-        let prior = router.walk(.Get, "openapi.json")
+        let prior = router.walk(.Get, "/openapi.json")
+        testing.assert_eq(prior.found, Found.Route(1), "the existing parameter route did not match")?
         let docs = Docs.new("spec", ui: .Some(assets))
         testing.assert_eq(docs.install(&router), .Err(.Duplicate), "the conflict was accepted")?
         testing.assert_eq(router.handlers.length(), before.handlers, "the failed installation retained a handler")?
         testing.assert_eq(router.nodes.length(), before.nodes, "the failed installation retained trie nodes")?
-        testing.assert_eq(router.walk(.Get, "openapi.json"), prior, "rollback changed parameter matching")?
-        testing.assert_eq(router.walk(.Get, "files/a/b").found, Found.Route(2), "rollback lost the remainder route")?
+        testing.assert_eq(router.walk(.Get, "/openapi.json"), prior, "rollback changed parameter matching")?
+        testing.assert_eq(router.walk(.Get, "/files/a/b").found, Found.Route(2), "rollback lost the remainder route")?
         &router.route_raw("GET /openapi.json", first_handler).unwrap()
     }
     .Ok(())

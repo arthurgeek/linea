@@ -1942,6 +1942,14 @@ schemas use the names the codecs read and write. The request uses
 fields are `byte_count` and `padding_bytes`. The GET and POST operations
 on `/chunks` share one path entry.
 
+A method can return `Result[Plan, E]` when the service has a domain error.
+Give `E` a JSON codec and implement `http.DomainFailure` to choose its
+failure status. The server writes the error body at that status, and
+OpenAPI lists both responses. A client receives the domain result inside
+the result of the HTTP call. A connection failure or an unreadable body
+fails the outer call. A JSON success defaults to 200. For a creation
+operation, specify `status: 201` on `@http.post`.
+
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea
 fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.Error] {
@@ -1954,9 +1962,12 @@ fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.E
 ```
 
 `openapi.generate` builds a typed `Document`. You can inspect its operations
-or add another service with `Document.add` before serializing it with
-`spec.json()`. The server builds the document once when you pass `--docs`.
-It keeps the bytes alive while `http.serve_api` lends them to each router.
+with `spec.operations()` or add another service with `Document.add` before
+serializing it with `spec.json()`. The view borrows the document. If an
+operation conflicts, the entire addition fails and the earlier services
+keep their routes. The server builds the document once when you pass `--docs`.
+The `openapi.docs` helper owns the rendered bytes. Its `view()` lends them
+to `http.serve_api` for the lifetime of the server.
 Without `--docs`, the server exposes only the application routes.
 
 Start the service on loopback with the specification enabled.
@@ -2002,10 +2013,10 @@ linea run examples/storage_plan.lin -- --export-yaml > openapi.yaml
 
 The example serves the specification alone. For an interactive reference,
 bundle Scalar's browser script alongside your application and pass
-`ui: .Some(openapi.scalar(embed("scalar.js")))` to `http.Docs.new`. With
+`ui: .Some(openapi.scalar(embed("scalar.js")))` to `openapi.docs`. With
 the default paths, `/docs` loads `/docs/scalar.js` and reads
 `/openapi.json` from the same server. The application supplies the script,
-so the page can load offline. Set `path` and `spec_path` on `http.Docs.new`
+so the page can load offline. Set `path` and `spec_path` on `openapi.docs`
 and `script_path` on `openapi.scalar` to customize the URLs. The page uses
 the same URLs the router publishes. A custom `http.UiAssets` can supply a
 fixed `http.UiPage.Html` or a `http.UiPage.Render` function that accepts

@@ -995,29 +995,29 @@ test "an error is answered with its headers" {
 fn write_head[W: io.ByteWriter, A: Allocator](inout writer: W, status: Status, headers: ResponseHeaders[A], framing: Framing) -> Result[UInt64, WriteFailure[W.Error]] where carries(.Err: writer) {
     var written: UInt64 = 0
     match read framing {
-        Http => put(&writer, &written, "HTTP/1.1 ")?,
-        KeepAlive(_) => put(&writer, &written, "HTTP/1.1 ")?,
-        Head => put(&writer, &written, "HTTP/1.1 ")?,
-        Cgi => put(&writer, &written, "Status: ")?,
+        Http => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        KeepAlive(_) => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        Head => write_piece(&writer, &written, "HTTP/1.1 ")?,
+        Cgi => write_piece(&writer, &written, "Status: ")?,
     }
     let code = status.code()
-    put(&writer, &written, digit(code / 100))?
-    put(&writer, &written, digit(code / 10 % 10))?
-    put(&writer, &written, digit(code % 10))?
-    put(&writer, &written, " ")?
-    put(&writer, &written, status.reason())?
+    write_piece(&writer, &written, digit(code / 100))?
+    write_piece(&writer, &written, digit(code / 10 % 10))?
+    write_piece(&writer, &written, digit(code % 10))?
+    write_piece(&writer, &written, " ")?
+    write_piece(&writer, &written, status.reason())?
     match read framing {
-        Http => put(&writer, &written, "\r\nConnection: close\r\n")?,
+        Http => write_piece(&writer, &written, "\r\nConnection: close\r\n")?,
         KeepAlive(length) => {
-            put(&writer, &written, "\r\n")?
+            write_piece(&writer, &written, "\r\n")?
             if !status.is_bodyless() {
-                put(&writer, &written, "Content-Length: ")?
+                write_piece(&writer, &written, "Content-Length: ")?
                 put_number(&writer, &written, length)?
-                put(&writer, &written, "\r\n")?
+                write_piece(&writer, &written, "\r\n")?
             }
         },
-        Head => put(&writer, &written, "\r\n")?,
-        Cgi => put(&writer, &written, "\r\n")?,
+        Head => write_piece(&writer, &written, "\r\n")?,
+        Cgi => write_piece(&writer, &written, "\r\n")?,
     }
     for header in headers.fields.as_slice() {
         // Content-Type is suppressed for all bodyless statuses.
@@ -1033,23 +1033,23 @@ fn write_head[W: io.ByteWriter, A: Allocator](inout writer: W, status: Status, h
                 continue
             }
         }
-        put(&writer, &written, header.name.view())?
-        put(&writer, &written, ": ")?
-        put(&writer, &written, header.value.view())?
-        put(&writer, &written, "\r\n")?
+        write_piece(&writer, &written, header.name.view())?
+        write_piece(&writer, &written, ": ")?
+        write_piece(&writer, &written, header.value.view())?
+        write_piece(&writer, &written, "\r\n")?
     }
     if !status.is_bodyless() && headers.get("Content-Type").is_none() {
-        put(&writer, &written, "Content-Type: ")?
-        put(&writer, &written, default_content_type)?
-        put(&writer, &written, "\r\n")?
+        write_piece(&writer, &written, "Content-Type: ")?
+        write_piece(&writer, &written, default_content_type)?
+        write_piece(&writer, &written, "\r\n")?
     }
-    put(&writer, &written, "\r\n")?
+    write_piece(&writer, &written, "\r\n")?
     .Ok(written)
 }
 
 // Write `piece` and add its length to `written`; a failure counts what came
 // before it as well.
-fn put[W: io.ByteWriter](inout writer: W, inout written: UInt64, piece: Str) -> Result[(), WriteFailure[W.Error]] where carries(.Err: writer) {
+fn write_piece[W: io.ByteWriter](inout writer: W, inout written: UInt64, piece: Str) -> Result[(), WriteFailure[W.Error]] where carries(.Err: writer) {
     match io.write_all(&writer, piece.as_bytes()) {
         Ok(count) => {
             written += count
@@ -1285,5 +1285,5 @@ fn put_number[W: io.ByteWriter](inout writer: W, inout written: UInt64, number: 
         }
     }
     let text = Str.from_bytes(digits.as_slice().subspan(start: first, count: 20 - first).unwrap()).unwrap()
-    put(&writer, &written, text)
+    write_piece(&writer, &written, text)
 }
