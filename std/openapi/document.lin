@@ -750,7 +750,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         content(&encoder, &writer, operation.output, components.reference(refs.output), media: operation.media)?
     }
     &encoder.end_object(&writer)?
-    var needs_challenge = transport.requires_bearer()
+    var declared: [Bool; 200] = mem.filled(false)
     match read operation.failure {
         Some(failure) => {
             for index in UInt64(0)..failure.cases.length() {
@@ -761,11 +761,11 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
                 "{code}".fmt(&key)?
                 &encoder.key(&writer, key.view())?
                 &encoder.begin_object(&writer)?
-                if needs_challenge && status == .Unauthorized {
+                declared[UInt64(code) - 400] = true
+                if transport.requires_bearer() && status == .Unauthorized {
                     bearer_challenge(&encoder, &writer)?
-                    needs_challenge = false
                 }
-                let infrastructure = operation.transport.can_refuse(status)
+                let infrastructure = transport.can_refuse(status)
                 if infrastructure {
                     member(&encoder, &writer, "description", "Domain failure or HTTP request failure")?
                 } else {
@@ -782,11 +782,21 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         },
         None => {},
     }
-    if needs_challenge {
-        &encoder.key(&writer, "401")?
+    for read candidate in transport.refusal_statuses() {
+        let status = copy(candidate) else {
+            continue
+        }
+        if declared[UInt64(status.code()) - 400] {
+            continue
+        }
+        defer var key = String.new()
+        "{status.code()}".fmt(&key)?
+        &encoder.key(&writer, key.view())?
         &encoder.begin_object(&writer)?
-        member(&encoder, &writer, "description", "Bearer authentication required")?
-        bearer_challenge(&encoder, &writer)?
+        if status == .Unauthorized {
+            bearer_challenge(&encoder, &writer)?
+        }
+        member(&encoder, &writer, "description", status.reason())?
         &encoder.key(&writer, "content")?
         &encoder.begin_object(&writer)?
         plain_error(&encoder, &writer)?

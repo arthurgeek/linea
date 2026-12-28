@@ -2149,7 +2149,11 @@ matching case for each value. The client checks the decoded variant
 against the response status. OpenAPI publishes only the matching variant
 for each status. If a malformed path and a domain error can both return
 400, the same OpenAPI response lists the plain-text refusal and the tagged
-JSON error under separate media types.
+JSON error under separate media types. The document also lists failures the
+HTTP adapter can produce on its own. A JSON body adds 413 for a size limit,
+415 for an unsupported media type and 422 for a value of the wrong shape.
+These responses have plain-text bodies. A malformed JSON document returns
+400.
 
 For a deletion that has no response body, return `http.NoContent` from the
 method. The server answers 204, the client skips JSON decoding, and the

@@ -219,6 +219,10 @@ fn main() -> UInt8 {
     if input.get("text/plain").is_none() || output.get("text/plain").is_none() || input.get("application/json").is_some() || output.get("application/json").is_some() {
         return 28
     }
+    let text_responses = echo.get("responses").unwrap()
+    if text_responses.get("413").is_none() || text_responses.get("415").is_none() || text_responses.get("422").is_some() {
+        return 30
+    }
     let health = paths.get("/health").unwrap().get("get").unwrap()
     if health.get("parameters").is_some() || health.get("requestBody").is_some() || health.get("responses").is_none() {
         return 15
@@ -293,6 +297,20 @@ fn main() -> UInt8 {
     let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
     defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
+    // The request fits but materializing its body exceeds the exchange arena.
+    defer var payload = String.new()
+    for _index in UInt64(0)..512 {
+        &payload.append("0123456789abcdef").unwrap()
+    }
+    defer let constrained = http.TestExchange.open(limits: http.Limits { request_arena_bytes = 4096, ..http.Limits.default() })
+    defer var oversized = constrained.request("POST", "/echo", body: payload.view(), content_type: "text/plain").unwrap()
+    if !http.expect_handler_error(&oversized.send(&router), .InternalServerError).is_ok() {
+        return 31
+    }
+    defer var retry = exchange.request("POST", "/echo", body: "retry", content_type: "text/plain").unwrap()
+    if !http.expect_response(&retry.send(&router), .Ok, body: .Some("retry")).is_ok() {
+        return 32
+    }
     defer let health_path = service.health.target(()).unwrap()
     defer var ping = exchange.request("GET", health_path.view()).unwrap()
     if &ping.send(&router).unwrap().text().unwrap() != "true" {

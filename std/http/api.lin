@@ -832,14 +832,47 @@ impl OperationInfo {
         self.protected
     }
 
+    /// Predictable HTTP failures independent of application error variants.
+    /// Only JSON decoding distinguishes malformed syntax from an invalid shape.
+    pub fn refusal_statuses(self: Self) -> [Option[Status]; 6] {
+        let body = self.body_index()
+        let has_json = match read body {
+            Some(index) => self.inputs[index].media == "application/json",
+            None => false,
+        }
+        [
+            .Some(.BadRequest),
+            if self.protected {
+                .Some(.Unauthorized)
+            } else {
+                .None
+            },
+            if body.is_some() {
+                .Some(.ContentTooLarge)
+            } else {
+                .None
+            },
+            if body.is_some() {
+                .Some(.UnsupportedMediaType)
+            } else {
+                .None
+            },
+            if has_json {
+                .Some(.UnprocessableContent)
+            } else {
+                .None
+            },
+            .Some(.InternalServerError),
+        ]
+    }
+
     pub fn can_refuse(self: Self, status: Status) -> Bool {
-        if self.protected && status == .Unauthorized {
-            return true
+        for read candidate in self.refusal_statuses() {
+            if candidate == .Some(copy(status)) {
+                return true
+            }
         }
-        if status == .InternalServerError || status == .BadRequest {
-            return true
-        }
-        self.body_index().is_some() && (status == .ContentTooLarge || status == .UnsupportedMediaType || status == .UnprocessableContent)
+        false
     }
 
     /// Iterate the non-body parameters in signature order.

@@ -1277,6 +1277,9 @@ media type, the declared status and the decoded error's mapping. A router
 refusal with the same status yields `OperationError.Status`. OpenAPI lists
 each status with its own variant's wire schema. When an HTTP refusal can
 share that status, the same response also describes its plain-text body.
+The descriptor lists the adapter's own refusal statuses. A request body
+adds 413 and 415, and a JSON body adds 422 for an invalid shape. Protected
+operations also describe the 401 challenge.
 
 A JSON success defaults to 200. Specify `status: 201` for creation. Return
 `http.NoContent` or `Result[http.NoContent, E]` for a 204 response. The

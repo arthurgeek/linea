@@ -229,6 +229,17 @@ fn main() -> UInt8 {
     if !location_spec.get("required").unwrap().as_bool().unwrap() || location_spec.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
         return 13
     }
+    let errors = doc.get("paths").unwrap().get("/orders").unwrap().get("post").unwrap().get("responses").unwrap()
+    for read code in ["400", "413", "415", "422", "500"] {
+        let content = errors.get(code).unwrap().get("content").unwrap()
+        if content.get("text/plain").unwrap().get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" || content.get(http.domain_failure_media_type).is_some() {
+            return 23
+        }
+    }
+    let secured_responses = secure_spec.get("responses").unwrap()
+    if secured_responses.get("413").is_some() || secured_responses.get("415").is_some() || secured_responses.get("422").is_some() || secured_responses.get("500").is_none() {
+        return 24
+    }
     let collection = doc.get("paths").unwrap().get("/tags").unwrap().get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
     if !collection.get("explode").unwrap().as_bool().unwrap() || collection.get("required").unwrap().as_bool().unwrap() || collection.get("schema").unwrap().get("items").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
         return 11
