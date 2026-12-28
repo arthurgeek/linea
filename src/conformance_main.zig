@@ -13842,6 +13842,9 @@ fn settledRefsWritten(ast: *const Ast, program: *const Program, in_library: []co
                 if (ownSettledRef(ast, in_library, p.written)) n += 1;
             }
             for (ast.declFields(d)) |f| {
+                // A method's field points at the signature's return type.
+                // Count its head only at the signature declaration below.
+                if (f.signature != .none) continue;
                 if (ownSettledRef(ast, in_library, f.written)) n += 1;
             }
             for (ast.declVariants(d)) |v| {
@@ -24978,10 +24981,12 @@ test "a reflected method visits its written return type once" {
         \\@derive(Describe)
         \\trait Service {
         \\    fn data() -> Option[String[mem.SystemAllocator]]
+        \\    fn memory() -> mem.SystemAllocator
         \\}
         \\struct Local {}
         \\impl Service for Local {
         \\    fn data() -> Option[String[mem.SystemAllocator]] { .None }
+        \\    fn memory() -> mem.SystemAllocator { mem.system() }
         \\}
         \\fn main() -> UInt8 {
         \\    let _: ServiceDescribe[Local] = .{}
@@ -24997,7 +25002,7 @@ test "a reflected method visits its written return type once" {
     const in_library = try libraryFiles(gpa, &checked.program);
     const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
     try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
-    try testing.expectEqual(@as(u32, 2), written);
+    try testing.expectEqual(@as(u32, 4), written);
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
 }
