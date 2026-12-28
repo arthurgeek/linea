@@ -15999,6 +15999,18 @@ const Resolver = struct {
                         check.text.span_name = value;
                         continue;
                     }
+                    if (std.mem.eql(u8, key, "alphabet") or std.mem.eql(u8, key, "reject_folded")) {
+                        const alphabet = std.mem.eql(u8, key, "alphabet");
+                        const slot = if (alphabet) &check.text.alphabet else &check.text.reject_folded;
+                        try self.expr(value);
+                        const folded = try constfold.foldConstant(self.gpa, self.ast, self.nameSites(), &self.folded, value);
+                        if (slot.* != .none or !reflection.validPrefixes(&self.folded, folded) or (if (alphabet) folded != .string else folded != .aggregate)) {
+                            try self.reportReflection(value, "supply a constant alphabet or an array of rejected strings", "invalid text restriction");
+                            return true;
+                        }
+                        slot.* = value;
+                        continue;
+                    }
                     if (std.mem.eql(u8, key, "prefix") and check.text.prefix == .none) {
                         // A library can supply one prefix or a constant list of
                         // alternatives shared with its ordinary implementation.
@@ -16012,7 +16024,7 @@ const Resolver = struct {
                         continue;
                     }
                     if (self.ast.exprTag(value) == .str_literal) {
-                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else if (std.mem.eql(u8, key, "final_suffix")) &check.text.final_suffix else null;
+                        const slot = if (std.mem.eql(u8, key, "forbid")) &check.text.forbid else if (std.mem.eql(u8, key, "forbid_after_prefix")) &check.text.forbid_after_prefix else if (std.mem.eql(u8, key, "separated_by")) &check.text.separator else if (std.mem.eql(u8, key, "final_suffix")) &check.text.final_suffix else null;
                         if (slot != null and slot.?.* == .none) {
                             slot.?.* = value;
                             continue;
@@ -16048,6 +16060,10 @@ const Resolver = struct {
                     }
                 }
                 try self.reportReflection(call.args[index], "supply text or length restrictions once", "invalid text restriction");
+                return true;
+            }
+            if (check.text.forbid_after_prefix != .none and check.text.prefix == .none) {
+                try self.reportReflection(check.text.forbid_after_prefix, "supply prefix", "a suffix restriction needs a prefix");
                 return true;
             }
             if (check.text.unique_spans and check.text.separator == .none) {

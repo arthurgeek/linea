@@ -155,6 +155,9 @@ pub const MetadataPlan = struct {
     text: struct {
         prefix: ExprId = .none,
         forbid: ExprId = .none,
+        forbid_after_prefix: ExprId = .none,
+        alphabet: ExprId = .none,
+        reject_folded: ExprId = .none,
         reject: ExprId = .none,
         reject_parts: ExprId = .none,
         span: ExprId = .none,
@@ -1634,7 +1637,25 @@ const Renderer = struct {
             }
         }
         if (plan.text.forbid != .none) {
-            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text[prefix_len..], scratch.items) != null) return false;
+            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid) or std.mem.indexOfAny(u8, text, scratch.items) != null) return false;
+        }
+        if (plan.text.forbid_after_prefix != .none) {
+            scratch.clearRetainingCapacity();
+            if (!try self.ast.literalText(self.gpa, &scratch, plan.text.forbid_after_prefix) or std.mem.indexOfAny(u8, text[prefix_len..], scratch.items) != null) return false;
+        }
+        if (plan.text.alphabet != .none) {
+            const alphabet = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.alphabet);
+            if (alphabet != .string or std.mem.indexOfNone(u8, text, alphabet.string) != null) return false;
+        }
+        if (plan.text.reject_folded != .none) {
+            const rejected = try constfold.foldConstant(self.gpa, self.ast, self.names, self.folded, plan.text.reject_folded);
+            if (rejected != .aggregate) return false;
+            const list = self.folded.pool.get(rejected.aggregate);
+            if (list != .array) return false;
+            for (list.array) |item| {
+                const spelling = self.folded.pool.get(item);
+                if (spelling != .string or std.ascii.eqlIgnoreCase(text, spelling.string)) return false;
+            }
         }
         if (plan.text.span != .none and !try self.matchesSpan(plan, text, state)) return false;
         if (plan.text.reject_parts != .none) {

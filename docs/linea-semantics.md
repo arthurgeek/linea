@@ -4253,8 +4253,12 @@ A prefix restriction accepts a nonempty constant string or an array of
 nonempty constant strings. The selected value must start with at least one
 listed prefix. Optional literal restrictions specify minimum or maximum
 scalar count, forbidden bytes, rejected spellings and tuple element projection.
-With a prefix restriction, `forbid` checks the text following the longest
-matching prefix. Without one it checks the entire value.
+`forbid` checks the entire value. With a prefix restriction,
+`forbid_after_prefix` checks only the text following the longest matching
+prefix. The two checks may be used together. `alphabet` takes nonempty
+constant text and requires every byte of the value to occur in it.
+`reject_folded` takes a nonempty constant array of nonempty strings and
+rejects any exact match under ASCII case folding.
 `reject_parts` rejects any listed substring. `one_span` takes a pair of
 nonempty literal delimiters and requires exactly one nonempty span without
 stray or nested delimiters. With `separated_by` the span must be a whole
