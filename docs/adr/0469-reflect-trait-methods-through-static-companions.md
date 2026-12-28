@@ -33,7 +33,10 @@ A library can also project a signature into a named field with
 to a library-defined struct. A normal construction recipe initializes the
 fields, so a typed client can expose operations under their original names.
 The optional `reflect.parameters: packed` form projects the input as
-one type, using unit, a single parameter type or a tuple. This lets
+one type, using unit, a single parameter type or a tuple. For wider
+signatures the compiler groups consecutive parameters recursively so
+each tuple fits the ordinary component limit. A projection, its packed
+value and each selection use the same grouping. This lets
 the same descriptor represent operations of different arities.
 
 The library can exclude one leading parameter by its passing convention

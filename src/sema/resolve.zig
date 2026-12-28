@@ -12795,14 +12795,15 @@ const Resolver = struct {
                             if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
                             try text.print(self.gpa, "{s}[", .{projection});
                             const parameters = reflection.signatureParameters(self.ast, field.signature, excluded_leading);
-                            const tuple = pack and parameters.len != 1;
-                            if (tuple) try text.append(self.gpa, '(');
+                            if (pack and parameters.len == 0) try text.appendSlice(self.gpa, "()");
                             for (0..parameters.len) |position| {
+                                const part = if (pack) reflection.PackedPosition.of(parameters.len, position) else null;
                                 if (position != 0) try text.appendSlice(self.gpa, ", ");
+                                if (part) |group| try text.appendNTimes(self.gpa, '(', group.opens);
                                 try text.appendSlice(self.gpa, copied_types.parameter(method_index, position));
+                                if (part) |group| try text.appendNTimes(self.gpa, ')', group.closes);
                             }
-                            if (tuple) try text.append(self.gpa, ')');
-                            if (tuple or parameters.len != 0) try text.appendSlice(self.gpa, ", ");
+                            if (pack or parameters.len != 0) try text.appendSlice(self.gpa, ", ");
                             try text.print(self.gpa, "{s}],\n", .{copied_types.text[method_index]});
                         }
                     }

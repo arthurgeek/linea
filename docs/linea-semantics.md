@@ -3907,8 +3907,12 @@ an independent, empty argument list. Dependencies are followed transitively.
 Diagnostics for an implicit dependency point at the requesting derive.
 With `reflect.parameters: packed`, a signature projection supplies two
 type arguments. The first is unit for no parameters, the written type
-for one parameter or the tuple of parameter types in declaration order
-for several. The second is the result type. Packing requires
+for one parameter or a tuple of parameter types in declaration order
+for several. For more than eight parameters, divide the sequence into
+consecutive groups of size `ceil(count / 8)`, with a possibly shorter
+last group. Pack each group recursively. Nine arguments therefore form
+`((a, b), (c, d), (e, f), (g, h), i)`. The second type is the result
+type. Packing requires
 `reflect.project` and may be stated once.
 
 A trait template may select `reflect.parameters: excluding_leading(inout)`,
@@ -3941,8 +3945,9 @@ as in `method.invoke(input, &state)`, supplies a leading argument before
 the unpacked parameters. Expansion leaves ownership, parameter conventions,
 argument types and results to ordinary call checking. Each selected
 `inout` parameter lends its place using `&`. The packed value must have
-exactly the projected input type. Multiple parameters obey the tuple
-component limit [S-Tuple].
+exactly the projected input type. Each tuple in a pack obeys the
+component limit [S-Tuple]. The same grouping determines the type,
+the value and each selected place.
 
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function

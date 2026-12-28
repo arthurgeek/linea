@@ -159,7 +159,46 @@ trait Messages {
     fn ready() -> Bool
 }
 
+@copyable
+struct Packed[I, phantom O] {
+    input: I,
+}
+
+trait MakePacked {
+    fn build() -> Self
+}
+
+template impl MakePacked where reflect.target: trait, reflect.implementation: none, reflect.project: Packed, reflect.parameters: packed {
+    fn build() -> Self {
+        reflect.construct(
+            reflect.product,
+            |method| {
+                let input: method.Input = method.pack(|parameter| parameter.ordinal + 1)
+                let packed = Packed[method.Input, method.Type] { input }
+                packed
+            },
+            {},
+        )
+    }
+}
+
+@derive(MakePacked, Execute)
+trait Wide {
+    fn sum(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64) -> UInt64
+}
+
+impl Wide for Calculator {
+    fn sum(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64) -> UInt64 {
+        a + b + c + d + e + f + g + h + i
+    }
+}
+
 fn main() -> UInt8 {
+    let wide: WideExecute[Calculator] = .{}
+    let packed: WideMakePacked = MakePacked.build()
+    if wide.run() != 90 || packed.sum.input.0.0 != 1 || packed.sum.input.4 != 9 {
+        return 8
+    }
     let messages: MessagesSelectArguments = .{}
     if messages.count() != 4 {
         return 7

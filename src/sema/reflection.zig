@@ -738,6 +738,58 @@ pub fn validPrefixes(memo: *const constfold.Memo, value: constfold.Value) bool {
     return true;
 }
 
+/// The same grouping drives the projected type, a packed expression and
+/// each place selected from it. A wide signature splits into equal runs
+/// of ceil(count / max_tuple_arity), with a possibly shorter final run.
+/// Only groups of two or more need a tuple. The path is logarithmic in
+/// the number of parameters and never uses an oversized tuple.
+pub const PackedPosition = struct {
+    path: [@bitSizeOf(usize)]u8 = undefined,
+    depth: usize = 0,
+    opens: usize = 0,
+    closes: usize = 0,
+
+    pub fn of(count: usize, index: usize) PackedPosition {
+        std.debug.assert(index < count);
+        var result: PackedPosition = .{};
+        var remaining = count;
+        var offset = index;
+        while (remaining > 1) {
+            const width = 1 + (remaining - 1) / node.max_tuple_arity;
+            const field = offset / width;
+            result.path[result.depth] = @intCast(field);
+            result.depth += 1;
+            if (offset == 0) result.opens += 1;
+            if (offset + 1 == remaining) result.closes += 1;
+            remaining = @min(width, remaining - field * width);
+            offset %= width;
+        }
+        return result;
+    }
+};
+
+test "packed signatures retain every place across nested tuple boundaries" {
+    for ([_]usize{ 1, 2, 7, 8, 9, 16, 17, 63, 64, 65, 511, 512, 513 }) |count| {
+        var tree_depth: usize = 0;
+        var previous: ?PackedPosition = null;
+        for (0..count) |index| {
+            const next = PackedPosition.of(count, index);
+            tree_depth += next.opens;
+            try std.testing.expectEqual(next.depth, tree_depth);
+            if (previous) |prior| {
+                const path = next.path[0..next.depth];
+                const prior_path = prior.path[0..prior.depth];
+                try std.testing.expect(std.mem.order(u8, prior_path, path) == .lt);
+                try std.testing.expect(!std.mem.startsWith(u8, path, prior_path));
+            }
+            for (next.path[0..next.depth]) |field| try std.testing.expect(field < node.max_tuple_arity);
+            tree_depth -= next.closes;
+            previous = next;
+        }
+        try std.testing.expectEqual(@as(usize, 0), tree_depth);
+    }
+}
+
 /// Select the same signature slice for projection, traversal and invocation.
 /// Only the first parameter can be supplied separately by the adapter.
 pub fn signatureParameters(ast: *const Ast, signature: DeclId, excluded_leading: ?node.Convention) []const node.Param {
@@ -1254,9 +1306,10 @@ const Renderer = struct {
         const loop_origin = try self.beginOrigin(plan.body, state);
         // A pack is a single value, using the same unit / scalar / tuple
         // convention as projected signatures. Each expression runs once.
-        if (plan.pack_values) {
-            try self.append("(");
-        } else try self.append("{\n");
+        if (!plan.pack_values) try self.append("{\n");
+        // Keep a scalar expression grouped when the enclosing expression
+        // has a tighter binding operator.
+        if (plan.pack_values and count <= 1) try self.append("(");
         for (0..count) |step| {
             const index = if (plan.reversed) count - 1 - step else step;
             const child_state: RenderState = if (static_cases)
@@ -1265,15 +1318,20 @@ const Renderer = struct {
                 .{ .case = case, .component = state.component, .parameter = @intCast(index) }
             else
                 .{ .case = case, .component = @enumFromInt(index) };
-            if (plan.pack_values and step != 0) try self.append(", ");
+            const part = if (plan.pack_values) PackedPosition.of(count, step) else null;
+            if (part) |position| {
+                if (step != 0) try self.append(", ");
+                for (0..position.opens) |_| try self.append("(");
+            }
             const child_origin = try self.beginOrigin(plan.body, child_state);
             try self.renderRange(body.start, body.end, child_state);
             try self.endOrigin(child_origin);
-            if (!plan.pack_values) try self.append("\n");
+            if (part) |position| {
+                for (0..position.closes) |_| try self.append(")");
+            } else try self.append("\n");
         }
-        if (plan.pack_values) {
-            try self.append(")");
-        } else try self.append("}");
+        if (!plan.pack_values) try self.append("}");
+        if (plan.pack_values and count <= 1) try self.append(")");
         try self.endOrigin(loop_origin);
     }
 
@@ -2082,20 +2140,25 @@ const Renderer = struct {
         const component = state.component orelse return error.ComponentPlaceOutsideLoop;
         const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
         const count = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len;
-        if (count != 1) try self.append("(");
+        if (count == 0) try self.append("()");
         for (0..count) |index| {
+            const position = PackedPosition.of(count, index);
             if (index != 0) try self.append(", ");
+            for (0..position.opens) |_| try self.append("(");
             try self.appendCopied(self.component_types.parameter(at, index), state);
+            for (0..position.closes) |_| try self.append(")");
         }
-        if (count != 1) try self.append(")");
     }
 
     fn renderPackedValue(self: *Renderer, subject: ExprId, state: RenderState, index: usize, count: usize) RenderError!void {
         const span = self.ast.exprSpan(subject);
         try self.renderRange(span.start, span.end, state);
         if (count > 1) {
-            try self.append(".");
-            try self.appendOrdinal(index);
+            const position = PackedPosition.of(count, index);
+            for (position.path[0..position.depth]) |field| {
+                try self.append(".");
+                try self.appendOrdinal(field);
+            }
         }
     }
 
