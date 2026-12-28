@@ -123,6 +123,12 @@ pub fn codec_with_schema[T, W, S: Schema](encode: fn(value: T) -> W where carrie
     .{ encode = copy(encode), decode = copy(decode) }
 }
 
+/// Supply separate accepted and emitted schemas for a codec that
+/// normalizes older wire values into a narrower canonical representation.
+pub fn codec_with_schemas[T, W, I: Schema, O: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, DirectionalSchema[I, O]] {
+    .{ encode = copy(encode), decode = copy(decode) }
+}
+
 impl[T, V: Encode + Release, S] FieldCodec[T, V, S] {
     pub fn write[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, value: T) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
         let convert = copy(self.encode)

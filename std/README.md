@@ -1211,6 +1211,10 @@ type for a restricted range. For a legacy conversion that performs its own
 checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and
 uses `S: json.Schema` for both the canonical name and any input aliases.
 The codec remains responsible for enforcing the published constraints.
+Use `json.codec_with_schemas[T, W, Input, Output]` when the decoder
+accepts a wider representation than the encoder emits. A legacy switch
+can accept every `UInt8` and publish only the refined range zero through
+one on output.
 
 For mixed signatures, mark each query, header, cookie or body parameter
 with `@http.query_param(name: ...)`, `@http.header(name: ...)`,

@@ -44,7 +44,37 @@ struct Legacy {
     active: Switch = Switch { enabled = false },
 }
 
+fn from_legacy_flag(sink value: UInt8) -> Result[Switch, json.DecodeReason] {
+    .Ok(Switch { enabled = value != 0 })
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Normalized {
+    @json.field(rename: "enabled", aliases: ["old"], codec: json.codec_with_schemas[Switch, UInt8, UInt8, SwitchValue](to_byte, from_legacy_flag))
+    active: Switch = Switch { enabled = false },
+}
+
 fn main() -> UInt8 {
+    defer let original = json.decode[Normalized](r#"{"old":255}"#).unwrap()
+    defer var canonical = String.new()
+    json.encode(&canonical, original).unwrap()
+    if canonical.view() != r#"{"enabled":1}"# {
+        return 10
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var schema = String.new()
+        json.schema[Normalized, String](&schema, direction).unwrap()
+        defer let document = json.parse(schema.view()).unwrap()
+        let properties = document.get("properties").unwrap()
+        let limit = properties.get("enabled").unwrap().get("maximum").unwrap().as_uint64().unwrap()
+        if direction == .Input {
+            if limit != 255 || properties.get("old").unwrap().get("maximum").unwrap().as_uint64().unwrap() != 255 {
+                return 11
+            }
+        } else if limit != 1 || properties.get("old").is_some() {
+            return 12
+        }
+    }
     defer let legacy = json.decode[Legacy](r#"{"old":1}"#).unwrap()
     defer var legacy_text = String.new()
     json.encode(&legacy_text, legacy).unwrap()
