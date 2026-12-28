@@ -239,7 +239,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         try onlyLineWith(check, "zig build test "),
     );
     for ([_]struct { name: []const u8, command: []const u8 }{
-        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
+        .{ .name = "Pull request Debug checks", .command = "nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
         .{ .name = "Pull request checked corpus", .command = "nice -n 10 nix develop --command zig build test-corpus --release=safe -j4 -Dsequential -Dwalkers=3 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB\"" },
     }) |lane| {
         const step = try stepText(check, lane.name);

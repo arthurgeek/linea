@@ -193,12 +193,14 @@ jobs:
       # The split suites together select the same checks as `test`. Keep the
       # Debug units, editor and example checks, and use a checked ReleaseSafe
       # compiler for the full corpus, transcripts and generated properties.
+      # Two example walkers peaked at 14,703 MiB on the hosted runner.
+      # Keep the 14 GiB limit and run the example analyses one at a time.
       - name: Pull request Debug checks
         if: ${{ github.event_name == 'pull_request' }}
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=2 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
+          nice -n 10 nix develop --command zig build test-support -j4 -Dsequential -Dsafe-runner -Dwalkers=1 -Dguide=false -Dslow-tests=false -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB"
 
       - name: Pull request checked corpus
         if: ${{ github.event_name == 'pull_request' }}
