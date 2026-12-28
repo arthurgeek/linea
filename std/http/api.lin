@@ -1186,7 +1186,7 @@ pub trait Contract {
     fn contract() -> Self
 }
 
-template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: inputs {
+template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
     fn contract() -> Self {
         for method in reflect.product.components {
             method.require(
@@ -1571,7 +1571,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
     }
 }
 
-template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: inputs {
+template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
     fn contract() -> Self {
         let bindings = reflect.product.projected(Contract, Contract.contract())
         reflect.construct(

@@ -36,11 +36,13 @@ The optional `reflect.parameters: packed` form projects the input as
 one type, using unit, a single parameter type or a tuple. This lets
 the same descriptor represent operations of different arities.
 
-For a service with mutable context, `reflect.parameters: inputs` packs
-only the arguments supplied by the caller. It skips a leading `inout`
-parameter in the count, indexing and traversal as well as in the
-projection. The actual implementation signature still includes the context.
-This selection can also be used in a traversal without a projection.
+The library can exclude one leading parameter by its passing convention
+with `reflect.parameters: excluding_leading(inout)`, or select `read` or
+`sink` instead. A nonmatching first parameter stays in the projection.
+The same selection controls the count, indexing and traversal, including
+templates that walk a signature without a projection. The implementation
+still takes the full signature. The spelling `reflect.parameters: inputs`
+selects a leading `inout` for exclusion.
 
 A type-only product traversal visits signatures. A nested walk over
 `method.parameters` visits every declared parameter in order, including

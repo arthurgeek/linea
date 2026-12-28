@@ -10438,6 +10438,13 @@ const Resolver = struct {
         return false;
     }
 
+    fn excludedLeading(ast: *const Ast, template: DeclId) ?node.Convention {
+        for (ast.templateRequirements(template)) |requirement| {
+            if (requirement.kind == .packed_inputs) return requirement.excluded_leading orelse .inout;
+        }
+        return null;
+    }
+
     fn validateTemplateRequirements(self: *Resolver, template: DeclId) !void {
         const previous_generic = self.generic;
         defer self.generic = previous_generic;
@@ -12303,7 +12310,7 @@ const Resolver = struct {
                 var component_offsets: std.ArrayList(u32) = .empty;
                 defer component_offsets.deinit(self.gpa);
                 const has_projection = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .project);
-                const inputs = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs);
+                const excluded_leading = if (target_tag == .trait_) excludedLeading(self.ast, template_plan.template) else null;
                 var needs_component_types = has_projection;
                 var all_parameters = has_projection;
                 var parameter_metadata = false;
@@ -12418,7 +12425,7 @@ const Resolver = struct {
                 const parameter_start = copied_ranges.items.len;
                 if (needs_parameters) for (component_fields.items) |field| {
                     try parameter_offsets.append(self.gpa, @intCast(copied_ranges.items.len - parameter_start));
-                    for (reflection.signatureParameters(self.ast, field.signature, inputs), 0..) |parameter, ordinal| {
+                    for (reflection.signatureParameters(self.ast, field.signature, excluded_leading), 0..) |parameter, ordinal| {
                         if (!all_parameters and !parameter_indices.contains(@intCast(ordinal))) {
                             // Preserve ordinal indexing without importing a type
                             // the template never copies.
@@ -12443,7 +12450,7 @@ const Resolver = struct {
                 });
                 var metadata_ids: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
                 defer metadata_ids.deinit(self.gpa);
-                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, inputs, &metadata_ids);
+                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, excluded_leading, &metadata_ids);
                 const metadata_order = try self.gpa.alloc(ExprId, metadata_ids.count());
                 defer self.gpa.free(metadata_order);
                 var metadata_iterator = metadata_ids.keyIterator();
@@ -12782,12 +12789,12 @@ const Resolver = struct {
                     for (self.ast.templateRequirements(template_plan.template)) |requirement| {
                         if (requirement.kind != .project) continue;
                         const projection = self.ast.tokenText(requirement.projection);
-                        const pack = inputs or hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
+                        const pack = excluded_leading != null or hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
                         for (self.ast.declFields(target), 0..) |field, method_index| {
                             try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
                             if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
                             try text.print(self.gpa, "{s}[", .{projection});
-                            const parameters = reflection.signatureParameters(self.ast, field.signature, inputs);
+                            const parameters = reflection.signatureParameters(self.ast, field.signature, excluded_leading);
                             const tuple = pack and parameters.len != 1;
                             if (tuple) try text.append(self.gpa, '(');
                             for (0..parameters.len) |position| {
@@ -12886,7 +12893,7 @@ const Resolver = struct {
                         component_shapes,
                         &rejection,
                         checked_option_qualifier,
-                        hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs),
+                        excluded_leading,
                     ) catch |err| switch (err) {
                         error.Overflow, error.GeneratedSourceTooLarge => {
                             representable = false;

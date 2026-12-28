@@ -3911,12 +3911,14 @@ for one parameter or the tuple of parameter types in declaration order
 for several. The second is the result type. Packing requires
 `reflect.project` and may be stated once.
 
-A trait template can instead state `reflect.parameters: inputs`. It omits
-a leading `inout` parameter from the projected input, the parameter count,
-indexed parameter types and the parameter traversal. All remaining
-parameters retain their relative order. The implementation callable still
-receives the complete signature. This mode is also available to templates
-that only traverse a signature and do not declare a projection.
+A trait template may select `reflect.parameters: excluding_leading(inout)`,
+`excluding_leading(read)` or `excluding_leading(sink)`. The selection omits
+the first parameter only if its convention matches. The projection, count,
+indexed types, metadata and traversal use the same remaining parameters,
+in order, with ordinals starting at zero. The implementation callable
+still receives the full signature. A traversal can use this selection
+without declaring a projection. The shorter `reflect.parameters: inputs`
+is equivalent to `reflect.parameters: excluding_leading(inout)`.
 
 Inside a trait product traversal or construction recipe,
 `for parameter in method.parameters`
@@ -4306,7 +4308,7 @@ duplicates. `span_name` applies only to `one_span`. In a method
 template, `unique_spans` also accepts `span_names: method.parameters`.
 The delimited names must then form a nonempty prefix of the signature's
 parameter names, in declaration order. A leading mutable context is
-excluded when the template selects `reflect.parameters: inputs`.
+excluded when the template selects `reflect.parameters: excluding_leading(inout)` or its shorthand `inputs`.
 With `span_names: method.parameters.excluding([marker, other])`, compare
 the whole sequence to the names of the selected parameters without those
 annotations, including an empty sequence when every parameter is excluded.

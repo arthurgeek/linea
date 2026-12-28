@@ -330,7 +330,7 @@ pub fn collectMetadataExpressions(
     annotation_ids: *const AnnotationIds,
     target: DeclId,
     members: []const ReflectionMemberPlan,
-    inputs: bool,
+    excluded_leading: ?node.Convention,
     out: *std.AutoHashMapUnmanaged(ExprId, void),
 ) std.mem.Allocator.Error!void {
     for (members) |member| for (member.metadata) |metadata| {
@@ -344,7 +344,7 @@ pub fn collectMetadataExpressions(
                 for (ast.declFields(target)) |field| {
                     if (metadata.parameter_site) {
                         if (field.signature == .none) continue;
-                        for (signatureParameters(ast, field.signature, inputs)) |parameter| {
+                        for (signatureParameters(ast, field.signature, excluded_leading)) |parameter| {
                             const value = annotationValue(ast, annotation_ids, parameter.annotations, metadata.annotation);
                             if (value != .none) try out.put(gpa, value, {});
                         }
@@ -738,16 +738,16 @@ pub fn validPrefixes(memo: *const constfold.Memo, value: constfold.Value) bool {
     return true;
 }
 
-/// A leading mutable context is supplied by the implementation. Its type
-/// is deliberately absent from an input projection and its parameter walk.
-pub fn signatureParameters(ast: *const Ast, signature: DeclId, inputs: bool) []const node.Param {
+/// Select the same signature slice for projection, traversal and invocation.
+/// Only the first parameter can be supplied separately by the adapter.
+pub fn signatureParameters(ast: *const Ast, signature: DeclId, excluded_leading: ?node.Convention) []const node.Param {
     const parameters = ast.declParams(signature);
-    if (inputs and parameters.len != 0 and parameters[0].convention == .inout) return parameters[1..];
+    if (parameters.len != 0 and parameters[0].convention == excluded_leading) return parameters[1..];
     return parameters;
 }
 
 const Renderer = struct {
-    inputs: bool,
+    excluded_leading: ?node.Convention,
     gpa: std.mem.Allocator,
     ast: *const Ast,
     plan: *const ReflectionMemberPlan,
@@ -998,7 +998,7 @@ const Renderer = struct {
                         try self.appendPackedInput(state);
                     } else if (state.parameter orelse plan.parameter) |index| {
                         const field = try self.componentField(state);
-                        const parameters = signatureParameters(self.ast, field.signature, self.inputs);
+                        const parameters = signatureParameters(self.ast, field.signature, self.excluded_leading);
                         if (index >= parameters.len) {
                             self.rejection.* = .{ .field = field.name, .message = .none, .label = .none };
                             return error.MissingParameter;
@@ -1248,7 +1248,7 @@ const Renderer = struct {
         std.debug.assert((state.component != null) == parameters);
         const body = self.ast.exprSpan(plan.body);
         const count = if (static_cases) try self.caseCount() else if (parameters)
-            signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs).len
+            signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len
         else
             try self.componentCount(case.?);
         const loop_origin = try self.beginOrigin(plan.body, state);
@@ -1453,7 +1453,7 @@ const Renderer = struct {
     fn annotationParameter(self: *const Renderer, state: RenderState) RenderError!node.Param {
         const field = try self.componentField(state);
         const index = state.parameter orelse return error.UnsupportedReflectionTarget;
-        const params = signatureParameters(self.ast, field.signature, self.inputs);
+        const params = signatureParameters(self.ast, field.signature, self.excluded_leading);
         if (index >= params.len) return error.UnsupportedReflectionTarget;
         return params[index];
     }
@@ -1465,7 +1465,7 @@ const Renderer = struct {
 
     fn parameterText(self: *const Renderer, state: RenderState, kind: MetadataPlan.Kind) RenderError![]const u8 {
         const signature = (try self.componentField(state)).signature;
-        const params = signatureParameters(self.ast, signature, self.inputs);
+        const params = signatureParameters(self.ast, signature, self.excluded_leading);
         const index = state.parameter orelse if (params.len == 1) 0 else return error.UnsupportedReflectionTarget;
         return if (kind == .parameter_convention) @tagName(params[index].convention) else self.ast.tokenText(params[index].name);
     }
@@ -1637,7 +1637,7 @@ const Renderer = struct {
             var selected: std.ArrayList(node.Param) = .empty;
             defer selected.deinit(self.gpa);
             if (plan.text.span_names != .none) {
-                const parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs);
+                const parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading);
                 if (self.ast.exprTag(plan.text.span_names) == .call) {
                     const markers = selectorList(self.ast, self.ast.call(plan.text.span_names).args, 0);
                     next: for (parameters) |parameter| {
@@ -2053,7 +2053,7 @@ const Renderer = struct {
             .component_has_annotation => found: {
                 if (plan.across_parameters) {
                     const signature = (try self.componentField(state)).signature;
-                    for (signatureParameters(ast, signature, self.inputs)) |parameter| {
+                    for (signatureParameters(ast, signature, self.excluded_leading)) |parameter| {
                         if (try self.hasAnnotation(plan, parameter.annotations)) break :found 1;
                     }
                     break :found 0;
@@ -2081,7 +2081,7 @@ const Renderer = struct {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         const component = state.component orelse return error.ComponentPlaceOutsideLoop;
         const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
-        const count = signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs).len;
+        const count = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len;
         if (count != 1) try self.append("(");
         for (0..count) |index| {
             if (index != 0) try self.append(", ");
@@ -2116,7 +2116,7 @@ const Renderer = struct {
             .parameter_count => {
                 const signature = (try self.componentField(state)).signature;
                 try self.append("UInt64(");
-                try self.appendOrdinal(signatureParameters(self.ast, signature, self.inputs).len);
+                try self.appendOrdinal(signatureParameters(self.ast, signature, self.excluded_leading).len);
                 try self.append(")");
             },
             .parameter_name, .parameter_convention => {
@@ -2126,7 +2126,7 @@ const Renderer = struct {
             },
             .parameter_value, .invoke => {
                 const field = try self.componentField(state);
-                const parameters = signatureParameters(self.ast, field.signature, self.inputs);
+                const parameters = signatureParameters(self.ast, field.signature, self.excluded_leading);
                 const count = parameters.len;
                 const args = self.ast.call(plan.expression).args;
                 if (plan.kind == .parameter_value) {
@@ -2466,7 +2466,7 @@ const Renderer = struct {
                         .case_has_annotation => @intFromBool(try self.caseHasAnnotation(plan, state)),
                         .case_ordinal => ordinalIndex(state.case orelse return error.UnsupportedReflectionTarget),
                         .component_count => try self.componentCount(state.case orelse return error.UnsupportedReflectionTarget),
-                        .parameter_count => signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs).len,
+                        .parameter_count => signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len,
                         .component_ordinal => try state.ordinal(),
                         .parameter_value, .invoke, .projected, .parameter_name, .parameter_convention, .component_implementation, .case_name, .case_lower_name, .case_documentation, .component_name, .component_kebab_name, .component_camel_name, .component_documentation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .product_exclude_bounds, .product_annotation, .product_documentation => unreachable,
                     };
@@ -2664,7 +2664,7 @@ pub fn renderMember(
     component_shapes: []const FieldInfo,
     rejection: *?Rejection,
     checked_option_qualifier: ?[]const u8,
-    inputs: bool,
+    excluded_leading: ?node.Convention,
 ) RenderError!RenderedMember {
     const existing_reflection_operations = try std.math.add(
         usize,
@@ -2821,7 +2821,7 @@ pub fn renderMember(
         .component_shapes = component_shapes,
         .rejection = rejection,
         .checked_option_qualifier = checked_option_qualifier,
-        .inputs = inputs,
+        .excluded_leading = excluded_leading,
         .operations = operations,
         .parameter_used = parameter_used,
         .member_type_names = member_type_names,

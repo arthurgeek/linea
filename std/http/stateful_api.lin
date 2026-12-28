@@ -19,7 +19,7 @@ pub fn stateful_router[S, A: StatefulApi[S] + Discardable](authorize: Option[Bea
     built
 }
 
-template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: inputs {
+template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
     fn contract() -> Self {
         let bindings = reflect.product.projected(Contract, Contract.contract())
         reflect.construct(

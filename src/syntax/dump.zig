@@ -260,7 +260,10 @@ fn dumpDecl(
             .derived_supertraits => try w.writeAll("where reflect.supertraits : derived"),
             .signature_only => try w.writeAll("where reflect.implementation : none"),
             .packed_parameters => try w.writeAll("where reflect.parameters : packed"),
-            .packed_inputs => try w.writeAll("where reflect.parameters : inputs"),
+            .packed_inputs => if (requirement.excluded_leading) |convention|
+                try w.print("where reflect.parameters : excluding_leading({s})", .{@tagName(convention)})
+            else
+                try w.writeAll("where reflect.parameters : inputs"),
             .project => try w.print("where reflect.project : {s}", .{ast.tokenText(requirement.projection)}),
             .target => try w.print("where reflect.target : {s}", .{requirement.target_shape.spelling()}),
         }

@@ -5283,6 +5283,7 @@ const Parser = struct {
             var target_shape: node.TemplateRequirement.TargetShape = .struct_;
             var fallback: TokenId = .none;
             var projection: TokenId = .none;
+            var excluded_leading: ?node.Convention = null;
             if (self.cursor.eat(.colon) != null) switch (kind) {
                 .components => {
                     const bound_start = self.builder.boundMark();
@@ -5301,12 +5302,32 @@ const Parser = struct {
                 },
                 .packed_parameters, .packed_inputs => {
                     const mode = self.cursor.current();
+                    const choice = self.cursor.textOf(mode);
                     if (self.cursor.eat(.identifier) == null) {
-                        try self.reportAt(.s_name, mode, "expected `packed` or `inputs`", "choose which parameters to project");
-                    } else if (std.mem.eql(u8, self.cursor.textOf(mode), "inputs")) {
+                        try self.reportAt(.s_name, mode, "expected a parameter selection", "use `packed`, `inputs` or `excluding_leading(convention)`");
+                    } else if (std.mem.eql(u8, choice, "inputs")) {
                         kind = .packed_inputs;
-                    } else if (!std.mem.eql(u8, self.cursor.textOf(mode), "packed")) {
-                        try self.reportAt(.s_name, mode, "expected `packed` or `inputs`", "choose which parameters to project");
+                    } else if (std.mem.eql(u8, choice, "excluding_leading")) {
+                        kind = .packed_inputs;
+                        if (self.cursor.eat(.l_paren) == null) {
+                            try self.reportAt(.s_bracket, self.cursor.current(), "expected `(`", "enclose the leading convention in parentheses");
+                        }
+                        excluded_leading = switch (self.cursor.peek()) {
+                            .keyword_read => .read,
+                            .keyword_inout => .inout,
+                            .keyword_sink => .sink,
+                            else => null,
+                        };
+                        if (excluded_leading != null) {
+                            _ = self.cursor.advance();
+                        } else {
+                            try self.reportAt(.s_name, self.cursor.current(), "expected a parameter convention", "choose `read`, `inout` or `sink`");
+                        }
+                        if (self.cursor.eat(.r_paren) == null) {
+                            try self.reportAt(.s_bracket, self.cursor.current(), "expected `)`", "the leading convention ends here");
+                        }
+                    } else if (!std.mem.eql(u8, choice, "packed")) {
+                        try self.reportAt(.s_name, mode, "expected a parameter selection", "use `packed`, `inputs` or `excluding_leading(convention)`");
                     }
                 },
                 .discardable => fallback = try self.expectName(.s_name, "expected a fallback function", "name a function for discardable components"),
@@ -5350,6 +5371,7 @@ const Parser = struct {
                 .target_shape = target_shape,
                 .fallback = fallback,
                 .projection = projection,
+                .excluded_leading = excluded_leading,
             });
 
             if (self.cursor.eat(.comma) == null) break;

@@ -107,7 +107,7 @@ trait Change {
     fn run(self: Self) -> UInt64
 }
 
-template impl Change where reflect.target: trait, reflect.parameters: inputs {
+template impl Change where reflect.target: trait, reflect.parameters: excluding_leading(inout) {
     fn run(self: Self) -> UInt64 {
         let _ = borrow self
         var state = UInt64(10)
@@ -133,7 +133,37 @@ impl Counter for Calculator {
     }
 }
 
+trait SelectArguments {
+    fn count(self: Self) -> UInt64
+}
+
+template impl SelectArguments where reflect.target: trait, reflect.implementation: none, reflect.parameters: excluding_leading(read) {
+    fn count(self: Self) -> UInt64 {
+        let _ = borrow self
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            for parameter in method.parameters {
+                total += parameter.ordinal + 1
+            }
+        }
+        total
+    }
+}
+
+@derive(SelectArguments)
+trait Messages {
+    fn receive(context: Str, message: Str) -> UInt64
+
+    fn transfer(sink item: Str, value: Str) -> UInt64
+
+    fn ready() -> Bool
+}
+
 fn main() -> UInt8 {
+    let messages: MessagesSelectArguments = .{}
+    if messages.count() != 4 {
+        return 7
+    }
     let change: CounterChange[Calculator] = .{}
     if change.run() != 14 {
         return 6

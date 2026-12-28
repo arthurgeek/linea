@@ -854,7 +854,7 @@ impl BindingSchemas {
     }
 }
 
-template impl Describe where reflect.target: trait, reflect.implementation: none, reflect.parameters: inputs {
+template impl Describe where reflect.target: trait, reflect.implementation: none, reflect.parameters: excluding_leading(inout) {
     fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
         let bindings = reflect.product.projected(Contract, Contract.contract())
         for method in reflect.product.components {

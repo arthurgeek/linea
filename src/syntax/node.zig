@@ -742,6 +742,7 @@ pub const TemplateRequirement = struct {
     target_shape: TargetShape = .struct_,
     fallback: TokenId = .none,
     projection: TokenId = .none,
+    excluded_leading: ?Convention = null,
 
     pub const Kind = enum {
         components,
