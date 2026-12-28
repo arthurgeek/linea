@@ -1167,10 +1167,14 @@ Use `@openapi.bearer` to document a bearer token required by an operation.
 The document declares `bearerAuth` once, even when multiple services use it.
 The service or its middleware must enforce the requirement.
 JSON and YAML exports share repeated object, array and alternative schemas
-under `components.schemas`. The first occurrence determines the identifier.
+under `components.schemas`. A fingerprint of the wire schema determines the
+identifier. Adding an unrelated operation does not renumber existing components.
 The complete wire schema determines equality, so an input schema that
 accepts extra properties or aliases stays separate from a stricter output.
-The operations view exposes the full schemas for inspection.
+The operations view exposes the full schemas for inspection. A client method's
+`descriptor()?.parameters()` enumerates path, query, header and cookie
+bindings in signature order. Each binding supplies the wire name, location
+and required flag. A JSON request body is described separately.
 
 Import `std.openapi.exporter` for a standalone command. A main function
 can return `exporter.run[StorageDescribe]()` with `Result[UInt8, exporter.Error]`.
@@ -1218,10 +1222,11 @@ prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
 
 A trait operation may return `Result[T, E]`. Implement
 `http.DomainFailure` for `E` to supply its HTTP failure code. The server
-serializes the selected value, and the client decodes the declared error
-into the inner result. Transport, unexpected status and decoding failures
-remain in the outer `http.OperationError`. OpenAPI describes the two
-response bodies separately. A JSON success defaults to 200. Specify
+serializes a domain error as `application/vnd.linea.domain-error+json`.
+The client checks this media type and the status before decoding the inner
+error. A router refusal with the same status yields `OperationError.Status`.
+OpenAPI describes the success and domain failure bodies under their
+respective media types. A JSON success defaults to 200. Specify
 `status: 201` on the binding for a creation response.
 
 A service can derive `http.Api` on a record of typed operations. Implement

@@ -477,10 +477,10 @@ fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: S
     .Ok(())
 }
 
-fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[UInt64]) -> Result[(), Error] where carries(.Err: writer) {
+fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[UInt64], media: Str = "application/json") -> Result[(), Error] where carries(.Err: writer) {
     &encoder.key(&writer, "content")?
     &encoder.begin_object(&writer)?
-    &encoder.key(&writer, "application/json")?
+    &encoder.key(&writer, media)?
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, "schema")?
     if reference.is_some() {
@@ -514,41 +514,21 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     if transport.source.has_capture() || transport.source.has_named_parameter() {
         &encoder.key(&writer, "parameters")?
         &encoder.begin_array(&writer)?
-        if transport.source.has_capture() {
-            let (_, capture) = transport.path.split_once(r"{") else {
-                return .Err(.InvalidState)
+        var ordinal: UInt64 = 0
+        for binding in transport.parameters() {
+            let location = match read binding.location {
+                Path => "path",
+                Query => "query",
+                Header => "header",
+                Cookie => "cookie",
             }
-            let (name, suffix) = capture.split_once(r"}") else {
-                return .Err(.InvalidState)
-            }
-            let schema = if transport.source != .Path {
-                operation.input.at(0).unwrap()
+            let schema = if transport.source.has_capture() && transport.source != .Path {
+                operation.input.at(ordinal).unwrap()
             } else {
                 borrow operation.input
             }
-            parameter_entry(&encoder, &writer, name, "path", true, schema)?
-            if transport.source == .PathPair {
-                let (_, next) = suffix.split_once(r"{") else {
-                    return .Err(.InvalidState)
-                }
-                let (second, _) = next.split_once(r"}") else {
-                    return .Err(.InvalidState)
-                }
-                parameter_entry(&encoder, &writer, second, "path", true, operation.input.at(1).unwrap())?
-            }
-        }
-        if transport.source.has_named_parameter() {
-            let schema = if transport.source.has_capture() {
-                operation.input.at(1).unwrap()
-            } else {
-                borrow operation.input
-            }
-            let (name, location) = match read transport.field {
-                Some(Header(name)) => (copy(name), "header"),
-                Some(Cookie(name)) => (copy(name), "cookie"),
-                None => (copy(transport.query_name).unwrap(), "query"),
-            }
-            parameter_entry(&encoder, &writer, name, location, transport.required, schema)?
+            parameter_entry(&encoder, &writer, binding.name, location, binding.required, schema)?
+            ordinal += 1
         }
         &encoder.end_array(&writer)?
     }
@@ -583,7 +563,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             &encoder.key(&writer, key.view())?
             &encoder.begin_object(&writer)?
             member(&encoder, &writer, "description", status.reason())?
-            content(&encoder, &writer, failure.body, components.reference(refs.failure))?
+            content(&encoder, &writer, failure.body, components.reference(refs.failure), media: http.domain_failure_media_type)?
             &encoder.end_object(&writer)?
         },
         None => {},

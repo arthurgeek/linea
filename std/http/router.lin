@@ -994,21 +994,15 @@ test "path values belong to the request answered" {
 // Count the `{name}` and `{name...}` segments of `pattern`, the path of a
 // registered pattern stored without its leading `/`. Each records one field
 // when the pattern matches, so this is how many fields a match needs.
+// Only validated patterns reach this counter. Literal segments cannot
+// contain braces, so each opening brace marks exactly one capture.
 fn capture_count(pattern: Str) -> UInt64 {
+    let bytes = pattern.as_bytes()
     var count: UInt64 = 0
-    var start: UInt64 = 0
-    while start < pattern.length() {
-        let end = segment_end(pattern, start)
-        match segment_of(pattern.slice(start, end).unwrap()).unwrap() {
-            Literal(_) => {},
-            Parameter(_) => {
-                count += 1
-            },
-            Remainder(_) => {
-                count += 1
-            },
+    for index in UInt64(0)..bytes.length() {
+        if bytes[index] == 123 {
+            count += 1
         }
-        start = end + 1
     }
     count
 }

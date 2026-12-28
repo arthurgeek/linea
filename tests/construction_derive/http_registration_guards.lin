@@ -1,0 +1,52 @@
+import std.http
+
+fn empty(inout state: UInt64) -> UInt64 {
+    state
+}
+
+fn input(inout state: UInt64, value: UInt64) -> UInt64 {
+    state + value
+}
+
+fn pair(inout state: UInt64, key: UInt64, value: UInt64) -> UInt64 {
+    state + key + value
+}
+
+fn stateless(key: UInt64, value: UInt64) -> UInt64 {
+    key + value
+}
+
+fn main() -> UInt8 {
+    let health = http.bind_empty[UInt64]("/health").descriptor().unwrap()
+    let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}").descriptor().unwrap()
+    let update = http.bind_path_body[UInt64, UInt64, UInt64](r"/update/{id}").descriptor().unwrap()
+    let optional = http.bind_get[Option[UInt64], UInt64]("/filter", query_name: .Some("id")).descriptor().unwrap()
+    defer var router: http.StatefulRouter[UInt64] = http.Router.new()
+    if http.register_stateful_empty(&router, copy(lookup), empty).is_ok() || http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, copy(health), input).is_ok() {
+        return 1
+    }
+    if http.register_stateful_body[UInt64, UInt64, UInt64](&router, copy(lookup), input).is_ok() || http.register_stateful_pair[UInt64, UInt64, UInt64, UInt64](&router, copy(update), pair).is_ok() || http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, copy(lookup), pair).is_ok() {
+        return 2
+    }
+    if http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, optional, input).is_ok() {
+        return 3
+    }
+    var invalid = copy(health)
+    invalid.path = "/a//b"
+    if http.register_stateful_empty(&router, invalid, empty).is_ok() {
+        return 4
+    }
+    http.register_stateful_empty(&router, health, empty).unwrap()
+    http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, copy(lookup), input).unwrap()
+    http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, copy(update), pair).unwrap()
+    defer var routes: http.ServiceRouter = http.Router.new()
+    if http.register_path_body[UInt64, UInt64, UInt64](&routes, lookup, stateless).is_ok() || http.register_path_query[UInt64, UInt64, UInt64](&routes, update, stateless).is_ok() {
+        return 5
+    }
+    http.register_path_body[UInt64, UInt64, UInt64](&routes, update, stateless).unwrap()
+    let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", http.SuccessCode(200))
+    if duplicate.descriptor().is_ok() {
+        return 6
+    }
+    0
+}

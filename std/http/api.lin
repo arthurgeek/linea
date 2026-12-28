@@ -13,7 +13,7 @@ impl SuccessCode {
     }
 }
 
-/// A domain failure has an HTTP status distinct from transport and decoding errors.
+/// A domain failure may share its status with an infrastructure error.
 @(copyable, derive(Release, Equatable))
 pub type FailureCode = UInt16 where it in 400..=599
 
@@ -23,6 +23,10 @@ impl FailureCode {
         Status.of(Code?(value).unwrap())
     }
 }
+
+/// Only the application adapter emits this media type. The status alone
+/// cannot tell a domain error from a refusal by the router or middleware.
+pub let domain_failure_media_type: Str = "application/vnd.linea.domain-error+json"
 
 pub trait DomainFailure {
     fn status() -> FailureCode where carries()
@@ -44,7 +48,9 @@ impl[T: json_format.Encode, E: DomainFailure + json_format.Encode] ApiResponse f
         match read self {
             Ok(value) => .Ok(json(request, value)?.with_status(success)),
             Err(failure) => {
-                .Ok(json(request, failure)?.with_status(E.status().as_status()))
+                var response = json(request, failure)?.with_status(E.status().as_status())
+                &response.set_header("Content-Type", domain_failure_media_type)?
+                .Ok(response)
             },
         }
     }
@@ -222,16 +228,15 @@ impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiRe
 }
 
 pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + Release](inout router: ServiceRouter, info: OperationInfo, handler: fn(key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, info, handler) {
-    if info.source != .PathQuery && info.source != .PathField && info.source != .PathPair {
-        return .Err(.InvalidPattern)
-    }
-    defer let pattern = fmt.render_owned("GET {info.path}") else |failure| {
-        return .Err(.Allocation(failure))
-    }
+    check_paired_binding[B](info)?
+    defer let pattern = operation_pattern(info)?
     Router.route(&router, pattern.view(), PathParameterToJson[A, B, O] { handler = copy(handler), operation = copy(info) })
 }
 
 pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + Release](inout router: ServiceRouter, info: OperationInfo, sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
+    if info.source != .PathBody {
+        return .Err(.InvalidPattern)
+    }
     defer let pattern = operation_pattern(info)?
     let status = info.success.as_status()
     &router.route_raw(
@@ -301,6 +306,10 @@ fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: Opera
 }
 
 pub fn register_field[I: ParamValue + Release, O: ApiResponse + Release](inout router: ServiceRouter, sink operation: OperationInfo, sink handler: fn(input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, operation, handler) {
+    if operation.source != .Field {
+        return .Err(.InvalidPattern)
+    }
+    check_named_binding[I](operation)?
     defer let pattern = operation_pattern(operation)?
     &router.route_raw(
         pattern.view(),
@@ -412,11 +421,24 @@ impl ClientResult for Str {
     }
 }
 
+fn is_domain_failure(response: ClientResponse[mem.SystemAllocator]) -> Bool {
+    var matched = false
+    for field in response.headers() {
+        if field.name.equals_ascii_folded("Content-Type") {
+            if matched || !media_type(.Some(copy(field.value))).unwrap().equals_ascii_folded(domain_failure_media_type) {
+                return false
+            }
+            matched = true
+        }
+    }
+    matched
+}
+
 impl[T: ClientResult, E: DomainFailure + json_format.Decode[mem.SystemAllocator]] ClientResult for Result[T, E] {
     type Value = Result[T.Value, E]
 
     fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
-        if response.status() == E.status().as_status() {
+        if response.status() == E.status().as_status() && is_domain_failure(response) {
             let failure = &client.read_json[E](response, max_bytes) else |reason| {
                 return .Err(.Response(reason))
             }
@@ -459,6 +481,32 @@ pub enum FieldBinding {
     Cookie(Str),
 }
 
+// A field binding uses the HTTP token alphabet, and a request header
+// cannot replace the client's framing, credentials, cookie or media type.
+// Both the template and dynamic constructors read these same constants.
+pub let binding_alphabet: Str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+
+pub let reserved_binding_headers: [Str; 8] = ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Cookie", "Content-Type", "Authorization", "Accept"]
+
+fn valid_binding_name(name: Str, header: Bool) -> Bool {
+    if name.length() == 0 {
+        return false
+    }
+    for scalar in name.scalars() {
+        if scalar.value > 127 || binding_alphabet.find(name.slice(scalar.offset, scalar.offset + 1).unwrap()).is_none() {
+            return false
+        }
+    }
+    if header {
+        for reserved in reserved_binding_headers {
+            if name.equals_ascii_folded(reserved) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// The public transport descriptor is independent of documentation formats.
 @(copyable, derive(Release))
 pub struct OperationInfo {
@@ -469,6 +517,92 @@ pub struct OperationInfo {
     query_name: Option[Str],
     field: Option[FieldBinding],
     required: Bool,
+}
+
+/// A single non-body input in signature order. Its wire name can differ
+/// from the argument name, and optionality belongs to this binding.
+@(copyable, derive(Release, Equatable))
+pub enum ParameterLocation {
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+@(copyable, derive(Release, Equatable))
+pub struct ParameterBinding {
+    location: ParameterLocation,
+    name: Str,
+    required: Bool,
+}
+
+@(opaque, derive(Release))
+struct ParameterBindings {
+    operation: OperationInfo,
+    offset: UInt64,
+    named: Bool,
+}
+
+impl OperationInfo {
+    /// Enumerate path captures followed by the named input, if any. JSON
+    /// bodies are separate from URL and HTTP field parameters.
+    pub fn parameters(self: Self) -> ParameterBindings where carries(self) {
+        .{ operation = copy(self), offset = 0, named = self.source.has_named_parameter() }
+    }
+}
+
+impl Iterator for ParameterBindings {
+    type Item = ParameterBinding
+
+    fn next(inout self: Self) -> Option[ParameterBinding] where carries(.Some: self.operation) {
+        let path = copy(self.operation.path)
+        while self.offset < path.length() {
+            let end = segment_end(path, self.offset)
+            let segment = segment_of(path.slice(self.offset, end).unwrap())
+            self.offset = if end == path.length() {
+                end
+            } else {
+                end + 1
+            }
+            match read segment {
+                Some(Parameter(name)) => return .Some(.{ location = .Path, name = copy(name), required = true }),
+                _ => {},
+            }
+        }
+        if !self.named {
+            return .None
+        }
+        self.named = false
+        let (location, name) = match read self.operation.field {
+            Some(Header(value)) => (ParameterLocation.Header, copy(value)),
+            Some(Cookie(value)) => (ParameterLocation.Cookie, copy(value)),
+            None => {
+                let query = copy(self.operation.query_name) else {
+                    return .None
+                }
+                (ParameterLocation.Query, query)
+            },
+        }
+        .Some(.{ location, name, required = self.operation.required })
+    }
+}
+
+fn check_named_binding[I: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
+    defer let absent: Option[I] = ParamValue.missing()
+    if info.required != absent.is_none() {
+        return .Err(.InvalidPattern)
+    }
+    .Ok(())
+}
+
+fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
+    if info.source == .PathPair {
+        return .Ok(())
+    }
+    if info.source != .PathQuery && info.source != .PathField {
+        return .Err(.InvalidPattern)
+    }
+    check_named_binding[B](info)
 }
 
 // Dynamic constructors use the router's grammar before a descriptor can
@@ -485,7 +619,7 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
     if !path.starts_with("/") || path.find(" ").is_some() || path.find("?").is_some() || path.find("#").is_some() || path.find("\0").is_some() {
         return .Err(.InvalidPattern)
     }
-    let parsed = parse_pattern(path, mem.system(), single_capture: info.source != .PathPair)?
+    let parsed = parse_operation_pattern(path)?
     let count = capture_count(parsed.path)
     let expected: UInt64 = if info.source == .PathPair {
         2
@@ -497,10 +631,18 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
     if count != expected || path.find(r"...}").is_some() {
         return .Err(.InvalidPattern)
     }
-    if info.field.is_some() {
+    let named_field = info.source == .Field || info.source == .PathField
+    let query_parameter = info.source == .Query || info.source == .PathQuery
+    if named_field != info.field.is_some() || query_parameter != info.query_name.is_some() {
+        return .Err(.InvalidPattern)
+    }
+    if !info.source.has_named_parameter() && info.required != (info.source != .Empty) {
+        return .Err(.InvalidPattern)
+    }
+    if named_field {
         let valid = match read info.field {
-            Some(Header(name)) => is_token(name) && !is_framing_header(name) && !name.equals_ascii_folded("Cookie") && !name.equals_ascii_folded("Content-Type") && !name.equals_ascii_folded("Authorization") && !name.equals_ascii_folded("Accept"),
-            Some(Cookie(name)) => is_token(name),
+            Some(Header(name)) => valid_binding_name(name, true),
+            Some(Cookie(name)) => valid_binding_name(name, false),
             None => false,
         }
         if !valid {
@@ -777,9 +919,9 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                 method.require(method.parameter_count != 0, "a named HTTP field needs an argument", "supply a value for the header or cookie")
                 method.require(!method.has_annotation(get, "header") || !method.has_annotation(get, "cookie"), "a GET argument cannot bind both a header and a cookie", "select one source")
                 if method.has_annotation(get, "header") {
-                    method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use a nonempty header name", minimum: 1, forbid: "\0 \t\r\n:")
+                    method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use a nonempty header name", minimum: 1, alphabet: binding_alphabet, reject_folded: reserved_binding_headers)
                 } else {
-                    method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use a nonempty cookie name", minimum: 1, forbid: "\0 \t\r\n;=")
+                    method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use a nonempty cookie name", minimum: 1, alphabet: binding_alphabet)
                 }
             }
             if method.has_annotation(get) && (method.parameter_count == 0 || (method.parameter_count == 1 && (method.has_annotation(get, "header") || method.has_annotation(get, "cookie")))) {

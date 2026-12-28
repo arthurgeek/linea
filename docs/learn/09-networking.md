@@ -2054,10 +2054,13 @@ output schemas differ. The exporter keeps those contracts separate.
 
 A method can return `Result[Plan, E]` when the service has a domain error.
 Give `E` a JSON codec and implement `http.DomainFailure` to choose its
-failure status. The server writes the error body at that status, and
-OpenAPI lists both responses. A client receives the domain result inside
-the result of the HTTP call. A connection failure or an unreadable body
-fails the outer call. A JSON success defaults to 200. For a creation
+failure status. The server writes the domain error as
+`application/vnd.linea.domain-error+json`, and OpenAPI lists that media type
+for the failure response. The client checks both the status and the media
+type before decoding the error. If the router rejects an invalid path with
+the same status, the outer call returns `OperationError.Status`. The domain
+result is inside the result of the HTTP call. A connection failure or an
+unreadable body fails the outer call. A JSON success defaults to 200. For a creation
 operation, specify `status: 201` on `@http.post`.
 
 <!-- guide: excerpt examples/storage_plan.lin -->

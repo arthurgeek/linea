@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+pub trait Catalog {
+    @http.get(path: "/edition", cookie: "café")
+    fn edition(number: UInt64) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

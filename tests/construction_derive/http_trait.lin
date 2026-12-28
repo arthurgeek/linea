@@ -20,6 +20,17 @@ impl http.DomainFailure for MissingArtifact {
     }
 }
 
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct InvalidArtifact {
+    code: UInt64,
+}
+
+impl http.DomainFailure for InvalidArtifact {
+    fn status() -> http.FailureCode {
+        http.FailureCode(400)
+    }
+}
+
 @derive(http.Api, openapi.Describe)
 pub trait ArtifactCatalog {
     @http.get(path: "/health")
@@ -43,6 +54,9 @@ pub trait ArtifactCatalog {
     @http.patch(path: "/artifacts")
     fn update(size: UInt64) -> UInt64
 
+    @http.get(path: r"/browse/{id}")
+    fn browse(id: UInt64) -> Result[UInt64, InvalidArtifact]
+
     @http.delete(path: r"/artifacts/{id}")
     fn remove(id: UInt64) -> Bool
 }
@@ -50,6 +64,13 @@ pub trait ArtifactCatalog {
 struct Catalog {}
 
 impl ArtifactCatalog for Catalog {
+    fn browse(id: UInt64) -> Result[UInt64, InvalidArtifact] {
+        if id == 0 {
+            return .Err(.{ code = 42 })
+        }
+        .Ok(id)
+    }
+
     fn health() -> Bool {
         true
     }
@@ -105,11 +126,22 @@ fn ask(port: UInt16) -> Bool {
     if created != 8 {
         return false
     }
-    defer let answer = service.size_bytes.send(&client, origin, "missing", max_bytes: 128).unwrap()
-    match read answer {
-        Ok(_) => false,
-        Err(missing) => missing.reason == 7,
+    defer let domain = service.browse.send(&client, origin, UInt64(0), max_bytes: 128).unwrap()
+    if !match read domain { Err(failure) => failure.code == 42, Ok(_) => false } {
+        return false
     }
+    defer let answer = service.size_bytes.send(&client, origin, "missing", max_bytes: 128).unwrap()
+    if !match read answer { Ok(_) => false, Err(missing) => missing.reason == 7 } {
+        return false
+    }
+    // A peer with an incompatible input type sends a malformed path value.
+    // The router answers the same status before it calls the application.
+    let malformed = http.bind_get[Str, Result[UInt64, InvalidArtifact]](r"/browse/{id}")
+    defer let refused = malformed.send(&client, origin, "bad", max_bytes: 128)
+    if !match read refused { Err(Status(status)) => status == .BadRequest, _ => false } {
+        return false
+    }
+    true
 }
 
 fn check_client() -> UInt8 {
@@ -133,7 +165,7 @@ fn check_client() -> UInt8 {
 
 fn main() -> UInt8 {
     defer let schema = openapi.generate[ArtifactCatalogDescribe](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
-    if schema.operations().length() != 8 || schema.operations()[0].name != "health" {
+    if schema.operations().length() != 9 || schema.operations()[0].name != "health" {
         return 14
     }
     defer let document = schema.json().unwrap()
@@ -145,7 +177,11 @@ fn main() -> UInt8 {
     }
     let operation = paths.get(r"/artifacts/{artifact_id}/size").unwrap().get("get").unwrap()
     let responses = operation.get("responses").unwrap()
-    let missing = responses.get("404").unwrap().get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
+    let missing = responses.get("404").unwrap().get("content").unwrap().get(http.domain_failure_media_type).unwrap().get("schema").unwrap()
+    let invalid = paths.get(r"/browse/{id}").unwrap().get("get").unwrap().get("responses").unwrap().get("400").unwrap().get("content").unwrap()
+    if invalid.get(http.domain_failure_media_type).is_none() || invalid.get("application/json").is_some() {
+        return 24
+    }
     if responses.get("200").is_none() || missing.get("properties").unwrap().get("reason").is_none() {
         return 18
     }
@@ -223,7 +259,7 @@ fn main() -> UInt8 {
     }
     defer var lookup = exchange.request("GET", "/artifacts/a%20b/size").unwrap()
     defer var absent = exchange.request("GET", "/artifacts/missing/size").unwrap()
-    if !http.expect_response(&absent.send(&router), .NotFound, body: .Some(r#"{"reason":7}"#)).is_ok() {
+    if !http.expect_response(&absent.send(&router), .NotFound, body: .Some(r#"{"reason":7}"#), content_type: .Some(http.domain_failure_media_type)).is_ok() {
         return 19
     }
     let size = &lookup.send(&router).unwrap()
