@@ -1,0 +1,63 @@
+import std.http
+import std.mem
+import std.openapi
+import std.json
+
+struct Ledger {
+    total: UInt64,
+}
+
+@derive(http.StatefulApi[Ledger], openapi.Describe)
+trait Inventory {
+    @http.patch(path: r"/items/{a}/{b}/{c}/{d}/{e}/{f}/{g}")
+    fn update(inout state: Ledger, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, @http.body body: http.PlainText, @http.repeated(name: "tag") tags: Vec[UInt64, mem.SystemAllocator], @http.header(name: "X-Count") count: UInt64) -> UInt64
+}
+
+struct Store {}
+
+impl Inventory for Store {
+    fn update(inout state: Ledger, a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, body: http.PlainText, tags: Vec[UInt64, mem.SystemAllocator], count: UInt64) -> UInt64 {
+        state.total += a + b + c + d + e + f + g + body.value.view().length() + tags.length() + count
+        state.total
+    }
+}
+
+fn main() -> UInt8 {
+    let client: InventoryContract = http.Contract.contract()
+    var text = String.new()
+    &text.append("hello").unwrap()
+    var tags: Vec[UInt64, mem.SystemAllocator] = Vec.new()
+    &tags.push(1).unwrap()
+    &tags.push(2).unwrap()
+    defer let input = ((UInt64(1), UInt64(2)), (UInt64(3), UInt64(4)), (UInt64(5), UInt64(6)), (UInt64(7), http.PlainText { value = text }), (tags, UInt64(3)))
+    defer let target = client.update.target(input).unwrap()
+    if target.view() != "/items/1/2/3/4/5/6/7?tag=1&tag=2" {
+        return 1
+    }
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer let sent = client.update.request(origin, input).unwrap()
+    if sent.header("X-Count") != .Some("3") || sent.header("Content-Type") != .Some("text/plain") {
+        return 2
+    }
+    let info = client.update.descriptor().unwrap()
+    defer var router = http.stateful_router[Ledger, InventoryStatefulApi[Store]]().unwrap()
+    var state = Ledger { total = 0 }
+    defer let exchange = http.TestExchange.open()
+    defer var missing = exchange.request("PATCH", target.view(), body: "hello", content_type: "text/plain").unwrap()
+    if !http.expect_handler_error(&missing.send_to(&router, &state), .BadRequest).is_ok() || state.total != 0 {
+        return 3
+    }
+    defer var incoming = exchange.request("PATCH", target.view(), body: "hello", content_type: "text/plain").unwrap()
+    &incoming.add_header("X-Count", "3").unwrap()
+    if &incoming.send_to(&router, &state).unwrap().text().unwrap() != "38" || state.total != 38 {
+        return 4
+    }
+    defer let document = openapi.generate[InventoryDescribe](title: "Inventory", version: "1").unwrap()
+    defer let bytes = document.json().unwrap()
+    defer let tree = json.parse(bytes.view()).unwrap()
+    let operation = tree.get("paths").unwrap().get(info.path()).unwrap().get("patch").unwrap()
+    if operation.get("parameters").unwrap().elements().unwrap().length() != 9 || operation.get("requestBody").unwrap().get("content").unwrap().get("text/plain").is_none() {
+        return 5
+    }
+    0
+}

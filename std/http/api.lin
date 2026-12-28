@@ -1624,6 +1624,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
                                 } else {
                                     read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
                                 },
+                                release: true,
                             )
                             .Ok(input)
                         },

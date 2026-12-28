@@ -55,6 +55,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
                                 } else {
                                     read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
                                 },
+                                release: true,
                             )
                             .Ok(input)
                         },
