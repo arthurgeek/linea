@@ -127,6 +127,13 @@ fn main() -> UInt8 {
     if unscoped.is_ok() || absent_auth.is_ok() || wrong_auth.is_ok() {
         return 15
     }
+    let malformed = http.Origin { is_https = true, host = "example.test/other", port = 443 }
+    let malformed_auth = http.ScopedBearer.new(malformed, "token")
+    defer let protected_request = client.private_count.request(malformed, (), credential: .Some(malformed_auth))
+    defer let public_request = client.list.request(malformed, UInt64(9))
+    if protected_request.is_ok() || public_request.is_ok() {
+        return 25
+    }
     defer var tags: Vec[Str, mem.SystemAllocator] = Vec.new()
     &tags.push("a/b").unwrap()
     &tags.push("c d").unwrap()

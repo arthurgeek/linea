@@ -1251,16 +1251,17 @@ last argument to that field. With two arguments, the first names the
 path capture. Missing optional fields are omitted by the client. Cookie
 values use percent encoding. These fields stay out of reverse URLs.
 
-Use `@http.put` and `@http.patch` for a JSON body and `@http.delete` for
-a path value. The client, server and OpenAPI document use the same verb.
+Use `@http.put` and `@http.patch` for a JSON body. A DELETE can use a
+literal path with no arguments or bind path values in signature order.
+The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to
 prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
 
 For a protected method, `@http.bearer` requires a verifier at router
 construction. Supply `authorize: .Some(check)` with a token predicate.
 The generated client takes an origin-scoped credential on `request`
-and `send`. The transport descriptor supplies the OpenAPI security
-requirement. Use `@openapi.bearer` for documentation alone when a
+and `send`. The rendered URL must have the declared origin. The transport
+descriptor supplies the OpenAPI security requirement. Use `@openapi.bearer` for documentation alone when a
 separate middleware layer enforces the policy.
 
 Use `http.PlainText` for an owned UTF-8 request or response body. The
@@ -1275,9 +1276,10 @@ returns a JSON number and a `Location` field. The client checks that the
 header occurs once and decodes it before releasing the response. OpenAPI
 publishes the field under the success status.
 
-A trait operation may return `Result[T, E]`. Implement
-`http.DomainFailure` for a single failure status. For an error enum with
-several statuses, derive `http.FailureMapping` on the `@json.tagged` enum
+A trait operation may return `Result[T, E]`. A nested `Result` is rejected
+because a single HTTP response cannot distinguish the two failure layers.
+Implement `http.DomainFailure` for a single failure status. For an error
+enum with several statuses, derive `http.FailureMapping` on the `@json.tagged` enum
 and implement `http.FailureStatuses`. Its `status_at(index)` maps each
 zero-based variant ordinal to a distinct status. The derive supplies the tag
 and selects the matching case for each value. The server writes the domain

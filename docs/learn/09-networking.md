@@ -2094,6 +2094,13 @@ by 2 and adds 1. The client builds this request from `(UInt64(2), UInt64(1))`.
 The document lists `factor` as a required path parameter and the offset
 as a required JSON request body.
 
+A DELETE can take no arguments for a literal path or bind several path
+values. For example, a method with
+parameters `shelf` and `title` can bind
+`@http.delete(path: r"/shelves/{shelf}/entries/{title}")`. Put captures
+in signature order. The client takes a pair, and the document lists
+both path parameters.
+
 OpenAPI describes the operations in a form that tools can read. The document
 gives the path parameter its inclusive bounds of 1 and 1000000. The JSON
 schemas use the names the codecs read and write. The request uses
@@ -2133,6 +2140,8 @@ For a record whose decoder accepts legacy field names, the input and
 output schemas differ. The exporter keeps those contracts separate.
 
 A method can return `Result[Plan, E]` when the service has a domain error.
+Use one `Result` layer for the domain failure. The descriptor rejects
+nested results because both layers would send the same kind of error.
 Give `E` a JSON codec and implement `http.DomainFailure` to choose its
 failure status. The server writes the domain error as
 `application/vnd.linea.domain-error+json`, and OpenAPI lists that media type

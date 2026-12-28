@@ -8,6 +8,12 @@ use http.Api
 trait Library {
     @http.get(path: r"/shelves/{shelf}/entries/{title}")
     fn entry(shelf: UInt64, title: Str) -> UInt64
+
+    @http.delete(path: r"/shelves/{shelf}/entries/{title}")
+    fn remove(shelf: UInt64, title: Str) -> http.NoContent
+
+    @http.delete(path: "/shelves/expired")
+    fn clear_expired() -> http.NoContent
 }
 
 struct Books {}
@@ -15,6 +21,16 @@ struct Books {}
 impl Library for Books {
     fn entry(shelf: UInt64, title: Str) -> UInt64 {
         shelf + title.length()
+    }
+
+    fn remove(shelf: UInt64, title: Str) -> http.NoContent {
+        let _ = borrow shelf
+        let _ = borrow title
+        http.NoContent {}
+    }
+
+    fn clear_expired() -> http.NoContent {
+        http.NoContent {}
     }
 }
 
@@ -40,9 +56,23 @@ fn main() -> UInt8 {
     if &match_entry.send(&router).unwrap().text().unwrap() != "12" || !http.expect_handler_error(&bad.send(&router), .BadRequest).is_ok() {
         return 4
     }
+    defer let removal = client.remove.target((UInt64(7), "a/b+c")).unwrap()
+    defer var deleting = exchange.request("DELETE", removal.view()).unwrap()
+    if removal.view() != target.view() || !http.expect_response(&deleting.send(&router), .NoContent).is_ok() {
+        return 9
+    }
+    defer let literal = client.clear_expired.target(()).unwrap()
+    defer var expired = exchange.request("DELETE", literal.view()).unwrap()
+    if literal.view() != "/shelves/expired" || !http.expect_response(&expired.send(&router), .NoContent).is_ok() {
+        return 11
+    }
     defer let spec = openapi.generate[LibraryDescribe](title: "Books", version: "1").unwrap()
     defer let bytes = spec.json().unwrap()
     defer let doc = json.parse(bytes.view()).unwrap()
+    let deleted = doc.get("paths").unwrap().get(r"/shelves/{shelf}/entries/{title}").unwrap().get("delete").unwrap()
+    if deleted.get("parameters").unwrap().elements().unwrap().length() != 2 || deleted.get("responses").unwrap().get("204").unwrap().get("content").is_some() {
+        return 10
+    }
     let fields = doc.get("paths").unwrap().get(r"/shelves/{shelf}/entries/{title}").unwrap().get("get").unwrap().get("parameters").unwrap()
     if fields.elements().unwrap().length() != 2 {
         return 5

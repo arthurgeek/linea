@@ -56,6 +56,10 @@ trait BadSuccess {
 }
 
 fn main() -> UInt8 {
+    let nested_result = http.bind_empty[Result[Result[UInt64, Refused], Refused]]("/nested-result")
+    if nested_result.descriptor().is_ok() {
+        return 14
+    }
     let nested = http.bind_empty[http.WithHeader[Result[UInt64, Refused], UInt64, http.Location]]("/failure")
     if nested.descriptor().is_ok() {
         return 12

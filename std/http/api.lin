@@ -23,12 +23,19 @@ pub struct NoContent {}
 pub trait ResponseStatus {
     fn default_status() -> SuccessCode where carries()
 
+    /// Only one layer can map domain failures onto the HTTP response.
+    fn has_domain_failure() -> Bool where carries()
+
     fn permits_success_header(name: Str) -> Bool where carries()
 
     fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] where carries()
 }
 
 default impl[T] ResponseStatus for T {
+    fn has_domain_failure() -> Bool {
+        false
+    }
+
     fn permits_success_header(_name: Str) -> Bool {
         true
     }
@@ -46,6 +53,10 @@ default impl[T] ResponseStatus for T {
 }
 
 impl ResponseStatus for NoContent {
+    fn has_domain_failure() -> Bool {
+        false
+    }
+
     fn permits_success_header(_name: Str) -> Bool {
         true
     }
@@ -64,6 +75,10 @@ impl ResponseStatus for NoContent {
 }
 
 impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
+    fn has_domain_failure() -> Bool {
+        true
+    }
+
     fn permits_success_header(_name: Str) -> Bool {
         false
     }
@@ -73,7 +88,7 @@ impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
     }
 
     fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
-        if !valid_failure_table[E](.None) {
+        if T.has_domain_failure() || !valid_failure_table[E](.None) {
             return .Err(.InvalidPattern)
         }
         T.success_status(declared)
@@ -1135,7 +1150,7 @@ impl[I, O] ClientMethod[I, O] {
     pub fn request(self: Self, origin: Origin, input: I, credential: Option[ScopedBearer] = .None) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
         let info = self.check_request()?
         defer let target = (self.reverse)(info, input)?
-        defer var request = ClientRequest.new(info.method.token(), "{origin}{target.view()}")?
+        defer var request = contract_request(info.method.token(), origin, target.view())?
         (self.build)(&request, info, input)?
         if info.protected != credential.is_some() {
             return .Err(.InvalidRequest)
@@ -1230,8 +1245,8 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                 )
             }
             method.require(method.parameter_count <= 8, "too many HTTP inputs", "use at most eight parameters in a packed signature")
-            method.require(method.parameter_count > 0 || method.has_annotation(get), "this operation needs one parameter", "supply a value or use an empty GET")
-            if method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
+            method.require(method.parameter_count > 0 || method.has_annotation([get, delete]), "this operation needs an argument", "supply a value or use an empty GET or DELETE")
+            if method.has_annotation(delete) || method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
                 if method.has_annotation([post, put, patch]) {
                     method.require(method.has_parameter_annotation(body), "a mixed operation needs a request body", "mark one parameter with @http.body")
                 }
@@ -1339,21 +1354,6 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                         }
                     }
                     method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
-                } else if method.has_annotation(delete) {
-                    method.require_text(
-                        method.annotation(delete, "path"),
-                        "a DELETE operation needs one path parameter matching its method argument",
-                        "use the parameter name for the complete captured segment",
-                        prefix: "/",
-                        alphabet: route_alphabet,
-                        forbid: " ",
-                        one_span: [r"{", r"}"],
-                        span_name: method.parameter_name,
-                        separated_by: "/",
-                        reject_suffixes: ["/.", "/.."],
-                        reject_parts: ["//", "/./", "/../", r"...}"],
-                    )
-                    method.require_unique(method.annotation(delete, "path"), "duplicate DELETE operation", "choose a distinct path", group: "delete", delimiters: [r"{", r"}"], preserve_suffix: "...")
                 } else if method.has_annotation(query) {
                     method.require_text(
                         method.annotation(query, "path"),
@@ -1689,6 +1689,19 @@ fn contract_origin(text: Str) -> Result[Origin, ClientError] where carries(.Ok: 
     .Ok(origin)
 }
 
+// Origin fields are public. A host containing a path or query can change
+// the target of the rendered URL, even if a credential uses the same fields.
+fn contract_request(method: Str, origin: Origin, target: Str) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    defer let request = ClientRequest.new(method, "{origin}{target}")?
+    let url = Url.parse(request.url()) else |_| {
+        return .Err(.InvalidRequest)
+    }
+    if url.origin() != origin {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(request)
+}
+
 fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink request: ClientRequest, max_bytes: UInt64) -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
     let response = &client.send(request) else |error| {
         return .Err(.Transport(error))
@@ -1816,7 +1829,7 @@ impl[A: Procedure] Get[A] where A.Input: ParamValue + ParamText + Equatable + Re
 
     pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
         defer let target = self.target(input)?
-        ClientRequest.new("GET", "{origin}{target.view()}")
+        contract_request("GET", origin, target.view())
     }
 
     pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {
@@ -1834,7 +1847,7 @@ impl[A: Procedure] Post[A] where A.Input: json_format.Encode, A.Output: json_for
     }
 
     pub fn request_at(self: Self, origin: Origin, input: A.Input) -> Result[ClientRequest[mem.SystemAllocator], ClientError] {
-        ClientRequest.new("POST", "{origin}{self.path}")?.with_json(input)
+        contract_request("POST", origin, self.path)?.with_json(input)
     }
 
     pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Str, input: A.Input, max_bytes: UInt64) -> Result[A.Output, OperationError] where carries(.Ok: client), carries(.Err: client) {

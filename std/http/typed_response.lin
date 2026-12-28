@@ -72,6 +72,10 @@ pub struct WithHeader[T, H, phantom Name: HeaderName] {
 }
 
 impl[T: ResponseStatus, H, Name: HeaderName] ResponseStatus for WithHeader[T, H, Name] {
+    fn has_domain_failure() -> Bool {
+        T.has_domain_failure()
+    }
+
     fn permits_success_header(name: Str) -> Bool {
         !name.equals_ascii_folded(Name.name()) && T.permits_success_header(name)
     }
