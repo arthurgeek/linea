@@ -104,11 +104,11 @@ module.exports = grammar({
     // Attributes precede ordinary visibility on types and trait declarations.
     attribute: $ => choice(seq('@', choice($._attribute_item, $.attribute_group)), $.site_annotation),
 
-    site_annotation: $ => seq(
+    site_annotation: $ => prec.right(seq(
       '@',
       field('namespace', $.identifier), '.', field('name', $.identifier),
       optional(seq('(', commaSep($.annotation_argument), ')')),
-    ),
+    )),
 
     annotation_argument: $ => choice(
       prec(1, seq(field('name', $.identifier), choice(':', '='), field('value', $._expression))),
@@ -119,7 +119,7 @@ module.exports = grammar({
 
     _attribute_item: $ => choice($.policy_attribute, $.derive_attribute),
 
-    annotation_attribute: $ => seq('annotation', '(', choice('field', 'method', 'component', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
+    annotation_attribute: $ => seq('annotation', '(', choice('field', 'method', 'parameter', 'component', 'product', 'sum', 'variant', 'both', seq('payload', ',', 'derive', ':', $.identifier)), ')'),
 
     policy_attribute: _ => choice('opaque', 'linear', 'copyable', 'carrier', 'unshareable', 'shareable'),
 
@@ -247,6 +247,7 @@ module.exports = grammar({
     ),
 
     parameter_list: $ => seq('(', commaSep($.parameter), ')'),
+    _signature_parameters: $ => seq('(', commaSep(seq(repeat($.site_annotation), $.parameter)), ')'),
 
     // A parameter is a name, or a label followed by a pattern that takes the
     // argument apart where the body begins: `entry (position, name)`. The
@@ -609,7 +610,7 @@ module.exports = grammar({
       'fn',
       field('name', $.identifier),
       optional($.type_parameters),
-      $.parameter_list,
+      alias($._signature_parameters, $.parameter_list),
       optional(seq('->', field('return_type', $._result_type))),
       optional($.where_clause),
       optional(';'),
@@ -621,7 +622,7 @@ module.exports = grammar({
       'fn',
       field('name', $.identifier),
       optional($.type_parameters),
-      $.parameter_list,
+      alias($._signature_parameters, $.parameter_list),
       optional(seq('->', field('return_type', $._result_type))),
       optional($.where_clause),
       field('body', $.block),

@@ -87,6 +87,9 @@ const SourceNameUses = struct {
             for (ast.declFields(declaration)) |field| {
                 try result.note(gpa, field.name, field.name);
                 try result.noteAnnotationArguments(gpa, ast, res, field.annotations);
+                if (field.signature != .none) for (ast.declParams(field.signature)) |parameter| {
+                    try result.noteAnnotationArguments(gpa, ast, res, parameter.annotations);
+                };
             }
             for (ast.declVariants(declaration)) |variant| {
                 try result.note(gpa, variant.name, variant.name);

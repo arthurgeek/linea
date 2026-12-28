@@ -447,6 +447,7 @@ pub const Param = struct {
     /// Last token of a projected signature parameter, before its default.
     /// The parser also knows where a callable's ownership clause ends.
     type_end: TokenId = .none,
+    annotations: AnnotationRange = .empty,
     convention: Convention,
     /// The constant a caller may omit the argument in favour of.
     /// `ExprId.none` for a parameter no call may skip.
@@ -661,6 +662,7 @@ pub const AnnotationTarget = enum {
     both,
     method,
     component,
+    parameter,
 
     pub fn permits(self: AnnotationTarget, site: AnnotationTarget) bool {
         return self == site or (self == .both and (site == .product or site == .field)) or

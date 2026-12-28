@@ -4078,6 +4078,15 @@ A schema may select `@annotation(method)` for a trait method or
 `@annotation(component)` for a field or method. An annotation on a method
 must be consumed by an applicable derive as for a field.
 
+A library can declare `@annotation(parameter)` for a trait method's
+parameters. Write the annotation before the parameter's passing convention
+and name. Inside `for parameter in method.parameters`, the selectors
+`parameter.has_annotation(marker)` and `parameter.annotation(marker, "key")`
+read the annotation on that parameter. The same target, argument and
+consumption checks apply as for method metadata. The parameter keeps its
+declared passing convention and the callable's type is independent of
+the annotation.
+
 A type-only sum loop iterates over `reflect.sum.cases` or
 `reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,
 outside any reflected case, component loop or construction recipe. Its

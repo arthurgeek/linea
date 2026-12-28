@@ -1178,7 +1178,7 @@ const Printer = struct {
         var next: usize = 0;
         for (self.ast.declAttributeGroups(d)) |group| {
             while (next < annotations.len and annotations[next].tokens.start.index() < group.at.index()) : (next += 1) {
-                try self.writeSiteAnnotation(annotations[next]);
+                try self.writeSiteAnnotation(annotations[next], .line);
             }
             try self.flushCommentsBefore(group.at);
             if (self.alreadyCopied(group.at)) continue;
@@ -1222,10 +1222,10 @@ const Printer = struct {
             }
             try self.endLine(group.tokens);
         }
-        while (next < annotations.len) : (next += 1) try self.writeSiteAnnotation(annotations[next]);
+        while (next < annotations.len) : (next += 1) try self.writeSiteAnnotation(annotations[next], .line);
     }
 
-    fn writeSiteAnnotation(self: *Printer, annotation: node.Annotation) Error!void {
+    fn writeSiteAnnotation(self: *Printer, annotation: node.Annotation, site: enum { line, parameter }) Error!void {
         try self.flushCommentsBefore(annotation.tokens.start);
         if (self.alreadyCopied(annotation.tokens.start)) return;
         if (self.notes.omit_site_metadata) {
@@ -1270,7 +1270,11 @@ const Printer = struct {
             }
             try self.closeList(list, args.len);
         }
-        try self.endLine(annotation.tokens);
+        if (site == .parameter) {
+            try self.write(" ");
+        } else {
+            try self.endLine(annotation.tokens);
+        }
     }
 
     /// The clause a derive item writes after its traits, which every trait
@@ -1462,7 +1466,7 @@ const Printer = struct {
             // A variant carries no expression, so nothing else flushes ahead
             // of it: without this a comment above one is written after it and
             // comes to describe the variant below.
-            for (self.ast.siteAnnotations(v.annotations)) |annotation| try self.writeSiteAnnotation(annotation);
+            for (self.ast.siteAnnotations(v.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .line);
             try self.flushCommentsBefore(v.name);
             if (self.alreadyCopied(v.name)) continue;
             try self.write(self.ast.tokenText(v.name));
@@ -1519,7 +1523,7 @@ const Printer = struct {
         } else false);
         const l = try self.openList(self.ast.declTokens(d), fields.len, "{", "}", " ", annotated);
         for (fields, 0..) |f, i| {
-            for (self.ast.siteAnnotations(f.annotations)) |annotation| try self.writeSiteAnnotation(annotation);
+            for (self.ast.siteAnnotations(f.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .line);
             // As for a variant: a field has no expression of its own, so this
             // is the only place a comment above it can be written first.
             try self.flushCommentsBefore(f.name);
@@ -2426,11 +2430,12 @@ const Printer = struct {
         const open = self.firstAt(after, .l_paren);
         const l = try self.openList(self.bracketRange(open), params.len, "(", ")", "", false);
         for (params, 0..) |p, i| {
-            try self.flushCommentsBefore(p.name);
-            if (self.alreadyCopied(p.name)) continue;
+            const start = if (p.annotations.len() != 0) self.ast.siteAnnotations(p.annotations)[0].tokens.start else p.name;
+            try self.flushCommentsBefore(start);
+            if (self.alreadyCopied(start)) continue;
             try self.writeParam(p, true);
             try self.afterElement(l, i + 1 == params.len, .{
-                .start = p.name,
+                .start = start,
                 .end = self.elementEnd(p.name),
             });
         }
@@ -2438,6 +2443,10 @@ const Printer = struct {
     }
 
     fn writeParam(self: *Printer, p: node.Param, require_annotation: bool) Error!void {
+        if (p.annotations.len() != 0) {
+            for (self.ast.siteAnnotations(p.annotations)) |annotation| try self.writeSiteAnnotation(annotation, .parameter);
+            try self.flushCommentsBefore(p.name);
+        }
         switch (p.convention) {
             // `read` is what a parameter has unless it says otherwise, so
             // a parameter that says nothing already reads that way. Whether
@@ -6260,6 +6269,17 @@ test "enum member annotations preserve conversion and display syntax" {
         \\    Allocation(@from mem.Oom),
         \\    @display("Bad {0}")
         \\    Invalid(UInt64),
+        \\}
+        \\
+    );
+}
+
+test "inline parameter annotations stay with their parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "trait Catalog{fn locate(@tags.label(text:\"id\") id:UInt64)->Str}\n",
+        \\trait Catalog {
+        \\    fn locate(@tags.label(text: "id") id: UInt64) -> Str
         \\}
         \\
     );

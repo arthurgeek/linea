@@ -70,3 +70,29 @@ template impl[T] Count[T] where reflect.target: trait, reflect.implementation: n
         Access.total(access)
     }
 }
+
+@annotation(parameter)
+pub fn label(text: Str) {
+    let _ = borrow text
+}
+
+pub trait Labels {
+    fn find_label(self: Self) -> Str
+}
+
+template impl Labels where reflect.target: trait, reflect.implementation: none {
+    fn find_label(self: Self) -> Str {
+        let _ = borrow self
+        var result: Str = ""
+        for method in reflect.product.components {
+            for parameter in method.parameters {
+                if parameter.has_annotation(label) {
+                    method.require_text(parameter.annotation(label, "text"), "bad label", "supply a name", minimum: 1)
+                    method.require_unique(parameter.annotation(label, "text"), "duplicate label", "choose distinct labels", group: "labels")
+                    result = parameter.annotation(label, "text")
+                }
+            }
+        }
+        result
+    }
+}

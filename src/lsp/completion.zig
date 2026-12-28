@@ -355,14 +355,23 @@ pub fn atOffset(
     if (insideText(ast, file, offset)) return &.{};
     const in = res.moduleOfFile(file);
     const annotation_owner = cursors.declarationAt(ast, file, offset);
-    if (annotation_owner != .none and (ast.declTag(annotation_owner) == .struct_ or ast.declTag(annotation_owner) == .enum_)) {
+    if (annotation_owner != .none and ast.declTag(annotation_owner) == .function) {
+        if (try annotationCompletions(gpa, program, res, .method, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
+        for (ast.declParams(annotation_owner)) |parameter| {
+            if (try annotationCompletions(gpa, program, res, .parameter, parameter.annotations, offset)) |items| return items;
+        }
+    }
+    if (annotation_owner != .none and (ast.declTag(annotation_owner) == .struct_ or ast.declTag(annotation_owner) == .enum_ or ast.declTag(annotation_owner) == .trait_)) {
         const target: node.AnnotationTarget = if (ast.declTag(annotation_owner) == .enum_) .sum else .product;
         if (try annotationCompletions(gpa, program, res, target, ast.declAnnotationRange(annotation_owner), offset)) |items| return items;
         for (ast.declVariants(annotation_owner)) |variant| {
             if (try annotationCompletions(gpa, program, res, .variant, variant.annotations, offset)) |items| return items;
         }
         for (ast.declFields(annotation_owner)) |field| {
-            if (try annotationCompletions(gpa, program, res, .field, field.annotations, offset)) |items| return items;
+            if (try annotationCompletions(gpa, program, res, if (field.signature == .none) .field else .method, field.annotations, offset)) |items| return items;
+            if (field.signature != .none) for (ast.declParams(field.signature)) |parameter| {
+                if (try annotationCompletions(gpa, program, res, .parameter, parameter.annotations, offset)) |items| return items;
+            };
         }
     }
     const attribute = attributeContext(ast, file, offset);
@@ -1100,6 +1109,8 @@ fn appendReflectionSelections(
         return true;
     }
     if (context.in_template and context.target_shape == .trait_ and context.parameter_binder) {
+        try appendReflectionItem(gpa, offered, "annotation", .Method);
+        try appendReflectionItem(gpa, offered, "has_annotation", .Method);
         try appendReflectionItem(gpa, offered, "convention", .Field);
         try appendReflectionItem(gpa, offered, "name", .Field);
         try appendReflectionItem(gpa, offered, "ordinal", .Field);
@@ -2752,6 +2763,8 @@ test "method parameter traversal exposes signature metadata" {
     try testing.expect(holds(parameters, "name"));
     try testing.expect(holds(parameters, "ordinal"));
     try testing.expect(holds(parameters, "convention"));
+    try testing.expect(holds(parameters, "annotation"));
+    try testing.expect(holds(parameters, "has_annotation"));
     try testing.expect(!holds(parameters, "of"));
     const type_at = std.mem.indexOf(u8, source, "parameter.Type").? + "parameter.".len;
     const type_labels = try offeredAt(gpa, source, type_at);
@@ -3777,6 +3790,38 @@ test "annotation completion uses the library signature and hides supplied names"
     defer free(gpa, items);
     try testing.expectEqual(@as(usize, 1), items.len);
     try testing.expectEqualStrings("active", items[0].label);
+}
+
+test "parameter annotation completion uses only schemas allowed on parameters" {
+    const gpa = testing.allocator;
+    const schema =
+        \\@annotation(parameter)
+        \\pub fn label(text: Str) { let _ = borrow text }
+        \\@annotation(method)
+        \\pub fn route(path: Str) { let _ = borrow path }
+    ;
+    const source =
+        \\import tags
+        \\trait Catalog {
+        \\    fn locate(@tags.label(text: "item") id: UInt64) -> UInt64
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "main.lin", .text = source },
+        .{ .path = "tags/tags.lin", .text = schema },
+    }, "main.lin");
+    defer checked.deinit();
+    const offset = std.mem.indexOf(u8, source, "tags.label").? + "tags.".len;
+    const items = try offeredIn(gpa, &checked, checked.program.primaryFile(), offset);
+    defer free(gpa, items);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings("label", items[0].label);
+    const argument = std.mem.indexOf(u8, source, "text:").?;
+    const keys = try offeredIn(gpa, &checked, checked.program.primaryFile(), argument);
+    defer free(gpa, keys);
+    try testing.expectEqual(@as(usize, 1), keys.len);
+    try testing.expectEqualStrings("text", keys[0].label);
 }
 
 test "transparent observation completion offers real referent fields" {

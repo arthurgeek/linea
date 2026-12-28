@@ -19314,7 +19314,12 @@ const Checker = struct {
             self.current = self.program.moduleOf(target);
             try self.checkAnnotationRange(self.ast.declAnnotationRange(target));
             for (self.ast.declVariants(target)) |variant| try self.checkAnnotationRange(variant.annotations);
-            for (self.ast.declFields(target)) |field| try self.checkAnnotationRange(field.annotations);
+            for (self.ast.declFields(target)) |field| {
+                try self.checkAnnotationRange(field.annotations);
+                if (field.signature != .none) for (self.ast.declParams(field.signature)) |parameter| {
+                    try self.checkAnnotationRange(parameter.annotations);
+                };
+            }
         }
     }
 

@@ -7546,6 +7546,27 @@ test "a root-relative import ring reuses loaded modules" {
     try testing.expectEqual(@as(u32, 3), got.modules);
 }
 
+test "parameter annotations require a permitted site and an active consumer" {
+    const schema: InMemoryFile = .{ .path = "app/tags/tags.lin", .text =
+        \\@annotation(parameter)
+        \\pub fn label(text: Str) { let _ = borrow text }
+        \\@annotation(method)
+        \\pub fn route(path: Str) { let _ = borrow path }
+    };
+    const cases = [_]struct { text: []const u8, code: Code }{
+        .{ .text = "fn find(@tags.label(\"name\") id: UInt64) -> UInt64", .code = .t_reflection },
+        .{ .text = "fn find(@tags.route(\"/x\") id: UInt64) -> UInt64", .code = .t_reflection },
+        .{ .text = "fn find(@tags.label(\"a\") @tags.label(\"b\") id: UInt64) -> UInt64", .code = .n_duplicate },
+        .{ .text = "proj at(inout self: Self, @tags.label(\"i\") i: UInt64) -> UInt64", .code = .s_params },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(testing.allocator, "import tags\ntrait Catalog {{ {s} }}\nfn main() -> UInt8 {{ 0 }}\n", .{case.text});
+        defer testing.allocator.free(source);
+        const checked = try checkModules(testing.allocator, &.{ .{ .path = "app/main.lin", .text = source }, schema });
+        try testing.expect(checked.has(case.code));
+    }
+}
+
 test "a generated implementation preserves a qualified derive bound" {
     const got = try checkModules(testing.allocator, &.{
         .{ .path = "app/main.lin", .text =

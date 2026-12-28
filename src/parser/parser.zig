@@ -2805,7 +2805,11 @@ const Parser = struct {
                 null;
 
             if (declared) |d| {
-                if (self.builder.decls.items(.tag)[d.index()] == .function and !at_test_name and (derived or annotation_end != annotation_start)) {
+                const params = self.builder.decls.items(.params)[d.index()];
+                const has_parameter_metadata = for (self.builder.params.items[params.start..params.end]) |parameter| {
+                    if (parameter.annotations.len() != 0) break true;
+                } else false;
+                if (self.builder.decls.items(.tag)[d.index()] == .function and !at_test_name and (derived or annotation_end != annotation_start or has_parameter_metadata)) {
                     const annotations: node.AnnotationRange = .{ .start = annotation_start, .end = annotation_end };
                     self.builder.decls.items(.annotations)[d.index()] = annotations;
                     const result = self.builder.decls.items(.returns)[d.index()];
@@ -3986,7 +3990,7 @@ const Parser = struct {
         _ = try self.expectName(.s_name, kind.wantsAName(), kind.needsAName());
 
         const type_params = try self.parseTypeParams(.admitted);
-        const params = try self.parseParams(.declaration);
+        const params = try self.parseParams(if (body_rule == .signature and kind == .function) .signature else .declaration);
 
         var returns: node.TypeRef = .{ .name = .none };
         var return_type: TokenId = .none;
@@ -5363,7 +5367,7 @@ const Parser = struct {
     /// What owns the list, which decides whether a parameter may take its
     /// argument apart: a pattern binds where a body begins, and a callable
     /// type has no body.
-    const ParamSite = enum { declaration, callable_type };
+    const ParamSite = enum { declaration, signature, callable_type };
 
     fn parseParams(self: *Parser, site: ParamSite) !node.ParamRange {
         return self.parseParameterRun(.parens, .required, site);
@@ -5410,6 +5414,11 @@ const Parser = struct {
                 }
             }
 
+            const annotation_start: u32 = @intCast(self.builder.annotations.items.len);
+            if (site == .signature) {
+                while (self.atSiteAnnotation()) try self.parseSiteAnnotation();
+            }
+            const annotation_end: u32 = @intCast(self.builder.annotations.items.len);
             const convention: node.Convention = if (self.cursor.eat(.keyword_inout) != null)
                 .inout
             else if (self.cursor.eat(.keyword_sink) != null)
@@ -5450,7 +5459,7 @@ const Parser = struct {
                     break :blk try self.builder.addLiteral(.caller_location, word, self.rangeFrom(word));
                 } else switch (site) {
                     .callable_type => try self.parseTypeExpression(),
-                    .declaration => try self.parseFull(),
+                    .declaration, .signature => try self.parseFull(),
                 };
                 if (convention == .inout) {
                     try self.reportAt(
@@ -5480,6 +5489,7 @@ const Parser = struct {
                 .pattern = pattern,
                 .argument = argument,
                 .type_end = type_end,
+                .annotations = if (annotation_start == annotation_end) .empty else .{ .start = annotation_start, .end = annotation_end },
                 .written = written,
                 .convention = convention,
                 .default = default,
@@ -5529,7 +5539,7 @@ const Parser = struct {
     /// every pattern: a capitalised name opens a struct or newtype pattern.
     fn parseParameterHead(self: *Parser, delimiter: ParamDelimiter, site: ParamSite) !ParamHead {
         const at = self.cursor.current();
-        if (delimiter == .parens and site == .declaration and self.atCapitalisedLabel()) {
+        if (delimiter == .parens and site != .callable_type and self.atCapitalisedLabel()) {
             // `Entry (a, b)`: a newtype pattern is written against its
             // bracket, so a capitalised name set apart from one is a label in
             // a type's case. Read as the label it stands for, which [N-Case]

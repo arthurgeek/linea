@@ -4527,7 +4527,7 @@ fn resolveInternal(
                         r.record_written_expr = true;
                         defer r.record_written_expr = previous;
                         for (ast.declFields(d)) |field| {
-                            if (attached and field.signature != .none) {
+                            if (field.signature != .none) {
                                 // Projection copies parameter types as well as results.
                                 // Resolve their qualifiers before the import planner runs.
                                 r.trait_scope = d;
@@ -4536,7 +4536,10 @@ fn resolveInternal(
                                     r.trait_scope = .none;
                                     r.generic = d;
                                 }
-                                for (ast.declParams(field.signature)) |parameter| try r.useRef(parameter.written);
+                                for (ast.declParams(field.signature)) |parameter| {
+                                    if (attached) try r.useRef(parameter.written);
+                                    try r.resolveAnnotationValues(parameter.annotations, .parameter);
+                                }
                             }
                             try r.useRef(field.written);
                             if (field.default_value != .none) try r.expr(field.default_value);
@@ -11754,6 +11757,9 @@ const Resolver = struct {
         for (self.ast.declVariants(target)) |variant| if (variant.annotations.len() != 0) return true;
         for (self.ast.declFields(target)) |field| {
             if (field.default_value != .none or field.annotations.len() != 0) return true;
+            if (field.signature != .none) for (self.ast.declParams(field.signature)) |parameter| {
+                if (parameter.annotations.len() != 0) return true;
+            };
         }
         return false;
     }
@@ -11796,6 +11802,9 @@ const Resolver = struct {
         for (self.ast.declVariants(target)) |variant| try self.reportUnconsumedAnnotations(variant.annotations, consumer);
         for (self.ast.declFields(target)) |field| {
             try self.reportUnconsumedAnnotations(field.annotations, consumer);
+            if (field.signature != .none) for (self.ast.declParams(field.signature)) |parameter| {
+                try self.reportUnconsumedAnnotations(parameter.annotations, consumer);
+            };
             if (field.default_value != .none and !consumer.defaults.contains(field.default_value)) {
                 try self.sink.addError(.t_reflection, self.ast.fileOfExpr(field.default_value), self.ast.exprSpan(field.default_value), "derive a structural trait that consumes the field default", "field defaults currently supply derive metadata, not implicit initialization");
             }
@@ -12294,6 +12303,7 @@ const Resolver = struct {
                 const inputs = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs);
                 var needs_component_types = has_projection;
                 var all_parameters = has_projection;
+                var parameter_metadata = false;
                 var parameter_indices: std.AutoHashMapUnmanaged(u32, void) = .empty;
                 defer parameter_indices.deinit(self.gpa);
                 var needs_component_shapes = false;
@@ -12313,6 +12323,7 @@ const Resolver = struct {
                         }
                     }
                     for (reflected_member.metadata) |metadata| {
+                        if (metadata.parameter_site) parameter_metadata = true;
                         if (metadata.kind == .product_exclude_bounds and target_tag == .struct_) {
                             const fields = self.ast.declFields(target);
                             if (excluded.len == 0) {
@@ -12428,7 +12439,7 @@ const Resolver = struct {
                 });
                 var metadata_ids: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
                 defer metadata_ids.deinit(self.gpa);
-                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, &metadata_ids);
+                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, inputs, &metadata_ids);
                 const metadata_order = try self.gpa.alloc(ExprId, metadata_ids.count());
                 defer self.gpa.free(metadata_order);
                 var metadata_iterator = metadata_ids.keyIterator();
@@ -12980,7 +12991,7 @@ const Resolver = struct {
                     continue;
                 }
                 try text.appendSlice(self.gpa, "}\n");
-                if (needs_parameters and !has_projection and imports.items.len != 0) {
+                if ((parameter_metadata or (needs_parameters and !has_projection)) and imports.items.len != 0) {
                     try self.pruneSignatureImports(text.items, &imports);
                 }
                 const owned_text = try text.toOwnedSlice(self.gpa);
@@ -15839,6 +15850,8 @@ const Resolver = struct {
         const name = self.ast.tokenText(self.ast.exprMain(call.callee));
         const sum = context.target_shape == .enum_ and self.isReflectionField(receiver, "sum");
         const product = self.isReflectionField(receiver, "product") or sum;
+        const parameter = context.active_loop != null and context.active_loop.?.kind == .method_parameters and
+            self.ast.exprTag(receiver) == .name_ref and self.isReflectedComponentName(self.ast.exprMain(receiver));
         const component = if (context.active_loop) |loop|
             self.ast.exprTag(receiver) == .name_ref and
                 (if (loop.kind == .method_parameters)
@@ -15847,7 +15860,8 @@ const Resolver = struct {
                     self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_))
         else
             false;
-        if (!product and !component) return false;
+        if (parameter and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation")) return false;
+        if (!product and !component and !parameter) return false;
         if ((component or product) and std.mem.eql(u8, name, "projected")) {
             if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
                 self.ast.exprTag(call.args[0]) != .name_ref or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none)
@@ -16060,6 +16074,7 @@ const Resolver = struct {
                 return true;
             }
             check.annotation = descriptors[0].annotation;
+            check.parameter_site = descriptors[0].parameter_site;
             check.uniqueness.transform = descriptors[0].kind;
             if (check.uniqueness.element != null and descriptors[0].kind != .component_annotation) {
                 try self.reportReflection(call.args[0], "select an annotation argument with tuple elements", "a tuple projection needs a value selector");
@@ -16209,6 +16224,7 @@ const Resolver = struct {
                 return true;
             }
             check.annotation = descriptors[0].annotation;
+            check.parameter_site = descriptors[0].parameter_site;
             try context.metadata.append(self.gpa, check);
             return true;
         }
@@ -16239,6 +16255,7 @@ const Resolver = struct {
             }
             var anchor: reflection.AnnotationSelector = .{};
             var anchor_default = false;
+            var parameter_site = false;
             if (call.args.len == 4) {
                 try self.expr(call.args[3]);
                 const descriptors = context.metadata.items[end..];
@@ -16247,6 +16264,7 @@ const Resolver = struct {
                     return true;
                 }
                 anchor = descriptors[0].annotation;
+                parameter_site = descriptors[0].parameter_site;
                 anchor_default = descriptors[0].kind == .component_default;
             }
             try context.metadata.append(self.gpa, .{
@@ -16254,6 +16272,7 @@ const Resolver = struct {
                 .kind = .component_requirement,
                 .product = product,
                 .annotation = anchor,
+                .parameter_site = parameter_site,
                 .anchor_default = anchor_default,
                 .requirement_start = start,
                 .requirement_end = end,
@@ -16293,12 +16312,12 @@ const Resolver = struct {
                 return true;
             } else .none;
         }
-        if (component) {
+        if (component or parameter) {
             context.component_receiver = true;
             defer context.component_receiver = false;
             try self.expr(receiver);
         }
-        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector });
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter });
         return true;
     }
 

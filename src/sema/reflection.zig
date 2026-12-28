@@ -135,6 +135,7 @@ pub const MetadataPlan = struct {
     kind: Kind,
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
+    parameter_site: bool = false,
     type_head: DeclId = .none,
     signature_only: bool = false,
     uniqueness: struct {
@@ -322,6 +323,7 @@ pub fn collectMetadataExpressions(
     annotation_ids: *const AnnotationIds,
     target: DeclId,
     members: []const ReflectionMemberPlan,
+    inputs: bool,
     out: *std.AutoHashMapUnmanaged(ExprId, void),
 ) std.mem.Allocator.Error!void {
     for (members) |member| for (member.metadata) |metadata| {
@@ -333,6 +335,14 @@ pub fn collectMetadataExpressions(
             .component_default, .component_annotation => {
                 if (ast.declTag(target) != .struct_ and ast.declTag(target) != .trait_) continue;
                 for (ast.declFields(target)) |field| {
+                    if (metadata.parameter_site) {
+                        if (field.signature == .none) continue;
+                        for (signatureParameters(ast, field.signature, inputs)) |parameter| {
+                            const value = annotationValue(ast, annotation_ids, parameter.annotations, metadata.annotation);
+                            if (value != .none) try out.put(gpa, value, {});
+                        }
+                        continue;
+                    }
                     const value = if (metadata.kind == .component_default) field.default_value else annotationValue(ast, annotation_ids, field.annotations, metadata.annotation);
                     if (value != .none) try out.put(gpa, value, {});
                 }
@@ -1423,6 +1433,19 @@ const Renderer = struct {
         return value;
     }
 
+    fn annotationParameter(self: *const Renderer, state: RenderState) RenderError!node.Param {
+        const field = try self.componentField(state);
+        const index = state.parameter orelse return error.UnsupportedReflectionTarget;
+        const params = signatureParameters(self.ast, field.signature, self.inputs);
+        if (index >= params.len) return error.UnsupportedReflectionTarget;
+        return params[index];
+    }
+
+    fn annotationSite(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!node.AnnotationRange {
+        if (plan.parameter_site) return (try self.annotationParameter(state)).annotations;
+        return (try self.componentField(state)).annotations;
+    }
+
     fn parameterText(self: *const Renderer, state: RenderState, kind: MetadataPlan.Kind) RenderError![]const u8 {
         const signature = (try self.componentField(state)).signature;
         const params = signatureParameters(self.ast, signature, self.inputs);
@@ -1681,12 +1704,12 @@ const Renderer = struct {
     }
 
     fn requireText(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
-        const range = if (plan.product) self.ast.declAnnotationRange(self.target) else (try self.componentField(state)).annotations;
+        const range = if (plan.product) self.ast.declAnnotationRange(self.target) else try self.annotationSite(plan, state);
         const value = try self.observe(range, plan.annotation, true);
         if (value == .none) {
             const args = self.ast.call(plan.expression).args;
             self.rejection.* = .{
-                .field = if (plan.product) self.ast.declName(self.target) else (try self.componentField(state)).name,
+                .field = if (plan.product) self.ast.declName(self.target) else if (plan.parameter_site) (try self.annotationParameter(state)).name else (try self.componentField(state)).name,
                 .message = args[1],
                 .label = args[2],
             };
@@ -1718,7 +1741,7 @@ const Renderer = struct {
         else if (plan.uniqueness.transform == .component_annotation_name)
             try self.observeName(field.annotations, plan.annotation)
         else
-            try self.observe(field.annotations, plan.annotation, true);
+            try self.observe(try self.annotationSite(plan, state), plan.annotation, true);
         if (value == .none and plan.annotation.declaration != .none) return error.MissingAnnotationValue;
         const values = if (value != .none and self.ast.exprTag(value) == .array_literal) self.ast.call(value).args else &[_]ExprId{value};
         for (values) |entry| {
@@ -1979,7 +2002,7 @@ const Renderer = struct {
                     std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
             },
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
-            .component_has_annotation => @intFromBool(try self.hasAnnotation(plan, (try self.componentField(state)).annotations)),
+            .component_has_annotation => @intFromBool(try self.hasAnnotation(plan, try self.annotationSite(plan, state))),
             .component_annotation_count => count: {
                 const range = (try self.componentField(state)).annotations;
                 _ = try self.observe(range, plan.annotation, true);
@@ -2062,8 +2085,8 @@ const Renderer = struct {
                 const descriptors = self.plan.metadata[plan.requirement_start..plan.requirement_end];
                 if (try self.evaluate(args[0], descriptors, state) == 0) {
                     const field = if (plan.product) null else try self.componentField(state);
-                    const range = if (field) |f| f.annotations else self.ast.declAnnotationRange(self.target);
-                    const anchor = if (field) |f| f.name else if (state.case != null and self.ast.declTag(self.target) == .enum_)
+                    const range = if (field != null) try self.annotationSite(plan, state) else self.ast.declAnnotationRange(self.target);
+                    const anchor = if (plan.parameter_site) (try self.annotationParameter(state)).name else if (field) |f| f.name else if (state.case != null and self.ast.declTag(self.target) == .enum_)
                         self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].name
                     else
                         self.ast.declName(self.target);
@@ -2079,7 +2102,7 @@ const Renderer = struct {
                 try self.append("{}");
             },
             .component_default => try self.copiedMetadataExpression(try self.selectedValue(state, plan.annotation), state),
-            .component_annotation => try self.copiedMetadataExpression(try self.observe((try self.componentField(state)).annotations, plan.annotation, true), state),
+            .component_annotation => try self.copiedMetadataExpression(try self.observe(try self.annotationSite(plan, state), plan.annotation, true), state),
             .component_annotation_name => {
                 const value = try self.observeName((try self.componentField(state)).annotations, plan.annotation);
                 if (value == .none) return error.MissingAnnotationValue;

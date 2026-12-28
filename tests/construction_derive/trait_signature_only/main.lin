@@ -3,6 +3,7 @@ import types as domain
 
 use provider.Count
 use provider.Inspect
+use provider.Labels
 
 @derive(provider.Count[UInt64])
 trait Search {
@@ -46,7 +47,17 @@ trait Selective {
     fn find(id: UInt64, text: domain.ResultText) -> UInt64
 }
 
+@derive(provider.Labels)
+trait Marked {
+    fn locate(id: UInt64, @provider.label(text: "note") value: Str) -> UInt64
+}
+
 fn main() -> UInt8 {
+    let marked: MarkedLabels = .{}
+    let label = marked.find_label()
+    if label != "note" {
+        return 4
+    }
     let selected: SelectiveFirstParameter = .{}
     if selected.count_first() != 1 {
         return 3

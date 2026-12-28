@@ -282,6 +282,7 @@ fn dumpDecl(
     }
 
     for (ast.declParams(id)) |p| {
+        for (ast.siteAnnotations(p.annotations)) |annotation| try dumpAnnotation(w, ast, offsets, annotation, depth + 1);
         try indent(w, depth + 1);
         try w.print("param {s} \"{s}\" : ", .{
             @tagName(p.convention),
