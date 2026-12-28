@@ -13388,6 +13388,9 @@ fn checkCompletionOffers(
     typing: *const Typing,
     dots: *u32,
 ) !void {
+    // Walk only authored cursor positions. The resolver and checker may
+    // answer with a generated companion or a member in the resumed library's
+    // expansion, so their declaration and variant IDs belong to expanded.
     const ast = &program.ast;
 
     var functions: std.ArrayList(node_mod.DeclId) = .empty;
@@ -13548,7 +13551,7 @@ fn checkCompletionOffers(
         {
             try resolve_mod.selectableUnder(
                 gpa,
-                ast,
+                expanded,
                 program,
                 res,
                 res.moduleOfFile(file),
@@ -13574,7 +13577,7 @@ fn checkCompletionOffers(
                     const name = lsp_completion.nameOf(expanded, res, m) orelse continue;
                     try reachable.put(gpa, name, {});
                 },
-                .variant => |v| try (if (representation_sealed) &sealed else &reachable).put(gpa, ast.tokenText(v), {}),
+                .variant => |v| try (if (representation_sealed) &sealed else &reachable).put(gpa, expanded.tokenText(v), {}),
             };
 
             const integer_namespace = if (res.builtinOf(qualifier)) |primitive|
@@ -13595,13 +13598,13 @@ fn checkCompletionOffers(
             if (res.kindOf(qualifier) != .trait) {
                 var through: std.ArrayList(typecheck_mod.Applicable) = .empty;
                 defer through.deinit(gpa);
-                const reach = typecheck_mod.reachIn(ast, program, res, typing, res.moduleOfFile(file), functions.items[holder]);
+                const reach = typecheck_mod.reachIn(expanded, program, res, typing, res.moduleOfFile(file), functions.items[holder]);
                 try reach.namespaced(gpa, typing.exprType(receiver), null, true, &through, null);
-                try typecheck_mod.keepReached(gpa, ast, &through);
+                try typecheck_mod.keepReached(gpa, expanded, &through);
                 for (through.items) |a| {
                     // A conversion nothing converts from settles on no result.
                     if (!try reach.settlesSomewhere(gpa, typing.exprType(receiver), a)) continue;
-                    try reachable.put(gpa, ast.tokenText(ast.declName(a.sig)), {});
+                    try reachable.put(gpa, expanded.tokenText(expanded.declName(a.sig)), {});
                 }
             }
             try checkNamespaceOffers(gpa, failures, display_path, ast.tokenText(ast.exprMain(receiver)), &reachable, offered);
@@ -13685,6 +13688,49 @@ fn checkNamespaceOffers(
         });
         break;
     }
+}
+
+test "slow: completion oracle reads imported variants and generated companions after resumption" {
+    try slow_tests.skipUnlessRun();
+    const prefix = try loader.CheckedLibrary.initFor(testing.allocator, &.{"std/http"});
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const files = &.{InMemoryFile{
+        .path = "main.lin",
+        .text =
+        \\import std.http
+        \\use http.Contract
+        \\@derive(http.Contract)
+        \\trait Catalog {
+        \\    @http.get(path: "/health")
+        \\    fn health() -> Bool
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let _method = http.Method.Get
+        \\    let _status = http.Status.Ok
+        \\    let _catalog = CatalogContract.contract()
+        \\    0
+        \\}
+        ,
+    }};
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    var sink = Sink.init(gpa);
+    const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", files, .program, .borrow);
+    try table.buildMaps(gpa);
+    var checked = try prefix.checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer checked.deinit(gpa);
+    try testing.expect(checked.reused_library);
+    try testing.expect(!sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var dots: u32 = 0;
+    try checkCompletionOffers(gpa, &failures, &properties, &passed_over, "main.lin", &program, &checked.expanded.ast, &checked.res, &checked.typing, &dots);
+    try testing.expectEqual(@as(u32, 5), dots);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
 }
 
 test "integer property completion oracle checks intrinsic and declared namespaces" {

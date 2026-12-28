@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2276 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2285 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -512,6 +512,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.a body shorter than its length is malformed
   ok    http.a body that is not json answers 400
   ok    http.a body that is not utf8 answers 400
+  ok    http.a borrowed asset does not consume an asset-sized request arena
   ok    http.a bound address that cannot be read closes the listener
   ok    http.a bytes response holds its body as built
   ok    http.a cgi error displays its cause
@@ -541,6 +542,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.a decode error answers by whose mistake it is
   ok    http.a decoded path is encoded again into the target
   ok    http.a derived params reads each field by its name
+  ok    http.a documentation conflict publishes none of the new routes
   ok    http.a failed encoding answers 500
   ok    http.a failed flush answers 500
   ok    http.a failed listener close ends serving with close
@@ -749,6 +751,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.adding a header keeps earlier values
   ok    http.ambiguous framing is rejected before the body size
   ok    http.an IPv6 host is refused as an address the client cannot reach
+  ok    http.an allocation refusal never exposes part of a documentation set
   ok    http.an announced server answers the connection queued for it
   ok    http.an arena below the metadata requirement is refused before serving
   ok    http.an arena too small for the limits is refused
@@ -790,6 +793,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.body adapters serialize independent typed results
   ok    http.bodyless statuses are recognised
   ok    http.bodyless statuses emit no content type and no body
+  ok    http.bounded operation patterns reject repeated and excess captures
   ok    http.buffers in an arena last for any number of requests
   ok    http.bulk path construction avoids rebuilding each prefix
   ok    http.canonical query appends reuse the stored target
@@ -806,11 +810,13 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.cross site use requires secure
   ok    http.decoding appends the bytes escapes spell
   ok    http.discarding a response closes its connection
+  ok    http.documentation paths stay on the original origin and retain their segments
   ok    http.each accept retry is observed with its pause
   ok    http.each allocation failure covers every acquisition from the parent
   ok    http.each allocation failure covers every buffer identifying grows
   ok    http.each allocation failure covers every table a route grows
   ok    http.each allocation refusal during adapter route registration releases the transform once
+  ok    http.each derived route prefix admits the same method in the router
   ok    http.each limit answers its status at one past the bound
   ok    http.each request gets a time ordered uuid
   ok    http.each task routes path parameters through its own router
@@ -1691,6 +1697,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    num.fixed array map accepts the same scalar body with a SIMD request
   ok    num.fixed array map preserves shape order and source values
   ok    num.fixed empty array map does not invoke its body
+  ok    openapi.YAML escapes non-printable scalars in keys and values
+  ok    openapi.YAML keeps numeric keys, empty containers and Unicode line separators
+  ok    openapi.exporter.the export command preserves the document failure
   ok    option.a mutable and_then calls its transform only for some
   ok    option.a mutable fallback runs only for none
   ok    option.a mutable map calls its transform only for some
@@ -2281,4 +2290,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2242 passed, 0 failed
+  non-GPU: 2251 passed, 0 failed

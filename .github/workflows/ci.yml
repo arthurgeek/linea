@@ -457,10 +457,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.optimised-unit == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # On PR #219 the ReleaseSafe unit tests took about 47 minutes including
-    # compilation. The guide and library tests took about 22 minutes more.
-    # The example walk runs in `check`, which has time for it in the same run.
-    timeout-minutes: 75
+    # On PR #264 the ReleaseSafe unit tests and guide took 58 minutes
+    # before the library tests began. A cold build also needs time for
+    # the Debug compiler and the full standard library test executable.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 

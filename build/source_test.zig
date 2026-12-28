@@ -281,7 +281,7 @@ test "CI runs the unit tests named slow in a lane every pull request requires" {
         \\        run: nix develop --command zig build example-tests -Dwalkers=${{ github.event_name == 'push' && 1 || 2 }}
     , try stepText(check, "The examples' own tests pass"));
     try expectPrunesCheckedLibraries(unit);
-    try testing.expectEqualStrings("timeout-minutes: 75", try onlyLineWith(unit, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(unit, "timeout-minutes:"));
 }
 
 test "CI runs the optimised corpus and the soundness property in lanes every pull request requires" {
