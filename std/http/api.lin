@@ -53,12 +53,15 @@ impl ResponseStatus for NoContent {
     }
 }
 
-impl[T: ResponseStatus, E] ResponseStatus for Result[T, E] {
+impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
     fn default_status() -> SuccessCode {
         T.default_status()
     }
 
     fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
+        if !valid_failure_table[E](.None) {
+            return .Err(.InvalidPattern)
+        }
         T.success_status(declared)
     }
 }
@@ -140,12 +143,12 @@ default impl[E: DomainFailure] FailureMapping for E {
 }
 
 /// Reject malformed tables consistently on both sides of the connection.
-fn declared_failure[E: FailureMapping](status: Status) -> Bool {
+fn valid_failure_table[E: FailureMapping](status: Option[Status]) -> Bool {
     var seen: [Bool; 200] = mem.filled(false)
-    var found = false
+    var found = status.is_none()
     for index in UInt64(0)..200 {
         let mapping = E.case_at(index) else {
-            return found
+            return index != 0 && found
         }
         let mapped = mapping.code.as_status()
         let offset = UInt64(mapped.code()) - 400
@@ -153,7 +156,7 @@ fn declared_failure[E: FailureMapping](status: Status) -> Bool {
             return false
         }
         seen[offset] = true
-        if mapped == status {
+        if status == .Some(mapped) {
             found = true
         }
     }
@@ -199,7 +202,7 @@ impl[T: ApiResponse, E: FailureMapping + json_format.Encode] ApiResponse for Res
                 let status = failure_status(failure) else {
                     return .Err(Error.new(.InternalServerError))
                 }
-                if !declared_failure[E](status) {
+                if !valid_failure_table[E](.Some(copy(status))) {
                     return .Err(Error.new(.InternalServerError))
                 }
                 var response = json(request, failure)?.with_status(status)
@@ -609,6 +612,27 @@ impl ClientResult for NoContent {
     }
 }
 
+fn media_parameter(value: Str) -> Bool {
+    if is_token(value) {
+        return true
+    }
+    if !value.starts_with("\"") {
+        return false
+    }
+    var offset = UInt64(1)
+    while offset < value.length() {
+        let byte = value.byte(offset).unwrap()
+        if byte == ascii_quote {
+            return offset + 1 == value.length()
+        }
+        if byte == ascii_backslash {
+            offset += 1
+        }
+        offset += 1
+    }
+    false
+}
+
 // A domain marker must be an actual media type. The general request
 // extractor intentionally ignores parameters, so validate their shape here.
 fn domain_media_type(value: Str) -> Bool {
@@ -627,8 +651,7 @@ fn domain_media_type(value: Str) -> Bool {
         let (name, argument) = part.split_once("=") else {
             return false
         }
-        let quoted = argument.length() >= 2 && argument.starts_with("\"") && argument.ends_with("\"")
-        if !is_token(name) || (!is_token(argument) && !quoted) {
+        if !is_token(name) || !media_parameter(argument) {
             return false
         }
         start = end + 1
@@ -654,7 +677,7 @@ impl[T: ClientResult, E: FailureMapping + json_format.Decode[mem.SystemAllocator
 
     fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
         let status = response.status()
-        if status.code() >= 400 && is_domain_failure(response.headers()) && declared_failure[E](status) {
+        if status.code() >= 400 && is_domain_failure(response.headers()) && valid_failure_table[E](.Some(copy(status))) {
             defer let failure = &client.read_json[E](response, max_bytes) else |reason| {
                 return .Err(.Response(reason))
             }

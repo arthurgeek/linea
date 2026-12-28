@@ -19,6 +19,19 @@ fn stateless(key: UInt64, value: UInt64) -> UInt64 {
     key + value
 }
 
+@derive(http.FailureMapping)
+enum Ambiguous {
+    First,
+    Second,
+}
+
+impl http.FailureStatuses for Ambiguous {
+    fn status_at(index: UInt64) -> http.FailureCode {
+        let _ = borrow index
+        http.FailureCode(400)
+    }
+}
+
 struct InvalidResponse {}
 
 impl openapi.ResponseSchema for InvalidResponse {
@@ -35,6 +48,10 @@ trait BadSuccess {
 }
 
 fn main() -> UInt8 {
+    let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
+    if ambiguous.descriptor().is_ok() {
+        return 11
+    }
     let invalid: BadSuccessContract = http.Contract.contract()
     if invalid.remove.descriptor().is_ok() {
         return 8

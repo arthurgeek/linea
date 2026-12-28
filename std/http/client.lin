@@ -1001,12 +1001,14 @@ test "only one matching response media type identifies a domain failure" {
         "HTTP/1.1 400 Bad Request\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\nContent-Type:\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\nContent-Type: malformed\r\n\r\n",
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/vnd.linea.domain-error+json; note=\"a\"junk\"b\"\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/vnd.linea.domain-error+json; broken\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/vnd.linea.domain-error+json\r\nContent-Type: application/vnd.linea.domain-error+json\r\n\r\n",
     ] {
         testing.assert(!has_domain_media(head), "invalid domain media type")?
     }
     for head in [
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/vnd.linea.domain-error+json; note=\"a;\\\"b\"\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/vnd.linea.domain-error+json; charset=utf-8\r\n\r\n",
         "HTTP/1.1 400 Bad Request\r\ncontent-type: APPLICATION/VND.LINEA.DOMAIN-ERROR+JSON\r\n\r\n",
     ] {
