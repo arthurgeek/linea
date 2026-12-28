@@ -2033,6 +2033,36 @@ for `.None`. The server reports 400 for a missing or invalid edition.
 OpenAPI lists the sources as `header` and `cookie` and marks only the
 edition and path values as required.
 
+For a mixed operation, bind each argument where it is declared.
+The following method comes from the inventory contract. Its two path
+captures use the names of the unannotated arguments.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+    @http.patch(path: r"/warehouses/{warehouse}/products/{sku}")
+    fn update(
+        warehouse: UInt64,
+        sku: Str,
+        @http.query_param(name: "notify") notify: Bool,
+        @http.header(name: "X-Request-ID") request_id: Str,
+        @http.cookie(name: "theme") theme: Option[Str],
+        @http.body changes: Change,
+    ) -> UInt64
+```
+
+The client takes the arguments as a tuple in declaration order. With
+warehouse 3, SKU `a/b` and notifications enabled, its reverse target is
+`/warehouses/3/products/a%2Fb?notify=true`. The request also carries the
+request ID, the optional cookie and the JSON body. The router decodes
+each input before calling the method. The same bindings determine the
+parameter names, required flags and schemas in OpenAPI.
+
+A repeated query value uses `@http.repeated(name: "tag")` on a vector.
+The client writes one query pair per item. The router preserves the order
+of the values, gives an empty vector when the name is absent, and rejects
+the request if any item fails to decode. A single-value parameter rejects
+duplicate pairs.
+
 For a POST, PUT or PATCH with two arguments, the first matches the
 captured path segment and the second is the JSON body. In the meter
 example, `PATCH /scale/2` with the JSON number `1` multiplies the total
@@ -2052,8 +2082,10 @@ protected method. The document lists `bearerAuth` under
 `components.securitySchemes` and references it in those operations.
 Authentication still belongs to the service or its middleware.
 
-If two operations return the same record, the exported document can write
-its schema once in `components.schemas` and link to it with `$ref`.
+The document writes named record schemas in `components.schemas` and
+links to them with `$ref`. The component name uses the type's qualified
+name, its type arguments and the direction. For example, `Plan.Output`
+identifies the response even if a field's documentation changes.
 For a record whose decoder accepts legacy field names, the input and
 output schemas differ. The exporter keeps those contracts separate.
 

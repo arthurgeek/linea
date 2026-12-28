@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.get(path: r"/items/{id}")
+    fn item(id: UInt64, @http.query_param(name: "page") page: UInt64, extra: UInt64) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

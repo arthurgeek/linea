@@ -8,6 +8,9 @@ struct Counter {
 
 @derive(http.StatefulApi[Counter], openapi.Describe)
 trait Meter {
+    @http.patch(path: r"/meters/{key}")
+    fn accumulate(inout state: Counter, @http.body amount: UInt64, key: UInt64, @http.query_param(name: "factor") factor: UInt64) -> UInt64
+
     @http.get(path: "/total")
     fn total(inout state: Counter) -> UInt64
 
@@ -33,6 +36,11 @@ trait Meter {
 struct Counting {}
 
 impl Meter for Counting {
+    fn accumulate(inout state: Counter, amount: UInt64, key: UInt64, factor: UInt64) -> UInt64 {
+        state.total += amount * factor + key
+        state.total
+    }
+
     fn total(inout state: Counter) -> UInt64 {
         state.total
     }
@@ -92,6 +100,18 @@ fn main() -> UInt8 {
     defer var combined = exchange.request("GET", "/adjusted/2/3").unwrap()
     if &combined.send_to(&router, &counter).unwrap().text().unwrap() != "25" {
         return 6
+    }
+    defer let target = client.accumulate.target((UInt64(2), UInt64(7), UInt64(3))).unwrap()
+    if target.view() != "/meters/7?factor=3" {
+        return 7
+    }
+    defer var invalid = exchange.request("PATCH", "/meters/7?factor=bad", body: "2", content_type: "application/json").unwrap()
+    if !http.expect_handler_error(&invalid.send_to(&router, &counter), .BadRequest).is_ok() || counter.total != 11 {
+        return 8
+    }
+    defer var good = exchange.request("PATCH", target.view(), body: "2", content_type: "application/json").unwrap()
+    if &good.send_to(&router, &counter).unwrap().text().unwrap() != "24" || counter.total != 24 {
+        return 9
     }
     defer let spec = openapi.generate[MeterDescribe](title: "Meter", version: "1").unwrap()
     defer let body = spec.json().unwrap()

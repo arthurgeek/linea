@@ -76,16 +76,17 @@ pub let route_prefixes: [Str; 8] = ["/", "GET /", "HEAD /", "POST /", "PUT /", "
 // Every segment of the path is a literal holding no brace, `{name}` or
 // `{name...}`, and only the last may be `{name...}`. Only the last segment
 // may be empty, which a path ending in `/` makes. No name is repeated; the
-// ordinary router checks names in a map. A bounded operation needs only
-// the first name and a flag recording whether a second name was seen.
+// ordinary router checks names in a map. An operation uses the bounded
+// storage of a packed method signature.
 fn parse_pattern[A: Allocator](pattern: Str, allocator: A) -> Result[Pattern, RouteError] where carries(.Ok: pattern) {
     defer var names = RouteNames[A] { index = collections.Map.new_in(allocator) }
     parse_with_index(pattern, &names)
 }
 
-fn parse_operation_pattern(pattern: Str) -> Result[Pattern, RouteError] where carries(.Ok: pattern) {
-    var names = CapturePair { first = "", second = false }
-    parse_with_index(pattern, &names)
+fn parse_operation_pattern(pattern: Str) -> Result[CaptureNames, RouteError] where carries(.Ok: pattern) {
+    var names = CaptureNames { values = mem.filled(""), count = 0 }
+    let _ = parse_with_index(pattern, &names)?
+    .Ok(names)
 }
 
 trait CaptureIndex {
@@ -107,21 +108,24 @@ impl[A: Allocator] CaptureIndex for RouteNames[A] {
     }
 }
 
-struct CapturePair {
-    first: Str,
-    second: Bool,
+@(copyable, derive(Release, Equatable, Debug))
+struct CaptureNames {
+    values: [Str; 8],
+    count: UInt64,
 }
 
-impl CaptureIndex for CapturePair {
-    fn add(inout self: Self, name: Str) -> Result[(), RouteError] {
-        if self.second || self.first == name {
+impl CaptureIndex for CaptureNames {
+    fn add(inout self: Self, name: Str) -> Result[(), RouteError] where carries(), retains(self: self, name) {
+        if self.count == self.values.length() {
             return .Err(.InvalidPattern)
         }
-        if self.first.length() == 0 {
-            self.first = copy(name)
-        } else {
-            self.second = true
+        for index in UInt64(0)..self.count {
+            if self.values[index] == name {
+                return .Err(.InvalidPattern)
+            }
         }
+        self.values[self.count] = copy(name)
+        self.count += 1
         .Ok(())
     }
 }
@@ -231,10 +235,10 @@ test "a pattern splits into its method and path" {
 }
 
 test "bounded operation patterns reject repeated and excess captures" {
-    for pattern in ["/health", r"/items/{id}", r"/items/{id}/{key}"] {
+    for pattern in ["/health", r"/items/{id}", r"/items/{id}/{key}", r"/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}"] {
         testing.assert(parse_operation_pattern(pattern).is_ok(), pattern)?
     }
-    for pattern in [r"/{a}/{a}", r"/{a}/{b}/{c}"] {
+    for pattern in [r"/{a}/{a}", r"/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}"] {
         testing.assert_eq(parse_operation_pattern(pattern), .Err(.InvalidPattern), pattern)?
     }
     .Ok(())

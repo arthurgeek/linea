@@ -36,8 +36,8 @@ struct InvalidResponse {}
 
 impl openapi.ResponseSchema for InvalidResponse {
     fn responses() -> Result[openapi.Responses, openapi.Error] {
-        let invalid = openapi.FailureSchema { cases = mem.Vec.new(), body = json.Value.object() }
-        .Ok(openapi.Responses { success = json.Value.object(), failure = .Some(invalid) })
+        let invalid = openapi.FailureSchema { model = "", cases = mem.Vec.new(), body = json.Value.object() }
+        .Ok(openapi.Responses { headers = mem.Vec.new(), model = "", success = json.Value.object(), failure = .Some(invalid) })
     }
 }
 

@@ -51,7 +51,7 @@ pub trait ArtifactCatalog {
     fn search(term: Str) -> UInt64
 
     @http.post(path: "/artifacts", status: 201)
-    fn create(size: UInt64) -> UInt64
+    fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
 
     @http.put(path: "/artifacts")
     fn replace(size: UInt64) -> UInt64
@@ -99,8 +99,8 @@ impl ArtifactCatalog for Catalog {
         term.length()
     }
 
-    fn create(size: UInt64) -> UInt64 {
-        size + 1
+    fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location] {
+        .{ value = size + 1, header = fmt.render_owned("/artifacts/{size}").unwrap() }
     }
 
     fn replace(size: UInt64) -> UInt64 {
@@ -142,8 +142,8 @@ fn ask(port: UInt16) -> Bool {
     if checksum.view() != "abc" {
         return false
     }
-    let created = service.create.send(&client, origin, UInt64(7), max_bytes: 128).unwrap()
-    if created != 8 {
+    defer let created = service.create.send(&client, origin, UInt64(7), max_bytes: 128).unwrap()
+    if created.value != 8 || created.header.view() != "/artifacts/7" {
         return false
     }
     defer let _removed = service.remove.send(&client, origin, UInt64(7), max_bytes: 0).unwrap()
@@ -222,7 +222,8 @@ fn main() -> UInt8 {
     if bad_tag.get("const").unwrap().as_str().unwrap() != "Invalid" || stale_tag.get("const").unwrap().as_str().unwrap() != "Conflict" {
         return 28
     }
-    if responses.get("200").is_none() || missing.get("properties").unwrap().get("reason").is_none() {
+    let schemas = spec.get("components").unwrap().get("schemas").unwrap()
+    if responses.get("200").is_none() || missing.get("$ref").unwrap().as_str().unwrap() != "#/components/schemas/MissingArtifact.Failure" || schemas.get("MissingArtifact.Failure").unwrap().get("properties").unwrap().get("reason").is_none() {
         return 18
     }
     if operation.get("operationId").unwrap().as_str().unwrap() != "size_bytes" {
@@ -241,7 +242,7 @@ fn main() -> UInt8 {
         return 26
     }
     let service: ArtifactCatalogContract = http.Contract.contract()
-    if service.remove.descriptor().unwrap().success.as_status() != .NoContent {
+    if service.remove.descriptor().unwrap().success().as_status() != .NoContent {
         return 27
     }
     let origin = http.Origin.parse("https://example.test").unwrap()

@@ -309,6 +309,7 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
                         forbid: " ",
                         one_span: [r"{", r"}"],
                         separated_by: "/",
+                        reject_suffixes: ["/.", "/.."],
                         reject_parts: ["//", "/./", "/../", r"...}"],
                     )
                     component.require_unique(component.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
@@ -322,6 +323,7 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
                         prefix: "/",
                         alphabet: route_alphabet,
                         forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
                         reject_parts: ["//", "/./", "/../"],
                     )
                     component.require_unique(component.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write")
@@ -395,7 +397,7 @@ pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: 
 
 pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
     let info = method.descriptor()?
-    if info.source != .PathBody {
+    if !info.path_body() {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
@@ -415,14 +417,14 @@ pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Han
 // Hold decoded cookie storage across parsing, the handler call and response
 // serialization. The parsed value may itself borrow the decoded text.
 fn incoming_cookie[P: Allocator](request: Request[P], info: OperationInfo) -> Result[Option[String[mem.Handle[P]]], Error[P]] where carries(.Ok.Some: request) {
-    match read info.field {
+    match read info.field() {
         Some(Cookie(name)) => .Ok(request.cookie(name)?),
         _ => .Ok(.None),
     }
 }
 
 fn paired_input[A: ParamValue + Release, B: ParamValue + Release, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[(A, B), Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
-    if info.source == .PathPair {
+    if info.inputs[1].location == .Path {
         let values = request.path_params() else {
             return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
         }
@@ -443,8 +445,8 @@ fn paired_input[A: ParamValue + Release, B: ParamValue + Release, P: Allocator](
 }
 
 fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: OperationInfo, cookie: borrow Option[String[mem.Handle[P]]]) -> Result[I, Error[P]] where carries(.Ok: request, cookie), carries(.Err: request) {
-    let binding = copy(info.field) else {
-        return parameter_input(request, info.query_name)
+    let binding = info.field() else {
+        return parameter_input(request, info.query_name())
     }
     let value: Option[Str] = match read binding {
         Header(name) => request.header(name),
@@ -468,7 +470,7 @@ fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: Opera
 
 pub fn register_field[I: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[I, O], sink handler: fn(input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
     let operation = method.descriptor()?
-    if operation.source != .Field {
+    if operation.count != 1 || operation.field().is_none() {
         return .Err(.InvalidPattern)
     }
     check_named_binding[I](operation)?
@@ -541,7 +543,7 @@ impl[S, P: Allocator, O: ApiResponse + ResponseStatus + Release] Endpoint[S, P] 
 
 pub fn register_empty[O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(), O], handler: fn() -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
     let info = method.descriptor()?
-    if info.source != .Empty {
+    if info.count != 0 {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
@@ -558,16 +560,16 @@ fn resolve_success[O: ResponseStatus](status: SuccessCode) -> Result[SuccessCode
 
 pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
     let info = method.descriptor()?
-    if info.source != .Path && info.source != .Query {
+    if info.count != 1 || (info.inputs[0].location != .Path && info.inputs[0].location != .Query) {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
-    Router.route(&router, pattern.view(), ParameterToJson[F] { success = info.success.as_status(), transform = copy(transform), query_name = copy(info.query_name) })
+    Router.route(&router, pattern.view(), ParameterToJson[F] { success = info.success.as_status(), transform = copy(transform), query_name = info.query_name() })
 }
 
 pub fn register_post[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
     let info = method.descriptor()?
-    if info.source != .Body {
+    if info.count != 1 || info.inputs[0].location != .Body {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
@@ -690,33 +692,6 @@ impl[T: ClientResult, E: FailureMapping + json_format.Decode[mem.SystemAllocator
     }
 }
 
-@(copyable, derive(Release, Equatable))
-pub enum InputSource {
-    Empty,
-    Path,
-    PathQuery,
-    PathPair,
-    PathBody,
-    Query,
-    Body,
-    Field,
-    PathField,
-}
-
-impl InputSource {
-    pub fn has_capture(self: Self) -> Bool {
-        self == .Path || self == .PathQuery || self == .PathBody || self == .PathField || self == .PathPair
-    }
-
-    pub fn has_named_parameter(self: Self) -> Bool {
-        self == .Query || self == .PathQuery || self == .Field || self == .PathField
-    }
-
-    pub fn has_body(self: Self) -> Bool {
-        self == .Body || self == .PathBody
-    }
-}
-
 @(copyable, derive(Release))
 pub enum FieldBinding {
     Header(Str),
@@ -749,26 +724,14 @@ fn valid_binding_name(name: Str, header: Bool) -> Bool {
     true
 }
 
-/// The public transport descriptor is independent of documentation formats.
-@(copyable, derive(Release))
-pub struct OperationInfo {
-    method: Method,
-    success: SuccessCode,
-    source: InputSource,
-    path: Str,
-    query_name: Option[Str],
-    field: Option[FieldBinding],
-    required: Bool,
-}
-
-/// A single non-body input in signature order. Its wire name can differ
-/// from the argument name, and optionality belongs to this binding.
+/// Each binding occupies one position in the signature, including a JSON body.
 @(copyable, derive(Release, Equatable))
 pub enum ParameterLocation {
     Path,
     Query,
     Header,
     Cookie,
+    Body,
 }
 
 @(copyable, derive(Release, Equatable))
@@ -776,29 +739,115 @@ pub struct ParameterBinding {
     location: ParameterLocation,
     name: Str,
     required: Bool,
+    repeated: Bool,
+}
+
+fn capture() -> ParameterBinding {
+    .{ location = .Path, name = "", required = true, repeated = false }
+}
+
+fn entity() -> ParameterBinding {
+    .{ location = .Body, name = "", required = true, repeated = false }
+}
+
+fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where carries(field) {
+    match read field {
+        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false },
+        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false },
+    }
+}
+
+/// All consumers use the same independently validated bindings. A packed
+/// signature contains at most eight values, so validation needs no allocator.
+@(opaque, copyable, derive(Release))
+struct OperationInfo {
+    method: Method,
+    success: SuccessCode,
+    path: Str,
+    inputs: [ParameterBinding; 8],
+    count: UInt64,
 }
 
 @(opaque, derive(Release))
 struct ParameterBindings {
     operation: OperationInfo,
     offset: UInt64,
-    named: Bool,
 }
 
 impl OperationInfo {
-    /// A generated adapter can reject a request before invoking the method.
-    /// A declared failure sharing one of these codes has two wire formats.
+    pub fn method(self: Self) -> Method {
+        self.method
+    }
+
+    pub fn success(self: Self) -> SuccessCode {
+        copy(self.success)
+    }
+
+    pub fn path(self: Self) -> Str where carries(self) {
+        copy(self.path)
+    }
+
+    pub fn count(self: Self) -> UInt64 {
+        self.count
+    }
+
+    pub fn binding(self: Self, index: UInt64) -> Option[ParameterBinding] where carries(.Some: self) {
+        if index >= self.count {
+            return .None
+        }
+        .Some(copy(self.inputs[index]))
+    }
+
+    pub fn body_index(self: Self) -> Option[UInt64] {
+        for index in UInt64(0)..self.count {
+            if self.inputs[index].location == .Body {
+                return .Some(index)
+            }
+        }
+        .None
+    }
+
     pub fn can_refuse(self: Self, status: Status) -> Bool {
         if status == .InternalServerError || status == .BadRequest {
             return true
         }
-        self.source.has_body() && (status == .ContentTooLarge || status == .UnsupportedMediaType || status == .UnprocessableContent)
+        self.body_index().is_some() && (status == .ContentTooLarge || status == .UnsupportedMediaType || status == .UnprocessableContent)
     }
 
-    /// Enumerate path captures followed by the named input, if any. JSON
-    /// bodies are separate from URL and HTTP field parameters.
+    /// Iterate the non-body parameters in signature order.
     pub fn parameters(self: Self) -> ParameterBindings where carries(self) {
-        .{ operation = copy(self), offset = 0, named = self.source.has_named_parameter() }
+        .{ operation = copy(self), offset = 0 }
+    }
+
+    fn field(self: Self) -> Option[FieldBinding] where carries(.Some: self) {
+        if self.count == 0 {
+            return .None
+        }
+        let input = self.binding(self.count - 1) else {
+            return .None
+        }
+        match read input.location {
+            Header => .Some(.Header(copy(input.name))),
+            Cookie => .Some(.Cookie(copy(input.name))),
+            _ => .None,
+        }
+    }
+
+    fn query_name(self: Self) -> Option[Str] where carries(.Some: self) {
+        if self.count == 0 {
+            return .None
+        }
+        let input = self.binding(self.count - 1) else {
+            return .None
+        }
+        if input.location == .Query {
+            return .Some(copy(input.name))
+        }
+        .None
+    }
+
+    fn path_body(self: Self) -> Bool {
+        self.count == 2 && self.inputs[0].location == .Path && self.inputs[1].location == .Body
     }
 }
 
@@ -806,104 +855,79 @@ impl Iterator for ParameterBindings {
     type Item = ParameterBinding
 
     fn next(inout self: Self) -> Option[ParameterBinding] where carries(.Some: self.operation) {
-        let path = copy(self.operation.path)
-        while self.offset < path.length() {
-            let end = segment_end(path, self.offset)
-            let segment = segment_of(path.slice(self.offset, end).unwrap())
-            self.offset = if end == path.length() {
-                end
-            } else {
-                end + 1
-            }
-            match read segment {
-                Some(Parameter(name)) => return .Some(.{ location = .Path, name = copy(name), required = true }),
-                _ => {},
+        while self.offset < self.operation.count {
+            let input = copy(self.operation.inputs[self.offset])
+            self.offset += 1
+            if input.location != .Body {
+                return .Some(input)
             }
         }
-        if !self.named {
-            return .None
-        }
-        self.named = false
-        let (location, name) = match read self.operation.field {
-            Some(Header(value)) => (ParameterLocation.Header, copy(value)),
-            Some(Cookie(value)) => (ParameterLocation.Cookie, copy(value)),
-            None => {
-                let query = copy(self.operation.query_name) else {
-                    return .None
-                }
-                (ParameterLocation.Query, query)
-            },
-        }
-        .Some(.{ location, name, required = self.operation.required })
+        .None
     }
 }
 
 fn check_named_binding[I: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
     defer let absent: Option[I] = ParamValue.missing()
-    if info.required != absent.is_none() {
+    if info.inputs[info.count - 1].required != absent.is_none() {
         return .Err(.InvalidPattern)
     }
     .Ok(())
 }
 
 fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[(), RouteError] {
-    if info.source == .PathPair {
-        return .Ok(())
-    }
-    if info.source != .PathQuery && info.source != .PathField {
+    if info.count != 2 || info.inputs[0].location != .Path || info.inputs[1].location == .Body {
         return .Err(.InvalidPattern)
+    }
+    if info.inputs[1].location == .Path {
+        return .Ok(())
     }
     check_named_binding[B](info)
 }
 
-// Dynamic constructors use the router's grammar before a descriptor can
-// reach a request, a reverse target or a document.
-fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
-    if info.source.has_body() {
-        if info.method != .Post && info.method != .Put && info.method != .Patch {
+// Resolve unnamed captures supplied by the low-level constructors, and check
+// that every named capture agrees with the path grammar and its declaration.
+fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
+    let count = copy(length).unwrap_or(n)
+    let success = resolve_success[O](copy(status).unwrap_or(O.default_status()))?
+    if !path.starts_with("/") || path.find(r"...}").is_some() || count > 8 || count > bindings.length() {
+        return .Err(.InvalidPattern)
+    }
+    let captures = parse_operation_pattern(path)?
+    var inputs: [ParameterBinding; 8] = mem.filled(entity())
+    var captured = UInt64(0)
+    var has_body = false
+    for index in UInt64(0)..count {
+        var binding = copy(bindings[index])
+        if binding.repeated && (binding.location != .Query || binding.required) {
             return .Err(.InvalidPattern)
         }
-    } else if info.method != .Get && !(info.method == .Delete && info.source == .Path) {
-        return .Err(.InvalidPattern)
-    }
-    let path = copy(info.path)
-    if !path.starts_with("/") {
-        return .Err(.InvalidPattern)
-    }
-    let parsed = parse_operation_pattern(path)?
-    let count = capture_count(parsed.path)
-    let expected: UInt64 = if info.source == .PathPair {
-        2
-    } else if info.source.has_capture() {
-        1
-    } else {
-        0
-    }
-    if count != expected || path.find(r"...}").is_some() {
-        return .Err(.InvalidPattern)
-    }
-    let named_field = info.source == .Field || info.source == .PathField
-    let query_parameter = info.source == .Query || info.source == .PathQuery
-    if named_field != info.field.is_some() || query_parameter != info.query_name.is_some() {
-        return .Err(.InvalidPattern)
-    }
-    if !info.source.has_named_parameter() && info.required != (info.source != .Empty) {
-        return .Err(.InvalidPattern)
-    }
-    if named_field {
-        let valid = match read info.field {
-            Some(Header(name)) => valid_binding_name(name, true),
-            Some(Cookie(name)) => valid_binding_name(name, false),
-            None => false,
+        if binding.location == .Path {
+            if captured >= captures.count || !binding.required || (binding.name.length() != 0 && binding.name != captures.values[captured]) {
+                return .Err(.InvalidPattern)
+            }
+            binding.name = copy(captures.values[captured])
+            captured += 1
+        } else if binding.location == .Body {
+            if has_body || !binding.required {
+                return .Err(.InvalidPattern)
+            }
+            has_body = true
+        } else {
+            if binding.name.length() == 0 || (binding.location != .Query && !valid_binding_name(binding.name, binding.location == .Header)) {
+                return .Err(.InvalidPattern)
+            }
+            for prior in UInt64(0)..index {
+                if inputs[prior].location == binding.location && (inputs[prior].name == binding.name || (binding.location == .Header && binding.name.equals_ascii_folded(inputs[prior].name))) {
+                    return .Err(.InvalidPattern)
+                }
+            }
         }
-        if !valid {
-            return .Err(.InvalidPattern)
-        }
+        inputs[index] = binding
     }
-    if info.query_name.is_some() && copy(info.query_name).unwrap().length() == 0 {
+    if captured != captures.count || (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
         return .Err(.InvalidPattern)
     }
-    .Ok(())
+    .Ok(.{ method = verb, success, path = copy(path), inputs, count })
 }
 
 /// A projected operation has the original input and output types. The
@@ -912,13 +936,7 @@ fn validate_operation(info: OperationInfo) -> Result[(), RouteError] {
 struct ClientMethod[I, phantom O] {
     checked: Result[OperationInfo, RouteError],
     reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
-    build: fn(origin: Origin, info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries(),
-}
-
-fn checked_operation[O: ResponseStatus](info: OperationInfo) -> Result[OperationInfo, RouteError] where carries(.Ok: info) {
-    validate_operation(info)?
-    let status = resolve_success[O](info.success)?
-    .Ok(OperationInfo { success = status, ..copy(info) })
+    build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
 }
 
 fn literal_target[I](info: OperationInfo, _input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
@@ -928,22 +946,17 @@ fn literal_target[I](info: OperationInfo, _input: I) -> Result[String[mem.System
     .Ok(target)
 }
 
-fn empty_request(origin: Origin, info: OperationInfo, _input: ()) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    ClientRequest.new("GET", "{origin}{info.path}")
+fn no_fields[I](inout _request: ClientRequest, _info: OperationInfo, _input: I) -> Result[(), ClientError] where carries() {
+    .Ok(())
 }
 
 pub fn bind_empty[O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(), O] where carries(path) {
-    let info = OperationInfo { method = .Get, success = copy(status).unwrap_or(O.default_status()), source = .Empty, path = copy(path), query_name = .None, field = .None, required = false }
-    .{ checked = checked_operation[O](info), reverse = literal_target[()], build = empty_request }
+    let bindings: [ParameterBinding; 0] = []
+    .{ checked = checked_operation[O, 0](.Get, path, status, bindings), reverse = literal_target[()], build = no_fields[()] }
 }
 
-fn get_request[I: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let target = get_target(info, input)?
-    ClientRequest.new(info.method.token(), "{origin}{target.view()}")
-}
-
-fn post_request[I: json_format.Encode](origin: Origin, info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    ClientRequest.new(info.method.token(), "{origin}{info.path}")?.with_json(input)
+fn post_request[I: json_format.Encode](inout request: ClientRequest, _info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
+    &request.put_json(input)
 }
 
 pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, handler: fn(input: I) -> O where carries(input), query_name: Option[Str] = .None) -> ClientMethod[I, O] where carries(path, query_name) {
@@ -953,66 +966,37 @@ pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O: ResponseSt
 
 pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Option[Str] = .None, status: Option[SuccessCode] = .None, verb: Method = .Get) -> ClientMethod[I, O] where carries(path, query_name) {
     defer let absent: Option[I] = ParamValue.missing()
-    let info = OperationInfo {
-        method = verb,
-        success = copy(status).unwrap_or(O.default_status()),
-        source = if query_name.is_none() {
-            .Path
-        } else {
-            .Query
-        },
-        path = copy(path),
-        query_name = copy(query_name),
-        field = .None,
-        required = query_name.is_none() || absent.is_none(),
+    let binding = match read query_name {
+        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false },
+        None => capture(),
     }
-    .{ checked = checked_operation[O](info), reverse = get_target[I], build = get_request[I] }
+    .{ checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
 }
 
-fn with_field[I: ParamValue + ParamText + Equatable + Release](sink request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let absent: Option[I] = ParamValue.missing()
-    if match read absent { Some(value) => value == input, None => false } {
-        return .Ok(request)
-    }
-    defer request.release()
-    defer let value = canonical_parameter(input)?
-    let binding = copy(info.field) else {
-        return .Err(.InvalidRequest)
-    }
-    match read binding {
-        Header(name) => {
-            if trim_optional_whitespace(value.view()) != value.view() {
-                return .Err(.InvalidRequest)
-            }
-            request.with_header(name, value.view())
-        },
-        Cookie(name) => request.with_header("Cookie", "{name}={percent_encoded(value.view())}"),
-    }
+fn field_request[I: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest, info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
+    defer var cookies = String.new()
+    write_field(&request, &cookies, info.inputs[info.count - 1], input)?
+    write_cookies(&request, cookies.view())
 }
 
-fn field_request[I: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    with_field(ClientRequest.new("GET", "{origin}{info.path}")?, info, input)
-}
-
-fn path_field_request[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let target = scalar_target(info.path, input.0)?
-    with_field(ClientRequest.new("GET", "{origin}{target.view()}")?, info, input.1)
+fn path_field_request[A, B: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest, info: OperationInfo, input: (A, B)) -> Result[(), ClientError] where carries() {
+    field_request(&request, info, input.1)
 }
 
 pub fn bind_field[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[I, O] where carries(path, field) {
     defer let absent: Option[I] = ParamValue.missing()
-    let info = OperationInfo { method = .Get, success = copy(status).unwrap_or(O.default_status()), source = .Field, path = copy(path), query_name = .None, field = .Some(copy(field)), required = absent.is_none() }
-    .{ checked = checked_operation[O](info), reverse = literal_target[I], build = field_request[I] }
+    let bindings: [ParameterBinding; 1] = [named_field(field, absent.is_none())]
+    .{ checked = checked_operation[O, 1](.Get, path, status, bindings), reverse = literal_target[I], build = field_request[I] }
 }
 
 pub fn bind_path_field[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, field) {
     defer let absent: Option[B] = ParamValue.missing()
-    let info = OperationInfo { method = .Get, success = copy(status).unwrap_or(O.default_status()), source = .PathField, path = copy(path), query_name = .None, field = .Some(copy(field)), required = absent.is_none() }
-    .{ checked = checked_operation[O](info), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
+    let bindings: [ParameterBinding; 2] = [capture(), named_field(field, absent.is_none())]
+    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
 }
 
 fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
-    if info.source == .PathPair {
+    if info.inputs[1].location == .Path {
         let (prefix, rest) = info.path.split_once(r"{") else {
             return .Err(.InvalidRequest)
         }
@@ -1026,16 +1010,11 @@ fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
         }
         return .Ok(target)
     }
-    let name = copy(info.query_name) else {
+    let name = info.query_name() else {
         return .Err(.InvalidRequest)
     }
     defer let path = scalar_target(info.path, input.0)?
     query_target(path.view(), name, input.1)
-}
-
-fn path_query_request[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let target = path_query_target(info, input)?
-    ClientRequest.new("GET", "{origin}{target.view()}")
 }
 
 /// Two arguments name either two consecutive captures or a capture and
@@ -1044,14 +1023,14 @@ pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
     if path.split_once(r"{").unwrap_or(("", "")).1.find(r"{").is_none() {
         return bind_path_query[A, B, O](path, second_name, status: status)
     }
-    let info = OperationInfo { method = .Get, success = copy(status).unwrap_or(O.default_status()), source = .PathPair, path = copy(path), query_name = .None, field = .None, required = true }
-    .{ checked = checked_operation[O](info), reverse = path_query_target[A, B], build = path_query_request[A, B] }
+    let bindings: [ParameterBinding; 2] = [capture(), capture()]
+    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, query_name) {
     defer let absent: Option[B] = ParamValue.missing()
-    let info = OperationInfo { method = .Get, success = copy(status).unwrap_or(O.default_status()), source = .PathQuery, path = copy(path), query_name = .Some(copy(query_name)), field = .None, required = absent.is_none() }
-    .{ checked = checked_operation[O](info), reverse = path_query_target[A, B], build = path_query_request[A, B] }
+    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false }]
+    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
 /// The second argument of a header, cookie or body binding is private
@@ -1060,14 +1039,13 @@ fn paired_path_target[A: ParamValue + ParamText + Equatable + Release, B](info: 
     scalar_target(info.path, input.0)
 }
 
-fn path_body_request[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode](origin: Origin, info: OperationInfo, input: (A, B)) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
-    defer let target = paired_path_target(info, input)?
-    ClientRequest.new(info.method.token(), "{origin}{target.view()}")?.with_json(input.1)
+fn path_body_request[A, B: json_format.Encode](inout request: ClientRequest, _info: OperationInfo, input: (A, B)) -> Result[(), ClientError] where carries() {
+    &request.put_json(input.1)
 }
 
 pub fn bind_path_body[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[(A, B), O] where carries(path) {
-    let info = OperationInfo { method = verb, success = copy(status).unwrap_or(O.default_status()), source = .PathBody, path = copy(path), query_name = .None, field = .None, required = true }
-    .{ checked = checked_operation[O](info), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
+    let bindings: [ParameterBinding; 2] = [capture(), entity()]
+    .{ checked = checked_operation[O, 2](verb, path, status, bindings), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
 }
 
 pub fn post_method[I: json_format.Encode, O: ResponseStatus](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
@@ -1076,8 +1054,8 @@ pub fn post_method[I: json_format.Encode, O: ResponseStatus](path: Str, handler:
 }
 
 pub fn bind_post[I: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[I, O] where carries(path) {
-    let info = OperationInfo { method = verb, success = copy(status).unwrap_or(O.default_status()), source = .Body, path = copy(path), query_name = .None, field = .None, required = true }
-    .{ checked = checked_operation[O](info), reverse = literal_target[I], build = post_request[I] }
+    let bindings: [ParameterBinding; 1] = [entity()]
+    .{ checked = checked_operation[O, 1](verb, path, status, bindings), reverse = literal_target[I], build = post_request[I] }
 }
 
 impl[I, O] ClientMethod[I, O] {
@@ -1087,7 +1065,10 @@ impl[I, O] ClientMethod[I, O] {
 
     pub fn request(self: Self, origin: Origin, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
         let info = self.check_request()?
-        (self.build)(origin, info, input)
+        defer let target = (self.reverse)(info, input)?
+        defer var request = ClientRequest.new(info.method.token(), "{origin}{target.view()}")?
+        (self.build)(&request, info, input)?
+        .Ok(request)
     }
 
     fn check_request(self: Self) -> Result[OperationInfo, ClientError] where carries(.Ok: self) {
@@ -1169,328 +1150,338 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     "keep only one binding",
                 )
             }
-            method.require(method.parameter_count == 1 || (method.has_annotation(get) && method.parameter_count <= 2) || (method.parameter_count == 2 && (method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch))), "this operation needs one parameter", "use one argument, an empty GET, or a path followed by a query or JSON body")
-            if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
-                method.require(method.parameter_count != 0, "a named HTTP field needs an argument", "supply a value for the header or cookie")
-                method.require(!method.has_annotation(get, "header") || !method.has_annotation(get, "cookie"), "a GET argument cannot bind both a header and a cookie", "select one source")
-                if method.has_annotation(get, "header") {
-                    method.require_text(method.annotation(get, "header"), "empty HTTP header name", "supply a nonempty header name", minimum: 1)
-                    method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
-                    method.require_text(method.annotation(get, "header"), "reserved HTTP header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
-                } else {
-                    method.require_text(method.annotation(get, "cookie"), "empty HTTP cookie name", "supply a nonempty cookie name", minimum: 1)
-                    method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
+            method.require(method.parameter_count <= 8, "too many HTTP inputs", "use at most eight parameters in a packed signature")
+            method.require(method.parameter_count > 0 || method.has_annotation(get), "this operation needs one parameter", "supply a value or use an empty GET")
+            if method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
+                if method.has_annotation([post, put, patch]) {
+                    method.require(method.has_parameter_annotation(body), "a mixed operation needs a JSON body", "mark one parameter with @http.body")
                 }
-            }
-            if method.has_annotation(get) && (method.parameter_count == 0 || (method.parameter_count == 1 && (method.has_annotation(get, "header") || method.has_annotation(get, "cookie")))) {
-                method.require_text(
-                    method.annotation(get, "path"),
-                    "a GET without arguments needs a literal path",
-                    "use an absolute ASCII path without control characters, captures or a query string",
-                    prefix: "/",
-                    alphabet: route_alphabet,
-                    forbid: r"{} ",
-                    reject_parts: ["//", "/./", "/../"],
-                )
-                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read")
-            } else if method.has_annotation(get) && method.parameter_count == 2 && !method.has_annotation(get, "header") && !method.has_annotation(get, "cookie") {
-                method.require_text(
-                    method.annotation(get, "path"),
-                    "a GET path must capture the first argument or both arguments in order",
-                    "use complete segments named after the method parameters",
-                    prefix: "/",
-                    alphabet: route_alphabet,
-                    forbid: " ",
-                    unique_spans: [r"{", r"}"],
-                    span_names: method.parameters,
-                    separated_by: "/",
-                    reject_parts: ["//", "/./", "/../", r"...}"],
-                )
-                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
-            } else if method.has_annotation(get) {
+                method.require(!method.has_annotation(get, "header") && !method.has_annotation(get, "cookie"), "bind fields on individual parameters", "use @http.header or @http.cookie on the parameter")
                 for parameter in method.parameters {
-                    if parameter.ordinal == 0 {
+                    if parameter.has_annotation(header) {
+                        method.require(!parameter.has_annotation(cookie) && !parameter.has_annotation(query_param) && !parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(header, "name"))
+                        method.require_unique(parameter.annotation(header, "name"), "duplicate HTTP header name", "use a distinct wire name", group: "headers", folded: true)
+                        method.require_text(parameter.annotation(header, "name"), "invalid HTTP header name", "use a nonempty ASCII HTTP token", minimum: 1, alphabet: binding_alphabet)
+                        method.require_text(parameter.annotation(header, "name"), "reserved HTTP header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
+                    } else if parameter.has_annotation(cookie) {
+                        method.require(!parameter.has_annotation(query_param) && !parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(cookie, "name"))
+                        method.require_unique(parameter.annotation(cookie, "name"), "duplicate HTTP cookie name", "use a distinct wire name", group: "cookies")
+                        method.require_text(parameter.annotation(cookie, "name"), "invalid HTTP cookie name", "use a nonempty ASCII HTTP token", minimum: 1, alphabet: binding_alphabet)
+                    } else if parameter.has_annotation(query_param) {
+                        method.require(!parameter.has_annotation(repeated) && !parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(query_param, "name"))
+                        method.require_unique(parameter.annotation(query_param, "name"), "duplicate HTTP query name", "use a distinct wire name", group: "queries")
+                        method.require_text(parameter.annotation(query_param, "name"), "empty query name", "name the query parameter", minimum: 1)
+                    } else if parameter.has_annotation(repeated) {
+                        method.require(!parameter.has_annotation(body), "a parameter cannot have multiple sources", "choose one HTTP binding", at: parameter.annotation(repeated, "name"))
+                        method.require_unique(parameter.annotation(repeated, "name"), "duplicate HTTP query name", "use a distinct wire name", group: "queries")
+                        method.require_text(parameter.annotation(repeated, "name"), "empty query name", "name the repeated query parameter", minimum: 1)
+                    } else if parameter.has_annotation(body) {
+                        method.require_unique("body", "multiple HTTP request bodies", "bind just one body", group: "entities")
+                        method.require(method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(post), "this operation cannot accept a JSON body", "use a POST, PUT or PATCH")
+                    }
+                }
+                if method.has_annotation(get) {
+                    method.require_text(method.annotation(get, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(query) {
+                    method.require_text(method.annotation(query, "path"), "a query operation needs a literal path", "use an absolute path without captures", prefix: "/", alphabet: route_alphabet, forbid: r"{} ", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../"])
+                    method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(post) {
+                    method.require_text(method.annotation(post, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(put) {
+                    method.require_text(method.annotation(put, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(put, "path"), "duplicate PUT operation", "choose a distinct path", group: "put", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(patch) {
+                    method.require_text(method.annotation(patch, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(patch, "path"), "duplicate PATCH operation", "choose a distinct path", group: "patch", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(delete) {
+                    method.require_text(method.annotation(delete, "path"), "invalid HTTP path", "use complete path captures named in signature order", prefix: "/", alphabet: route_alphabet, forbid: " ", unique_spans: [r"{", r"}"], span_names: method.parameters.excluding([query_param, repeated, header, cookie, body]), separated_by: "/", reject_suffixes: ["/.", "/.."], reject_parts: ["//", "/./", "/../", r"...}"])
+                    method.require_unique(method.annotation(delete, "path"), "duplicate DELETE operation", "choose a distinct path", group: "delete", delimiters: [r"{", r"}"])
+                }
+            } else {
+                if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
+                    method.require(method.parameter_count != 0, "a named HTTP field needs an argument", "supply a value for the header or cookie")
+                    method.require(!method.has_annotation(get, "header") || !method.has_annotation(get, "cookie"), "a GET argument cannot bind both a header and a cookie", "select one source")
+                    if method.has_annotation(get, "header") {
+                        method.require_text(method.annotation(get, "header"), "empty HTTP header name", "supply a nonempty header name", minimum: 1)
+                        method.require_text(method.annotation(get, "header"), "invalid HTTP header name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
+                        method.require_text(method.annotation(get, "header"), "reserved HTTP header name", "choose a header the HTTP transport does not manage", reject_folded: reserved_binding_headers)
+                    } else {
+                        method.require_text(method.annotation(get, "cookie"), "empty HTTP cookie name", "supply a nonempty cookie name", minimum: 1)
+                        method.require_text(method.annotation(get, "cookie"), "invalid HTTP cookie name", "use ASCII HTTP token characters", alphabet: binding_alphabet)
+                    }
+                }
+                if method.has_annotation(get) && (method.parameter_count == 0 || (method.parameter_count == 1 && (method.has_annotation(get, "header") || method.has_annotation(get, "cookie")))) {
+                    method.require_text(
+                        method.annotation(get, "path"),
+                        "a GET without arguments needs a literal path",
+                        "use an absolute ASCII path without control characters, captures or a query string",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                    )
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read")
+                } else if method.has_annotation(get) && method.parameter_count == 2 && !method.has_annotation(get, "header") && !method.has_annotation(get, "cookie") {
+                    method.require_text(
+                        method.annotation(get, "path"),
+                        "a GET path must capture the first argument or both arguments in order",
+                        "use complete segments named after the method parameters",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: " ",
+                        unique_spans: [r"{", r"}"],
+                        span_names: method.parameters,
+                        separated_by: "/",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../", r"...}"],
+                    )
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(get) {
+                    for parameter in method.parameters {
+                        if parameter.ordinal == 0 {
+                            method.require_text(
+                                method.annotation(get, "path"),
+                                "a GET operation needs one path parameter matching its method argument",
+                                "use the parameter name for the complete captured segment",
+                                prefix: "/",
+                                alphabet: route_alphabet,
+                                forbid: " ",
+                                one_span: [r"{", r"}"],
+                                span_name: parameter.name,
+                                separated_by: "/",
+                                reject_suffixes: ["/.", "/.."],
+                                reject_parts: ["//", "/./", "/../", r"...}"],
+                            )
+                        }
+                    }
+                    method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                } else if method.has_annotation(delete) {
+                    method.require_text(
+                        method.annotation(delete, "path"),
+                        "a DELETE operation needs one path parameter matching its method argument",
+                        "use the parameter name for the complete captured segment",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: " ",
+                        one_span: [r"{", r"}"],
+                        span_name: method.parameter_name,
+                        separated_by: "/",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../", r"...}"],
+                    )
+                    method.require_unique(method.annotation(delete, "path"), "duplicate DELETE operation", "choose a distinct path", group: "delete", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                } else if method.has_annotation(query) {
+                    method.require_text(
+                        method.annotation(query, "path"),
+                        "a query operation needs a literal path",
+                        "use an absolute ASCII path without control characters, captures or a query string",
+                        prefix: "/",
+                        alphabet: route_alphabet,
+                        forbid: r"{} ",
+                        reject_suffixes: ["/.", "/.."],
+                        reject_parts: ["//", "/./", "/../"],
+                    )
+                    method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
+                } else if method.has_annotation(put) {
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(put, "path"),
+                                    "a PUT with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
+                        }
+                    } else {
                         method.require_text(
-                            method.annotation(get, "path"),
-                            "a GET operation needs one path parameter matching its method argument",
-                            "use the parameter name for the complete captured segment",
+                            method.annotation(put, "path"),
+                            "a PUT operation needs a literal path",
+                            "use an absolute path without parameters",
                             prefix: "/",
                             alphabet: route_alphabet,
-                            forbid: " ",
-                            one_span: [r"{", r"}"],
-                            span_name: parameter.name,
-                            separated_by: "/",
-                            reject_parts: ["//", "/./", "/../", r"...}"],
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
                         )
                     }
-                }
-                method.require_unique(method.annotation(get, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
-            } else if method.has_annotation(delete) {
-                method.require_text(
-                    method.annotation(delete, "path"),
-                    "a DELETE operation needs one path parameter matching its method argument",
-                    "use the parameter name for the complete captured segment",
-                    prefix: "/",
-                    alphabet: route_alphabet,
-                    forbid: " ",
-                    one_span: [r"{", r"}"],
-                    span_name: method.parameter_name,
-                    separated_by: "/",
-                    reject_parts: ["//", "/./", "/../", r"...}"],
-                )
-                method.require_unique(method.annotation(delete, "path"), "duplicate DELETE operation", "choose a distinct path", group: "delete", delimiters: [r"{", r"}"], preserve_suffix: "...")
-            } else if method.has_annotation(query) {
-                method.require_text(
-                    method.annotation(query, "path"),
-                    "a query operation needs a literal path",
-                    "use an absolute ASCII path without control characters, captures or a query string",
-                    prefix: "/",
-                    alphabet: route_alphabet,
-                    forbid: r"{} ",
-                    reject_parts: ["//", "/./", "/../"],
-                )
-                method.require_unique(method.annotation(query, "path"), "duplicate GET operation", "choose a distinct path", group: "read", delimiters: [r"{", r"}"], preserve_suffix: "...")
-            } else if method.has_annotation(put) {
-                if method.parameter_count == 2 {
-                    for parameter in method.parameters {
-                        if parameter.ordinal == 0 {
-                            method.require_text(
-                                method.annotation(put, "path"),
-                                "a PUT with a body and a path value needs a matching capture",
-                                "use the first parameter name for the complete captured segment",
-                                prefix: "/",
-                                alphabet: route_alphabet,
-                                forbid: " ",
-                                one_span: [r"{", r"}"],
-                                span_name: parameter.name,
-                                separated_by: "/",
-                                reject_parts: ["//", "/./", "/../", r"...}"],
-                            )
+                    method.require_unique(method.annotation(put, "path"), "duplicate PUT operation", "choose a distinct path", group: "put", delimiters: [r"{", r"}"])
+                } else if method.has_annotation(patch) {
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(patch, "path"),
+                                    "a PATCH with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
                         }
+                    } else {
+                        method.require_text(
+                            method.annotation(patch, "path"),
+                            "a PATCH operation needs a literal path",
+                            "use an absolute path without parameters",
+                            prefix: "/",
+                            alphabet: route_alphabet,
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
+                        )
                     }
+                    method.require_unique(method.annotation(patch, "path"), "duplicate PATCH operation", "choose a distinct path", group: "patch", delimiters: [r"{", r"}"])
                 } else {
-                    method.require_text(
-                        method.annotation(put, "path"),
-                        "a PUT operation needs a literal path",
-                        "use an absolute path without parameters",
-                        prefix: "/",
-                        alphabet: route_alphabet,
-                        forbid: r"{} ",
-                        reject_parts: ["//", "/./", "/../"],
-                    )
-                }
-                method.require_unique(method.annotation(put, "path"), "duplicate PUT operation", "choose a distinct path", group: "put", delimiters: [r"{", r"}"])
-            } else if method.has_annotation(patch) {
-                if method.parameter_count == 2 {
-                    for parameter in method.parameters {
-                        if parameter.ordinal == 0 {
-                            method.require_text(
-                                method.annotation(patch, "path"),
-                                "a PATCH with a body and a path value needs a matching capture",
-                                "use the first parameter name for the complete captured segment",
-                                prefix: "/",
-                                alphabet: route_alphabet,
-                                forbid: " ",
-                                one_span: [r"{", r"}"],
-                                span_name: parameter.name,
-                                separated_by: "/",
-                                reject_parts: ["//", "/./", "/../", r"...}"],
-                            )
+                    if method.parameter_count == 2 {
+                        for parameter in method.parameters {
+                            if parameter.ordinal == 0 {
+                                method.require_text(
+                                    method.annotation(post, "path"),
+                                    "a POST with a body and a path value needs a matching capture",
+                                    "use the first parameter name for the complete captured segment",
+                                    prefix: "/",
+                                    alphabet: route_alphabet,
+                                    forbid: " ",
+                                    one_span: [r"{", r"}"],
+                                    span_name: parameter.name,
+                                    separated_by: "/",
+                                    reject_suffixes: ["/.", "/.."],
+                                    reject_parts: ["//", "/./", "/../", r"...}"],
+                                )
+                            }
                         }
+                    } else {
+                        method.require_text(
+                            method.annotation(post, "path"),
+                            "a POST operation needs a literal path",
+                            "use an absolute path without parameters",
+                            prefix: "/",
+                            alphabet: route_alphabet,
+                            forbid: r"{} ",
+                            reject_suffixes: ["/.", "/.."],
+                            reject_parts: ["//", "/./", "/../"],
+                        )
                     }
-                } else {
-                    method.require_text(
-                        method.annotation(patch, "path"),
-                        "a PATCH operation needs a literal path",
-                        "use an absolute path without parameters",
-                        prefix: "/",
-                        alphabet: route_alphabet,
-                        forbid: r"{} ",
-                        reject_parts: ["//", "/./", "/../"],
-                    )
+                    method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write", delimiters: [r"{", r"}"])
                 }
-                method.require_unique(method.annotation(patch, "path"), "duplicate PATCH operation", "choose a distinct path", group: "patch", delimiters: [r"{", r"}"])
-            } else {
-                if method.parameter_count == 2 {
-                    for parameter in method.parameters {
-                        if parameter.ordinal == 0 {
-                            method.require_text(
-                                method.annotation(post, "path"),
-                                "a POST with a body and a path value needs a matching capture",
-                                "use the first parameter name for the complete captured segment",
-                                prefix: "/",
-                                alphabet: route_alphabet,
-                                forbid: " ",
-                                one_span: [r"{", r"}"],
-                                span_name: parameter.name,
-                                separated_by: "/",
-                                reject_parts: ["//", "/./", "/../", r"...}"],
-                            )
-                        }
-                    }
-                } else {
-                    method.require_text(
-                        method.annotation(post, "path"),
-                        "a POST operation needs a literal path",
-                        "use an absolute path without parameters",
-                        prefix: "/",
-                        alphabet: route_alphabet,
-                        forbid: r"{} ",
-                        reject_parts: ["//", "/./", "/../"],
-                    )
-                }
-                method.require_unique(method.annotation(post, "path"), "duplicate POST operation", "choose a distinct path", group: "write", delimiters: [r"{", r"}"])
             }
         }
         reflect.construct(
             reflect.product,
             |method| {
-                let operation = if method.parameter_count == 0 {
-                    bind_empty[method.Type](
-                        method.annotation(get, "path"),
-                        status: if method.has_annotation(get, "status") {
-                            .Some(SuccessCode(method.annotation(get, "status")))
-                        } else {
-                            .None
-                        },
-                    )
-                } else if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
-                    let field: FieldBinding = if method.has_annotation(get, "header") {
-                        .Header(method.annotation(get, "header"))
-                    } else {
-                        .Cookie(method.annotation(get, "cookie"))
-                    }
-                    if method.parameter_count == 2 {
-                        bind_path_field[method.Parameter[0], method.Parameter[1], method.Type](
-                            method.annotation(get, "path"),
-                            field,
-                            if method.has_annotation(get, "status") {
-                                .Some(SuccessCode(method.annotation(get, "status")))
-                            } else {
-                                .None
-                            },
-                        )
-                    } else {
-                        bind_field[method.Parameter[0], method.Type](
-                            method.annotation(get, "path"),
-                            field,
-                            if method.has_annotation(get, "status") {
-                                .Some(SuccessCode(method.annotation(get, "status")))
-                            } else {
-                                .None
-                            },
-                        )
-                    }
-                } else if method.has_annotation(get) && method.parameter_count == 2 {
-                    var query_key: Str = ""
-                    for parameter in method.parameters {
-                        if parameter.ordinal == 1 {
-                            query_key = parameter.name
-                        }
-                    }
-                    bind_get_pair[method.Parameter[0], method.Parameter[1], method.Type](
-                        method.annotation(get, "path"),
-                        query_key,
-                        status: if method.has_annotation(get, "status") {
-                            .Some(SuccessCode(method.annotation(get, "status")))
-                        } else {
-                            .None
-                        },
-                    )
-                } else if method.has_annotation(get) {
-                    bind_get[method.Parameter[0], method.Type](
-                        method.annotation(get, "path"),
-                        status: if method.has_annotation(get, "status") {
-                            .Some(SuccessCode(method.annotation(get, "status")))
-                        } else {
-                            .None
-                        },
-                    )
-                } else if method.has_annotation(query) {
-                    bind_get[method.Parameter[0], method.Type](
-                        method.annotation(query, "path"),
-                        query_name: .Some(method.parameter_name),
-                        status: if method.has_annotation(query, "status") {
-                            .Some(SuccessCode(method.annotation(query, "status")))
-                        } else {
-                            .None
-                        },
-                    )
+                let verb: Method = if method.has_annotation(get) || method.has_annotation(query) {
+                    .Get
                 } else if method.has_annotation(put) {
-                    if method.parameter_count == 2 {
-                        bind_path_body[method.Parameter[0], method.Parameter[1], method.Type](
-                            method.annotation(put, "path"),
-                            status: if method.has_annotation(put, "status") {
-                                .Some(SuccessCode(method.annotation(put, "status")))
-                            } else {
-                                .None
-                            },
-                            verb: .Put,
-                        )
-                    } else {
-                        bind_post[method.Parameter[0], method.Type](
-                            method.annotation(put, "path"),
-                            status: if method.has_annotation(put, "status") {
-                                .Some(SuccessCode(method.annotation(put, "status")))
-                            } else {
-                                .None
-                            },
-                            verb: .Put,
-                        )
-                    }
+                    .Put
                 } else if method.has_annotation(patch) {
-                    if method.parameter_count == 2 {
-                        bind_path_body[method.Parameter[0], method.Parameter[1], method.Type](
-                            method.annotation(patch, "path"),
-                            status: if method.has_annotation(patch, "status") {
-                                .Some(SuccessCode(method.annotation(patch, "status")))
-                            } else {
-                                .None
-                            },
-                            verb: .Patch,
-                        )
-                    } else {
-                        bind_post[method.Parameter[0], method.Type](
-                            method.annotation(patch, "path"),
-                            status: if method.has_annotation(patch, "status") {
-                                .Some(SuccessCode(method.annotation(patch, "status")))
-                            } else {
-                                .None
-                            },
-                            verb: .Patch,
-                        )
-                    }
+                    .Patch
                 } else if method.has_annotation(delete) {
-                    bind_get[method.Parameter[0], method.Type](
-                        method.annotation(delete, "path"),
-                        status: if method.has_annotation(delete, "status") {
-                            .Some(SuccessCode(method.annotation(delete, "status")))
-                        } else {
-                            .None
-                        },
-                        verb: .Delete,
-                    )
+                    .Delete
                 } else {
-                    if method.parameter_count == 2 {
-                        bind_path_body[method.Parameter[0], method.Parameter[1], method.Type](
-                            method.annotation(post, "path"),
-                            status: if method.has_annotation(post, "status") {
-                                .Some(SuccessCode(method.annotation(post, "status")))
-                            } else {
-                                .None
-                            },
-                        )
+                    .Post
+                }
+                let path = if method.has_annotation(get) {
+                    method.annotation(get, "path")
+                } else if method.has_annotation(query) {
+                    method.annotation(query, "path")
+                } else if method.has_annotation(put) {
+                    method.annotation(put, "path")
+                } else if method.has_annotation(patch) {
+                    method.annotation(patch, "path")
+                } else if method.has_annotation(delete) {
+                    method.annotation(delete, "path")
+                } else {
+                    method.annotation(post, "path")
+                }
+                let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+                    .Some(SuccessCode(method.annotation(get, "status")))
+                } else if method.has_annotation(query, "status") {
+                    .Some(SuccessCode(method.annotation(query, "status")))
+                } else if method.has_annotation(put, "status") {
+                    .Some(SuccessCode(method.annotation(put, "status")))
+                } else if method.has_annotation(patch, "status") {
+                    .Some(SuccessCode(method.annotation(patch, "status")))
+                } else if method.has_annotation(delete, "status") {
+                    .Some(SuccessCode(method.annotation(delete, "status")))
+                } else if method.has_annotation(post, "status") {
+                    .Some(SuccessCode(method.annotation(post, "status")))
+                } else {
+                    .None
+                }
+                var inputs = initial_inputs()
+                for parameter in method.parameters {
+                    inputs[parameter.ordinal] = if parameter.has_annotation(header) {
+                        scalar_binding[parameter.Type](.Header, parameter.annotation(header, "name"))
+                    } else if parameter.has_annotation(cookie) {
+                        scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
+                    } else if parameter.has_annotation(repeated) {
+                        ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true }
+                    } else if parameter.has_annotation(query_param) {
+                        scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
+                    } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                        ParameterBinding { location = .Body, name = "", required = true, repeated = false }
+                    } else if method.has_annotation(query) {
+                        scalar_binding[parameter.Type](.Query, parameter.name)
+                    } else if method.has_annotation(get, "header") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                        scalar_binding[parameter.Type](.Header, method.annotation(get, "header"))
+                    } else if method.has_annotation(get, "cookie") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                        scalar_binding[parameter.Type](.Cookie, method.annotation(get, "cookie"))
+                    } else if method.has_annotation(get) && method.parameter_count == 2 && parameter.ordinal == 1 && !method.has_parameter_annotation([query_param, repeated, header, cookie]) {
+                        legacy_get_input[parameter.Type](path, parameter.name)
                     } else {
-                        bind_post[method.Parameter[0], method.Type](
-                            method.annotation(post, "path"),
-                            status: if method.has_annotation(post, "status") {
-                                .Some(SuccessCode(method.annotation(post, "status")))
-                            } else {
-                                .None
-                            },
-                        )
+                        scalar_binding[parameter.Type](.Path, parameter.name)
                     }
                 }
+                let operation = bind_parameters[method.Input, method.Type](
+                    verb,
+                    path,
+                    status,
+                    inputs,
+                    method.parameter_count,
+                    |info, input| {
+                        let _ = borrow input
+                        defer var target = TargetBuilder.new(info)
+                        for parameter in method.parameters {
+                            if parameter.has_annotation(repeated) {
+                                &target.add_many(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            } else if !(parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1))) {
+                                &target.add(info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            }
+                        }
+                        &target.finish()
+                    },
+                    |inout request, info, input| {
+                        let _ = borrow info
+                        let _ = borrow input
+                        defer var cookies = String.new()
+                        for parameter in method.parameters {
+                            if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                                write_entity(&request, parameter.of(input))?
+                            } else if !parameter.has_annotation(repeated) {
+                                write_field(&request, &cookies, info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
+                            }
+                        }
+                        write_cookies(&request, cookies.view())
+                    },
+                )
                 operation
             },
             {},
@@ -1516,19 +1507,30 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
         match read self {
             reflect.case => {
                 for method in reflect.components {
-                    if method.parameter_count == 0 {
-                        register_empty(&router, method.of(self), method.implementation)?
-                    } else if method.parameter_count == 2 && method.has_annotation(get) {
-                        register_path_query(&router, method.of(self), method.implementation)?
-                    } else if method.parameter_count == 2 {
-                        register_path_body(&router, method.of(self), method.implementation)?
-                    } else if method.has_annotation(get, "header") || method.has_annotation(get, "cookie") {
-                        register_field(&router, method.of(self), method.implementation)?
-                    } else if method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) {
-                        register_post(&router, method.of(self), api_method(method.implementation))?
-                    } else {
-                        register_get(&router, method.of(self), api_method(method.implementation))?
-                    }
+                    register_bound[(), method.Input, method.Type](
+                        &router,
+                        method.of(self),
+                        |request, inout body_stream, cookies, info| {
+                            let _ = borrow request
+                            let _ = borrow info
+                            let _ = borrow body_stream
+                            let _ = borrow cookies
+                            let input: method.Input = method.pack(
+                                |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                                    read_entity[parameter.Type](request, &body_stream)?
+                                } else if parameter.has_annotation(repeated) {
+                                    read_repeated(request, info.binding(parameter.ordinal).unwrap())?
+                                } else {
+                                    read_binding[parameter.Type](request, cookies, info.binding(parameter.ordinal).unwrap())?
+                                },
+                            )
+                            .Ok(input)
+                        },
+                        |inout state, input| {
+                            let _ = borrow state
+                            method.invoke(input)
+                        },
+                    )?
                 }
             },
         }
@@ -1664,7 +1666,7 @@ fn canonical_parameter[I: ParamValue + ParamText + Equatable + Release](input: I
 }
 
 fn get_target[I: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
-    let name = copy(info.query_name) else {
+    let name = info.query_name() else {
         return scalar_target(info.path, input)
     }
     query_target(info.path, name, input)

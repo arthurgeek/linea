@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.patch(path: "/items")
+    fn update(@http.body left: UInt64, @http.body right: UInt64) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate HTTP header name
+ --> tests/construction_derive/http_binding_duplicate_header.lin:6:76
+  |
+6 |     fn search(@http.header(name: "X-Query") query: Str, @http.header(name: "x-query") limit: UInt64) -> UInt64
+  |                                                                            ^^^^^^^^^ use a distinct wire name

@@ -64,3 +64,14 @@ impl[A: ParamSchema, B: ParamSchema] ParamSchema for (A, B) {
         &encoder.end_array(&writer)
     }
 }
+
+impl[T: ParamSchema, A: Allocator] ParamSchema for Vec[T, A] {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "array")?
+        &encoder.key(&writer, "items")?
+        T.describe_parameter(&encoder, &writer)?
+        &encoder.end_object(&writer)
+    }
+}

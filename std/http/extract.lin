@@ -568,7 +568,7 @@ test "json decodes the body or names what is wrong" {
 }
 
 // `repeated` returns `prefix`, `piece` `times` times, then `suffix`.
-fn repeated(prefix: Str, piece: Str, times: UInt64, suffix: Str) -> String {
+fn repeated_text(prefix: Str, piece: Str, times: UInt64, suffix: Str) -> String {
     var text = String.new()
     &text.append(prefix).unwrap()
     for _ in 0..times {
@@ -583,9 +583,9 @@ fn repeated(prefix: Str, piece: Str, times: UInt64, suffix: Str) -> String {
 // is answered for what it says rather than 500.
 test "a json body within the default limits decodes in the default arena" {
     let limits = Limits.default()
-    defer let text = repeated(r#"{"text":""#, "x", limits.max_body_bytes - 11, r#""}"#)
-    defer let values = repeated(r#"{"text":"a","pad":["#, "0,", 99990, "0]}")
-    defer let objects = repeated(r#"{"text":"a","pad":["#, r"{},", 99990, r"{}]}")
+    defer let text = repeated_text(r#"{"text":""#, "x", limits.max_body_bytes - 11, r#""}"#)
+    defer let values = repeated_text(r#"{"text":"a","pad":["#, "0,", 99990, "0]}")
+    defer let objects = repeated_text(r#"{"text":"a","pad":["#, r"{},", 99990, r"{}]}")
     defer let echoed = posted("application/json", text.view(), arena_bytes: limits.request_arena_bytes)
     defer let padded = posted("application/json", values.view(), arena_bytes: limits.request_arena_bytes)
     defer let nested = posted("application/json", objects.view(), arena_bytes: limits.request_arena_bytes)

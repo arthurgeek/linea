@@ -1,0 +1,163 @@
+import std.http
+import std.json
+import std.openapi
+import std.mem
+
+use http.Api
+
+@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]], json.Schema)
+struct Change {
+    quantity: UInt64,
+}
+
+@derive(http.Api, openapi.Describe)
+trait Inventory {
+    @http.post(path: "/orders", status: 201)
+    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
+
+    @http.get(path: "/tags")
+    fn tags(@http.repeated(name: "tag") values: Vec[Str, mem.SystemAllocator]) -> UInt64
+
+    @http.get(path: "/products")
+    fn list(@http.query_param(name: "limit") limit: UInt64) -> UInt64
+
+    @http.query(path: "/search")
+    fn search(term: Str, page: UInt64, size: UInt64) -> UInt64
+
+    @http.patch(path: r"/products/{id}")
+    fn change(@http.body item: Change, id: UInt64) -> UInt64
+
+    @http.get(path: r"/a/{one}/{two}/{three}/{four}/{five}/{six}/{seven}/{eight}")
+    fn all(one: UInt64, two: UInt64, three: UInt64, four: UInt64, five: UInt64, six: UInt64, seven: UInt64, eight: UInt64) -> UInt64
+
+    @http.patch(path: r"/warehouses/{warehouse}/products/{sku}")
+    fn update(
+        warehouse: UInt64,
+        sku: Str,
+        @http.query_param(name: "notify") notify: Bool,
+        @http.header(name: "X-Request-ID") request_id: Str,
+        @http.cookie(name: "theme") theme: Option[Str],
+        @http.body changes: Change,
+    ) -> UInt64
+}
+
+struct Store {}
+
+impl Inventory for Store {
+    fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location] {
+        var location = String.new()
+        &location.append("/orders/7").unwrap()
+        .{ value = quantity, header = location }
+    }
+
+    fn tags(values: Vec[Str, mem.SystemAllocator]) -> UInt64 {
+        if values.length() == 2 && values[0] == "a/b" && values[1] == "c d" {
+            return 2
+        }
+        values.length()
+    }
+
+    fn list(limit: UInt64) -> UInt64 {
+        limit
+    }
+
+    fn search(term: Str, page: UInt64, size: UInt64) -> UInt64 {
+        term.length() + page + size
+    }
+
+    fn change(item: Change, id: UInt64) -> UInt64 {
+        item.quantity + id
+    }
+
+    fn all(one: UInt64, two: UInt64, three: UInt64, four: UInt64, five: UInt64, six: UInt64, seven: UInt64, eight: UInt64) -> UInt64 {
+        one + two + three + four + five + six + seven + eight
+    }
+
+    fn update(warehouse: UInt64, sku: Str, notify: Bool, request_id: Str, theme: Option[Str], changes: Change) -> UInt64 {
+        if warehouse == 3 && sku == "a/b" && notify && request_id == "req-1" && theme == .Some("a+b c") {
+            return changes.quantity
+        }
+        0
+    }
+}
+
+fn main() -> UInt8 {
+    let client: InventoryContract = http.Contract.contract()
+    let origin = http.Origin.parse("https://example.test").unwrap()
+    defer var tags: Vec[Str, mem.SystemAllocator] = Vec.new()
+    &tags.push("a/b").unwrap()
+    &tags.push("c d").unwrap()
+    defer let target_tags = client.tags.target(tags).unwrap()
+    if target_tags.view() != "/tags?tag=a%2Fb&tag=c%20d" {
+        return 9
+    }
+    defer let list = client.list.target(UInt64(9)).unwrap()
+    defer let search = client.search.target(("a b", UInt64(2), UInt64(3))).unwrap()
+    defer let change = client.change.target((Change { quantity = 1 }, UInt64(4))).unwrap()
+    defer let all = client.all.target((UInt64(1), UInt64(2), UInt64(3), UInt64(4), UInt64(5), UInt64(6), UInt64(7), UInt64(8))).unwrap()
+    if list.view() != "/products?limit=9" || search.view() != "/search?term=a%20b&page=2&size=3" || change.view() != "/products/4" || all.view() != "/a/1/2/3/4/5/6/7/8" {
+        return 7
+    }
+    let args = (UInt64(3), "a/b", true, "req-1", Option.Some("a+b c"), Change { quantity = 5 })
+    defer let target = client.update.target(args).unwrap()
+    defer let request = client.update.request(origin, args).unwrap()
+    if target.view() != "/warehouses/3/products/a%2Fb?notify=true" || request.url() != "https://example.test/warehouses/3/products/a%2Fb?notify=true" {
+        return 1
+    }
+    if request.header("X-Request-ID") != .Some("req-1") || request.header("Cookie") != .Some("theme=a%2Bb%20c") {
+        return 2
+    }
+    let server: InventoryApi[Store] = http.Api.contract()
+    defer var router = server.router().unwrap()
+    defer let exchange = http.TestExchange.open()
+    defer var order = exchange.request("POST", "/orders", body: "7", content_type: "application/json").unwrap()
+    let created = &order.send(&router).unwrap()
+    if created.status() != .Created || created.header("Location") != .Some("/orders/7") || created.text().unwrap() != "7" {
+        return 12
+    }
+    defer var repeated = exchange.request("GET", target_tags.view()).unwrap()
+    defer var absent = exchange.request("GET", "/tags").unwrap()
+    if !http.expect_response(&repeated.send(&router), .Ok, body: .Some("2")).is_ok() || !http.expect_response(&absent.send(&router), .Ok, body: .Some("0")).is_ok() {
+        return 10
+    }
+    defer var changed = exchange.request("PATCH", change.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
+    defer var many = exchange.request("GET", all.view()).unwrap()
+    if !http.expect_response(&changed.send(&router), .Ok, body: .Some("9")).is_ok() || !http.expect_response(&many.send(&router), .Ok, body: .Some("36")).is_ok() {
+        return 8
+    }
+    defer var incoming = exchange.request("PATCH", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
+    &incoming.add_header("X-Request-ID", "req-1").unwrap()
+    &incoming.add_header("Cookie", "theme=a%2Bb%20c").unwrap()
+    if !http.expect_response(&incoming.send(&router), .Ok, body: .Some("5")).is_ok() {
+        return 3
+    }
+    defer var missing = exchange.request("PATCH", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
+    if !http.expect_handler_error(&missing.send(&router), .BadRequest).is_ok() {
+        return 4
+    }
+    defer let spec = openapi.generate[InventoryDescribe](title: "Inventory", version: "1").unwrap()
+    defer let rendered = spec.json().unwrap()
+    defer let doc = json.parse(rendered.view()).unwrap()
+    let created_spec = doc.get("paths").unwrap().get("/orders").unwrap().get("post").unwrap().get("responses").unwrap().get("201").unwrap()
+    let location_spec = created_spec.get("headers").unwrap().get("Location").unwrap()
+    if !location_spec.get("required").unwrap().as_bool().unwrap() || location_spec.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 13
+    }
+    let collection = doc.get("paths").unwrap().get("/tags").unwrap().get("get").unwrap().get("parameters").unwrap().at(0).unwrap()
+    if !collection.get("explode").unwrap().as_bool().unwrap() || collection.get("required").unwrap().as_bool().unwrap() || collection.get("schema").unwrap().get("items").unwrap().get("type").unwrap().as_str().unwrap() != "string" {
+        return 11
+    }
+    let route = doc.get("paths").unwrap().get(r"/warehouses/{warehouse}/products/{sku}").unwrap()
+    let operation = route.get("patch").unwrap()
+    let parameters = operation.get("parameters").unwrap()
+    for index in UInt64(0)..5 {
+        let parameter = parameters.at(index).unwrap()
+        if parameter.get("in").unwrap().as_str().unwrap() != ["path", "path", "query", "header", "cookie"][index] || parameter.get("required").unwrap().as_bool().unwrap() != (index != 4) {
+            return 5
+        }
+    }
+    if operation.get("requestBody").is_none() {
+        return 6
+    }
+    0
+}

@@ -1212,6 +1212,21 @@ checks, `json.codec_with_schema[T, W, S]` keeps the conversion on `W` and
 uses `S: json.Schema` for both the canonical name and any input aliases.
 The codec remains responsible for enforcing the published constraints.
 
+For mixed signatures, mark each query, header, cookie or body parameter
+with `@http.query_param(name: ...)`, `@http.header(name: ...)`,
+`@http.cookie(name: ...)` or `@http.body`. Unannotated path arguments
+match the captured names in order. Up to eight inputs fit a packed
+signature. The state argument of a stateful method is separate.
+`@http.repeated(name: ...)` binds a query collection to a
+`Vec[T, mem.SystemAllocator]`. The client writes the values in order and
+the server returns an empty vector for an omitted collection. A single
+scalar rejects a repeated name. See the [mixed service](../tests/construction_derive/http_bindings.lin).
+
+Inspect a client operation with `method.descriptor()?`. Its
+`binding(index)` follows argument order, including the request body.
+`parameters()` walks just the URL and HTTP field bindings.
+`body_index()` identifies the entity when present.
+
 For a two-argument `@http.get`, the path may capture both names in
 signature order. With only the first name in the path, the second argument
 defaults to a query value. The generated client accepts a tuple in signature
@@ -1227,6 +1242,12 @@ Use `@http.put` and `@http.patch` for a JSON body and `@http.delete` for
 a path value. The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to
 prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
+
+Wrap a success value in `http.WithHeader[T, H, Name]` to send a required
+response header. For example, `http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]`
+returns a JSON number and a `Location` field. The client checks that the
+header occurs once and decodes it before releasing the response. OpenAPI
+publishes the field under the success status.
 
 A trait operation may return `Result[T, E]`. Implement
 `http.DomainFailure` for a single failure status. For an error enum with

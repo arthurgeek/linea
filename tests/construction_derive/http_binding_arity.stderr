@@ -1,0 +1,5 @@
+error[T-Derive]: too many HTTP inputs
+ --> tests/construction_derive/http_binding_arity.lin:6:8
+  |
+6 |     fn list(a: UInt64, b: UInt64, c: UInt64, d: UInt64, e: UInt64, f: UInt64, g: UInt64, h: UInt64, i: UInt64) -> UInt64
+  |        ^^^^ use at most eight parameters in a packed signature

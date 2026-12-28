@@ -1,0 +1,141 @@
+import std.mem
+import std.json as json_format
+
+/// A named response field is part of the success contract. The name
+/// belongs to the type, while the application supplies the value.
+pub trait HeaderName {
+    fn name() -> Str where carries()
+}
+
+pub struct Location {}
+
+impl HeaderName for Location {
+    fn name() -> Str {
+        "Location"
+    }
+}
+
+/// The client must own a decoded field after it retires the response.
+pub trait HeaderValue {
+    type Value
+
+    fn read_header(value: Str) -> Result[Self.Value, ClientError] where carries()
+
+    fn encode_header(self: Self) -> Result[String[mem.SystemAllocator], ClientError] where carries()
+}
+
+default impl[T: ParamValue + ParamText + Equatable + Release + Owned] HeaderValue for T {
+    type Value = T
+
+    fn read_header(value: Str) -> Result[Self, ClientError] {
+        let parsed: T = ParamValue.from_param(value) else |_| {
+            return .Err(.MalformedResponse)
+        }
+        .Ok(parsed)
+    }
+
+    fn encode_header(self: Self) -> Result[String[mem.SystemAllocator], ClientError] {
+        canonical_parameter(self)
+    }
+}
+
+impl[A: Allocator] HeaderValue for String[A] {
+    type Value = String[mem.SystemAllocator]
+
+    fn read_header(value: Str) -> Result[Self.Value, ClientError] {
+        defer var result = String.new()
+        if &result.append(value).is_err() {
+            return .Err(.Allocation)
+        }
+        .Ok(result)
+    }
+
+    fn encode_header(self: Self) -> Result[String[mem.SystemAllocator], ClientError] {
+        defer var result = String.new()
+        if &result.append(self.view()).is_err() {
+            return .Err(.Allocation)
+        }
+        .Ok(result)
+    }
+}
+
+impl[A: Allocator] ParamSchema for String[A] {
+    fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[String[A], W](&encoder, &writer, .Output)
+    }
+}
+
+@derive(Release)
+pub struct WithHeader[T, H, phantom Name: HeaderName] {
+    value: T,
+    header: H,
+}
+
+impl[T: ResponseStatus, H, Name: HeaderName] ResponseStatus for WithHeader[T, H, Name] {
+    fn default_status() -> SuccessCode {
+        T.default_status()
+    }
+
+    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
+        if !valid_binding_name(Name.name(), true) {
+            return .Err(.InvalidPattern)
+        }
+        T.success_status(declared)
+    }
+}
+
+impl[T: ApiResponse, H: HeaderValue, Name: HeaderName] ApiResponse for WithHeader[T, H, Name] {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        var response = self.value.respond(request, success)?
+        let name = Name.name()
+        defer let text = self.header.encode_header() else |_| {
+            return .Err(Error.new(.InternalServerError))
+        }
+        if !valid_binding_name(name, true) || response.header(name).is_some() || trim_optional_whitespace(text.view()) != text.view() {
+            return .Err(Error.new(.InternalServerError))
+        }
+        &response.set_header(name, text.view())?
+        .Ok(response)
+    }
+}
+
+fn required_field(sink headers: Headers, name: Str) -> Result[Str, ClientError] where carries(.Ok: headers) {
+    var value: Option[Str] = .None
+    for field in headers {
+        if field.name.equals_ascii_folded(name) {
+            if value.is_some() {
+                return .Err(.MalformedResponse)
+            }
+            value = .Some(copy(field.value))
+        }
+    }
+    let found = value else {
+        return .Err(.MalformedResponse)
+    }
+    .Ok(found)
+}
+
+impl[T: ClientResult, H: HeaderValue + Release, Name: HeaderName] ClientResult for WithHeader[T, H, Name] where H.Value: Release {
+    type Value = WithHeader[T.Value, H.Value, Name]
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
+        let status = response.status()
+        if status != success {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        defer let header = {
+            let text = required_field(response.headers(), Name.name()) else |problem| {
+                &client.discard(response)
+                return .Err(.Transport(problem))
+            }
+            let value = H.read_header(text) else |problem| {
+                &client.discard(response)
+                return .Err(.Transport(problem))
+            }
+            value
+        }
+        let value = T.receive_response(&client, response, max_bytes, success)?
+        .Ok(.{ value, header })
+    }
+}

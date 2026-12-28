@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.get(path: "/items")
+    fn search(@http.header(name: "X-Query") query: Str, @http.header(name: "x-query") limit: UInt64) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}

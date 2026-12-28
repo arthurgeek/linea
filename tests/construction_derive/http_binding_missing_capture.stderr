@@ -1,0 +1,5 @@
+error[T-Derive]: invalid HTTP path
+ --> tests/construction_derive/http_binding_missing_capture.lin:5:21
+  |
+5 |     @http.get(path: r"/items/{id}")
+  |                     ^^^^^^^^^^^^^^ use complete path captures named in signature order

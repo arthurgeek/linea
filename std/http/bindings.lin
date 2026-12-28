@@ -1,0 +1,266 @@
+import std.json as json_format
+import std.mem
+
+/// Bind a method parameter to a named query value.
+@annotation(parameter)
+pub fn query_param(name: Str) {
+    let _ = borrow name
+}
+
+/// Bind repeated query values in their original order. An omitted name
+/// gives an empty vector, and a malformed element rejects the request.
+@annotation(parameter)
+pub fn repeated(name: Str) {
+    let _ = borrow name
+}
+
+/// Bind a method parameter to a request header.
+@annotation(parameter)
+pub fn header(name: Str) {
+    let _ = borrow name
+}
+
+/// Bind a method parameter to a decoded cookie.
+@annotation(parameter)
+pub fn cookie(name: Str) {
+    let _ = borrow name
+}
+
+/// A single JSON entity, independent of the positions of the URL inputs.
+@annotation(parameter)
+pub fn body() {}
+
+pub fn initial_inputs() -> [ParameterBinding; 8] {
+    mem.filled(entity())
+}
+
+pub fn bind_parameters[I, O: ResponseStatus](
+    verb: Method,
+    path: Str,
+    status: Option[SuccessCode],
+    inputs: [ParameterBinding; 8],
+    count: UInt64,
+    reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
+    build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
+) -> ClientMethod[I, O] where carries(path, inputs, reverse, build) {
+    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count)), reverse = copy(reverse), build = copy(build) }
+}
+
+// Preserve the two-argument GET shorthand. An explicitly bound query
+// always names its wire field even when the path has two captures.
+pub fn legacy_get_input[T: ParamValue + Release](path: Str, name: Str) -> ParameterBinding where carries(name) {
+    if path.split_once(r"{").unwrap_or(("", "")).1.find(r"{").is_some() {
+        return scalar_binding[T](.Path, name)
+    }
+    scalar_binding[T](.Query, name)
+}
+
+pub fn scalar_binding[T: ParamValue + Release](location: ParameterLocation, name: Str) -> ParameterBinding where carries(name) {
+    defer let absent: Option[T] = ParamValue.missing()
+    .{ location, name = copy(name), required = location == .Path || absent.is_none(), repeated = false }
+}
+
+/// Build a target in signature order. The query has its own buffer so
+/// query arguments can precede further path arguments.
+@derive(Release)
+pub struct TargetBuilder {
+    remaining: Str,
+    path: String[mem.SystemAllocator],
+    query: String[mem.SystemAllocator],
+}
+
+impl TargetBuilder {
+    pub fn new(info: OperationInfo) -> Self where carries(info) {
+        .{ remaining = copy(info.path), path = String.new(), query = String.new() }
+    }
+
+    pub fn add[T: ParamValue + ParamText + Equatable + Release](inout self: Self, binding: ParameterBinding, value: T) -> Result[(), ClientError] where carries(), retains(self: self) {
+        if binding.location == .Path {
+            let (prefix, rest) = self.remaining.split_once(r"{") else {
+                return .Err(.InvalidRequest)
+            }
+            let (_, suffix) = rest.split_once(r"}") else {
+                return .Err(.InvalidRequest)
+            }
+            defer let text = path_value(value)?
+            if "{prefix}{percent_encoded(text.view())}".fmt(&self.path).is_err() {
+                return .Err(.Allocation)
+            }
+            self.remaining = suffix
+        } else if binding.location == .Query {
+            defer let absent: Option[T] = ParamValue.missing()
+            if match read absent { Some(missing) => missing == value, None => false } {
+                return .Ok(())
+            }
+            defer let text = canonical_parameter(value)?
+            let separator = if self.query.length() == 0 {
+                "?"
+            } else {
+                "&"
+            }
+            if "{separator}{percent_encoded(binding.name)}={percent_encoded(text.view())}".fmt(&self.query).is_err() {
+                return .Err(.Allocation)
+            }
+        }
+        .Ok(())
+    }
+
+    pub fn add_many[T: ParamValue + ParamText + Equatable + Release](inout self: Self, binding: ParameterBinding, values: Vec[T, mem.SystemAllocator]) -> Result[(), ClientError] where carries(), retains(self: self) {
+        for read value in values {
+            defer let text = canonical_parameter(value)?
+            let separator = if self.query.length() == 0 {
+                "?"
+            } else {
+                "&"
+            }
+            if "{separator}{percent_encoded(binding.name)}={percent_encoded(text.view())}".fmt(&self.query).is_err() {
+                return .Err(.Allocation)
+            }
+        }
+        .Ok(())
+    }
+
+    pub fn finish(inout self: Self) -> Result[String[mem.SystemAllocator], ClientError] where carries(), retains(self: self) {
+        if &self.path.append(self.remaining).is_err() || &self.path.append(self.query.view()).is_err() {
+            return .Err(.Allocation)
+        }
+        .Ok(mem.exchange(&self.path, String.new()))
+    }
+}
+
+/// Send private fields separately from the reverse URL. All cookie values
+/// share a single header, in the order they occur in the signature.
+pub fn write_field[T: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest[mem.SystemAllocator], inout cookies: String[mem.SystemAllocator], binding: ParameterBinding, value: T) -> Result[(), ClientError] where carries() {
+    if binding.location != .Header && binding.location != .Cookie {
+        return .Ok(())
+    }
+    defer let absent: Option[T] = ParamValue.missing()
+    if match read absent { Some(missing) => missing == value, None => false } {
+        return .Ok(())
+    }
+    defer let text = canonical_parameter(value)?
+    if binding.location == .Header {
+        if trim_optional_whitespace(text.view()) != text.view() {
+            return .Err(.InvalidRequest)
+        }
+        return &request.push_header(binding.name, text.view())
+    }
+    let separator = if cookies.length() == 0 {
+        ""
+    } else {
+        "; "
+    }
+    if "{separator}{binding.name}={percent_encoded(text.view())}".fmt(&cookies).is_err() {
+        return .Err(.Allocation)
+    }
+    .Ok(())
+}
+
+/// Decoded cookie strings can be borrowed by a handler's input or output.
+/// Retain their storage until after the response has been written.
+@derive(Release)
+pub struct BoundCookies {
+    values: Vec[(Str, String[mem.Handle[mem.SystemAllocator]]), mem.SystemAllocator],
+}
+
+fn read_cookies(request: Request[mem.SystemAllocator], info: OperationInfo) -> Result[BoundCookies, Error[mem.SystemAllocator]] where carries(.Ok: request, info), carries(.Err: request) {
+    defer var values: Vec[(Str, String[mem.Handle[mem.SystemAllocator]]), mem.SystemAllocator] = Vec.new()
+    for binding in info.parameters() {
+        if binding.location == .Cookie {
+            let value = request.cookie(binding.name)? else {
+                continue
+            }
+            &values.push((copy(binding.name), value)).settled()?
+        }
+    }
+    .Ok(.{ values })
+}
+
+pub fn read_binding[T: ParamValue](request: Request[mem.SystemAllocator], cookies: borrow BoundCookies, binding: ParameterBinding) -> Result[T, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request) {
+    if binding.location == .Path {
+        let values = request.path_params() else {
+            return .Err(error(request, .InternalServerError, "no route matched the request, so it has no path values"))
+        }
+        let value: T = values.field(binding.name) else |refusal| {
+            return .Err(refused_path(request, refusal))
+        }
+        return .Ok(value)
+    }
+    if binding.location == .Query {
+        return parameter_input(request, .Some(copy(binding.name)))
+    }
+    var text: Option[Str] = .None
+    if binding.location == .Header {
+        text = request.header(binding.name)
+    } else {
+        for read item in (*cookies).values {
+            if item.0 == binding.name {
+                text = .Some(item.1.view())
+                break
+            }
+        }
+    }
+    let found = text else {
+        let missing: Option[T] = ParamValue.missing()
+        let absent = missing else {
+            return .Err(error(request, .BadRequest, "a required header or cookie is missing"))
+        }
+        return .Ok(absent)
+    }
+    let parsed: T = ParamValue.from_param(found) else |_| {
+        return .Err(error(request, .BadRequest, "invalid header or cookie value"))
+    }
+    .Ok(parsed)
+}
+
+pub fn write_cookies(inout request: ClientRequest[mem.SystemAllocator], cookies: Str) -> Result[(), ClientError] where carries() {
+    if cookies.length() != 0 {
+        return &request.push_header("Cookie", cookies)
+    }
+    .Ok(())
+}
+
+pub fn read_repeated[T: ParamValue + Release](request: Request[mem.SystemAllocator], binding: ParameterBinding) -> Result[Vec[T, mem.SystemAllocator], Error[mem.SystemAllocator]] where carries(request) {
+    let values = request.query_params() else {
+        return .Err(error(request, .BadRequest, "the query is not percent-encoded UTF-8"))
+    }
+    defer var entries: Vec[T, mem.SystemAllocator] = Vec.new()
+    for entry in copy(values.fields) {
+        if stored_part(values.stored, entry.name) == binding.name {
+            let value: T = read_value(binding.name, stored_part(values.stored, entry.value)) else |refusal| {
+                return .Err(refused_query(request, refusal))
+            }
+            &entries.push(value).settled()?
+        }
+    }
+    .Ok(entries)
+}
+
+pub fn read_entity[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
+    read_json_body[mem.SystemAllocator, T](request, &body)
+}
+
+pub fn write_entity[T: json_format.Encode](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
+    &request.put_json(value)
+}
+
+/// Typed adapters bind one packed input. The same registration procedure
+/// handles stateful and stateless implementations.
+pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
+    inout router: StatefulRouter[S],
+    method: ClientMethod[I, O],
+    sink decode: fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request),
+    sink invoke: fn(inout state: S, input: I) -> O where carries(input),
+) -> Result[(), RouteError] where carries(), retains(router: router, method, decode, invoke) {
+    let info = method.descriptor()?
+    defer let pattern = operation_pattern(info)?
+    &router.route_raw(
+        pattern.view(),
+        [sink info, sink decode, sink invoke] |inout state, request, inout body| {
+            defer let cookies = read_cookies(request, info)?
+            defer let input = decode(request, &body, borrow cookies, info)?
+            defer let output = invoke(&state, input)
+            output.respond(request, info.success.as_status())
+        },
+    )
+}
