@@ -78,7 +78,7 @@ struct Reordered {}
 impl openapi.ResponseSchema for Reordered {
     fn responses() -> Result[openapi.Responses, openapi.Error] {
         let schema = json.parse(r#"{"allOf":[{},{"required":["value"]}],"properties":{"value":{"maximum":18446744073709551615,"minimum":0,"type":"integer"}},"additionalProperties":false,"type":"object"}"#)?
-        .Ok(.{ success = schema, failure = .None, model = "Code", headers = Vec.new() })
+        .Ok(.{ success = schema, failure = .None, model = "Code", media = "application/json", headers = Vec.new() })
     }
 }
 

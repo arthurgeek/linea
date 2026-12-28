@@ -50,6 +50,9 @@ pub trait ArtifactCatalog {
     @http.query(path: "/artifacts")
     fn search(term: Str) -> UInt64
 
+    @http.post(path: "/echo")
+    fn echo(@http.body message: http.PlainText) -> http.PlainText
+
     @http.post(path: "/artifacts", status: 201)
     fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
 
@@ -99,6 +102,10 @@ impl ArtifactCatalog for Catalog {
         term.length()
     }
 
+    fn echo(message: http.PlainText) -> http.PlainText {
+        .{ value = fmt.render_owned("{message.value.view()}").unwrap() }
+    }
+
     fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location] {
         .{ value = size + 1, header = fmt.render_owned("/artifacts/{size}").unwrap() }
     }
@@ -140,6 +147,11 @@ fn ask(port: UInt16) -> Bool {
     let service: ArtifactCatalogContract = http.Contract.contract()
     defer let checksum = service.checksum.send(&client, origin, "a", max_bytes: 128).unwrap()
     if checksum.view() != "abc" {
+        return false
+    }
+    defer let message = http.PlainText { value = fmt.render_owned("hello, 世界").unwrap() }
+    defer let echoed = service.echo.send(&client, origin, message, max_bytes: 128).unwrap()
+    if echoed.value.view() != message.value.view() {
         return false
     }
     defer let created = service.create.send(&client, origin, UInt64(7), max_bytes: 128).unwrap()
@@ -195,12 +207,18 @@ fn check_client() -> UInt8 {
 
 fn main() -> UInt8 {
     defer let schema = openapi.generate[ArtifactCatalogDescribe](title: "Catalog", version: "1.0.0", description: "Artifact metadata").unwrap()
-    if schema.operations().length() != 9 || schema.operations()[0].name != "health" {
+    if schema.operations().length() != 10 || schema.operations()[0].name != "health" {
         return 14
     }
     defer let document = schema.json().unwrap()
     defer let spec = json.parse(document.view()).unwrap()
     let paths = spec.get("paths").unwrap()
+    let echo = paths.get("/echo").unwrap().get("post").unwrap()
+    let input = echo.get("requestBody").unwrap().get("content").unwrap()
+    let output = echo.get("responses").unwrap().get("200").unwrap().get("content").unwrap()
+    if input.get("text/plain").is_none() || output.get("text/plain").is_none() || input.get("application/json").is_some() || output.get("application/json").is_some() {
+        return 28
+    }
     let health = paths.get("/health").unwrap().get("get").unwrap()
     if health.get("parameters").is_some() || health.get("requestBody").is_some() || health.get("responses").is_none() {
         return 15
@@ -322,6 +340,10 @@ fn main() -> UInt8 {
     let answer = &checksum.send(&router).unwrap()
     if answer.text().unwrap() != r#""abc""# {
         return 2
+    }
+    defer var wrong = exchange.request("POST", "/echo", body: "hello", content_type: "application/json").unwrap()
+    if !http.expect_handler_error(&wrong.send(&router), .UnsupportedMediaType).is_ok() {
+        return 29
     }
     defer var post = exchange.request("POST", "/artifacts", body: "9", content_type: "application/json").unwrap()
     let created = &post.send(&router).unwrap()

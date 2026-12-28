@@ -1243,6 +1243,12 @@ a path value. The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to
 prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
 
+Use `http.PlainText` for an owned UTF-8 request or response body. The
+client and server send the string directly as `text/plain`, and the
+document shows the string schema under that media type. Other body types
+default to JSON. A custom body type can implement `http.EntityMedia`,
+`http.EntityEncoder` and `http.EntityDecoder` for its request format.
+
 Wrap a success value in `http.WithHeader[T, H, Name]` to send a required
 response header. For example, `http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]`
 returns a JSON number and a `Location` field. The client checks that the

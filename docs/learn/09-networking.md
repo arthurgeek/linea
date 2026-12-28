@@ -1976,6 +1976,9 @@ only the arguments that travel over HTTP.
 ```linea
 @derive(http.StatefulApi[Counter], openapi.Describe)
 trait Meter {
+    @http.patch(path: r"/meters/{key}")
+    fn accumulate(inout state: Counter, @http.body amount: UInt64, key: UInt64, @http.query_param(name: "factor") factor: UInt64) -> UInt64
+
     @http.get(path: "/total")
     fn total(inout state: Counter) -> UInt64
 
@@ -2063,7 +2066,25 @@ of the values, gives an empty vector when the name is absent, and rejects
 the request if any item fails to decode. A single-value parameter rejects
 duplicate pairs.
 
-For a POST, PUT or PATCH with two arguments, the first matches the
+Use `http.PlainText` for a UTF-8 body that travels as `text/plain`.
+The typed client sends the text without JSON quoting. The server checks
+the media type before decoding the body. The client checks it again on
+the response, and OpenAPI describes both bodies as strings.
+
+<!-- guide: excerpt tests/construction_derive/http_trait.lin -->
+```linea
+    @http.post(path: "/echo")
+    fn echo(@http.body message: http.PlainText) -> http.PlainText
+
+    @http.post(path: "/artifacts", status: 201)
+    fn create(size: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
+```
+
+The creation operation returns a JSON number with a required `Location`
+header. The client returns the number in `value` and an owned string in
+`header`. Both appear under the 201 response in the document.
+
+For a POST, PUT or PATCH with two unannotated arguments, the first matches the
 captured path segment and the second is the JSON body. In the meter
 example, `PATCH /scale/2` with the JSON number `1` multiplies the total
 by 2 and adds 1. The client builds this request from `(UInt64(2), UInt64(1))`.

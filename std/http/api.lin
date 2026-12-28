@@ -637,11 +637,11 @@ fn media_parameter(value: Str) -> Bool {
 
 // A domain marker must be an actual media type. The general request
 // extractor intentionally ignores parameters, so validate their shape here.
-fn domain_media_type(value: Str) -> Bool {
+fn matches_media(value: Str, expected: Str) -> Bool {
     let (media, parameters) = value.split_once(";") else {
-        return value.trim_ascii().equals_ascii_folded(domain_failure_media_type)
+        return value.trim_ascii().equals_ascii_folded(expected)
     }
-    if !media.trim_ascii().equals_ascii_folded(domain_failure_media_type) {
+    if !media.trim_ascii().equals_ascii_folded(expected) {
         return false
     }
     var start = UInt64(0)
@@ -662,10 +662,14 @@ fn domain_media_type(value: Str) -> Bool {
 }
 
 fn is_domain_failure(sink headers: Headers) -> Bool {
+    has_media(headers, domain_failure_media_type)
+}
+
+fn has_media(sink headers: Headers, expected: Str) -> Bool {
     var matched = false
     for field in headers {
         if field.name.equals_ascii_folded("Content-Type") {
-            if matched || !domain_media_type(field.value) {
+            if matched || !matches_media(field.value, expected) {
                 return false
             }
             matched = true
@@ -740,20 +744,21 @@ pub struct ParameterBinding {
     name: Str,
     required: Bool,
     repeated: Bool,
+    media: Str,
 }
 
 fn capture() -> ParameterBinding {
-    .{ location = .Path, name = "", required = true, repeated = false }
+    .{ location = .Path, name = "", required = true, repeated = false, media = "" }
 }
 
-fn entity() -> ParameterBinding {
-    .{ location = .Body, name = "", required = true, repeated = false }
+fn entity(media: Str = "application/json") -> ParameterBinding where carries(media) {
+    .{ location = .Body, name = "", required = true, repeated = false, media = copy(media) }
 }
 
 fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where carries(field) {
     match read field {
-        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false },
-        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false },
+        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false, media = "" },
+        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false, media = "" },
     }
 }
 
@@ -908,7 +913,7 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
             binding.name = copy(captures.values[captured])
             captured += 1
         } else if binding.location == .Body {
-            if has_body || !binding.required {
+            if has_body || !binding.required || binding.media.length() == 0 {
                 return .Err(.InvalidPattern)
             }
             has_body = true
@@ -967,7 +972,7 @@ pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O: ResponseSt
 pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Option[Str] = .None, status: Option[SuccessCode] = .None, verb: Method = .Get) -> ClientMethod[I, O] where carries(path, query_name) {
     defer let absent: Option[I] = ParamValue.missing()
     let binding = match read query_name {
-        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false },
+        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false, media = "" },
         None => capture(),
     }
     .{ checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
@@ -1029,7 +1034,7 @@ pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, query_name) {
     defer let absent: Option[B] = ParamValue.missing()
-    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false }]
+    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false, media = "" }]
     .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
@@ -1154,7 +1159,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
             method.require(method.parameter_count > 0 || method.has_annotation(get), "this operation needs one parameter", "supply a value or use an empty GET")
             if method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
                 if method.has_annotation([post, put, patch]) {
-                    method.require(method.has_parameter_annotation(body), "a mixed operation needs a JSON body", "mark one parameter with @http.body")
+                    method.require(method.has_parameter_annotation(body), "a mixed operation needs a request body", "mark one parameter with @http.body")
                 }
                 method.require(!method.has_annotation(get, "header") && !method.has_annotation(get, "cookie"), "bind fields on individual parameters", "use @http.header or @http.cookie on the parameter")
                 for parameter in method.parameters {
@@ -1177,7 +1182,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                         method.require_text(parameter.annotation(repeated, "name"), "empty query name", "name the repeated query parameter", minimum: 1)
                     } else if parameter.has_annotation(body) {
                         method.require_unique("body", "multiple HTTP request bodies", "bind just one body", group: "entities")
-                        method.require(method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(post), "this operation cannot accept a JSON body", "use a POST, PUT or PATCH")
+                        method.require(method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(post), "this operation cannot accept a request body", "use a POST, PUT or PATCH")
                     }
                 }
                 if method.has_annotation(get) {
@@ -1433,11 +1438,11 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     } else if parameter.has_annotation(cookie) {
                         scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
                     } else if parameter.has_annotation(repeated) {
-                        ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true }
+                        ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "" }
                     } else if parameter.has_annotation(query_param) {
                         scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
                     } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                        ParameterBinding { location = .Body, name = "", required = true, repeated = false }
+                        entity_binding[parameter.Type]()
                     } else if method.has_annotation(query) {
                         scalar_binding[parameter.Type](.Query, parameter.name)
                     } else if method.has_annotation(get, "header") && (method.parameter_count == 1 || parameter.ordinal == 1) {

@@ -139,3 +139,68 @@ impl[T: ClientResult, H: HeaderValue + Release, Name: HeaderName] ClientResult f
         .Ok(.{ value, header })
     }
 }
+
+/// A UTF-8 entity sent as text/plain, without JSON quoting.
+@derive(Release)
+pub struct PlainText {
+    value: String[mem.SystemAllocator],
+}
+
+impl EntityMedia for PlainText {
+    fn entity_content_type() -> Str {
+        "text/plain"
+    }
+}
+
+impl json_format.Schema for PlainText {
+    fn describe[W: Writer](inout encoder: json_format.Encoder, inout writer: W, direction: json_format.SchemaDirection) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[Str, W](&encoder, &writer, direction)
+    }
+}
+
+impl EntityDecoder for PlainText {
+    fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[Self, Error[mem.SystemAllocator]] {
+        body.check_admission()?
+        if !has_media(request.headers(), PlainText.entity_content_type()) {
+            return .Err(error(request, .UnsupportedMediaType, "expected a text/plain body"))
+        }
+        let source = &body.text(request)?
+        defer var value = String.new()
+        &value.append(source)?
+        .Ok(.{ value })
+    }
+}
+
+impl EntityEncoder for PlainText {
+    fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] {
+        &request.put_body(PlainText.entity_content_type(), self.value.view().as_bytes())
+    }
+}
+
+impl ApiResponse for PlainText {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        var response = text(request, self.value.view())?.with_status(success)
+        &response.set_header("Content-Type", PlainText.entity_content_type())?
+        .Ok(response)
+    }
+}
+
+impl ClientResult for PlainText {
+    type Value = PlainText
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] {
+        let status = response.status()
+        if status != success {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        if !has_media(response.headers(), PlainText.entity_content_type()) {
+            &client.discard(response)
+            return .Err(.Transport(.MalformedResponse))
+        }
+        let value = &client.read_text(response, max_bytes) else |problem| {
+            return .Err(.Transport(problem))
+        }
+        .Ok(.{ value })
+    }
+}

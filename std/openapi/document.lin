@@ -124,6 +124,7 @@ pub struct ResponseHeader {
 pub struct Responses {
     headers: Vec[ResponseHeader, mem.SystemAllocator],
     model: Str,
+    media: Str,
     success: json.Value[mem.SystemAllocator],
     failure: Option[FailureSchema],
 }
@@ -132,15 +133,15 @@ pub trait ResponseSchema {
     fn responses() -> Result[Responses, Error] where carries()
 }
 
-default impl[T: json.Schema] ResponseSchema for T {
+default impl[T: json.Schema + http.EntityMedia] ResponseSchema for T {
     fn responses() -> Result[Responses, Error] {
-        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None, model = mem.type_spelling[T](), headers = Vec.new() })
+        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None, model = mem.type_spelling[T](), media = http.entity_media[T](), headers = Vec.new() })
     }
 }
 
 impl ResponseSchema for NoContent {
     fn responses() -> Result[Responses, Error] {
-        .Ok(.{ success = json.Value.null(), failure = .None, model = "", headers = Vec.new() })
+        .Ok(.{ success = json.Value.null(), failure = .None, model = "", media = "", headers = Vec.new() })
     }
 }
 
@@ -176,7 +177,7 @@ impl[T: ResponseSchema, E: http.FailureMapping + json.Schema] ResponseSchema for
         if cases.length() == 0 || E.case_at(cases.length()).is_some() {
             return .Err(.InvalidState)
         }
-        let Responses { success, failure: nested, model, headers } = T.responses()?
+        let Responses { success, failure: nested, model, media, headers } = T.responses()?
         defer headers.release()
         defer success.release()
         defer nested.release()
@@ -185,7 +186,7 @@ impl[T: ResponseSchema, E: http.FailureMapping + json.Schema] ResponseSchema for
         }
         let body = wire_schema[E](.Output)?
         let failure = FailureSchema { cases, body, model = mem.type_spelling[E]() }
-        .Ok(.{ success, failure = .Some(failure), model, headers })
+        .Ok(.{ success, failure = .Some(failure), model, media, headers })
     }
 }
 
@@ -201,6 +202,7 @@ pub struct Operation {
     transport: http.OperationInfo,
     input_model: Str,
     output_model: Str,
+    media: Str,
     headers: Vec[ResponseHeader, mem.SystemAllocator],
     input: json.Value[mem.SystemAllocator],
     output: json.Value[mem.SystemAllocator],
@@ -435,7 +437,7 @@ impl Document {
 
     fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator], model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input, model) {
         defer input.release()
-        let Responses { success, failure, model: output_model, headers } = O.responses()?
+        let Responses { success, failure, model: output_model, media, headers } = O.responses()?
         defer headers.release()
         defer success.release()
         defer failure.release()
@@ -456,6 +458,7 @@ impl Document {
             transport = copy(transport),
             input_model = copy(model),
             output_model,
+            media,
             headers,
             input,
             output = success,
@@ -602,7 +605,7 @@ fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: S
     .Ok(())
 }
 
-fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[SchemaName], media: Str = "application/json", infrastructure: Bool = false) -> Result[(), Error] where carries(.Err: writer) {
+fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[SchemaName], media: Str, infrastructure: Bool = false) -> Result[(), Error] where carries(.Err: writer) {
     &encoder.key(&writer, "content")?
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, media)?
@@ -689,7 +692,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         } else {
             borrow operation.input
         }
-        content(&encoder, &writer, *schema, components.reference(refs.input))?
+        content(&encoder, &writer, *schema, components.reference(refs.input), media: transport.binding(index).unwrap().media)?
         &encoder.end_object(&writer)?
     }
     &encoder.key(&writer, "responses")?
@@ -716,7 +719,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         member(&encoder, &writer, "description", "No content")?
     } else {
         member(&encoder, &writer, "description", "Successful response")?
-        content(&encoder, &writer, operation.output, components.reference(refs.output))?
+        content(&encoder, &writer, operation.output, components.reference(refs.output), media: operation.media)?
     }
     &encoder.end_object(&writer)?
     match read operation.failure {

@@ -26,7 +26,7 @@ pub fn cookie(name: Str) {
     let _ = borrow name
 }
 
-/// A single JSON entity, independent of the positions of the URL inputs.
+/// A single request entity, independent of the positions of the URL inputs.
 @annotation(parameter)
 pub fn body() {}
 
@@ -57,7 +57,7 @@ pub fn legacy_get_input[T: ParamValue + Release](path: Str, name: Str) -> Parame
 
 pub fn scalar_binding[T: ParamValue + Release](location: ParameterLocation, name: Str) -> ParameterBinding where carries(name) {
     defer let absent: Option[T] = ParamValue.missing()
-    .{ location, name = copy(name), required = location == .Path || absent.is_none(), repeated = false }
+    .{ location, name = copy(name), required = location == .Path || absent.is_none(), repeated = false, media = "" }
 }
 
 /// Build a target in signature order. The query has its own buffer so
@@ -236,12 +236,51 @@ pub fn read_repeated[T: ParamValue + Release](request: Request[mem.SystemAllocat
     .Ok(entries)
 }
 
-pub fn read_entity[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
-    read_json_body[mem.SystemAllocator, T](request, &body)
+/// The wire type selects the media for a body. JSON remains the default.
+pub trait EntityMedia {
+    fn entity_content_type() -> Str where carries()
 }
 
-pub fn write_entity[T: json_format.Encode](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
-    &request.put_json(value)
+default impl[T] EntityMedia for T {
+    fn entity_content_type() -> Str {
+        "application/json"
+    }
+}
+
+pub fn entity_media[T: EntityMedia]() -> Str where carries() {
+    T.entity_content_type()
+}
+
+pub fn entity_binding[T: EntityMedia]() -> ParameterBinding where carries() {
+    entity(entity_media[T]())
+}
+
+pub trait EntityDecoder {
+    fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[Self, Error[mem.SystemAllocator]] where carries(request), retains(body: body)
+}
+
+default impl[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release] EntityDecoder for T {
+    fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] {
+        read_json_body[mem.SystemAllocator, T](request, &body)
+    }
+}
+
+pub trait EntityEncoder {
+    fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] where carries()
+}
+
+default impl[T: json_format.Encode] EntityEncoder for T {
+    fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] {
+        &request.put_json(self)
+    }
+}
+
+pub fn read_entity[T: EntityDecoder](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
+    T.decode_entity(request, &body)
+}
+
+pub fn write_entity[T: EntityEncoder](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
+    value.encode_entity(&request)
 }
 
 /// Typed adapters bind one packed input. The same registration procedure
