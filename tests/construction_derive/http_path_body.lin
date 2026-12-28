@@ -64,7 +64,9 @@ fn main() -> UInt8 {
         return 3
     }
     let body = operation.get("requestBody").unwrap().get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
-    if body.get("$ref").unwrap().as_str().unwrap() != "#/components/schemas/Schema0" || doc.get("components").unwrap().get("schemas").unwrap().get("Schema0").unwrap().get("properties").unwrap().get("quantity").is_none() {
+    let reference = body.get("$ref").unwrap().as_str().unwrap()
+    let name = reference.slice("#/components/schemas/".length(), reference.length()).unwrap()
+    if doc.get("components").unwrap().get("schemas").unwrap().get(name).unwrap().get("properties").unwrap().get("quantity").is_none() {
         return 4
     }
     0

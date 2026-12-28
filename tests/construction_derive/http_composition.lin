@@ -132,14 +132,24 @@ fn main() -> UInt8 {
     }
     defer let published = json.parse(shared.view()).unwrap()
     let schemas = published.get("components").unwrap().get("schemas").unwrap()
-    if schemas.get("Schema0").unwrap().get("properties").unwrap().get("value").is_none() {
+    defer var extended = openapi.Document.new("Extended", "1")
+    &extended.empty("other", "", http.bind_empty[Option[Code]]("/other")).unwrap()
+    &extended.empty("more", "", http.bind_empty[Option[Code]]("/more")).unwrap()
+    &extended.empty("primary", "", http.bind_empty[Code]("/primary")).unwrap()
+    &extended.empty("backup", "", http.bind_empty[Code]("/backup")).unwrap()
+    defer let extra = extended.json().unwrap()
+    defer let expanded = json.parse(extra.view()).unwrap()
+    let primary = expanded.get("paths").unwrap().get("/primary").unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
+    let path = primary.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap().get("$ref").unwrap().as_str().unwrap()
+    let name = path.slice("#/components/schemas/".length(), path.length()).unwrap()
+    if schemas.get(name).unwrap().get("properties").unwrap().get("value").is_none() {
         return 15
     }
     let entries = published.get("paths").unwrap()
     for name in ["/primary", "/backup"] {
         let response = entries.get(name).unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
         let reference = response.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
-        if reference.get("$ref").unwrap().as_str().unwrap() != "#/components/schemas/Schema0" {
+        if reference.get("$ref").unwrap().as_str().unwrap() != path {
             return 16
         }
     }

@@ -1,8 +1,87 @@
 import std.collections
+import std.hash
 import std.json
 import std.mem
 
-// A schema ID is assigned by first use, independent of hash table order.
+use hash.Hash
+
+// Hash the wire tree directly. The position in the document is private to
+// traversal and never appears in a published reference. Distinguish scalar
+// kinds, preserve number tokens and delimit each sequence by its length.
+fn fingerprint(value: json.Value, inout digest: hash.Hasher) {
+    match value.kind() {
+        Null => &digest.write_byte(0),
+        Boolean => {
+            &digest.write_byte(1)
+            &digest.write_u64(value.as_bool().unwrap().hash())
+        },
+        Number => {
+            &digest.write_byte(2)
+            &digest.write_u64(value.number_text().unwrap().hash())
+        },
+        String => {
+            &digest.write_byte(3)
+            &digest.write_u64(value.as_str().unwrap().hash())
+        },
+        Array => {
+            &digest.write_byte(4)
+            let items = value.elements().unwrap()
+            &digest.write_u64(items.length())
+            for read item in items {
+                fingerprint(item, &digest)
+            }
+        },
+        Object => {
+            &digest.write_byte(5)
+            &digest.write_u64(value.members().unwrap().count())
+            for entry in value.members().unwrap() {
+                &digest.write_u64(entry.key.hash())
+                fingerprint(entry.value, &digest)
+            }
+        },
+    }
+}
+
+// A hash collision must never redirect a reference to a different contract.
+fn same_schema(left: json.Value, right: json.Value) -> Bool {
+    if left.kind() != right.kind() {
+        return false
+    }
+    match left.kind() {
+        Null => true,
+        Boolean => left.as_bool().unwrap() == right.as_bool().unwrap(),
+        Number => left.number_text().unwrap() == right.number_text().unwrap(),
+        String => left.as_str().unwrap() == right.as_str().unwrap(),
+        Array => {
+            let a = left.elements().unwrap()
+            let b = right.elements().unwrap()
+            if a.length() != b.length() {
+                return false
+            }
+            for index in UInt64(0)..a.length() {
+                if !same_schema(a[index], b[index]) {
+                    return false
+                }
+            }
+            true
+        },
+        Object => {
+            if left.members().unwrap().count() != right.members().unwrap().count() {
+                return false
+            }
+            for entry in left.members().unwrap() {
+                let other = right.get(entry.key.view()) else {
+                    return false
+                }
+                if !same_schema(entry.value, *other) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
 @(copyable, derive(Release))
 enum SchemaPosition {
     Input,
@@ -15,6 +94,25 @@ struct SchemaUse {
     operation: UInt64,
     position: SchemaPosition,
     count: UInt64,
+    fingerprint: UInt64,
+}
+
+impl SchemaUse {
+    fn schema(self: Self, operations: mem.Slice[Operation]) -> borrow json.Value where borrows(operations) {
+        let operation = borrow operations[self.operation]
+        match read self.position {
+            Input => if operation.transport.source == .PathBody {
+                operation.input.at(1).unwrap()
+            } else {
+                borrow operation.input
+            },
+            Output => borrow operation.output,
+            Failure => match read operation.failure {
+                Some(failure) => borrow failure.body,
+                None => panic("missing indexed failure schema"),
+            },
+        }
+    }
 }
 
 @(copyable, derive(Release))
@@ -26,7 +124,7 @@ struct References {
 
 @derive(Release)
 struct Components {
-    names: collections.Map[Output, UInt64, mem.SystemAllocator],
+    names: collections.Map[UInt64, UInt64, mem.SystemAllocator],
     schemas: Vec[SchemaUse, mem.SystemAllocator],
     references: Vec[References, mem.SystemAllocator],
     bearer: Bool,
@@ -43,15 +141,15 @@ impl Components {
             }
             let id = index.references.length()
             let input = if operation.transport.source == .Body {
-                &index.record(operation.input, id, .Input)?
+                &index.record(operations, operation.input, id, .Input)?
             } else if operation.transport.source == .PathBody {
-                &index.record(*operation.input.at(1).unwrap(), id, .Input)?
+                &index.record(operations, *operation.input.at(1).unwrap(), id, .Input)?
             } else {
                 .None
             }
-            let output = &index.record(operation.output, id, .Output)?
+            let output = &index.record(operations, operation.output, id, .Output)?
             let failure = match read operation.failure {
-                Some(error) => &index.record(error.body, id, .Failure)?,
+                Some(error) => &index.record(operations, error.body, id, .Failure)?,
                 None => .None,
             }
             &index.references.push(.{ input, output, failure }).unwrap()
@@ -59,15 +157,20 @@ impl Components {
         .Ok(index)
     }
 
-    fn record(inout self: Self, schema: json.Value[mem.SystemAllocator], operation: UInt64, position: SchemaPosition) -> Result[Option[UInt64], Error] where carries(), retains(self: self) {
+    fn record(inout self: Self, operations: mem.Slice[Operation], schema: json.Value[mem.SystemAllocator], operation: UInt64, position: SchemaPosition) -> Result[Option[UInt64], Error] where carries(), retains(self: self) {
         // Keep small scalar schemas inline.
         if schema.get("properties").is_none() && schema.get("oneOf").is_none() && schema.get("items").is_none() {
             return .Ok(.None)
         }
-        defer let key = json.render(schema)?
-        let found = self.names.get(key.view())
+        var digest = hash.Hasher.new()
+        fingerprint(schema, &digest)
+        let key = digest.finish()
+        let found = self.names.get(key)
         if found.is_some() {
             let id = *found.unwrap()
+            if !same_schema(schema, *self.schemas[id].schema(operations)) {
+                return .Err(.InvalidState)
+            }
             self.schemas[id].count += 1
             self.shared = true
             return .Ok(.Some(id))
@@ -75,7 +178,7 @@ impl Components {
         let id = self.schemas.length()
         &self.schemas.reserve(1)?
         &self.names.insert(key, id).settled()?.release()
-        &self.schemas.push(SchemaUse { operation, position, count = 1 }).unwrap()
+        &self.schemas.push(SchemaUse { operation, position, count = 1, fingerprint = key }).unwrap()
         .Ok(.Some(id))
     }
 
@@ -84,7 +187,7 @@ impl Components {
             return .None
         }
         if self.schemas[index].count > 1 {
-            return .Some(index)
+            return .Some(self.schemas[index].fingerprint)
         }
         .None
     }
@@ -112,21 +215,9 @@ impl Components {
                 let entry = copy(self.schemas[id])
                 if entry.count > 1 {
                     defer var name = String.new()
-                    "Schema{id}".fmt(&name)?
+                    "Schema{entry.fingerprint}".fmt(&name)?
                     &encoder.key(&writer, name.view())?
-                    let operation = borrow operations[entry.operation]
-                    match read entry.position {
-                        Input => if operation.transport.source == .PathBody {
-                            &encoder.value(&writer, *operation.input.at(1).unwrap())?
-                        } else {
-                            &encoder.value(&writer, operation.input)?
-                        },
-                        Output => &encoder.value(&writer, operation.output)?,
-                        Failure => match read operation.failure {
-                            Some(failure) => &encoder.value(&writer, failure.body)?,
-                            None => return .Err(.InvalidState),
-                        },
-                    }
+                    &encoder.value(&writer, *entry.schema(operations))?
                 }
             }
             &encoder.end_object(&writer)?
