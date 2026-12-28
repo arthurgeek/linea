@@ -4527,6 +4527,17 @@ fn resolveInternal(
                         r.record_written_expr = true;
                         defer r.record_written_expr = previous;
                         for (ast.declFields(d)) |field| {
+                            if (attached and field.signature != .none) {
+                                // Projection copies parameter types as well as results.
+                                // Resolve their qualifiers before the import planner runs.
+                                r.trait_scope = d;
+                                r.generic = field.signature;
+                                defer {
+                                    r.trait_scope = .none;
+                                    r.generic = d;
+                                }
+                                for (ast.declParams(field.signature)) |parameter| try r.useRef(parameter.written);
+                            }
                             try r.useRef(field.written);
                             if (field.default_value != .none) try r.expr(field.default_value);
                             try r.resolveAnnotationValues(field.annotations, if (field.signature != .none) .method else .field);
@@ -11045,6 +11056,26 @@ const Resolver = struct {
 
     /// A parsed trait argument ends before the following separator. Preserve
     /// its source spelling while omitting list punctuation and trailing trivia.
+    fn writtenTypeTokens(self: *const Resolver, ref: node.TypeRef) token.TokenRange {
+        const end = self.ast.writtenWholeSpan(ref).end;
+        var next = ref.at.index();
+        while (next < self.ast.tokenCount() and self.ast.tokenSpan(TokenId.at(next)).start < end) next += 1;
+        return .{ .start = ref.at, .end = TokenId.at(next) };
+    }
+
+    fn appendCopiedType(self: *const Resolver, types: *std.ArrayList([]const u8), range: token.TokenRange, replacements: *const SourceReplacements) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.gpa);
+        if (range.start == .none) {
+            try text.appendSlice(self.gpa, "()");
+        } else {
+            try self.appendSourceRangeReplacingBindings(&text, range, replacements);
+        }
+        const owned = try text.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(owned);
+        try types.append(self.gpa, owned);
+    }
+
     fn traitArgumentRange(self: *const Resolver, entry: node.DeriveTrait, index: usize) token.TokenRange {
         const ast = &self.program.ast;
         const arguments = ast.typeArgs(entry.ref.args);
@@ -12235,13 +12266,28 @@ const Resolver = struct {
                 defer component_fields.deinit(self.gpa);
                 var component_offsets: std.ArrayList(u32) = .empty;
                 defer component_offsets.deinit(self.gpa);
-                var needs_component_types = false;
+                const has_projection = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .project);
+                const inputs = target_tag == .trait_ and hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs);
+                var needs_component_types = has_projection;
+                var all_parameters = has_projection;
+                var parameter_indices: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer parameter_indices.deinit(self.gpa);
                 var needs_component_shapes = false;
                 var excluded: []bool = &.{};
                 defer self.gpa.free(excluded);
                 var checked_newtype = false;
                 for (template_plan.reflection_members) |reflected_member| {
-                    if (reflected_member.component_types.len != 0) needs_component_types = true;
+                    for (reflected_member.component_types) |plan| {
+                        if (plan.is_parameter) {
+                            if (plan.parameter) |ordinal| {
+                                try parameter_indices.put(self.gpa, ordinal, {});
+                            } else {
+                                all_parameters = true;
+                            }
+                        } else {
+                            needs_component_types = true;
+                        }
+                    }
                     for (reflected_member.metadata) |metadata| {
                         if (metadata.kind == .product_exclude_bounds and target_tag == .struct_) {
                             const fields = self.ast.declFields(target);
@@ -12260,7 +12306,8 @@ const Resolver = struct {
                         if (construction.selector == .checked_newtype) checked_newtype = true;
                     }
                 }
-                if (needs_component_types or needs_component_shapes) switch (target_tag) {
+                const needs_parameters = all_parameters or parameter_indices.count() != 0;
+                if (needs_component_types or needs_parameters or needs_component_shapes) switch (target_tag) {
                     .struct_, .trait_ => {
                         try component_offsets.append(self.gpa, 0);
                         try component_fields.appendSlice(self.gpa, self.program.ast.declFields(target));
@@ -12316,10 +12363,40 @@ const Resolver = struct {
                             try predicate_fields.append(self.gpa, .{ .written = base, .type_end = newtypeBaseEnd(&self.program.ast, target) });
                     }
                 }
-                if (needs_component_types) for (component_fields.items) |field| try copied_ranges.append(self.gpa, .{
-                    .start = field.written.at,
-                    .end = TokenId.at(field.type_end.index() + 1),
-                });
+                // Plan imports for the exact spellings used by the companion
+                // fields and by reflected parameter/result types. Both readers
+                // use the same rewritten text, including nested qualifiers.
+                const component_start = copied_ranges.items.len;
+                if (needs_component_types) for (component_fields.items) |field| {
+                    const range: token.TokenRange = if (field.written.at == .none)
+                        .{ .start = .none, .end = .none }
+                    else if (field.signature != .none)
+                        self.writtenTypeTokens(field.written)
+                    else
+                        .{ .start = field.written.at, .end = TokenId.at(field.type_end.index() + 1) };
+                    try copied_ranges.append(self.gpa, range);
+                };
+                var parameter_offsets: std.ArrayList(u32) = .empty;
+                defer parameter_offsets.deinit(self.gpa);
+                const parameter_start = copied_ranges.items.len;
+                if (needs_parameters) for (component_fields.items) |field| {
+                    try parameter_offsets.append(self.gpa, @intCast(copied_ranges.items.len - parameter_start));
+                    for (reflection.signatureParameters(self.ast, field.signature, inputs), 0..) |parameter, ordinal| {
+                        if (!all_parameters and !parameter_indices.contains(@intCast(ordinal))) {
+                            // Preserve ordinal indexing without importing a type
+                            // the template never copies.
+                            try copied_ranges.append(self.gpa, .{ .start = .none, .end = .none });
+                            continue;
+                        }
+                        if (!parameter.written.wasWritten()) {
+                            imports_valid = false;
+                            break;
+                        }
+                        try copied_ranges.append(self.gpa, self.writtenTypeTokens(parameter.written));
+                    }
+                };
+                if (!imports_valid) continue;
+                const parameter_end = copied_ranges.items.len;
                 for (predicate_fields.items) |field| try copied_ranges.append(self.gpa, .{
                     .start = field.written.at,
                     .end = TokenId.at(field.type_end.index() + 1),
@@ -12348,6 +12425,7 @@ const Resolver = struct {
                     try copied_ranges.append(self.gpa, self.program.ast.exprTokens(expression));
                 }
                 copied: for (copied_ranges.items) |copied_range| {
+                    if (copied_range.start == .none) continue;
                     for (copied_range.start.index()..copied_range.end.index()) |token_index| {
                         if (token_index >= self.written.items.len) continue;
                         const binding = self.written.items[token_index];
@@ -12390,18 +12468,18 @@ const Resolver = struct {
                     for (component_type_text.items) |field_text| self.gpa.free(field_text);
                     component_type_text.deinit(self.gpa);
                 }
-                if (needs_component_types) for (component_fields.items) |field| {
-                    var field_text: std.ArrayList(u8) = .empty;
-                    defer field_text.deinit(self.gpa);
-                    try self.appendSourceRangeReplacingBindings(&field_text, .{
-                        .start = field.written.at,
-                        .end = TokenId.at(field.type_end.index() + 1),
-                    }, &replacements);
-                    const owned = try field_text.toOwnedSlice(self.gpa);
-                    component_type_text.append(self.gpa, owned) catch |err| {
-                        self.gpa.free(owned);
-                        return err;
-                    };
+                for (copied_ranges.items[component_start..parameter_start]) |range| {
+                    try self.appendCopiedType(&component_type_text, range, &replacements);
+                }
+                const parameter_base = component_type_text.items.len;
+                for (copied_ranges.items[parameter_start..parameter_end]) |range| {
+                    try self.appendCopiedType(&component_type_text, range, &replacements);
+                }
+                const copied_types: reflection.ComponentTypes = .{
+                    .offsets = component_offsets.items,
+                    .text = component_type_text.items[0..parameter_base],
+                    .parameter_offsets = parameter_offsets.items,
+                    .parameters = component_type_text.items[parameter_base..],
                 };
                 const component_shapes = try self.gpa.alloc(reflection.FieldInfo, if (needs_component_shapes) component_fields.items.len else 0);
                 defer self.gpa.free(component_shapes);
@@ -12662,23 +12740,21 @@ const Resolver = struct {
                     for (self.ast.templateRequirements(template_plan.template)) |requirement| {
                         if (requirement.kind != .project) continue;
                         const projection = self.ast.tokenText(requirement.projection);
-                        const inputs = hasTemplateRequirement(self.ast, template_plan.template, .packed_inputs);
                         const pack = inputs or hasTemplateRequirement(self.ast, template_plan.template, .packed_parameters);
-                        for (self.ast.declFields(target)) |field| {
+                        for (self.ast.declFields(target), 0..) |field, method_index| {
                             try text.print(self.gpa, "{s}: ", .{self.ast.tokenText(field.name)});
                             if (alias) |qualifier| try text.print(self.gpa, "{s}.", .{qualifier});
                             try text.print(self.gpa, "{s}[", .{projection});
                             const parameters = reflection.signatureParameters(self.ast, field.signature, inputs);
                             const tuple = pack and parameters.len != 1;
                             if (tuple) try text.append(self.gpa, '(');
-                            for (parameters, 0..) |parameter, position| {
+                            for (0..parameters.len) |position| {
                                 if (position != 0) try text.appendSlice(self.gpa, ", ");
-                                try text.appendSlice(self.gpa, self.ast.writtenText(parameter.written));
+                                try text.appendSlice(self.gpa, copied_types.parameter(method_index, position));
                             }
                             if (tuple) try text.append(self.gpa, ')');
                             if (tuple or parameters.len != 0) try text.appendSlice(self.gpa, ", ");
-                            const result = if (field.written.at == .none) "()" else self.ast.writtenText(field.written);
-                            try text.print(self.gpa, "{s}],\n", .{result});
+                            try text.print(self.gpa, "{s}],\n", .{copied_types.text[method_index]});
                         }
                     }
                     try text.appendSlice(self.gpa, "}\n");
@@ -12757,7 +12833,7 @@ const Resolver = struct {
                         rendered_references,
                         alias,
                         template_arguments,
-                        .{ .offsets = component_offsets.items, .text = component_type_text.items },
+                        copied_types,
                         &self.annotation_ids,
                         consumer,
                         &schemas,
@@ -16398,6 +16474,7 @@ const Resolver = struct {
             .tokens = .{ .start = ref.at, .end = TokenId.at(end) },
             .selection_base = context.selection_bases.contains(ref.at),
             .parameter = index,
+            .is_parameter = parameter or descriptor.kind == .method_parameters,
         });
         return true;
     }

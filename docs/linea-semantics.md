@@ -3886,8 +3886,9 @@ companion a field for each signature. The named struct belongs to the
 template's module. For a method `fn lookup(id: Id) -> Entry`, its field
 is `lookup: Descriptor[Id, Entry]`. The field type uses the declared
 parameter types in order followed by the return type, or unit for a
-method returning nothing. The ordinary checker enforces arity, visibility
-and bounds. The template can construct this companion with
+method returning nothing. A module qualifier in a copied signature uses
+the imports of the file declaring the trait. The ordinary checker enforces
+arity, visibility and bounds. The template can construct this companion with
 `reflect.construct(reflect.product, ...)`; the recipe produces each
 projected field in declaration order. A method descriptor can also select
 `method.projected(Other, expression)` from a companion generated for

@@ -571,6 +571,7 @@ pub const ComponentTypePlan = struct {
     tokens: token.TokenRange,
     selection_base: bool = false,
     parameter: ?u32 = null,
+    is_parameter: bool = false,
 };
 
 pub const LocalRename = struct {
@@ -583,6 +584,12 @@ pub const LocalRename = struct {
 pub const ComponentTypes = struct {
     offsets: []const u32,
     text: []const []const u8,
+    parameter_offsets: []const u32 = &.{},
+    parameters: []const []const u8 = &.{},
+
+    pub fn parameter(self: ComponentTypes, method: usize, index: usize) []const u8 {
+        return self.parameters[self.parameter_offsets[method] + index];
+    }
 };
 
 pub const ReflectionMemberPlan = struct {
@@ -976,7 +983,7 @@ const Renderer = struct {
                             self.rejection.* = .{ .field = field.name, .message = .none, .label = .none };
                             return error.MissingParameter;
                         }
-                        try self.appendCopied(self.ast.writtenText(parameters[index].written), state);
+                        try self.appendCopied(self.component_types.parameter(at, index), state);
                     } else try self.appendCopied(self.component_types.text[at], state);
                     if (plan.selection_base) try self.append(")");
                 },

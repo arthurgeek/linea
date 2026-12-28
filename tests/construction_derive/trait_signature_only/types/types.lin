@@ -1,0 +1,2 @@
+pub alias Identifier = UInt64
+pub alias ResultText = Str

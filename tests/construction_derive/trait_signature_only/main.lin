@@ -1,23 +1,52 @@
 import provider
+import types as domain
 
 use provider.Count
 use provider.Inspect
 
 @derive(provider.Count[UInt64])
 trait Search {
-    fn ready() -> Bool
+    fn ready() -> Bool {
+        true
+    }
 
-    fn find(id: UInt64, color: Str) -> Str
+    fn find(id: domain.Identifier, color: Str) -> domain.ResultText
 }
 
 // An explicit request for the leaf of the same dependency chain must
 // share its companion with the parameterized consumer.
 @derive(provider.Count[UInt64], provider.Inspect)
 trait Catalog {
-    fn find(id: UInt64, color: Str) -> Str
+    fn find(id: domain.Identifier, color: Str) -> domain.ResultText
+}
+
+trait FirstParameter {
+    fn count_first(self: Self) -> UInt64
+}
+
+template impl FirstParameter where reflect.target: trait, reflect.implementation: none {
+    fn count_first(self: Self) -> UInt64 {
+        let _ = borrow self
+        var count = UInt64(0)
+        for method in reflect.product.components {
+            let _first: Option[method.Parameter[0]] = .None
+            count += 1
+        }
+        count
+    }
+}
+
+// Reading only the first parameter must not import the second one's type.
+@derive(FirstParameter)
+trait Selective {
+    fn find(id: UInt64, text: domain.ResultText) -> UInt64
 }
 
 fn main() -> UInt8 {
+    let selected: SelectiveFirstParameter = .{}
+    if selected.count_first() != 1 {
+        return 3
+    }
     let inspect: SearchInspect = Inspect.inspect()
     let (id, color) = copy(inspect.find.input)
     let count: SearchCount = .{}
