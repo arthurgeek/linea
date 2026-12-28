@@ -55,7 +55,93 @@ trait Marked {
     fn locate(id: UInt64, @provider.label(text: "note") value: Str) -> UInt64
 }
 
+trait Execute {
+    fn run(self: Self) -> UInt64
+}
+
+template impl Execute where reflect.target: trait, reflect.parameters: inputs {
+    fn run(self: Self) -> UInt64 {
+        let _ = borrow self
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            let input: method.Input = if method.parameter_count == 1 {
+                2 * method.pack(|parameter| parameter.ordinal + 1)
+            } else {
+                method.pack(|parameter| parameter.ordinal + 1)
+            }
+            for parameter in method.parameters {
+                total += parameter.of(input)
+            }
+            total += method.invoke(input)
+        }
+        total
+    }
+}
+
+@derive(Execute)
+trait Arithmetic {
+    fn zero() -> UInt64
+
+    fn one(first: UInt64) -> UInt64
+
+    fn many(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64
+}
+
+struct Calculator {}
+
+impl Arithmetic for Calculator {
+    fn zero() -> UInt64 {
+        1
+    }
+
+    fn one(first: UInt64) -> UInt64 {
+        first
+    }
+
+    fn many(first: UInt64, second: UInt64, third: UInt64, fourth: UInt64) -> UInt64 {
+        first + 2 * second + 3 * third + 4 * fourth
+    }
+}
+
+trait Change {
+    fn run(self: Self) -> UInt64
+}
+
+template impl Change where reflect.target: trait, reflect.parameters: inputs {
+    fn run(self: Self) -> UInt64 {
+        let _ = borrow self
+        var state = UInt64(10)
+        for method in reflect.product.components {
+            var input: method.Input = method.pack(|parameter| parameter.ordinal + 1)
+            let _ = method.invoke(input, &state)
+            state += input.1
+        }
+        state
+    }
+}
+
+@derive(Change)
+trait Counter {
+    fn add(inout state: UInt64, amount: UInt64, inout increment: UInt64) -> UInt64
+}
+
+impl Counter for Calculator {
+    fn add(inout state: UInt64, amount: UInt64, inout increment: UInt64) -> UInt64 {
+        state += amount
+        increment += 1
+        state
+    }
+}
+
 fn main() -> UInt8 {
+    let change: CounterChange[Calculator] = .{}
+    if change.run() != 14 {
+        return 6
+    }
+    let execute: ArithmeticExecute[Calculator] = .{}
+    if execute.run() != 45 {
+        return 5
+    }
     let marked: MarkedLabels = .{}
     let label = marked.find_label()
     if label != "note" {

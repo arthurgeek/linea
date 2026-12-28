@@ -399,13 +399,16 @@ pub fn atOffset(
         return afterADot(gpa, program, res, typing, cursors, file, offset, encoding, sel, from, snippets);
     }
 
-    if (try componentTypeSelectionAt(gpa, program, res, cursors, file, offset)) {
+    if (try componentTypeSelectionAt(gpa, program, res, cursors, file, offset)) |context| {
         var offered: std.ArrayList(Item) = .empty;
         errdefer {
             for (offered.items) |item| gpa.free(item.label);
             offered.deinit(gpa);
         }
         try appendReflectionItem(gpa, &offered, "Type", .TypeParameter);
+        if (context.target_shape == .trait_ and !context.parameter_binder) {
+            try appendReflectionItem(gpa, &offered, "Input", .TypeParameter);
+        }
         return offered.toOwnedSlice(gpa);
     }
 
@@ -937,6 +940,7 @@ fn spanContains(span: Span, offset: u32) bool {
 
 const ReflectionCompletionContext = struct {
     in_template: bool = false,
+    signature_only: bool = false,
     target_shape: ?node.TemplateRequirement.TargetShape = null,
     active_case: bool = false,
     static_case: bool = false,
@@ -964,6 +968,7 @@ fn reflectionCompletionContext(
             answer.in_template = true;
             for (ast.templateRequirements(decl)) |requirement| {
                 if (requirement.kind == .target) answer.target_shape = requirement.target_shape;
+                if (requirement.kind == .signature_only) answer.signature_only = true;
             }
         },
         .expr => |expression| switch (ast.exprTag(expression)) {
@@ -999,13 +1004,17 @@ fn reflectionCompletionContext(
             },
             .call => {
                 const call = ast.call(expression);
-                if (!reflectionSelectionNamed(ast, call.callee, "construct") or call.args.len != 3 or
-                    ast.exprTag(call.args[1]) != .lambda) continue;
-                const recipe = ast.lambda(call.args[1]);
+                const packing = reflection.selectedField(ast, call.callee, "pack") != null and call.args.len == 1;
+                const construction = reflectionSelectionNamed(ast, call.callee, "construct") and call.args.len == 3;
+                if (!packing and !construction) continue;
+                const recipe_expr = call.args[if (packing) 0 else 1];
+                if (ast.exprTag(recipe_expr) != .lambda) continue;
+                const recipe = ast.lambda(recipe_expr);
                 if (recipe.params.len != 1 or !spanContains(ast.exprSpan(recipe.body), offset)) continue;
                 answer.in_components = true;
                 if (receiver_binding != .none and res.declaringToken(receiver_binding) == recipe.params[0].name) {
-                    answer.recipe_binder = true;
+                    answer.recipe_binder = construction;
+                    answer.parameter_binder = packing;
                 }
             },
             else => {},
@@ -1109,6 +1118,7 @@ fn appendReflectionSelections(
         return true;
     }
     if (context.in_template and context.target_shape == .trait_ and context.parameter_binder) {
+        try appendReflectionItem(gpa, offered, "of", .Method);
         try appendReflectionItem(gpa, offered, "annotation", .Method);
         try appendReflectionItem(gpa, offered, "has_annotation", .Method);
         try appendReflectionItem(gpa, offered, "convention", .Field);
@@ -1123,7 +1133,9 @@ fn appendReflectionSelections(
         try appendReflectionItem(gpa, offered, "name", .Field);
         try appendReflectionItem(gpa, offered, "documentation", .Field);
         try appendReflectionItem(gpa, offered, "ordinal", .Field);
-        if (product_binder and context.target_shape == .trait_) {
+        if (context.target_shape == .trait_) {
+            try appendReflectionItem(gpa, offered, "pack", .Method);
+            if (!context.signature_only) try appendReflectionItem(gpa, offered, "invoke", .Method);
             try appendReflectionItem(gpa, offered, "parameters", .Field);
             try appendReflectionItem(gpa, offered, "parameter_count", .Field);
             try appendReflectionItem(gpa, offered, "parameter_name", .Field);
@@ -1422,9 +1434,9 @@ fn componentTypeSelectionAt(
     cursors: *const positions.Index,
     file: FileId,
     offset: u32,
-) !bool {
+) !?ReflectionCompletionContext {
     const ast = &program.ast;
-    const dot = writtenDotAt(ast, file, offset) orelse return false;
+    const dot = writtenDotAt(ast, file, offset) orelse return null;
     var enclosing = cursors.enclosing(ast, file, offset);
     const base = while (enclosing.next()) |entry| switch (entry) {
         .stmt => |statement| {
@@ -1432,9 +1444,9 @@ fn componentTypeSelectionAt(
             if (selectionBaseAt(ast, ast.stmtData(statement).annotation, dot)) |candidate| break candidate;
         },
         else => {},
-    } else return false;
+    } else return null;
     const named = ast.withoutTypeGroups(base);
-    if (named.kind != .named or named.name == .none or named.args.len() != 0) return false;
+    if (named.kind != .named or named.name == .none or named.args.len() != 0) return null;
     var binding = res.writtenAt(named.name);
     if (binding == .none) {
         var visible: std.ArrayList(BindingId) = .empty;
@@ -1449,10 +1461,12 @@ fn componentTypeSelectionAt(
         }
     }
     const context = reflectionCompletionContext(program, res, cursors, file, offset, binding);
-    return context.in_template and (context.recipe_binder or
-        (context.target_shape == .trait_ and context.parameter_binder) or
-        (context.product_binder and (context.target_shape == .struct_ or context.target_shape == .trait_) and !context.active_case) or
-        (context.component_binder and !context.product_binder and context.static_case and !context.active_case));
+    if (!context.in_template) return null;
+    if (context.target_shape == .trait_ and (context.parameter_binder or context.component_binder)) return context;
+    if (context.recipe_binder or
+        (context.product_binder and context.target_shape == .struct_ and !context.active_case) or
+        (context.component_binder and !context.product_binder and context.static_case and !context.active_case)) return context;
+    return null;
 }
 
 fn selectionBaseAt(ast: *const Ast, written: node.TypeRef, dot: TokenId) ?node.TypeRef {
@@ -2735,6 +2749,38 @@ test "construction completion distinguishes recipes from observed components" {
     try testing.expect(!holds(fields, "of"));
 }
 
+test "method parameter traversal exposes packing in implementation templates" {
+    const gpa = testing.allocator;
+    const source =
+        \\trait Count { fn count() -> UInt64 }
+        \\template impl Count where reflect.target: trait {
+        \\    fn count() -> UInt64 {
+        \\        var total = UInt64(0)
+        \\        for method in reflect.product.components {
+        \\            let input: method.Input = method.pack(|parameter| parameter.ordinal)
+        \\            total += method.invoke(input)
+        \\        }
+        \\        total
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    ;
+    const method = std.mem.indexOf(u8, source, "method.invoke").? + "method.".len;
+    const methods = try offeredAt(gpa, source, method);
+    defer releaseAll(gpa, methods);
+    try testing.expect(holds(methods, "invoke"));
+    const input = std.mem.indexOf(u8, source, "method.Input").? + "method.".len;
+    const input_labels = try offeredAt(gpa, source, input);
+    defer releaseAll(gpa, input_labels);
+    try testing.expect(holds(input_labels, "Input"));
+    const parameter = std.mem.indexOf(u8, source, "parameter.ordinal").? + "parameter.".len;
+    const parameters = try offeredAt(gpa, source, parameter);
+    defer releaseAll(gpa, parameters);
+    try testing.expect(holds(parameters, "ordinal"));
+    try testing.expect(holds(parameters, "name"));
+    try testing.expect(holds(parameters, "annotation"));
+}
+
 test "method parameter traversal exposes signature metadata" {
     const gpa = testing.allocator;
     const source =
@@ -2757,6 +2803,8 @@ test "method parameter traversal exposes signature metadata" {
     const methods = try offeredAt(gpa, source, method);
     defer releaseAll(gpa, methods);
     try testing.expect(holds(methods, "parameters"));
+    try testing.expect(holds(methods, "pack"));
+    try testing.expect(!holds(methods, "invoke"));
     const parameter = std.mem.indexOf(u8, source, "parameter.ordinal").? + "parameter.".len;
     const parameters = try offeredAt(gpa, source, parameter);
     defer releaseAll(gpa, parameters);
@@ -2765,7 +2813,7 @@ test "method parameter traversal exposes signature metadata" {
     try testing.expect(holds(parameters, "convention"));
     try testing.expect(holds(parameters, "annotation"));
     try testing.expect(holds(parameters, "has_annotation"));
-    try testing.expect(!holds(parameters, "of"));
+    try testing.expect(holds(parameters, "of"));
     const type_at = std.mem.indexOf(u8, source, "parameter.Type").? + "parameter.".len;
     const type_labels = try offeredAt(gpa, source, type_at);
     defer releaseAll(gpa, type_labels);

@@ -12327,6 +12327,7 @@ const Resolver = struct {
                     }
                     for (reflected_member.metadata) |metadata| {
                         if (metadata.parameter_site) parameter_metadata = true;
+                        if (metadata.kind == .invoke) all_parameters = true;
                         if (metadata.kind == .product_exclude_bounds and target_tag == .struct_) {
                             const fields = self.ast.declFields(target);
                             if (excluded.len == 0) {
@@ -16442,7 +16443,7 @@ const Resolver = struct {
             const descriptor = context.metadata.items[metadata_start + value];
             if (descriptor.expression != interpolation.pieces[2 * value + 1]) return;
             switch (descriptor.kind) {
-                .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_is_constant, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
+                .parameter_value, .invoke, .projected, .parameter_count, .parameter_name, .parameter_convention, .component_implementation, .case_has_annotation, .case_interpolate, .component_default, .component_annotation, .component_annotation_name, .component_requirement, .require_text, .component_unique, .component_include, .component_matches_literal, .component_finite, .component_is_constant, .component_ordered, .product_exclude_bounds, .product_annotation, .component_has_default, .component_has_annotation, .component_annotation_count, .product_has_annotation, .product_has_field, .product_common_source, .product_annotation_count, .component_payloadless_enum, .component_optional, .component_boolean, .component_type_head, .component_argument_head => return,
                 else => {},
             }
             if (!interpolation.formats[value].eql(.display)) return;
@@ -16499,14 +16500,16 @@ const Resolver = struct {
         const base = self.reflectedComponentBase(ref) orelse return false;
         const context = self.template_validation.?.reflection;
         const descriptor = context.active_loop.?;
-        if (context.recipe_floor == null and !descriptor.typeOnly()) return false;
-        const parameter = descriptor.kind != .method_parameters and context.target_shape == .trait_ and ref.name != .none and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
+        if (context.recipe_floor == null and !descriptor.typeOnly() and context.target_shape != .trait_) return false;
+        const method = descriptor.kind != .method_parameters and context.target_shape == .trait_ and ref.name != .none;
+        const parameter = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
+        const pack_input = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Input");
         const args = self.ast.typeArgs(ref.args);
         const index = if (parameter and args.len == 1 and args[0].kind == .length_argument and self.ast.exprTag(args[0].length) == .int_literal)
             reflection.decimalOrdinal(self.ast, args[0].length)
         else
             null;
-        if (base.args.len() != 0 or ref.name == .none or (index == null and (!std.mem.eql(u8, self.ast.tokenText(ref.name), "Type") or args.len != 0))) {
+        if (base.args.len() != 0 or ref.name == .none or (index == null and ((!pack_input and !std.mem.eql(u8, self.ast.tokenText(ref.name), "Type")) or args.len != 0))) {
             context.valid = false;
             try self.sink.addError(.t_reflection, self.ast.fileOf(base.name), self.ast.tokenSpan(base.name), "write `component.Type` without arguments", switch (descriptor.kind) {
                 .product_components => "this is not a product component type",
@@ -16526,7 +16529,8 @@ const Resolver = struct {
             .tokens = .{ .start = ref.at, .end = TokenId.at(end) },
             .selection_base = context.selection_bases.contains(ref.at),
             .parameter = index,
-            .is_parameter = parameter or descriptor.kind == .method_parameters,
+            .is_parameter = parameter or pack_input or descriptor.kind == .method_parameters,
+            .pack_input = pack_input,
         });
         return true;
     }
@@ -16808,6 +16812,101 @@ const Resolver = struct {
 
     /// Resolves a component descriptor call when the receiver is the active
     /// reflected loop binder.
+    /// Pack a signature with an expression per parameter, select a packed
+    /// place, or invoke the implementation using those places. No argument
+    /// expression can be evaluated once per tuple member by accident.
+    fn reflectionArguments(self: *Resolver, id: ExprId) !bool {
+        const validation = self.template_validation orelse return false;
+        const context = validation.reflection;
+        const method = context.active_loop orelse return false;
+        if (context.target_shape != .trait_) return false;
+        const call = self.ast.call(id);
+        if (self.ast.exprTag(call.callee) != .field) return false;
+        const receiver = self.ast.unaryOperand(call.callee);
+        if (self.ast.exprTag(receiver) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(receiver))) return false;
+        const name = self.ast.tokenText(self.ast.exprMain(call.callee));
+        const parameter = method.kind == .method_parameters;
+        const pack = !parameter and std.mem.eql(u8, name, "pack");
+        const invoke = !parameter and std.mem.eql(u8, name, "invoke");
+        if (!pack and !invoke and !(parameter and std.mem.eql(u8, name, "of"))) return false;
+        const named = for (self.ast.callNames(id)) |arg| {
+            if (arg != .none) break true;
+        } else false;
+        if (self.ast.callMarked(id) or named) {
+            try self.reportReflection(id, "pass positional arguments without marking the descriptor", "this reflection operation has no named arguments or mutable receiver");
+            return true;
+        }
+        context.component_receiver = true;
+        try self.expr(receiver);
+        context.component_receiver = false;
+        if (pack) {
+            try self.packArguments(id, method);
+            return true;
+        }
+        if (invoke and hasTemplateRequirement(self.ast, context.template, .signature_only)) {
+            try self.reportReflection(id, "invoke from a template with an implementation", "a signature-only companion has no implementation to call");
+            return true;
+        }
+        if (call.args.len == 0 or call.args.len > 2 or (!invoke and call.args.len != 1) or self.ast.exprTag(call.args[0]) != .name_ref) {
+            try self.reportReflection(id, "name the packed input, followed by the leading argument if needed", "packed argument selection requires a binding");
+            return true;
+        }
+        for (call.args) |arg| try self.expr(arg);
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = if (invoke) .invoke else .parameter_value });
+        return true;
+    }
+
+    fn packArguments(self: *Resolver, id: ExprId, method: ComponentLoopPlan) !void {
+        const context = self.template_validation.?.reflection;
+        const args = self.ast.call(id).args;
+        const message = "write one expression per parameter as `|parameter| expression`";
+        if (args.len != 1 or self.ast.exprTag(args[0]) != .lambda) {
+            try self.reportReflection(id, message, "packing requires a parameter descriptor");
+            return;
+        }
+        const lambda = self.ast.lambda(args[0]);
+        if (lambda.params.len != 1 or lambda.capture_open != .none or lambda.invocation_token != .none or
+            lambda.result_arrow != .none or lambda.contracts.start != lambda.contracts.end)
+        {
+            try self.reportReflection(args[0], message, "a packing expression has one descriptor and no captures or return annotation");
+            return;
+        }
+        const parameter = lambda.params[0];
+        if (parameter.written.wasWritten() or parameter.default != .none or parameter.convention != .read or parameter.pattern != .none) {
+            try self.reportReflection(args[0], message, "a parameter descriptor has no type, pattern or default");
+            return;
+        }
+        const mark = self.visible.items.len;
+        const scope = try self.openScope();
+        defer {
+            self.popLocalsTo(mark);
+            self.closeScope(scope);
+        }
+        const binder = BindingId.at(@intCast(self.bindings.items.len));
+        try self.pushLocal(binder, self.ast.tokenName(parameter.name));
+        try self.bindings.append(self.gpa, .{
+            .name = self.ast.tokenName(parameter.name),
+            .kind = .binder,
+            .stmt = .none,
+            .decl = .none,
+            .param_index = 0,
+            .at = parameter.name,
+            .used = true,
+            .mutable = false,
+            .exempt = true,
+        });
+        const plan: ComponentLoopPlan = .{ .loop = id, .binder = binder, .body = lambda.body, .reversed = false, .pack_values = true, .kind = .method_parameters };
+        try context.loops.append(self.gpa, plan);
+        const outer = context.enclosing_method;
+        context.enclosing_method = method.binder;
+        context.active_loop = plan;
+        defer {
+            context.enclosing_method = outer;
+            context.active_loop = method;
+        }
+        try self.expr(lambda.body);
+    }
+
     fn componentPlace(self: *Resolver, id: ExprId) !bool {
         const validation = self.template_validation orelse return false;
         const active_loop = validation.reflection.active_loop orelse return false;
@@ -18177,6 +18276,7 @@ const Resolver = struct {
                 if (try self.reflectionConstruction(id)) return;
                 if (try self.reflectionOrdinal(id)) return;
                 if (try self.reflectionWrap(id)) return;
+                if (try self.reflectionArguments(id)) return;
                 if (try self.componentPlace(id)) return;
                 const c = self.ast.call(id);
                 const lends = self.ast.callMarked(id) and self.rootHoldsAValue(c.callee);
@@ -18241,7 +18341,7 @@ const Resolver = struct {
                     const validation = self.template_validation orelse break :blk null;
                     const context = validation.reflection;
                     const loop = context.active_loop orelse break :blk null;
-                    if (context.target_shape != .trait_ or (loop.kind != .product_components and context.recipe_floor == null) or loop.kind == .method_parameters) break :blk null;
+                    if (context.target_shape != .trait_ or loop.kind == .method_parameters) break :blk null;
                     const method = reflection.selectedField(self.ast, f.callee, "parameters") orelse break :blk null;
                     if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
                     context.component_receiver = true;

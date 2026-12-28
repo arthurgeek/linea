@@ -3927,6 +3927,21 @@ zero-based `ordinal`, written `Type` and `convention` (the string `read`,
 of the parameter's type. The enclosing method remains the diagnostic site
 and may anchor a requirement using the parameter's name.
 
+A method descriptor also supplies `method.Input`, the type of the packed
+parameters. `method.pack(|parameter| expression)` expands the expression
+once per selected parameter in signature order. It produces unit for zero
+parameters, the expression itself for one, or a tuple for several. The
+descriptor has the same scope and metadata as in a parameter traversal.
+`parameter.of(input)` selects the corresponding place in a named packed
+value. A template with an implementation can use `method.invoke(input)`
+to call that implementation on the unpacked places. A second argument,
+as in `method.invoke(input, &state)`, supplies a leading argument before
+the unpacked parameters. Expansion leaves ownership, parameter conventions,
+argument types and results to ordinary call checking. Each selected
+`inout` parameter lends its place using `&`. The packed value must have
+exactly the projected input type. Multiple parameters obey the tuple
+component limit [S-Tuple].
+
 For each admitted trait entry the template produces an independent ordinary
 trait implementation in the target's module and copies each template function
 into it. A foreign trait is reached through an ordinary generated import; a
