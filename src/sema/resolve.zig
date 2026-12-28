@@ -10108,6 +10108,7 @@ const Resolver = struct {
         target: ModuleId,
         syntax: []const u8,
         alias: []const u8,
+        line: struct { start: usize, end: usize } = .{ .start = 0, .end = 0 },
     };
 
     const SourceReplacements = std.AutoHashMapUnmanaged(BindingId, []const u8);
@@ -11056,13 +11057,6 @@ const Resolver = struct {
 
     /// A parsed trait argument ends before the following separator. Preserve
     /// its source spelling while omitting list punctuation and trailing trivia.
-    fn writtenTypeTokens(self: *const Resolver, ref: node.TypeRef) token.TokenRange {
-        const end = self.ast.writtenWholeSpan(ref).end;
-        var next = ref.at.index();
-        while (next < self.ast.tokenCount() and self.ast.tokenSpan(TokenId.at(next)).start < end) next += 1;
-        return .{ .start = ref.at, .end = TokenId.at(next) };
-    }
-
     fn appendCopiedType(self: *const Resolver, types: *std.ArrayList([]const u8), range: token.TokenRange, replacements: *const SourceReplacements) !void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(self.gpa);
@@ -11156,6 +11150,36 @@ const Resolver = struct {
             try occupied.put(self.gpa, candidate, {});
             return candidate;
         }
+    }
+
+    /// A template can select just one branch of a parameter traversal.
+    /// Qualifiers planned for the erased branches must not turn into unused
+    /// imports. Inspect only the rendered body, never literals or comments,
+    /// and preserve origin offsets by blanking the unused import lines.
+    fn pruneSignatureImports(self: *Resolver, text: []u8, imports: *std.ArrayList(GeneratedImportPlan)) !void {
+        const body = text[imports.items[imports.items.len - 1].line.end..];
+        const source: Source = .{ .path = "signature", .text = body };
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var sink = Sink.init(scratch);
+        var names: Interner = .empty;
+        const tokens = try tokenize(scratch, &source, .from(0), &sink, &names);
+        var referenced: std.StringHashMapUnmanaged(void) = .empty;
+        for (tokens.items(.tag), tokens.items(.span)) |tag, span| {
+            if (tag != .identifier) continue;
+            try referenced.put(scratch, span.slice(body), {});
+        }
+        var kept: usize = 0;
+        for (imports.items) |item| {
+            if (!referenced.contains(item.alias)) {
+                @memset(text[item.line.start..item.line.end], ' ');
+                continue;
+            }
+            imports.items[kept] = item;
+            kept += 1;
+        }
+        imports.items.len = kept;
     }
 
     fn ensureGeneratedImport(
@@ -12370,8 +12394,6 @@ const Resolver = struct {
                 if (needs_component_types) for (component_fields.items) |field| {
                     const range: token.TokenRange = if (field.written.at == .none)
                         .{ .start = .none, .end = .none }
-                    else if (field.signature != .none)
-                        self.writtenTypeTokens(field.written)
                     else
                         .{ .start = field.written.at, .end = TokenId.at(field.type_end.index() + 1) };
                     try copied_ranges.append(self.gpa, range);
@@ -12392,7 +12414,10 @@ const Resolver = struct {
                             imports_valid = false;
                             break;
                         }
-                        try copied_ranges.append(self.gpa, self.writtenTypeTokens(parameter.written));
+                        try copied_ranges.append(self.gpa, .{
+                            .start = parameter.written.at,
+                            .end = TokenId.at(parameter.type_end.index() + 1),
+                        });
                     }
                 };
                 if (!imports_valid) continue;
@@ -12713,11 +12738,13 @@ const Resolver = struct {
                 defer entry_wraps.deinit(self.gpa);
                 var representable = true;
                 var missing_metadata = false;
-                for (imports.items) |import_plan| {
+                for (imports.items) |*import_plan| {
+                    import_plan.line.start = text.items.len;
                     try text.appendSlice(self.gpa, "import ");
                     try text.appendSlice(self.gpa, import_plan.syntax);
                     try text.appendSlice(self.gpa, " as ");
                     try text.appendSlice(self.gpa, import_plan.alias);
+                    import_plan.line.end = text.items.len;
                     try text.append(self.gpa, '\n');
                 }
                 if (imports.items.len > 0) try text.append(self.gpa, '\n');
@@ -12953,6 +12980,9 @@ const Resolver = struct {
                     continue;
                 }
                 try text.appendSlice(self.gpa, "}\n");
+                if (needs_parameters and !has_projection and imports.items.len != 0) {
+                    try self.pruneSignatureImports(text.items, &imports);
+                }
                 const owned_text = try text.toOwnedSlice(self.gpa);
                 var text_handed_off = false;
                 defer if (!text_handed_off) self.gpa.free(owned_text);

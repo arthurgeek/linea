@@ -2792,10 +2792,11 @@ const Parser = struct {
             // `test` was refused above and stays the member it is, so nothing
             // reports it again as a test or as a name nothing uses.
             const at_test_name = is_test and self.atTestName();
+            var result_end = TokenId.none;
             const declared: ?node.DeclId = if (at_test_name)
                 try self.parseCase(is_benchmark)
             else if (self.cursor.at(.keyword_fn))
-                try self.parseSignature()
+                try self.parseSignature(&result_end)
             else if (self.atProjection())
                 try self.parseProjection(.signature)
             else if (self.atAssociatedType())
@@ -2808,15 +2809,12 @@ const Parser = struct {
                     const annotations: node.AnnotationRange = .{ .start = annotation_start, .end = annotation_end };
                     self.builder.decls.items(.annotations)[d.index()] = annotations;
                     const result = self.builder.decls.items(.returns)[d.index()];
-                    const where_at_member = self.builder.decls.items(.where_at)[d.index()];
-                    var end = if (where_at_member == .none) self.builder.decls.items(.token_range)[d.index()].end.index() else where_at_member.index();
-                    while (end > result.at.index() and (self.cursor.tags[end - 1].isTrivia() or self.cursor.tags[end - 1] == .semicolon)) end -= 1;
                     try self.builder.addField(.{
                         .signature = d,
                         .name = self.builder.decls.items(.name)[d.index()],
                         .annotations = annotations,
                         .written = result,
-                        .type_end = TokenId.at(end - 1),
+                        .type_end = result_end,
                     });
                 } else if (annotation_start != annotation_end) {
                     try self.reportAt(.s_entry, before, "method annotations belong on signatures", "place the annotation before a function signature");
@@ -3791,13 +3789,13 @@ const Parser = struct {
     /// `fn name(params) -> Type { body }`, or `fn name(params) { body }` for
     /// one that returns nothing. A function with a body, which is every one outside a trait.
     fn parseFunction(self: *Parser, site: Site) !node.DeclId {
-        return self.parseCallable(.required, .function, site);
+        return self.parseCallable(.required, .function, site, null);
     }
 
     /// A signature: the same header, ended by a newline rather than a body.
     /// The one declaration form that carries no code.
-    fn parseSignature(self: *Parser) !node.DeclId {
-        return self.parseCallable(.signature, .function, .member);
+    fn parseSignature(self: *Parser, result_end: *TokenId) !node.DeclId {
+        return self.parseCallable(.signature, .function, .member, result_end);
     }
 
     /// An `extern fn`, which names a symbol and declares no body.
@@ -3805,7 +3803,7 @@ const Parser = struct {
         // Past `extern`, so that what follows is the `fn` every other callable
         // starts at and one reader of a signature serves all three.
         _ = self.cursor.advance();
-        return self.parseCallable(.external, .function, .member);
+        return self.parseCallable(.external, .function, .member, null);
     }
 
     /// `proj at(inout self: Self, i: I) -> Elem`, with a body where an
@@ -3815,7 +3813,7 @@ const Parser = struct {
     /// projection differs in is what its braces mean, and that is settled where
     /// the body is judged rather than where it is read.
     fn parseProjection(self: *Parser, body_rule: Body) !node.DeclId {
-        return self.parseCallable(body_rule, .projection, .member);
+        return self.parseCallable(body_rule, .projection, .member, null);
     }
 
     /// What a callable does about a body.
@@ -3979,7 +3977,7 @@ const Parser = struct {
         try testing.expectEqualSlices(?Code, &.{.s_type}, try codesOf(arena.allocator(), "trait T { proj at(inout self: Self) }\n"));
     }
 
-    fn parseCallable(self: *Parser, body_rule: Body, kind: Callable, site: Site) !node.DeclId {
+    fn parseCallable(self: *Parser, body_rule: Body, kind: Callable, site: Site, result_end: ?*TokenId) !node.DeclId {
         const wants_body = body_rule == .required;
         const start = self.cursor.current();
         _ = self.cursor.advance(); // fn, or proj
@@ -4023,6 +4021,10 @@ const Parser = struct {
             // answers its default `Result`. A projection names a place, and a
             // place has a type that has to be written.
             try self.reportAt(.s_type, self.cursor.current(), "expected `->`", "a projection declares the type of the place it names");
+        }
+
+        if (result_end) |end| {
+            if (returns.wasWritten()) end.* = self.justPassed();
         }
 
         const where_clause = try self.parseFunctionWhere();
@@ -5434,6 +5436,7 @@ const Parser = struct {
                 recovered = true;
             }
 
+            const type_end = if (written.wasWritten()) self.justPassed() else TokenId.none;
             var default: ExprId = ExprId.none;
             const eq = self.cursor.current();
             if (self.cursor.eat(.equal) != null) {
@@ -5476,6 +5479,7 @@ const Parser = struct {
                 .name = pname,
                 .pattern = pattern,
                 .argument = argument,
+                .type_end = type_end,
                 .written = written,
                 .convention = convention,
                 .default = default,

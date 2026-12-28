@@ -444,6 +444,9 @@ pub const Param = struct {
     argument: ExprId = .none,
     /// The declared type. A parameter is always annotated.
     written: TypeRef,
+    /// Last token of a projected signature parameter, before its default.
+    /// The parser also knows where a callable's ownership clause ends.
+    type_end: TokenId = .none,
     convention: Convention,
     /// The constant a caller may omit the argument in favour of.
     /// `ExprId.none` for a parameter no call may skip.

@@ -29,7 +29,11 @@ template impl FirstParameter where reflect.target: trait, reflect.implementation
         let _ = borrow self
         var count = UInt64(0)
         for method in reflect.product.components {
-            let _first: Option[method.Parameter[0]] = .None
+            for parameter in method.parameters {
+                if parameter.ordinal == 0 {
+                    let _first: Option[parameter.Type] = .None
+                }
+            }
             count += 1
         }
         count
