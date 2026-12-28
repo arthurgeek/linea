@@ -1288,7 +1288,10 @@ client and server send the string directly as `text/plain`, and the
 document shows the string schema under that media type. Other body types
 default to JSON. A custom body type can implement `http.EntityMedia`,
 `http.EntityEncoder` and `http.EntityDecoder` for its request format.
-Declare a concrete media type such as `application/vnd.catalog+json`
+The encoder can call `&request.put_body(media, bytes)` to set the
+entity and its Content-Type together. JSON-only manual registration
+helpers require an application/json binding. Use the generated API for
+custom request formats. Declare a concrete media type such as `application/vnd.catalog+json`
 without parameters. Generated JSON operations require a single
 `application/json` Content-Type and validate its parameters. The general
 `http.Json` extractor also accepts `application/*+json` subtypes.

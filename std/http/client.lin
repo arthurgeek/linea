@@ -596,15 +596,27 @@ impl[A: Allocator] ClientRequest[A] {
         header_value(self.head.view(), self.header_fields.as_slice(), name)
     }
 
-    // Hold `bytes` as the body in place; `with_body` says how.
-    fn put_body(inout self: Self, content_type: Str, bytes: mem.Slice[UInt8]) -> Result[(), ClientError] where carries() {
-        &self.remove_headers("Content-Type")
-        &self.push_header("Content-Type", content_type)?
-        &self.body.clear()
-        match &self.body.append_slice(bytes) {
-            Ok(_) => .Ok(()),
-            Err(_) => .Err(.Allocation),
+    /// Replace the request entity in place. A failure keeps its previous
+    /// body and Content-Type available.
+    pub fn put_body(inout self: Self, content_type: Str, bytes: mem.Slice[UInt8]) -> Result[(), ClientError] where carries() {
+        let previous = self.body.length()
+        if bytes.length() > previous {
+            if !(&self.body.reserve(bytes.length() - previous)).is_ok() {
+                return .Err(.Allocation)
+            }
         }
+        &self.replace_content_type(content_type)?
+        &self.body.clear()
+        &self.body.append_slice(bytes).unwrap()
+        .Ok(())
+    }
+
+    fn replace_content_type(inout self: Self, content_type: Str) -> Result[(), ClientError] where carries() {
+        &self.push_header("Content-Type", content_type)?
+        let latest = &self.header_fields.pop().unwrap()
+        &self.remove_headers("Content-Type")
+        &self.header_fields.push(latest).unwrap()
+        .Ok(())
     }
 
     // Answer the request with `bytes` as its body, described by
@@ -631,16 +643,11 @@ impl[A: Allocator] ClientRequest[A] {
     // Hold `value` encoded as JSON as the body in place; `with_json` says
     // how.
     fn put_json[T: json_format.Encode](inout self: Self, value: T) -> Result[(), ClientError] where carries() {
-        &self.remove_headers("Content-Type")
-        &self.push_header("Content-Type", "application/json")?
-        var text = String.new_in(self.allocator)
-        match json_format.encode(&text, value) {
-            Ok(_) => {},
-            Err(_) => {
-                text.release()
-                return .Err(.Allocation)
-            },
+        defer var text = String.new_in(self.allocator)
+        if !json_format.encode(&text, value).is_ok() {
+            return .Err(.Allocation)
         }
+        &self.replace_content_type("application/json")?
         mem.exchange(&self.body, text.into_bytes()).release()
         .Ok(())
     }

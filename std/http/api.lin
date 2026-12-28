@@ -427,7 +427,7 @@ pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: 
 
 pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
     let info = method.public_descriptor()?
-    if !info.path_body() {
+    if !info.path_json_body() {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
@@ -599,11 +599,11 @@ pub fn register_get[F: JsonTransform + Release + Copyable](inout router: Service
 
 pub fn register_post[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
     let info = method.public_descriptor()?
-    if info.count != 1 || info.inputs[0].location != .Body {
+    if info.count != 1 || !info.json_body(0) {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
-    Router.route(&router, pattern.view(), json_to_json(copy(transform), status: .Some(copy(info.success))))
+    Router.route(&router, pattern.view(), JsonToJson[F] { transform = copy(transform), success = .Some(copy(info.success)), contract = true })
 }
 
 /// Client response bodies own their storage after the response is retired.
@@ -667,7 +667,8 @@ fn media_parameter(value: Str) -> Bool {
 
 // A contract names a concrete type and subtype. Parameters belong on
 // the transmitted Content-Type, where they must be well formed.
-fn valid_entity_media(media: Str) -> Bool {
+/// Check a concrete media type used in an operation descriptor.
+pub fn valid_entity_media(media: Str) -> Bool where carries() {
     let (kind, subtype) = media.split_once("/") else {
         return false
     }
@@ -937,8 +938,15 @@ impl OperationInfo {
         .None
     }
 
-    fn path_body(self: Self) -> Bool {
-        self.count == 2 && self.inputs[0].location == .Path && self.inputs[1].location == .Body
+    fn json_body(self: Self, index: UInt64) -> Bool {
+        let input = self.binding(index) else {
+            return false
+        }
+        input.location == .Body && input.media.equals_ascii_folded("application/json")
+    }
+
+    fn path_json_body(self: Self) -> Bool {
+        self.count == 2 && self.inputs[0].location == .Path && self.json_body(1)
     }
 }
 

@@ -447,7 +447,7 @@ impl Document {
         defer headers.release()
         defer success.release()
         defer failure.release()
-        if !transport.success().as_status().is_bodyless() && !is_schema(success) {
+        if !transport.success().as_status().is_bodyless() && (!is_schema(success) || !http.valid_entity_media(media)) {
             return .Err(.InvalidState)
         }
         match read failure {

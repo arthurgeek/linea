@@ -119,7 +119,7 @@ pub fn register_stateful_parameter[S, I: ParamValue + Release, O: ApiResponse + 
 
 pub fn register_stateful_body[S, I: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[I, O], sink handler: fn(inout state: S, input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
     let operation = method.public_descriptor()?
-    if operation.count != 1 || operation.inputs[0].location != .Body {
+    if operation.count != 1 || !operation.json_body(0) {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(operation)?
@@ -151,7 +151,7 @@ pub fn register_stateful_pair[S, A: ParamValue + Release, B: ParamValue + Releas
 
 pub fn register_stateful_path_body[S, A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[(A, B), O], sink handler: fn(inout state: S, key: A, item: B) -> O where carries(key, item)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
     let operation = method.public_descriptor()?
-    if !operation.path_body() {
+    if !operation.path_json_body() {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(operation)?
