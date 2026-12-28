@@ -1205,6 +1205,10 @@ Input schemas include a field's `default` when its initializer folds to
 a constant and the field has an encoder. Runtime initializers are never
 called to generate a schema. Fields with custom codecs use the codec's
 wire schema. Output schemas describe the emitted value.
+For `omit_empty: true`, an emitted string or vector has at least one
+character or item. An emitted option describes its inner value, so
+`Some("")` can still produce an empty string. The input schema retains
+the decoder's ordinary nullability and length rules.
 
 A JSON field codec describes its wire type by default. Use a refined wire
 type for a restricted range. For a legacy conversion that performs its own

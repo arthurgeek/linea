@@ -144,19 +144,88 @@ pub fn schema_describe[T: Schema, W: Writer](inout encoder: Encoder, inout write
     T.describe(&encoder, &writer, direction)
 }
 
-pub fn schema_property[T: Schema, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+/// With omit_empty the writer emits only present members. In particular,
+/// Some("") is present even though a bare empty string would be omitted.
+pub trait PresentSchema {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
+}
+
+default impl[T: Schema] PresentSchema for T {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        T.describe(&encoder, &writer, .Output)
+    }
+}
+
+impl[T: Schema] PresentSchema for Option[T] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        T.describe(&encoder, &writer, .Output)
+    }
+}
+
+fn nonempty_text[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "type")?
+    &encoder.string(&writer, "string")?
+    &encoder.key(&writer, "minLength")?
+    &encoder.integer(&writer, UInt64(1))?
+    &encoder.end_object(&writer)
+}
+
+impl PresentSchema for Str {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        nonempty_text(&encoder, &writer)
+    }
+}
+
+impl[A: Allocator] PresentSchema for String[A] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        nonempty_text(&encoder, &writer)
+    }
+}
+
+impl[T: Schema, A: Allocator] PresentSchema for Vec[T, A] {
+    fn describe_present[W: Writer](inout encoder: Encoder, inout writer: W) -> Result[(), EncodeError[W.Error]] {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "type")?
+        &encoder.string(&writer, "array")?
+        &encoder.key(&writer, "minItems")?
+        &encoder.integer(&writer, UInt64(1))?
+        &encoder.key(&writer, "items")?
+        T.describe(&encoder, &writer, .Output)?
+        &encoder.end_object(&writer)
+    }
+}
+
+pub fn present_property[T: PresentSchema, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
     &encoder.key(&writer, name)?
     if documentation.length() == 0 {
-        return T.describe(&encoder, &writer, direction)
+        return T.describe_present(&encoder, &writer)
     }
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, "description")?
     &encoder.string(&writer, documentation)?
     &encoder.key(&writer, "allOf")?
     &encoder.begin_array(&writer)?
-    T.describe(&encoder, &writer, direction)?
+    T.describe_present(&encoder, &writer)?
     &encoder.end_array(&writer)?
     &encoder.end_object(&writer)
+}
+
+pub fn schema_property[T: Schema, W: Writer](inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
+    &encoder.key(&writer, name)?
+    if documentation.length() != 0 {
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "description")?
+        &encoder.string(&writer, documentation)?
+        &encoder.key(&writer, "allOf")?
+        &encoder.begin_array(&writer)?
+    }
+    T.describe(&encoder, &writer, direction)?
+    if documentation.length() != 0 {
+        &encoder.end_array(&writer)?
+        &encoder.end_object(&writer)?
+    }
+    .Ok(())
 }
 
 /// An input schema may publish a folded default if the wire value can
@@ -276,15 +345,26 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
                 }
                 if component.has_annotation(field, "codec") {
                     component.annotation(field, "codec").describe_property(&encoder, &writer, name, component.documentation, direction)?
-                } else if component.has_default && component.is_constant(component.default) {
-                    if direction == .Input {
-                        defer let value: component.Type = component.default
-                        schema_default_property[component.Type, W](&encoder, &writer, name, component.documentation, direction, value)?
-                    } else {
-                        schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
-                    }
                 } else {
-                    schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                    var described = false
+                    if component.has_annotation(field, "omit_empty") && !component.matches_literal(component.annotation(field, "omit_empty"), false) {
+                        if direction == .Output && component.annotation(field, "omit_empty") {
+                            present_property[component.Type, W](&encoder, &writer, name, component.documentation)?
+                            described = true
+                        }
+                    }
+                    if !described {
+                        if component.has_default && component.is_constant(component.default) {
+                            if direction == .Input {
+                                defer let value: component.Type = component.default
+                                schema_default_property[component.Type, W](&encoder, &writer, name, component.documentation, direction, value)?
+                            } else {
+                                schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                            }
+                        } else {
+                            schema_property[component.Type, W](&encoder, &writer, name, component.documentation, direction)?
+                        }
+                    }
                 }
                 if component.has_annotation(field, "aliases") {
                     if direction == .Input {
