@@ -11,7 +11,10 @@ trait Search {
         true
     }
 
-    fn find(id: domain.Identifier, color: Str) -> domain.ResultText
+    fn find(
+        id: domain.Identifier,
+        color: Str,
+    ) -> domain.ResultText // the callable result ends before this comment
 }
 
 // An explicit request for the leaf of the same dependency chain must

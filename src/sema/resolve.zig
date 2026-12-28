@@ -11045,7 +11045,10 @@ const Resolver = struct {
         const first = ast.partOf(range.start);
         const last = ast.partOf(TokenId.at(range.end.index() - 1));
         if (first.file != last.file) return error.InvalidGeneratedSourceBounds;
-        const span = ast.rangeSpan(range);
+        // A type may be followed by a comment before its delimiter. Use
+        // the very same token bounds as the byte extent when copying it.
+        const trimmed = range.trimTrailingTrivia(ast.tokens.items(.tag));
+        const span = ast.rangeSpan(trimmed);
         if (span.end > first.source.len) return error.InvalidGeneratedSourceBounds;
         return self.appendSourceReplacingBindings(
             out,
@@ -11053,7 +11056,7 @@ const Resolver = struct {
             span.start,
             span.end,
             range.start.index(),
-            range.end.index(),
+            trimmed.end.index(),
             replacements,
         );
     }
