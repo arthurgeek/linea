@@ -9,7 +9,7 @@ pub enum SchemaDirection {
 }
 
 /// Describe the wire representation without constructing a domain value.
-pub trait Schema {
+pub trait Schema: MemberPresence {
     fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer)
 }
 
@@ -35,7 +35,7 @@ fn primitive[W: Writer](inout encoder: Encoder, inout writer: W, kind: Str) -> R
     &encoder.end_object(&writer)
 }
 
-impl[T: Integer] Schema for T {
+impl[T: Integer + MemberPresence] Schema for T {
     fn describe[W: Writer](inout encoder: Encoder, inout writer: W, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] {
         let _ = borrow direction
         &encoder.begin_object(&writer)?
@@ -309,6 +309,21 @@ impl MemberPresence for Presence {
     }
 }
 
+/// A newtype can opt in to its underlying decoder's omission policy.
+template impl MemberPresence where reflect.target: type, reflect.components: MemberPresence {
+    fn accepts_missing() -> Bool {
+        var optional = false
+        for component in reflect.product.components {
+            optional = accepts_missing_member[component.Type]()
+        }
+        optional
+    }
+}
+
+pub fn accepts_missing_member[T: MemberPresence]() -> Bool where carries() {
+    T.accepts_missing()
+}
+
 impl[T, V: MemberPresence, S] FieldCodec[T, V, S] {
     pub fn accepts_missing(self: Self) -> Bool where carries() {
         let _ = borrow self
@@ -439,7 +454,7 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
                     } else if component.has_annotation(field, "codec") {
                         component.annotation(field, "codec").accepts_missing()
                     } else {
-                        component.optional
+                        accepts_missing_member[component.Type]()
                     }
                     if component.has_annotation(field, "aliases") {
                         schema_spellings(&encoder, &writer, name, component.annotation(field, "aliases"), optional)?

@@ -24,6 +24,12 @@ fn main() -> UInt8 {
     if generic.view().length() == 0 {
         return 5
     }
+    defer var optional = String.new()
+    json.schema[Wrapper[Option[UInt64]], String[mem.SystemAllocator]](&optional, direction: .Input).unwrap()
+    defer let wrapper = json.parse(optional.view()).unwrap()
+    if wrapper.get("allOf").unwrap().at(1).is_some() {
+        return 6
+    }
     defer let report = Report { title = "", labels = Vec.new(), note = .Some(""), raw = "" }
     defer var output = String.new()
     json.encode(&output, report).unwrap()

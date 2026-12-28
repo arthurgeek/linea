@@ -1204,11 +1204,13 @@ by a JSON body. For example, `@http.put(path: r"/stock/{sku}")` binds
 Input schemas include a field's `default` when its initializer folds to
 a constant and the field has an encoder. Runtime initializers are never
 called to generate a schema. Fields with custom codecs use the codec's
-wire schema. A field default allows omission. Otherwise the codec's wire
-decoder controls whether a value is required, including when the field
-has aliases. An optional wire value can be absent even when the domain
-type is required. Custom wire types can implement `json.MemberPresence`
-to describe their missing-member policy without calling the decoder.
+wire schema. A field default allows omission. Otherwise the input schema
+consults `json.MemberPresence` on the field type, or on the wire type for
+a custom codec. The same policy applies to aliased fields. For example,
+a newtype over `Option[UInt64]` can derive `json.MemberPresence` alongside
+`json.Schema` to inherit the underlying omission policy. A custom decoder
+that accepts missing members can implement the trait directly. Schema
+generation checks this policy without calling the decoder.
 Output schemas describe the emitted value.
 For `omit_empty: true`, an emitted string or vector has at least one
 character or item. An emitted option describes its inner value, so

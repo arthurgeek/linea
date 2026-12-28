@@ -86,7 +86,25 @@ struct OptionalWire {
     value: Bool,
 }
 
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, json.MemberPresence)
+type Amount = Option[UInt64]
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Payment {
+    @json.field(aliases: ["old"])
+    value: Amount,
+}
+
 fn main() -> UInt8 {
+    defer let absent_payment = json.decode[Payment](r#"{}"#).unwrap()
+    defer var input_schema = String.new()
+    json.schema[Payment, String](&input_schema, .Input).unwrap()
+    defer let payment = json.parse(input_schema.view()).unwrap()
+    let payment_rules = payment.get("allOf").unwrap().at(1).unwrap().get("oneOf").unwrap()
+    if payment_rules.at(2).is_none() {
+        return 17
+    }
+
     defer let missing = json.decode[RequiredWire](r#"{}"#)
     defer let accepted = json.decode[OptionalWire](r#"{}"#).unwrap()
     if missing.is_ok() || accepted.value {

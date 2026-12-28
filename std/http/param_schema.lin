@@ -24,7 +24,7 @@ default impl[T: ParamValue] ParamSchema for T {
     }
 }
 
-impl[T: Integer + ParamValue] ParamSchema for T {
+impl[T: Integer + ParamValue + json_format.MemberPresence] ParamSchema for T {
     fn describe_parameter[W: Writer](inout encoder: json_format.Encoder, inout writer: W) -> Result[(), json_format.EncodeError[W.Error]] {
         json_format.schema_describe[T, W](&encoder, &writer, .Input)
     }
