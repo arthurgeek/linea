@@ -137,10 +137,13 @@ pub const MetadataPlan = struct {
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
     parameter_site: bool = false,
+    across_parameters: bool = false,
     type_head: DeclId = .none,
     signature_only: bool = false,
     uniqueness: struct {
         group: token.TokenId = .none,
+        method_scope: bool = false,
+        folded: bool = false,
         prefix: ExprId = .none,
         nested: ExprId = .none,
         fixed: ExprId = .none,
@@ -162,6 +165,7 @@ pub const MetadataPlan = struct {
         reject_folded: ExprId = .none,
         reject: ExprId = .none,
         reject_parts: ExprId = .none,
+        reject_suffixes: ExprId = .none,
         span: ExprId = .none,
         unique_spans: bool = false,
         final_suffix: ExprId = .none,
@@ -1584,6 +1588,7 @@ const Renderer = struct {
     const ParameterNames = struct {
         ast: *const Ast,
         parameters: []const node.Param,
+        exact: bool = false,
     };
 
     /// Each item is plain text or a complete delimited name. An ordered
@@ -1607,7 +1612,8 @@ const Renderer = struct {
                 ordinal += 1;
             } else if ((try names.getOrPut(gpa, name)).found_existing) return false;
         }
-        return expected == null or ordinal != 0;
+        if (expected) |signature| return if (signature.exact) ordinal == signature.parameters.len else ordinal != 0;
+        return true;
     }
 
     /// Validate a single nonempty delimited value. With a separator it
@@ -1627,10 +1633,23 @@ const Renderer = struct {
             var suffix: std.ArrayList(u8) = .empty;
             defer suffix.deinit(self.gpa);
             if (plan.text.final_suffix != .none and (!try self.ast.literalText(self.gpa, &suffix, plan.text.final_suffix) or suffix.items.len == 0)) return false;
-            const expected: ?ParameterNames = if (plan.text.span_names != .none)
-                .{ .ast = self.ast, .parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs) }
-            else
-                null;
+            var expected: ?ParameterNames = null;
+            var selected: std.ArrayList(node.Param) = .empty;
+            defer selected.deinit(self.gpa);
+            if (plan.text.span_names != .none) {
+                const parameters = signatureParameters(self.ast, (try self.componentField(state)).signature, self.inputs);
+                if (self.ast.exprTag(plan.text.span_names) == .call) {
+                    const markers = selectorList(self.ast, self.ast.call(plan.text.span_names).args, 0);
+                    next: for (parameters) |parameter| {
+                        for (markers) |marker| {
+                            const declaration = self.annotation_ids.get(self.ast.exprMain(marker)) orelse return error.UnsupportedReflectionTarget;
+                            if (try self.observesPresence(parameter.annotations, .{ .declaration = declaration })) continue :next;
+                        }
+                        try selected.append(self.gpa, parameter);
+                    }
+                    expected = .{ .ast = self.ast, .parameters = selected.items, .exact = true };
+                } else expected = .{ .ast = self.ast, .parameters = parameters };
+            }
             return uniqueSpans(self.gpa, text, first.items, last.items, separator.items, suffix.items, expected);
         }
         const start = std.mem.indexOf(u8, text, first.items) orelse return false;
@@ -1705,6 +1724,12 @@ const Renderer = struct {
             for (self.ast.call(plan.text.reject_parts).args) |literal| {
                 scratch.clearRetainingCapacity();
                 if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.indexOf(u8, text, scratch.items) != null) return false;
+            }
+        }
+        if (plan.text.reject_suffixes != .none) {
+            for (self.ast.call(plan.text.reject_suffixes).args) |literal| {
+                scratch.clearRetainingCapacity();
+                if (!try self.ast.literalText(self.gpa, &scratch, literal) or std.mem.endsWith(u8, text, scratch.items)) return false;
             }
         }
         if (plan.text.reject != .none) {
@@ -1827,6 +1852,10 @@ const Renderer = struct {
         defer name.deinit(self.gpa);
         // Group identifiers cannot contain NUL, so keys may contain NUL.
         try name.appendSlice(self.gpa, selectorText(self.ast, plan.uniqueness.group));
+        if (plan.uniqueness.method_scope) {
+            try name.append(self.gpa, 0);
+            try name.appendSlice(self.gpa, self.ast.tokenText(field.name));
+        }
         try name.append(self.gpa, 0);
         const spelling = name.items.len;
         if (plan.uniqueness.prefix != .none and !try self.ast.literalText(self.gpa, &name, plan.uniqueness.prefix)) return error.MissingAnnotationValue;
@@ -1834,6 +1863,9 @@ const Renderer = struct {
             try self.projectName(plan, text, &name);
         } else {
             try self.fieldSpelling(text, plan.uniqueness.transform, &name);
+        }
+        if (plan.uniqueness.folded) {
+            for (name.items[spelling..]) |*byte| byte.* = std.ascii.toLower(byte.*);
         }
         const args = self.ast.call(plan.expression).args;
         const rank = plan.uniqueness.rank;
@@ -2015,9 +2047,18 @@ const Renderer = struct {
                     std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));
             },
             .component_has_default => @intFromBool((try self.componentField(state)).default_value != .none),
-            .component_has_annotation => @intFromBool(try self.hasAnnotation(plan, try self.annotationSite(plan, state))),
+            .component_has_annotation => found: {
+                if (plan.across_parameters) {
+                    const signature = (try self.componentField(state)).signature;
+                    for (signatureParameters(ast, signature, self.inputs)) |parameter| {
+                        if (try self.hasAnnotation(plan, parameter.annotations)) break :found 1;
+                    }
+                    break :found 0;
+                }
+                break :found @intFromBool(try self.hasAnnotation(plan, try self.annotationSite(plan, state)));
+            },
             .component_annotation_count => count: {
-                const range = (try self.componentField(state)).annotations;
+                const range = try self.annotationSite(plan, state);
                 _ = try self.observe(range, plan.annotation, true);
                 break :count annotationCount(ast, self.annotation_ids, range, plan.annotation);
             },

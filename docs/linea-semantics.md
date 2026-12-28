@@ -4093,11 +4093,17 @@ A schema may select `@annotation(method)` for a trait method or
 `@annotation(component)` for a field or method. An annotation on a method
 must be consumed by an applicable derive as for a field.
 
+A method's `has_parameter_annotation` uses the same selectors as
+`has_annotation` and tests whether at least one selected parameter has
+the marker or argument. It follows the same projection as the parameter
+traversal.
+
 A library can declare `@annotation(parameter)` for a trait method's
 parameters. Write the annotation before the parameter's passing convention
 and name. Inside `for parameter in method.parameters`, the selectors
-`parameter.has_annotation(marker)` and `parameter.annotation(marker, "key")`
-read the annotation on that parameter. The same target, argument and
+`parameter.has_annotation(marker)`, `parameter.annotation(marker, "key")`
+and `parameter.annotation_count(marker, "key")` read the annotation on
+that parameter. The same target, argument and
 consumption checks apply as for method metadata. The parameter keeps its
 declared passing convention and the callable's type is independent of
 the annotation.
@@ -4248,7 +4254,9 @@ A literal `prefix:` is prepended to each name, including one selected by
 position from each supplied element. The optional pair `delimiters:` removes
 text inside the two literal delimiters for comparison. A literal
 `preserve_suffix:` retains a matching suffix inside each span. The original
-value is still available to the generated implementation.
+value is still available to the generated implementation. A uniqueness
+check inside a parameter traversal groups names within the enclosing
+method. With `folded: true`, the comparison folds ASCII letters.
 
 `component.include_schema()` incorporates the selected field's structural
 contributions for the same trait in declaration order. A handwritten group
@@ -4284,7 +4292,8 @@ prefix. The two checks may be used together. `alphabet` takes nonempty
 constant text and requires every byte of the value to occur in it.
 `reject_folded` takes a nonempty constant array of nonempty strings and
 rejects any exact match under ASCII case folding.
-`reject_parts` rejects any listed substring. `one_span` takes a pair of
+`reject_parts` rejects any listed substring. `reject_suffixes` rejects a
+value ending in any listed string. `one_span` takes a pair of
 nonempty literal delimiters and requires exactly one nonempty span without
 stray or nested delimiters. With `separated_by` the span must be a whole
 item in the separated text, and its contents cannot include the separator.
@@ -4298,6 +4307,10 @@ template, `unique_spans` also accepts `span_names: method.parameters`.
 The delimited names must then form a nonempty prefix of the signature's
 parameter names, in declaration order. A leading mutable context is
 excluded when the template selects `reflect.parameters: inputs`.
+With `span_names: method.parameters.excluding([marker, other])`, compare
+the whole sequence to the names of the selected parameters without those
+annotations, including an empty sequence when every parameter is excluded.
+A single marker can be written without the list.
 
 A product template can use `reflect.product.exclude_bounds(marker, key?)`
 to omit its structural component requirements for fields selected by an

@@ -1119,6 +1119,7 @@ fn appendReflectionSelections(
     }
     if (context.in_template and context.target_shape == .trait_ and context.parameter_binder) {
         try appendReflectionItem(gpa, offered, "of", .Method);
+        try appendReflectionItem(gpa, offered, "annotation_count", .Method);
         try appendReflectionItem(gpa, offered, "annotation", .Method);
         try appendReflectionItem(gpa, offered, "has_annotation", .Method);
         try appendReflectionItem(gpa, offered, "convention", .Field);
@@ -1135,6 +1136,7 @@ fn appendReflectionSelections(
         try appendReflectionItem(gpa, offered, "ordinal", .Field);
         if (context.target_shape == .trait_) {
             try appendReflectionItem(gpa, offered, "pack", .Method);
+            try appendReflectionItem(gpa, offered, "has_parameter_annotation", .Method);
             if (!context.signature_only) try appendReflectionItem(gpa, offered, "invoke", .Method);
             try appendReflectionItem(gpa, offered, "parameters", .Field);
             try appendReflectionItem(gpa, offered, "parameter_count", .Field);

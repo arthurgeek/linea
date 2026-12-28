@@ -15864,7 +15864,7 @@ const Resolver = struct {
                     self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_))
         else
             false;
-        if (parameter and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation")) return false;
+        if (parameter and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation") and !std.mem.eql(u8, name, "annotation_count")) return false;
         if (!product and !component and !parameter) return false;
         if ((component or product) and std.mem.eql(u8, name, "projected")) {
             if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
@@ -16020,11 +16020,16 @@ const Resolver = struct {
                 return true;
             }
             var check: MetadataPlan = .{ .expression = id, .kind = .component_unique };
+            check.uniqueness.method_scope = context.active_loop.?.kind == .method_parameters;
             for (self.ast.callNames(id), 0..) |arg, index| {
                 if (index < 3 and arg == .none) continue;
                 if (index >= 3 and arg != .none) {
                     const key = self.ast.tokenText(arg);
                     const value = call.args[index];
+                    if (std.mem.eql(u8, key, "folded") and !check.uniqueness.folded and self.ast.exprTag(value) == .bool_literal and std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(value)), "true")) {
+                        check.uniqueness.folded = true;
+                        continue;
+                    }
                     if (std.mem.eql(u8, key, "group") and check.uniqueness.group == .none) {
                         if (self.annotationSelectorToken(value)) |group| {
                             check.uniqueness.group = group;
@@ -16101,7 +16106,18 @@ const Resolver = struct {
                     const key = self.ast.tokenText(arg);
                     const value = call.args[index];
                     if (std.mem.eql(u8, key, "span_names") and check.text.span_names == .none) {
-                        const method = reflection.selectedField(self.ast, value, "parameters");
+                        var traversal = value;
+                        if (self.ast.exprTag(value) == .call) {
+                            const filtered = self.ast.call(value);
+                            const subject = reflection.selectedField(self.ast, filtered.callee, "excluding");
+                            if (subject == null or filtered.args.len != 1 or self.ast.callMarked(value) or self.ast.callNames(value)[0] != .none) {
+                                try self.reportReflection(value, "use method.parameters.excluding([markers])", "a filtered signature needs annotation selectors");
+                                return true;
+                            }
+                            if (!try self.resolveSelectors(filtered.args)) return true;
+                            traversal = subject.?;
+                        }
+                        const method = reflection.selectedField(self.ast, traversal, "parameters");
                         if (context.target_shape != .trait_ or !component or method == null or
                             self.ast.exprTag(method.?) != .name_ref or !std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(method.?)), self.ast.tokenText(self.ast.exprMain(receiver))))
                         {
@@ -16169,7 +16185,7 @@ const Resolver = struct {
                             check.text.span = value;
                             continue;
                         }
-                        const slot = if (std.mem.eql(u8, key, "reject")) &check.text.reject else if (std.mem.eql(u8, key, "reject_parts")) &check.text.reject_parts else null;
+                        const slot = if (std.mem.eql(u8, key, "reject")) &check.text.reject else if (std.mem.eql(u8, key, "reject_parts")) &check.text.reject_parts else if (std.mem.eql(u8, key, "reject_suffixes")) &check.text.reject_suffixes else null;
                         if (slot == null or slot.?.* != .none) {
                             try self.reportReflection(value, "supply a delimiter pair or a list of rejected strings", "invalid text restriction");
                             return true;
@@ -16283,7 +16299,8 @@ const Resolver = struct {
             });
             return true;
         }
-        const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "has_annotation"))
+        const across = component and context.target_shape == .trait_ and std.mem.eql(u8, name, "has_parameter_annotation");
+        const kind: MetadataPlan.Kind = if (across or std.mem.eql(u8, name, "has_annotation"))
             if (product) .product_has_annotation else .component_has_annotation
         else if (std.mem.eql(u8, name, "annotation"))
             if (product) .product_annotation else .component_annotation
@@ -16321,7 +16338,7 @@ const Resolver = struct {
             defer context.component_receiver = false;
             try self.expr(receiver);
         }
-        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter });
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter, .across_parameters = across });
         return true;
     }
 
@@ -16376,6 +16393,13 @@ const Resolver = struct {
 
             const active_loop = context.active_loop orelse return false;
             if (self.ast.exprTag(receiver) != .name_ref) return false;
+            if (active_loop.kind == .method_parameters and self.isEnclosingMethodName(self.ast.exprMain(receiver)) and std.mem.eql(u8, name, "parameter_count")) {
+                context.component_receiver = true;
+                try self.expr(receiver);
+                context.component_receiver = false;
+                try context.metadata.append(self.gpa, .{ .expression = id, .kind = .parameter_count });
+                return true;
+            }
             if (self.ast.tokenName(self.ast.exprMain(receiver)) != self.bindings.items[active_loop.binder.index()].name) return false;
             const kind: MetadataPlan.Kind = if (active_loop.kind == .method_parameters) blk: {
                 if (std.mem.eql(u8, name, "name")) break :blk .parameter_name;

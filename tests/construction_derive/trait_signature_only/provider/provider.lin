@@ -85,8 +85,10 @@ template impl Labels where reflect.target: trait, reflect.implementation: none {
         let _ = borrow self
         var result: Str = ""
         for method in reflect.product.components {
+            method.require(method.has_parameter_annotation(label), "missing parameter label", "label an argument")
             for parameter in method.parameters {
                 if parameter.has_annotation(label) {
+                    method.require(parameter.annotation_count(label, "text") == 1, "invalid label count", "supply one label")
                     method.require_text(parameter.annotation(label, "text"), "bad label", "supply a name", minimum: 1)
                     method.require_unique(parameter.annotation(label, "text"), "duplicate label", "choose distinct labels", group: "labels")
                     result = parameter.annotation(label, "text")
