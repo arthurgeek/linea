@@ -280,7 +280,7 @@ pub trait EntityDecoder {
 
 default impl[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release] EntityDecoder for T {
     fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] {
-        read_json_body[mem.SystemAllocator, T](request, &body)
+        read_json_body[mem.SystemAllocator, T](request, &body, contract: true)
     }
 }
 

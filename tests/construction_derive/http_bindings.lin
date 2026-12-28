@@ -184,7 +184,18 @@ fn main() -> UInt8 {
     if refused.status() != .Unauthorized || refused.header("WWW-Authenticate") != .Some("Bearer") || refused.header("Content-Type") != .Some(http.domain_failure_media_type) {
         return 23
     }
-    defer var order = exchange.request("POST", "/orders", body: "7", content_type: "application/json").unwrap()
+    defer var conflicting = exchange.request("POST", "/orders", body: "7", content_type: "application/json").unwrap()
+    &conflicting.add_header("content-type", "text/plain").unwrap()
+    if !http.expect_handler_error(&conflicting.send(&router), .UnsupportedMediaType).is_ok() {
+        return 26
+    }
+    for media in ["application/json; broken", "application/json;", "application/json; charset=", "application/problem+json"] {
+        defer var unsupported = exchange.request("POST", "/orders", body: "7", content_type: media).unwrap()
+        if !http.expect_handler_error(&unsupported.send(&router), .UnsupportedMediaType).is_ok() {
+            return 27
+        }
+    }
+    defer var order = exchange.request("POST", "/orders", body: "7", content_type: "Application/JSON; charset=utf-8").unwrap()
     let created = &order.send(&router).unwrap()
     if created.status() != .Created || created.header("Location") != .Some("/orders/7") || created.text().unwrap() != "7" {
         return 12

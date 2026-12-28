@@ -2077,8 +2077,11 @@ Use `http.PlainText` for a UTF-8 body that travels as `text/plain`.
 The typed client sends the text without JSON quoting. The server checks
 the media type before decoding the body. The client checks it again on
 the response, and OpenAPI describes both bodies as strings.
-For a JSON success the typed client checks for a single `application/json`
-content type before decoding. A different media type produces
+For a JSON body the generated server expects one `Content-Type` header
+with `application/json`. It accepts valid parameters such as
+`charset=utf-8` and returns 415 for conflicting headers or malformed
+parameters. For a JSON success the typed client makes the same check
+before decoding. A different media type produces
 `OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
 
 <!-- guide: excerpt tests/construction_derive/http_trait.lin -->
@@ -2120,7 +2123,9 @@ the method. Supply `authorize: .Some(verify)` to `router()` or
 `http.serve_api`, where `verify` accepts the token as a `Str` and returns
 a `Bool`. A missing verifier prevents installation. A missing or rejected
 credential gives 401 with a `WWW-Authenticate: Bearer` challenge before
-the server decodes any arguments.
+the server decodes any arguments. A domain error mapped to 401 also
+requires this protection. A public operation with that mapping fails
+descriptor validation.
 
 <!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
 ```linea

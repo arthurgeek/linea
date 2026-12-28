@@ -126,7 +126,7 @@ pub fn register_stateful_body[S, I: json_format.Decode[mem.Handle[mem.SystemAllo
     &router.route_raw(
         pattern.view(),
         [sink operation, sink handler] |inout state, request, inout body| {
-            defer let input = read_json_body[mem.SystemAllocator, I](request, &body)?
+            defer let input = read_json_body[mem.SystemAllocator, I](request, &body, contract: true)?
             defer let output = handler(&state, input)
             output.respond(request, operation.success.as_status())
         },
@@ -159,7 +159,7 @@ pub fn register_stateful_path_body[S, A: ParamValue + Release, B: json_format.De
         pattern.view(),
         [sink operation, sink handler] |inout state, request, inout body| {
             defer let key: A = parameter_input(request, .None)?
-            defer let item = read_json_body[mem.SystemAllocator, B](request, &body)?
+            defer let item = read_json_body[mem.SystemAllocator, B](request, &body, contract: true)?
             defer let output = handler(&state, key, item)
             output.respond(request, operation.success.as_status())
         },

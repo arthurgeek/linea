@@ -40,6 +40,31 @@ impl http.FailureStatuses for Ambiguous {
     }
 }
 
+struct Expired {}
+
+impl http.DomainFailure for Expired {
+    fn status() -> http.FailureCode {
+        http.FailureCode(401)
+    }
+}
+
+@derive(Release, json.Encode)
+struct InvalidMedia {
+    value: UInt64,
+}
+
+impl http.EntityMedia for InvalidMedia {
+    fn entity_content_type() -> Str {
+        "not a media type"
+    }
+}
+
+@derive(http.Contract)
+trait InvalidRequest {
+    @http.post(path: "/invalid")
+    fn upload(body: InvalidMedia) -> UInt64
+}
+
 struct InvalidResponse {}
 
 impl openapi.ResponseSchema for InvalidResponse {
@@ -67,6 +92,14 @@ fn main() -> UInt8 {
     let duplicate_header = http.bind_empty[http.WithHeader[http.WithHeader[UInt64, UInt64, http.Location], UInt64, http.Location]]("/duplicate-header")
     if duplicate_header.descriptor().is_ok() {
         return 13
+    }
+    let invalid_request: InvalidRequestContract = http.Contract.contract()
+    if invalid_request.upload.descriptor().is_ok() {
+        return 15
+    }
+    let public = http.bind_empty[Result[UInt64, Expired]]("/expired")
+    if public.descriptor().is_ok() {
+        return 14
     }
     let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
     if ambiguous.descriptor().is_ok() {

@@ -451,9 +451,15 @@ fn decode_json_bytes[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request
 
 // Typed adapters never need form fields or a second request view. Read the
 // same cached body bytes once and retain the decoder's request-arena lifetime.
-fn read_json_body[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request: Request[P], inout body: RequestBody[P]) -> Result[T, Error[P]] where carries(request), retains(body: body) {
+fn read_json_body[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request: Request[P], inout body: RequestBody[P], contract: Bool = false) -> Result[T, Error[P]] where carries(request), retains(body: body) {
     body.check_admission()?
-    require_json_content_type(request)?
+    if contract {
+        if !has_media(request.headers(), "application/json") {
+            return .Err(error(request, .UnsupportedMediaType, "expected one valid application/json Content-Type"))
+        }
+    } else {
+        require_json_content_type(request)?
+    }
     let bytes = &body.read_all(request)?
     decode_json_bytes(request, bytes)
 }

@@ -1254,7 +1254,10 @@ lifetime. The descriptor stores up to eight bindings inline and consults
 the projection by ordinal for wider signatures. A custom `ResponseStatus`
 implementation returns true from `has_domain_failure()` when its response
 already maps a domain error to an HTTP failure. This prevents a second
-`Result` layer from introducing ambiguous failure statuses.
+`Result` layer from introducing ambiguous failure statuses. The
+`success_status(declared, protected)` check receives whether the operation
+requires a bearer token. A domain mapping to 401 requires that protection
+so the server and document both supply the challenge.
 
 For a two-argument `@http.get`, the path may capture both names in
 signature order. With only the first name in the path, the second argument
@@ -1285,6 +1288,10 @@ client and server send the string directly as `text/plain`, and the
 document shows the string schema under that media type. Other body types
 default to JSON. A custom body type can implement `http.EntityMedia`,
 `http.EntityEncoder` and `http.EntityDecoder` for its request format.
+Declare a concrete media type such as `application/vnd.catalog+json`
+without parameters. Generated JSON operations require a single
+`application/json` Content-Type and validate its parameters. The general
+`http.Json` extractor also accepts `application/*+json` subtypes.
 
 Wrap a success value in `http.WithHeader[T, H, Name]` to send a required
 response header. For example, `http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]`

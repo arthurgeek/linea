@@ -84,11 +84,11 @@ impl[T: ResponseStatus, H, Name: HeaderName] ResponseStatus for WithHeader[T, H,
         T.default_status()
     }
 
-    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
+    fn success_status(declared: SuccessCode, protected: Bool) -> Result[SuccessCode, RouteError] {
         if !T.permits_success_header(Name.name()) || !valid_binding_name(Name.name(), true) {
             return .Err(.InvalidPattern)
         }
-        T.success_status(declared)
+        T.success_status(declared, protected)
     }
 }
 

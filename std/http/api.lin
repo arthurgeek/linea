@@ -28,7 +28,7 @@ pub trait ResponseStatus {
 
     fn permits_success_header(name: Str) -> Bool where carries()
 
-    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] where carries()
+    fn success_status(declared: SuccessCode, protected: Bool = false) -> Result[SuccessCode, RouteError] where carries()
 }
 
 default impl[T] ResponseStatus for T {
@@ -44,7 +44,7 @@ default impl[T] ResponseStatus for T {
         SuccessCode(200)
     }
 
-    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
+    fn success_status(declared: SuccessCode, _protected: Bool) -> Result[SuccessCode, RouteError] {
         if declared.as_status().is_bodyless() {
             return .Err(.InvalidPattern)
         }
@@ -65,7 +65,7 @@ impl ResponseStatus for NoContent {
         SuccessCode(204)
     }
 
-    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
+    fn success_status(declared: SuccessCode, _protected: Bool) -> Result[SuccessCode, RouteError] {
         let status = declared.as_status()
         if status != .NoContent {
             return .Err(.InvalidPattern)
@@ -87,11 +87,11 @@ impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
         T.default_status()
     }
 
-    fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
-        if T.has_domain_failure() || !valid_failure_table[E](.None) {
+    fn success_status(declared: SuccessCode, protected: Bool) -> Result[SuccessCode, RouteError] {
+        if T.has_domain_failure() || !valid_failure_table[E](.None, protected: protected) {
             return .Err(.InvalidPattern)
         }
-        T.success_status(declared)
+        T.success_status(declared, protected)
     }
 }
 
@@ -172,7 +172,7 @@ default impl[E: DomainFailure] FailureMapping for E {
 }
 
 /// Reject malformed tables consistently on both sides of the connection.
-fn valid_failure_table[E: FailureMapping](status: Option[Status]) -> Bool {
+fn valid_failure_table[E: FailureMapping](status: Option[Status], protected: Bool = true) -> Bool {
     var seen: [Bool; 200] = mem.filled(false)
     var found = status.is_none()
     for index in UInt64(0)..200 {
@@ -181,7 +181,7 @@ fn valid_failure_table[E: FailureMapping](status: Option[Status]) -> Bool {
         }
         let mapped = mapping.code.as_status()
         let offset = UInt64(mapped.code()) - 400
-        if seen[offset] {
+        if seen[offset] || (mapped == .Unauthorized && !protected) {
             return false
         }
         seen[offset] = true
@@ -437,7 +437,7 @@ pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Han
         [sink handler, sink status] |inout state, request, inout body| {
             let _ = borrow state
             defer let key: A = parameter_input(request, .None)?
-            defer let item = read_json_body[mem.SystemAllocator, B](request, &body)?
+            defer let item = read_json_body[mem.SystemAllocator, B](request, &body, contract: true)?
             defer let output = handler(key, item)
             output.respond(request, status)
         },
@@ -584,8 +584,8 @@ fn default_success[O: ResponseStatus]() -> SuccessCode {
     O.default_status()
 }
 
-fn resolve_success[O: ResponseStatus](status: SuccessCode) -> Result[SuccessCode, RouteError] {
-    O.success_status(status)
+fn resolve_success[O: ResponseStatus](status: SuccessCode, protected: Bool = false) -> Result[SuccessCode, RouteError] {
+    O.success_status(status, protected)
 }
 
 pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
@@ -665,13 +665,20 @@ fn media_parameter(value: Str) -> Bool {
     false
 }
 
-// A domain marker must be an actual media type. The general request
-// extractor intentionally ignores parameters, so validate their shape here.
+// A contract names a concrete type and subtype. Parameters belong on
+// the transmitted Content-Type, where they must be well formed.
+fn valid_entity_media(media: Str) -> Bool {
+    let (kind, subtype) = media.split_once("/") else {
+        return false
+    }
+    is_token(kind) && is_token(subtype) && kind != "*" && subtype != "*"
+}
+
 fn matches_media(value: Str, expected: Str) -> Bool {
     let (media, parameters) = value.split_once(";") else {
         return value.trim_ascii().equals_ascii_folded(expected)
     }
-    if !media.trim_ascii().equals_ascii_folded(expected) {
+    if !media.trim_ascii().equals_ascii_folded(expected) || parameters.length() == 0 || parameters.ends_with(";") {
         return false
     }
     var start = UInt64(0)
@@ -972,7 +979,7 @@ fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[
 // that every named capture agrees with the path grammar and its declaration.
 fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false, projection: Option[BindingProjection] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings, projection) {
     let count = copy(length).unwrap_or(n)
-    let success = resolve_success[O](copy(status).unwrap_or(O.default_status()))?
+    let success = resolve_success[O](copy(status).unwrap_or(O.default_status()), protected: protected)?
     if !path.starts_with("/") || path.find(r"...}").is_some() || (projection.is_none() && (count > 8 || count > bindings.length())) {
         return .Err(.InvalidPattern)
     }
@@ -997,7 +1004,7 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
                 return .Err(.InvalidPattern)
             }
         } else if binding.location == .Body {
-            if has_body || !binding.required || binding.media.length() == 0 {
+            if has_body || !binding.required || !valid_entity_media(binding.media) {
                 return .Err(.InvalidPattern)
             }
             has_body = true
@@ -1686,7 +1693,7 @@ impl[A: Procedure] Endpoint[(), mem.SystemAllocator] for Post[A] where A.Input: 
     fn call(self: Self, inout state: (), request: Request, inout body: RequestBody) -> Result[Response, Error] {
         let _ = borrow self
         let _ = borrow state
-        defer let input = read_json_body[mem.SystemAllocator, A.Input](request, &body)?
+        defer let input = read_json_body[mem.SystemAllocator, A.Input](request, &body, contract: true)?
         defer let result = A.run(input)
         mapped_json_result(request, result, A.status)
     }
