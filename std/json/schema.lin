@@ -278,6 +278,44 @@ impl[I: Schema, O: Schema] Schema for DirectionalSchema[I, O] {
     }
 }
 
+/// Whether a decoder accepts an omitted member. This is independent of
+/// whether the member's value schema allows null. Schema generation reads
+/// this policy without constructing a default or invoking a conversion.
+pub trait MemberPresence {
+    fn accepts_missing() -> Bool where carries()
+}
+
+default impl[T] MemberPresence for T {
+    fn accepts_missing() -> Bool {
+        false
+    }
+}
+
+impl[T] MemberPresence for Option[T] {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+impl[T] MemberPresence for Defaulted[T] {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+impl MemberPresence for Presence {
+    fn accepts_missing() -> Bool {
+        true
+    }
+}
+
+impl[T, V: MemberPresence, S] FieldCodec[T, V, S] {
+    pub fn accepts_missing(self: Self) -> Bool where carries() {
+        let _ = borrow self
+        V.accepts_missing()
+    }
+}
+
 /// The codec uses its wire type unless supplied an explicit schema.
 impl[T, V, S: Schema] FieldCodec[T, V, S] {
     pub fn describe_property[W: Writer](self: Self, inout encoder: Encoder, inout writer: W, name: Str, documentation: Str, direction: SchemaDirection) -> Result[(), EncodeError[W.Error]] where carries(.Err: writer) {
@@ -396,9 +434,16 @@ template impl Schema where reflect.target: struct, reflect.components: Schema {
                     component.name
                 }
                 if direction == .Input {
+                    let optional = if component.has_default {
+                        true
+                    } else if component.has_annotation(field, "codec") {
+                        component.annotation(field, "codec").accepts_missing()
+                    } else {
+                        component.optional
+                    }
                     if component.has_annotation(field, "aliases") {
-                        schema_spellings(&encoder, &writer, name, component.annotation(field, "aliases"), component.has_default || component.optional)?
-                    } else if !component.has_default && !component.optional {
+                        schema_spellings(&encoder, &writer, name, component.annotation(field, "aliases"), optional)?
+                    } else if !optional {
                         schema_requires(&encoder, &writer, name)?
                     }
                 } else if component.has_annotation(field, "omit_empty") {

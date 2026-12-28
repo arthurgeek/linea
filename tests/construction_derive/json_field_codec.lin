@@ -54,7 +54,65 @@ struct Normalized {
     active: Switch = Switch { enabled = false },
 }
 
+fn number(value: Option[UInt64]) -> UInt64 {
+    copy(value).unwrap_or(0)
+}
+
+fn some_number(sink wire: UInt64) -> Result[Option[UInt64], json.DecodeReason] {
+    .Ok(.Some(wire))
+}
+
+fn optional_number(value: Bool) -> Option[UInt64] {
+    if value {
+        .Some(1)
+    } else {
+        .None
+    }
+}
+
+fn flag(sink wire: Option[UInt64]) -> Result[Bool, json.DecodeReason] {
+    .Ok(wire.is_some())
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct RequiredWire {
+    @json.field(codec: json.codec[Option[UInt64], UInt64](number, some_number))
+    value: Option[UInt64],
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct OptionalWire {
+    @json.field(aliases: ["old"], codec: json.codec[Bool, Option[UInt64]](optional_number, flag))
+    value: Bool,
+}
+
 fn main() -> UInt8 {
+    defer let missing = json.decode[RequiredWire](r#"{}"#)
+    defer let accepted = json.decode[OptionalWire](r#"{}"#).unwrap()
+    if missing.is_ok() || accepted.value {
+        return 13
+    }
+    for direction in [json.SchemaDirection.Input, json.SchemaDirection.Output] {
+        defer var required = String.new()
+        json.schema[RequiredWire, String](&required, direction).unwrap()
+        defer let document = json.parse(required.view()).unwrap()
+        let rules = document.get("allOf").unwrap()
+        if rules.at(1).is_none() || rules.at(1).unwrap().get("required").unwrap().at(0).unwrap().as_str().unwrap() != "value" {
+            return 14
+        }
+        defer var optional = String.new()
+        json.schema[OptionalWire, String](&optional, direction).unwrap()
+        defer let schema = json.parse(optional.view()).unwrap()
+        let rule = schema.get("allOf").unwrap().at(1).unwrap()
+        if direction == .Input {
+            let alternatives = rule.get("oneOf").unwrap()
+            if alternatives.at(2).is_none() || alternatives.at(2).unwrap().get("not").is_none() {
+                return 15
+            }
+        } else if rule.get("required").unwrap().at(0).unwrap().as_str().unwrap() != "value" {
+            return 16
+        }
+    }
     defer let original = json.decode[Normalized](r#"{"old":255}"#).unwrap()
     defer var canonical = String.new()
     json.encode(&canonical, original).unwrap()
