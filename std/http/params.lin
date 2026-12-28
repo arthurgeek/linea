@@ -108,7 +108,8 @@ impl ParamValues {
         if self.count() != 1 {
             return .Err(.{ name = "", value = "", problem = .Count(self.count()) })
         }
-        self.at(0)
+        let entry = copy(self.fields[0])
+        read_value(stored_part(self.stored, entry.name), stored_part(self.stored, entry.value))
     }
 
     // Router captures arrive in segment order. This also avoids searching

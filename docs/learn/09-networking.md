@@ -1977,6 +1977,12 @@ trait Meter {
     @http.query(path: "/scaled")
     fn scaled(inout state: Counter, factor: UInt64) -> UInt64
 
+    @http.get(path: r"/adjusted/{factor}/{offset}")
+    fn combined(inout state: Counter, factor: UInt64, offset: UInt64) -> UInt64
+
+    @http.get(path: "/adjusted", header: "X-Offset")
+    fn adjusted(inout state: Counter, offset: Option[UInt64]) -> UInt64
+
     @http.post(path: "/add")
     fn add(inout state: Counter, amount: UInt64) -> UInt64
 
