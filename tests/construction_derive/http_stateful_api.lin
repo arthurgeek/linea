@@ -1,7 +1,13 @@
 import std.http
 import std.openapi
 import std.json
+import std.fmt
+import std.net
+import std.session
+import std.task
+import std.time
 
+@derive(Release)
 struct Counter {
     total: UInt64,
 }
@@ -72,6 +78,70 @@ impl Meter for Counting {
     }
 }
 
+// Worker-local handlers lend a client of the same owning task. Wait for
+// both requests inside the service to exercise concurrent dispatch.
+@derive(http.StatefulApi[task.Client[Counter]])
+trait SharedMeter {
+    @http.post(path: "/visit")
+    fn visit(inout state: task.Client[Counter], amount: UInt64) -> UInt64
+}
+
+impl SharedMeter for Counting {
+    fn visit(inout state: task.Client[Counter], amount: UInt64) -> UInt64 {
+        let delta = amount
+        state.call([sink delta] |inout counter: Counter| counter.total += delta)
+        for _step in UInt64(0)..2000 {
+            let total = state.call(|inout counter: Counter| counter.total)
+            if total == 10 {
+                return total
+            }
+            time.sleep(time.Duration.from_milliseconds(1))
+        }
+        0
+    }
+}
+
+fn exercise(port: UInt16, amount: UInt64) -> Bool {
+    defer let address = fmt.render_owned("http://127.0.0.1:{port}").unwrap()
+    let origin = http.Origin.parse(address.view()).unwrap()
+    defer var client = http.Client.new()
+    let meter: SharedMeterContract = http.Contract.contract()
+    meter.visit.send(&client, origin, amount, max_bytes: 64).unwrap() == 10
+}
+
+fn network() -> Bool {
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let port = listener.local_address().unwrap().port
+    let left = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(exercise(port, 3)).close()
+        },
+    ).unwrap().start()
+    let right = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(exercise(port, 7)).close()
+        },
+    ).unwrap().start()
+    let limits = http.Limits { connections = .Some(2), idle_timeout_ms = 2000, ..http.Limits.default() }
+    let owner = task.own(Counter { total = 0 }).unwrap()
+    let shared = owner.client()
+    http.serve(
+        listener,
+        [sink shared] || -> where carries(shared) {
+            let router = http.stateful_router[task.Client[Counter], SharedMeterStatefulApi[Counting]]().unwrap()
+            http.with_state(copy(shared), router)
+        },
+        limits: limits,
+        policy: .Threads(2),
+    ).unwrap()
+    let (a, end_a) = left.recv()
+    let (b, end_b) = right.recv()
+    end_a.close()
+    end_b.close()
+    let counter = owner.close()
+    a && b && counter.total == 10
+}
+
 fn main() -> UInt8 {
     let client: MeterContract = http.Contract.contract()
     defer let target = client.next.target((UInt64(2), Option.Some(UInt64(3)))).unwrap()
@@ -120,6 +190,9 @@ fn main() -> UInt8 {
     let parameters = paths.get(r"/next/{amount}").unwrap().get("get").unwrap().get("parameters").unwrap()
     if parameters.elements().unwrap().length() != 2 || paths.get("/total").unwrap().get("get").unwrap().get("parameters").is_some() {
         return 2
+    }
+    if !network() {
+        return 10
     }
     0
 }
