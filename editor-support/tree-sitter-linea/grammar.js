@@ -449,7 +449,15 @@ module.exports = grammar({
         seq(
           field('parameters', alias('parameters', $.identifier)),
           ':',
-          field('mode', choice(alias('packed', $.identifier), alias('inputs', $.identifier))),
+          choice(
+            field('mode', choice(alias('packed', $.identifier), alias('inputs', $.identifier))),
+            seq(
+              field('mode', alias('excluding_leading', $.identifier)),
+              '(',
+              field('convention', $.convention),
+              ')',
+            ),
+          ),
         ),
         seq(
           field('project', alias('project', $.identifier)),
