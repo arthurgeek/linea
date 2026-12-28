@@ -16077,7 +16077,7 @@ const Resolver = struct {
             try self.expr(call.args[0]);
             const descriptors = context.metadata.items[start..];
             if (descriptors.len != 1 or descriptors[0].expression != call.args[0] or
-                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name and descriptors[0].kind != .component_kebab_name and descriptors[0].kind != .component_camel_name))
+                (descriptors[0].kind != .component_annotation_name and descriptors[0].kind != .component_annotation and descriptors[0].kind != .component_name and descriptors[0].kind != .parameter_name and descriptors[0].kind != .component_kebab_name and descriptors[0].kind != .component_camel_name))
             {
                 try self.reportReflection(call.args[0], "select a field name or an annotation argument", "a uniqueness check needs a name descriptor");
                 return true;

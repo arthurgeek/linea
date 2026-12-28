@@ -4255,8 +4255,8 @@ position from each supplied element. The optional pair `delimiters:` removes
 text inside the two literal delimiters for comparison. A literal
 `preserve_suffix:` retains a matching suffix inside each span. The original
 value is still available to the generated implementation. A uniqueness
-check inside a parameter traversal groups names within the enclosing
-method. With `folded: true`, the comparison folds ASCII letters.
+check inside a parameter traversal can select `parameter.name` and groups
+names within the enclosing method. With `folded: true`, the comparison folds ASCII letters.
 
 `component.include_schema()` incorporates the selected field's structural
 contributions for the same trait in declaration order. A handwritten group

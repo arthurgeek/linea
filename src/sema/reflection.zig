@@ -1768,6 +1768,9 @@ const Renderer = struct {
 
     fn requireUnique(self: *Renderer, plan: MetadataPlan, state: RenderState) RenderError!void {
         const field = try self.componentField(state);
+        if (plan.uniqueness.transform == .parameter_name) {
+            return self.addName(plan, field, .none, try self.parameterText(state, .parameter_name));
+        }
         if (plan.uniqueness.fixed != .none) {
             var text: std.ArrayList(u8) = .empty;
             defer text.deinit(self.gpa);
