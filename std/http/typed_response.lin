@@ -72,12 +72,16 @@ pub struct WithHeader[T, H, phantom Name: HeaderName] {
 }
 
 impl[T: ResponseStatus, H, Name: HeaderName] ResponseStatus for WithHeader[T, H, Name] {
+    fn permits_success_header(name: Str) -> Bool {
+        !name.equals_ascii_folded(Name.name()) && T.permits_success_header(name)
+    }
+
     fn default_status() -> SuccessCode {
         T.default_status()
     }
 
     fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] {
-        if !valid_binding_name(Name.name(), true) {
+        if !T.permits_success_header(Name.name()) || !valid_binding_name(Name.name(), true) {
             return .Err(.InvalidPattern)
         }
         T.success_status(declared)

@@ -118,10 +118,10 @@ impl[S, P: Allocator] Router[S, P] {
 
 /// Build one router per serving task. Applications that omit docs never
 /// construct a document or register documentation endpoints.
-pub fn serve_api[A: Api + Discardable](address: net.Address, docs: Option[Docs] = .None) -> Result[(), ListenAndServeError[RouteError]] where carries() {
-    let make = [docs] || -> Result[ServiceRouter, RouteError] where borrows(docs) {
+pub fn serve_api[A: Api + Discardable](address: net.Address, docs: Option[Docs] = .None, authorize: Option[BearerCheck] = .None) -> Result[(), ListenAndServeError[RouteError]] where carries() {
+    let make = [docs, authorize] || -> Result[ServiceRouter, RouteError] where borrows(docs, authorize) {
         let api = A.contract()
-        defer var routes = api.router()?
+        defer var routes = api.router(authorize: authorize)?
         if docs.is_some() {
             copy(docs).unwrap().install(&routes)?
         }

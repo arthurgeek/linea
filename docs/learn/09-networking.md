@@ -2098,6 +2098,25 @@ schemas use the names the codecs read and write. The request uses
 fields are `byte_count` and `padding_bytes`. The GET and POST operations
 on `/chunks` share one path entry.
 
+To require a bearer token on a generated route, put `@http.bearer` on
+the method. Supply `authorize: .Some(verify)` to `router()` or
+`http.serve_api`, where `verify` accepts the token as a `Str` and returns
+a `Bool`. A missing verifier prevents installation. A missing or rejected
+credential gives 401 with a `WWW-Authenticate: Bearer` challenge before
+the server decodes any arguments.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+    @http.bearer
+    @http.get(path: "/private")
+    fn private_count() -> UInt64
+```
+
+Pass `credential: .Some(http.ScopedBearer.new(origin, token))` to the
+generated client's `request` or `send` method. The credential must match
+the target origin. Plaintext requires an explicit opt-in. OpenAPI picks
+up the requirement directly from this operation.
+
 When middleware checks bearer tokens, put `@openapi.bearer` on each
 protected method. The document lists `bearerAuth` under
 `components.securitySchemes` and references it in those operations.

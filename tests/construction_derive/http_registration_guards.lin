@@ -19,6 +19,14 @@ fn stateless(key: UInt64, value: UInt64) -> UInt64 {
     key + value
 }
 
+struct Refused {}
+
+impl http.DomainFailure for Refused {
+    fn status() -> http.FailureCode {
+        http.FailureCode(400)
+    }
+}
+
 @derive(http.FailureMapping)
 enum Ambiguous {
     First,
@@ -48,6 +56,14 @@ trait BadSuccess {
 }
 
 fn main() -> UInt8 {
+    let nested = http.bind_empty[http.WithHeader[Result[UInt64, Refused], UInt64, http.Location]]("/failure")
+    if nested.descriptor().is_ok() {
+        return 12
+    }
+    let duplicate_header = http.bind_empty[http.WithHeader[http.WithHeader[UInt64, UInt64, http.Location], UInt64, http.Location]]("/duplicate-header")
+    if duplicate_header.descriptor().is_ok() {
+        return 13
+    }
     let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
     if ambiguous.descriptor().is_ok() {
         return 11

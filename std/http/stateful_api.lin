@@ -9,13 +9,13 @@ pub alias StatefulRouter[S] = Router[S, mem.SystemAllocator]
 pub trait StatefulApi[S] {
     fn contract() -> Self
 
-    fn router(self: Self) -> Result[StatefulRouter[S], RouteError] where carries(self)
+    fn router(self: Self, authorize: Option[BearerCheck] = .None) -> Result[StatefulRouter[S], RouteError] where carries(self, authorize)
 }
 
 /// Build the server companion without supplying an instance of the state.
-pub fn stateful_router[S, A: StatefulApi[S] + Discardable]() -> Result[StatefulRouter[S], RouteError] where carries() {
+pub fn stateful_router[S, A: StatefulApi[S] + Discardable](authorize: Option[BearerCheck] = .None) -> Result[StatefulRouter[S], RouteError] where carries(.Ok: authorize) {
     let api = A.contract()
-    let built: Result[StatefulRouter[S], RouteError] = api.router()
+    let built: Result[StatefulRouter[S], RouteError] = api.router(authorize: authorize)
     built
 }
 
@@ -32,7 +32,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
         )
     }
 
-    fn router(self: Self) -> Result[StatefulRouter[S], RouteError] where carries(self) {
+    fn router(self: Self, authorize: Option[BearerCheck]) -> Result[StatefulRouter[S], RouteError] where carries(self, authorize) {
         defer var router: StatefulRouter[S] = Router.new()
         match read self {
             reflect.case => {
@@ -41,6 +41,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
                     register_bound[S, method.Input, method.Type](
                         &router,
                         operation,
+                        copy(authorize),
                         |request, inout body_stream, cookies, info| {
                             let _ = borrow request
                             let _ = borrow info
@@ -79,7 +80,7 @@ fn operation_pattern(operation: OperationInfo) -> Result[String, RouteError] whe
 }
 
 pub fn register_stateful_empty[S, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[(), O], sink handler: fn(inout state: S) -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     if operation.count != 0 {
         return .Err(.InvalidPattern)
     }
@@ -95,7 +96,7 @@ pub fn register_stateful_empty[S, O: ApiResponse + ResponseStatus + Release](ino
 }
 
 pub fn register_stateful_parameter[S, I: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[I, O], sink handler: fn(inout state: S, input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     if operation.count != 1 || operation.inputs[0].location == .Body {
         return .Err(.InvalidPattern)
     }
@@ -116,7 +117,7 @@ pub fn register_stateful_parameter[S, I: ParamValue + Release, O: ApiResponse + 
 }
 
 pub fn register_stateful_body[S, I: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[I, O], sink handler: fn(inout state: S, input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     if operation.count != 1 || operation.inputs[0].location != .Body {
         return .Err(.InvalidPattern)
     }
@@ -132,7 +133,7 @@ pub fn register_stateful_body[S, I: json_format.Decode[mem.Handle[mem.SystemAllo
 }
 
 pub fn register_stateful_pair[S, A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[(A, B), O], sink handler: fn(inout state: S, key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     check_paired_binding[B](operation)?
     defer let pattern = operation_pattern(operation)?
     &router.route_raw(
@@ -148,7 +149,7 @@ pub fn register_stateful_pair[S, A: ParamValue + Release, B: ParamValue + Releas
 }
 
 pub fn register_stateful_path_body[S, A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: StatefulRouter[S], method: ClientMethod[(A, B), O], sink handler: fn(inout state: S, key: A, item: B) -> O where carries(key, item)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     if !operation.path_body() {
         return .Err(.InvalidPattern)
     }

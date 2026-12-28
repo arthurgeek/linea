@@ -23,10 +23,16 @@ pub struct NoContent {}
 pub trait ResponseStatus {
     fn default_status() -> SuccessCode where carries()
 
+    fn permits_success_header(name: Str) -> Bool where carries()
+
     fn success_status(declared: SuccessCode) -> Result[SuccessCode, RouteError] where carries()
 }
 
 default impl[T] ResponseStatus for T {
+    fn permits_success_header(_name: Str) -> Bool {
+        true
+    }
+
     fn default_status() -> SuccessCode {
         SuccessCode(200)
     }
@@ -40,6 +46,10 @@ default impl[T] ResponseStatus for T {
 }
 
 impl ResponseStatus for NoContent {
+    fn permits_success_header(_name: Str) -> Bool {
+        true
+    }
+
     fn default_status() -> SuccessCode {
         SuccessCode(204)
     }
@@ -54,6 +64,10 @@ impl ResponseStatus for NoContent {
 }
 
 impl[T: ResponseStatus, E: FailureMapping] ResponseStatus for Result[T, E] {
+    fn permits_success_header(_name: Str) -> Bool {
+        false
+    }
+
     fn default_status() -> SuccessCode {
         T.default_status()
     }
@@ -290,7 +304,7 @@ pub trait Operation {
 pub trait Api {
     fn contract() -> Self
 
-    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self)
+    fn router(self: Self, authorize: Option[BearerCheck] = .None) -> Result[ServiceRouter, RouteError] where carries(self, authorize)
 }
 
 template impl Api where reflect.target: struct, reflect.components: Operation {
@@ -336,7 +350,8 @@ template impl Api where reflect.target: struct, reflect.components: Operation {
         )
     }
 
-    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+    fn router(self: Self, authorize: Option[BearerCheck]) -> Result[ServiceRouter, RouteError] where carries(self, authorize) {
+        let _ = borrow authorize
         defer var router = Router.new()
         match read self {
             reflect.case => {
@@ -389,14 +404,14 @@ impl[S, P: Allocator, A: ParamValue + Release, B: ParamValue + Release, O: ApiRe
 }
 
 pub fn register_path_query[A: ParamValue + Release, B: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], handler: fn(key: A, filter: B) -> O where carries(key, filter)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let info = method.descriptor()?
+    let info = method.public_descriptor()?
     check_paired_binding[B](info)?
     defer let pattern = operation_pattern(info)?
     Router.route(&router, pattern.view(), PathParameterToJson[A, B, O] { handler = copy(handler), operation = info })
 }
 
 pub fn register_path_body[A: ParamValue + Release, B: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(A, B), O], sink handler: fn(key: A, body: B) -> O where carries(key, body)) -> Result[(), RouteError] where carries(), retains(router: router, handler) {
-    let info = method.descriptor()?
+    let info = method.public_descriptor()?
     if !info.path_body() {
         return .Err(.InvalidPattern)
     }
@@ -449,7 +464,7 @@ fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: Opera
         return parameter_input(request, info.query_name())
     }
     let value: Option[Str] = match read binding {
-        Header(name) => request.header(name),
+        Header(name) => single_header(request, name)?,
         Cookie(_) => match read *cookie {
             Some(text) => .Some(text.view()),
             None => .None,
@@ -469,7 +484,7 @@ fn operation_input[I: ParamValue, P: Allocator](request: Request[P], info: Opera
 }
 
 pub fn register_field[I: ParamValue + Release, O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[I, O], sink handler: fn(input: I) -> O where carries(input)) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let operation = method.descriptor()?
+    let operation = method.public_descriptor()?
     if operation.count != 1 || operation.field().is_none() {
         return .Err(.InvalidPattern)
     }
@@ -542,7 +557,7 @@ impl[S, P: Allocator, O: ApiResponse + ResponseStatus + Release] Endpoint[S, P] 
 }
 
 pub fn register_empty[O: ApiResponse + ResponseStatus + Release](inout router: ServiceRouter, method: ClientMethod[(), O], handler: fn() -> O where carries()) -> Result[(), RouteError] where carries(), retains(router: router, method, handler) {
-    let info = method.descriptor()?
+    let info = method.public_descriptor()?
     if info.count != 0 {
         return .Err(.InvalidPattern)
     }
@@ -559,7 +574,7 @@ fn resolve_success[O: ResponseStatus](status: SuccessCode) -> Result[SuccessCode
 }
 
 pub fn register_get[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: ParamValue + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
-    let info = method.descriptor()?
+    let info = method.public_descriptor()?
     if info.count != 1 || (info.inputs[0].location != .Path && info.inputs[0].location != .Query) {
         return .Err(.InvalidPattern)
     }
@@ -568,7 +583,7 @@ pub fn register_get[F: JsonTransform + Release + Copyable](inout router: Service
 }
 
 pub fn register_post[F: JsonTransform + Release + Copyable](inout router: ServiceRouter, method: ClientMethod[F.Input, F.Output], transform: F) -> Result[(), RouteError] where F.Input: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release, F.Output: ApiResponse + ResponseStatus + Release, carries(), retains(router: router, method, transform) {
-    let info = method.descriptor()?
+    let info = method.public_descriptor()?
     if info.count != 1 || info.inputs[0].location != .Body {
         return .Err(.InvalidPattern)
     }
@@ -771,6 +786,7 @@ struct OperationInfo {
     path: Str,
     inputs: [ParameterBinding; 8],
     count: UInt64,
+    protected: Bool,
 }
 
 @(opaque, derive(Release))
@@ -812,7 +828,14 @@ impl OperationInfo {
         .None
     }
 
+    pub fn requires_bearer(self: Self) -> Bool {
+        self.protected
+    }
+
     pub fn can_refuse(self: Self, status: Status) -> Bool {
+        if self.protected && status == .Unauthorized {
+            return true
+        }
         if status == .InternalServerError || status == .BadRequest {
             return true
         }
@@ -891,7 +914,7 @@ fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[
 
 // Resolve unnamed captures supplied by the low-level constructors, and check
 // that every named capture agrees with the path grammar and its declaration.
-fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
+fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
     let count = copy(length).unwrap_or(n)
     let success = resolve_success[O](copy(status).unwrap_or(O.default_status()))?
     if !path.starts_with("/") || path.find(r"...}").is_some() || count > 8 || count > bindings.length() {
@@ -932,7 +955,7 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
     if captured != captures.count || (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
         return .Err(.InvalidPattern)
     }
-    .Ok(.{ method = verb, success, path = copy(path), inputs, count })
+    .Ok(.{ method = verb, success, path = copy(path), inputs, count, protected })
 }
 
 /// A projected operation has the original input and output types. The
@@ -1068,11 +1091,29 @@ impl[I, O] ClientMethod[I, O] {
         copy(self.checked)
     }
 
-    pub fn request(self: Self, origin: Origin, input: I) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
+    fn public_descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self) {
+        let info = self.descriptor()?
+        if info.protected {
+            return .Err(.InvalidPattern)
+        }
+        .Ok(info)
+    }
+
+    pub fn request(self: Self, origin: Origin, input: I, credential: Option[ScopedBearer] = .None) -> Result[ClientRequest[mem.SystemAllocator], ClientError] where carries() {
         let info = self.check_request()?
         defer let target = (self.reverse)(info, input)?
         defer var request = ClientRequest.new(info.method.token(), "{origin}{target.view()}")?
         (self.build)(&request, info, input)?
+        if info.protected != credential.is_some() {
+            return .Err(.InvalidRequest)
+        }
+        if credential.is_some() {
+            let auth = copy(credential).unwrap()
+            if auth.origin != origin || !valid_bearer(auth.token) {
+                return .Err(.InvalidRequest)
+            }
+            return request.with_scoped_bearer(auth.origin, .Some(copy(auth.token)), allow_plaintext: auth.allow_plaintext)
+        }
         .Ok(request)
     }
 
@@ -1096,8 +1137,8 @@ impl[I, O] ClientMethod[I, O] {
 }
 
 impl[I, O: ClientResult] ClientMethod[I, O] {
-    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Origin, input: I, max_bytes: UInt64) -> Result[O.Value, OperationError] where carries(.Ok: client), carries(.Err: client) {
-        let request = self.request(origin, input) else |error| {
+    pub fn send(self: Self, inout client: Client[mem.SystemAllocator], origin: Origin, input: I, max_bytes: UInt64, credential: Option[ScopedBearer] = .None) -> Result[O.Value, OperationError] where carries(.Ok: client), carries(.Err: client) {
+        let request = self.request(origin, input, credential: credential) else |error| {
             return .Err(.Transport(error))
         }
         let response = &client.send(request) else |error| {
@@ -1183,6 +1224,8 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     } else if parameter.has_annotation(body) {
                         method.require_unique("body", "multiple HTTP request bodies", "bind just one body", group: "entities")
                         method.require(method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(post), "this operation cannot accept a request body", "use a POST, PUT or PATCH")
+                    } else if method.has_annotation(query) {
+                        method.require_unique(parameter.name, "duplicate HTTP query name", "use a distinct wire name", group: "queries")
                     }
                 }
                 if method.has_annotation(get) {
@@ -1461,6 +1504,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     status,
                     inputs,
                     method.parameter_count,
+                    method.has_annotation(bearer),
                     |info, input| {
                         let _ = borrow input
                         defer var target = TargetBuilder.new(info)
@@ -1507,7 +1551,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
         )
     }
 
-    fn router(self: Self) -> Result[ServiceRouter, RouteError] where carries(self) {
+    fn router(self: Self, authorize: Option[BearerCheck]) -> Result[ServiceRouter, RouteError] where carries(self, authorize) {
         defer var router = Router.new()
         match read self {
             reflect.case => {
@@ -1515,6 +1559,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
                     register_bound[(), method.Input, method.Type](
                         &router,
                         method.of(self),
+                        copy(authorize),
                         |request, inout body_stream, cookies, info| {
                             let _ = borrow request
                             let _ = borrow info

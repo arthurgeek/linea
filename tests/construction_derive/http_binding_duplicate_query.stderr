@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate HTTP query name
+ --> tests/construction_derive/http_binding_duplicate_query.lin:6:50
+  |
+6 |     fn search(term: Str, @http.query_param(name: "term") other: Str) -> UInt64
+  |                                                  ^^^^^^ use a distinct wire name

@@ -40,10 +40,11 @@ pub fn bind_parameters[I, O: ResponseStatus](
     status: Option[SuccessCode],
     inputs: [ParameterBinding; 8],
     count: UInt64,
+    protected: Bool,
     reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
     build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
 ) -> ClientMethod[I, O] where carries(path, inputs, reverse, build) {
-    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count)), reverse = copy(reverse), build = copy(build) }
+    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count), protected: protected), reverse = copy(reverse), build = copy(build) }
 }
 
 // Preserve the two-argument GET shorthand. An explicitly bound query
@@ -176,6 +177,19 @@ fn read_cookies(request: Request[mem.SystemAllocator], info: OperationInfo) -> R
     .Ok(.{ values })
 }
 
+fn single_header[P: Allocator](request: Request[P], name: Str) -> Result[Option[Str], Error[P]] where carries(request) {
+    var found: Option[Str] = .None
+    for field in request.headers() {
+        if field.name.equals_ascii_folded(name) {
+            if found.is_some() {
+                return .Err(error(request, .BadRequest, "a scalar header occurs more than once"))
+            }
+            found = .Some(copy(field.value))
+        }
+    }
+    .Ok(found)
+}
+
 pub fn read_binding[T: ParamValue](request: Request[mem.SystemAllocator], cookies: borrow BoundCookies, binding: ParameterBinding) -> Result[T, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request) {
     if binding.location == .Path {
         let values = request.path_params() else {
@@ -191,7 +205,7 @@ pub fn read_binding[T: ParamValue](request: Request[mem.SystemAllocator], cookie
     }
     var text: Option[Str] = .None
     if binding.location == .Header {
-        text = request.header(binding.name)
+        text = single_header(request, binding.name)?
     } else {
         for read item in (*cookies).values {
             if item.0 == binding.name {
@@ -288,18 +302,29 @@ pub fn write_entity[T: EntityEncoder](inout request: ClientRequest[mem.SystemAll
 pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
     inout router: StatefulRouter[S],
     method: ClientMethod[I, O],
+    sink authorize: Option[BearerCheck],
     sink decode: fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request),
     sink invoke: fn(inout state: S, input: I) -> O where carries(input),
-) -> Result[(), RouteError] where carries(), retains(router: router, method, decode, invoke) {
+) -> Result[(), RouteError] where carries(), retains(router: router, method, decode, invoke, authorize) {
     let info = method.descriptor()?
+    if info.protected && authorize.is_none() {
+        return .Err(.InvalidPattern)
+    }
     defer let pattern = operation_pattern(info)?
     &router.route_raw(
         pattern.view(),
-        [sink info, sink decode, sink invoke] |inout state, request, inout body| {
+        [sink info, sink decode, sink invoke, sink authorize] |inout state, request, inout body| {
+            if info.protected {
+                require_bearer(request, copy(authorize).unwrap())?
+            }
             defer let cookies = read_cookies(request, info)?
             defer let input = decode(request, &body, borrow cookies, info)?
             defer let output = invoke(&state, input)
-            output.respond(request, info.success.as_status())
+            var response = output.respond(request, info.success.as_status())?
+            if info.protected && response.status() == .Unauthorized {
+                &response.set_header("WWW-Authenticate", "Bearer")?
+            }
+            .Ok(response)
         },
     )
 }

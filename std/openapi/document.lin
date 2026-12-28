@@ -148,6 +148,9 @@ impl ResponseSchema for NoContent {
 impl[T: ResponseSchema, H: http.ParamSchema, N: http.HeaderName] ResponseSchema for WithHeader[T, H, N] {
     fn responses() -> Result[Responses, Error] {
         defer var result = T.responses()?
+        if result.failure.is_some() {
+            return .Err(.InvalidState)
+        }
         let name = N.name()
         for read existing in result.headers {
             if existing.name.equals_ascii_folded(name) {
@@ -290,6 +293,9 @@ impl Document {
     /// Change one operation's security requirement by its published ID.
     pub fn require_bearer(inout self: Self, name: Str, required: Bool = true) -> Result[(), Error] where carries() {
         let slot = self.names.get(name) else {
+            return .Err(.InvalidState)
+        }
+        if !required && self.operations[*slot].transport.requires_bearer() {
             return .Err(.InvalidState)
         }
         self.operations[*slot].bearer = required
@@ -454,7 +460,7 @@ impl Document {
             summary = "",
             tags = Vec.new(),
             deprecated = false,
-            bearer = false,
+            bearer = transport.requires_bearer(),
             transport = copy(transport),
             input_model = copy(model),
             output_model,
@@ -623,15 +629,37 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
     }
     &encoder.end_object(&writer)?
     if infrastructure {
-        // HTTP errors are written as UTF-8 plain text with a trailing newline.
-        &encoder.key(&writer, "text/plain")?
-        &encoder.begin_object(&writer)?
-        &encoder.key(&writer, "schema")?
-        &encoder.begin_object(&writer)?
-        member(&encoder, &writer, "type", "string")?
-        &encoder.end_object(&writer)?
-        &encoder.end_object(&writer)?
+        plain_error(&encoder, &writer)?
     }
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn plain_error(inout encoder: json.Encoder, inout writer: Output) -> Result[(), Error] where carries(.Err: writer) {
+    // HTTP errors are written as UTF-8 plain text with a trailing newline.
+    &encoder.key(&writer, "text/plain")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "type", "string")?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
+fn bearer_challenge(inout encoder: json.Encoder, inout writer: Output) -> Result[(), Error] where carries(.Err: writer) {
+    &encoder.key(&writer, "headers")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "WWW-Authenticate")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "required")?
+    &encoder.boolean(&writer, true)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    member(&encoder, &writer, "type", "string")?
+    member(&encoder, &writer, "const", "Bearer")?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
     &encoder.end_object(&writer)?
     .Ok(())
 }
@@ -722,6 +750,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         content(&encoder, &writer, operation.output, components.reference(refs.output), media: operation.media)?
     }
     &encoder.end_object(&writer)?
+    var needs_challenge = transport.requires_bearer()
     match read operation.failure {
         Some(failure) => {
             for index in UInt64(0)..failure.cases.length() {
@@ -732,6 +761,10 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
                 "{code}".fmt(&key)?
                 &encoder.key(&writer, key.view())?
                 &encoder.begin_object(&writer)?
+                if needs_challenge && status == .Unauthorized {
+                    bearer_challenge(&encoder, &writer)?
+                    needs_challenge = false
+                }
                 let infrastructure = operation.transport.can_refuse(status)
                 if infrastructure {
                     member(&encoder, &writer, "description", "Domain failure or HTTP request failure")?
@@ -748,6 +781,17 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
             }
         },
         None => {},
+    }
+    if needs_challenge {
+        &encoder.key(&writer, "401")?
+        &encoder.begin_object(&writer)?
+        member(&encoder, &writer, "description", "Bearer authentication required")?
+        bearer_challenge(&encoder, &writer)?
+        &encoder.key(&writer, "content")?
+        &encoder.begin_object(&writer)?
+        plain_error(&encoder, &writer)?
+        &encoder.end_object(&writer)?
+        &encoder.end_object(&writer)?
     }
     &encoder.end_object(&writer)?
     .Ok(())

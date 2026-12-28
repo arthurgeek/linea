@@ -10,8 +10,27 @@ struct Change {
     quantity: UInt64,
 }
 
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct Expired {
+    code: UInt64,
+}
+
+impl http.DomainFailure for Expired {
+    fn status() -> http.FailureCode {
+        http.FailureCode(401)
+    }
+}
+
 @derive(http.Api, openapi.Describe)
 trait Inventory {
+    @http.bearer
+    @http.get(path: "/expired")
+    fn expired() -> Result[UInt64, Expired]
+
+    @http.bearer
+    @http.get(path: "/private")
+    fn private_count() -> UInt64
+
     @http.post(path: "/orders", status: 201)
     fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]
 
@@ -44,6 +63,14 @@ trait Inventory {
 struct Store {}
 
 impl Inventory for Store {
+    fn expired() -> Result[UInt64, Expired] {
+        .Err(Expired { code = 1 })
+    }
+
+    fn private_count() -> UInt64 {
+        99
+    }
+
     fn create(quantity: UInt64) -> http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location] {
         var location = String.new()
         &location.append("/orders/7").unwrap()
@@ -81,9 +108,25 @@ impl Inventory for Store {
     }
 }
 
+fn authorize(token: Str) -> Bool {
+    token == "example-token"
+}
+
 fn main() -> UInt8 {
     let client: InventoryContract = http.Contract.contract()
     let origin = http.Origin.parse("https://example.test").unwrap()
+    let credential = http.ScopedBearer.new(origin, "example-token")
+    defer let secured = client.private_count.request(origin, (), credential: .Some(copy(credential))).unwrap()
+    if secured.header("Authorization") != .Some("Bearer example-token") || !client.private_count.descriptor().unwrap().requires_bearer() {
+        return 14
+    }
+    let other = http.Origin.parse("https://other.test").unwrap()
+    defer let unscoped = client.private_count.request(other, (), credential: .Some(credential))
+    defer let absent_auth = client.private_count.request(origin, ())
+    defer let wrong_auth = client.private_count.request(origin, (), credential: .Some(http.ScopedBearer.new(origin, "bad token")))
+    if unscoped.is_ok() || absent_auth.is_ok() || wrong_auth.is_ok() {
+        return 15
+    }
     defer var tags: Vec[Str, mem.SystemAllocator] = Vec.new()
     &tags.push("a/b").unwrap()
     &tags.push("c d").unwrap()
@@ -108,8 +151,32 @@ fn main() -> UInt8 {
         return 2
     }
     let server: InventoryApi[Store] = http.Api.contract()
-    defer var router = server.router().unwrap()
+    defer let unprotected = server.router()
+    if unprotected.is_ok() {
+        return 16
+    }
+    defer var router = server.router(authorize: .Some(authorize)).unwrap()
     defer let exchange = http.TestExchange.open()
+    defer var absent_token = exchange.request("GET", "/private").unwrap()
+    if !http.expect_handler_error(&absent_token.send(&router), .Unauthorized).is_ok() {
+        return 17
+    }
+    defer var incorrect = exchange.request("GET", "/private").unwrap()
+    &incorrect.add_header("Authorization", "Bearer other").unwrap()
+    if !http.expect_handler_error(&incorrect.send(&router), .Unauthorized).is_ok() {
+        return 18
+    }
+    defer var accepted = exchange.request("GET", "/private").unwrap()
+    &accepted.add_header("Authorization", "Bearer example-token").unwrap()
+    if !http.expect_response(&accepted.send(&router), .Ok, body: .Some("99")).is_ok() {
+        return 19
+    }
+    defer var expired = exchange.request("GET", "/expired").unwrap()
+    &expired.add_header("Authorization", "Bearer example-token").unwrap()
+    let refused = &expired.send(&router).unwrap()
+    if refused.status() != .Unauthorized || refused.header("WWW-Authenticate") != .Some("Bearer") || refused.header("Content-Type") != .Some(http.domain_failure_media_type) {
+        return 23
+    }
     defer var order = exchange.request("POST", "/orders", body: "7", content_type: "application/json").unwrap()
     let created = &order.send(&router).unwrap()
     if created.status() != .Created || created.header("Location") != .Some("/orders/7") || created.text().unwrap() != "7" {
@@ -131,6 +198,12 @@ fn main() -> UInt8 {
     if !http.expect_response(&incoming.send(&router), .Ok, body: .Some("5")).is_ok() {
         return 3
     }
+    defer var duplicate = exchange.request("PATCH", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
+    &duplicate.add_header("X-Request-ID", "req-1").unwrap()
+    &duplicate.add_header("x-request-id", "wrong").unwrap()
+    if !http.expect_handler_error(&duplicate.send(&router), .BadRequest).is_ok() {
+        return 22
+    }
     defer var missing = exchange.request("PATCH", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()
     if !http.expect_handler_error(&missing.send(&router), .BadRequest).is_ok() {
         return 4
@@ -138,6 +211,19 @@ fn main() -> UInt8 {
     defer let spec = openapi.generate[InventoryDescribe](title: "Inventory", version: "1").unwrap()
     defer let rendered = spec.json().unwrap()
     defer let doc = json.parse(rendered.view()).unwrap()
+    let secure_spec = doc.get("paths").unwrap().get("/private").unwrap().get("get").unwrap()
+    if secure_spec.get("security").unwrap().at(0).unwrap().get("bearerAuth").is_none() || doc.get("components").unwrap().get("securitySchemes").unwrap().get("bearerAuth").is_none() {
+        return 20
+    }
+    let challenge = secure_spec.get("responses").unwrap().get("401").unwrap()
+    if challenge.get("headers").unwrap().get("WWW-Authenticate").is_none() || challenge.get("content").unwrap().get("text/plain").is_none() {
+        return 21
+    }
+    let expired_spec = doc.get("paths").unwrap().get("/expired").unwrap().get("get").unwrap().get("responses").unwrap().get("401").unwrap()
+    let representations = expired_spec.get("content").unwrap()
+    if expired_spec.get("headers").unwrap().get("WWW-Authenticate").is_none() || representations.get(http.domain_failure_media_type).is_none() || representations.get("text/plain").is_none() {
+        return 24
+    }
     let created_spec = doc.get("paths").unwrap().get("/orders").unwrap().get("post").unwrap().get("responses").unwrap().get("201").unwrap()
     let location_spec = created_spec.get("headers").unwrap().get("Location").unwrap()
     if !location_spec.get("required").unwrap().as_bool().unwrap() || location_spec.get("schema").unwrap().get("type").unwrap().as_str().unwrap() != "string" {

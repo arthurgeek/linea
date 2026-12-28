@@ -1243,6 +1243,13 @@ a path value. The client, server and OpenAPI document use the same verb.
 Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to
 prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
 
+For a protected method, `@http.bearer` requires a verifier at router
+construction. Supply `authorize: .Some(check)` with a token predicate.
+The generated client takes an origin-scoped credential on `request`
+and `send`. The transport descriptor supplies the OpenAPI security
+requirement. Use `@openapi.bearer` for documentation alone when a
+separate middleware layer enforces the policy.
+
 Use `http.PlainText` for an owned UTF-8 request or response body. The
 client and server send the string directly as `text/plain`, and the
 document shows the string schema under that media type. Other body types

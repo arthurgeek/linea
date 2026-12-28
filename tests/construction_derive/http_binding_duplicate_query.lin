@@ -1,0 +1,11 @@
+import std.http
+
+@derive(http.Contract)
+trait Invalid {
+    @http.query(path: "/search")
+    fn search(term: Str, @http.query_param(name: "term") other: Str) -> UInt64
+}
+
+fn main() -> UInt8 {
+    0
+}
