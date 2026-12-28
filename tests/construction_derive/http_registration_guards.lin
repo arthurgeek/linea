@@ -65,8 +65,22 @@ impl http.EntityMedia for InvalidMedia {
     }
 }
 
+@derive(Release, json.Encode)
+struct FoldedJson {
+    value: UInt64,
+}
+
+impl http.EntityMedia for FoldedJson {
+    fn entity_content_type() -> Str {
+        "Application/JSON"
+    }
+}
+
 @derive(http.Contract)
-trait InvalidRequest {
+trait MediaDeclarations {
+    @http.post(path: "/folded")
+    fn folded(body: FoldedJson) -> UInt64
+
     @http.post(path: "/invalid")
     fn upload(body: InvalidMedia) -> UInt64
 }
@@ -154,9 +168,12 @@ fn main() -> UInt8 {
     if duplicate_header.descriptor().is_ok() {
         return 13
     }
-    let invalid_request: InvalidRequestContract = http.Contract.contract()
-    if invalid_request.upload.descriptor().is_ok() {
+    let media: MediaDeclarationsContract = http.Contract.contract()
+    if media.upload.descriptor().is_ok() {
         return 15
+    }
+    if !media.folded.descriptor().unwrap().can_refuse(.UnprocessableContent) {
+        return 22
     }
     let public = http.bind_empty[Result[UInt64, Expired]]("/expired")
     if public.descriptor().is_ok() {

@@ -868,7 +868,7 @@ impl OperationInfo {
     pub fn refusal_statuses(self: Self) -> [Option[Status]; 6] {
         let body = self.body_index()
         let has_json = match read body {
-            Some(index) => self.binding(index).unwrap().media == "application/json",
+            Some(index) => self.json_body(index),
             None => false,
         }
         [
