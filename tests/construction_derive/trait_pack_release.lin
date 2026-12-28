@@ -1,0 +1,58 @@
+import std.io
+
+@linear
+struct Token {
+    id: UInt64,
+}
+
+impl Release for Token {
+    fn release(sink self: Self) {
+        let Token { id } = self
+        io.println("release {id}").unwrap()
+    }
+}
+
+fn acquire(index: UInt64, fail: UInt64, inout trace: UInt64) -> Result[Token, UInt64] {
+    trace = trace * 10 + index
+    if index == fail {
+        return .Err(index)
+    }
+    .Ok(.{ id = index })
+}
+
+trait Acquire {
+    fn run(fail: UInt64, inout trace: UInt64) -> Result[UInt64, UInt64]
+}
+
+template impl Acquire where reflect.target: trait, reflect.implementation: none {
+    fn run(fail: UInt64, inout trace: UInt64) -> Result[UInt64, UInt64] {
+        for method in reflect.product.components {
+            defer let input: method.Input = method.pack(|parameter| acquire(parameter.ordinal + 1, fail, &trace)?, release: true)
+            var total = UInt64(0)
+            for parameter in method.parameters {
+                total += parameter.of(input).id
+            }
+            return .Ok(total)
+        }
+        .Ok(0)
+    }
+}
+
+@derive(Acquire)
+trait Take {
+    fn tokens(first: Token, second: Token, third: Token) -> UInt64
+}
+
+fn main() -> UInt8 {
+    var trace: UInt64 = 0
+    let failure: Result[UInt64, UInt64] = TakeAcquire.run(3, &trace)
+    if failure != .Err(3) || trace != 123 {
+        return 1
+    }
+    trace = 0
+    let success: Result[UInt64, UInt64] = TakeAcquire.run(0, &trace)
+    if success != .Ok(6) || trace != 123 {
+        return 2
+    }
+    0
+}

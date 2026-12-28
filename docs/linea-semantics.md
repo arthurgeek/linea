@@ -3938,6 +3938,13 @@ parameters. `method.pack(|parameter| expression)` expands the expression
 once per selected parameter in signature order. It produces unit for zero
 parameters, the expression itself for one, or a tuple for several. The
 descriptor has the same scope and metadata as in a parameter traversal.
+Use `method.pack(|parameter| expression, release: true)` when later
+expressions can fail after an earlier one acquires a resource. For two
+or more parameters the expansion evaluates each expression into a local
+of the parameter's type. It uses `defer let` for every local except the
+last, then moves them together into the tuple. An early exit releases
+the earlier values in reverse order. Ordinary Release and defer checks
+apply, including [O-DeferDead] if a scheduled release can never run.
 `parameter.of(input)` selects the corresponding place in a named packed
 value. A template with an implementation can use `method.invoke(input)`
 to call that implementation on the unpacked places. A second argument,

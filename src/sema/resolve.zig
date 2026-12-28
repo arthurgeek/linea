@@ -16864,7 +16864,7 @@ const Resolver = struct {
         const named = for (self.ast.callNames(id)) |arg| {
             if (arg != .none) break true;
         } else false;
-        if (self.ast.callMarked(id) or named) {
+        if (self.ast.callMarked(id) or (named and !pack)) {
             try self.reportReflection(id, "pass positional arguments without marking the descriptor", "this reflection operation has no named arguments or mutable receiver");
             return true;
         }
@@ -16892,7 +16892,11 @@ const Resolver = struct {
         const context = self.template_validation.?.reflection;
         const args = self.ast.call(id).args;
         const message = "write one expression per parameter as `|parameter| expression`";
-        if (args.len != 1 or self.ast.exprTag(args[0]) != .lambda) {
+        const names = self.ast.callNames(id);
+        const releasing = args.len == 2 and names[1] != .none and
+            std.mem.eql(u8, self.ast.tokenText(names[1]), "release") and
+            self.ast.exprTag(args[1]) == .bool_literal and self.ast.boolIsTrue(args[1]);
+        if ((args.len != 1 and !releasing) or names[0] != .none or self.ast.exprTag(args[0]) != .lambda) {
             try self.reportReflection(id, message, "packing requires a parameter descriptor");
             return;
         }
@@ -16927,7 +16931,7 @@ const Resolver = struct {
             .mutable = false,
             .exempt = true,
         });
-        const plan: ComponentLoopPlan = .{ .loop = id, .binder = binder, .body = lambda.body, .reversed = false, .pack_values = true, .kind = .method_parameters };
+        const plan: ComponentLoopPlan = .{ .loop = id, .binder = binder, .body = lambda.body, .reversed = false, .packing = if (releasing) .releasing else .direct, .kind = .method_parameters };
         try context.loops.append(self.gpa, plan);
         const outer = context.enclosing_method;
         context.enclosing_method = method.binder;

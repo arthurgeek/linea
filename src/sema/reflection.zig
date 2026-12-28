@@ -69,7 +69,7 @@ pub const ComponentLoopPlan = struct {
     binder: BindingId,
     body: ExprId,
     reversed: bool,
-    pack_values: bool = false,
+    packing: enum { none, direct, releasing } = .none,
     kind: Kind = .active_components,
 
     pub const Kind = enum { active_components, product_components, static_cases, static_components, method_parameters };
@@ -974,44 +974,27 @@ const Renderer = struct {
                 const component_count = try self.componentCount(case);
                 for (0..component_count) |component_index| {
                     const component: ComponentOrdinal = @enumFromInt(component_index);
-                    var local = std.math.cast(u32, subject_ordinal) orelse return error.Overflow;
-                    while (true) : (local = try std.math.add(u32, local, 1)) {
-                        const candidate = try std.fmt.allocPrint(
-                            self.gpa,
-                            "_linea_derive_{d}_{d}_{d}_{d}",
-                            .{ derive.index(), case_index, component_index, local },
-                        );
-                        if (self.taken(candidate)) {
-                            self.gpa.free(candidate);
-                            continue;
-                        }
-                        const index = std.math.cast(u32, self.bindings.items.len) orelse {
-                            self.gpa.free(candidate);
-                            return error.Overflow;
-                        };
-                        self.occupied.put(self.gpa, candidate, {}) catch |err| {
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        self.bindings.append(self.gpa, candidate) catch |err| {
-                            _ = self.occupied.remove(candidate);
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        self.binding_index.put(
-                            self.gpa,
-                            .{ .subject = subject, .case = case, .component = component },
-                            index,
-                        ) catch |err| {
-                            _ = self.bindings.pop();
-                            _ = self.occupied.remove(candidate);
-                            self.gpa.free(candidate);
-                            return err;
-                        };
-                        break;
-                    }
+                    const index = try self.freshBinding(derive.index(), case_index, component_index, subject_ordinal);
+                    try self.binding_index.put(self.gpa, .{ .subject = subject, .case = case, .component = component }, index);
                 }
             }
+        }
+    }
+
+    fn freshBinding(self: *Renderer, source: usize, case: usize, component: usize, ordinal: usize) RenderError!u32 {
+        var local = std.math.cast(u32, ordinal) orelse return error.Overflow;
+        while (true) : (local = try std.math.add(u32, local, 1)) {
+            const candidate = try std.fmt.allocPrint(self.gpa, "_linea_derive_{d}_{d}_{d}_{d}", .{ source, case, component, local });
+            if (self.taken(candidate)) {
+                self.gpa.free(candidate);
+                continue;
+            }
+            errdefer self.gpa.free(candidate);
+            const index = std.math.cast(u32, self.bindings.items.len) orelse return error.Overflow;
+            try self.occupied.put(self.gpa, candidate, {});
+            errdefer _ = self.occupied.remove(candidate);
+            try self.bindings.append(self.gpa, candidate);
+            return index;
         }
     }
 
@@ -1304,12 +1287,12 @@ const Renderer = struct {
         else
             try self.componentCount(case.?);
         const loop_origin = try self.beginOrigin(plan.body, state);
-        // A pack is a single value, using the same unit / scalar / tuple
-        // convention as projected signatures. Each expression runs once.
-        if (!plan.pack_values) try self.append("{\n");
-        // Keep a scalar expression grouped when the enclosing expression
-        // has a tighter binding operator.
-        if (plan.pack_values and count <= 1) try self.append("(");
+        // A fallible pack must commit each successful transfer before the
+        // next expression can leave. Keep the final tuple free of fallible work.
+        const staged = plan.packing == .releasing and count > 1;
+        const first_binding = self.bindings.items.len;
+        if (plan.packing == .none or staged) try self.append("{\n");
+        if (plan.packing != .none and count <= 1) try self.append("(");
         for (0..count) |step| {
             const index = if (plan.reversed) count - 1 - step else step;
             const child_state: RenderState = if (static_cases)
@@ -1318,20 +1301,32 @@ const Renderer = struct {
                 .{ .case = case, .component = state.component, .parameter = @intCast(index) }
             else
                 .{ .case = case, .component = @enumFromInt(index) };
-            const part = if (plan.pack_values) PackedPosition.of(count, step) else null;
-            if (part) |position| {
-                if (step != 0) try self.append(", ");
-                for (0..position.opens) |_| try self.append("(");
-            }
             const child_origin = try self.beginOrigin(plan.body, child_state);
+            const part = if (plan.packing == .direct) try self.beginPackedPart(count, step) else null;
+            if (staged) {
+                const local = try self.freshBinding(plan.loop.index(), ordinalIndex(case.?), ordinalIndex(state.component.?), step);
+                try self.append(if (step + 1 == count) "let " else "defer let ");
+                try self.append(self.bindings.items[local]);
+                try self.append(": ");
+                try self.appendPackedParameter(child_state, index);
+                try self.append(" = ");
+            }
             try self.renderRange(body.start, body.end, child_state);
+            if (staged) try self.append(";");
             try self.endOrigin(child_origin);
             if (part) |position| {
-                for (0..position.closes) |_| try self.append(")");
-            } else try self.append("\n");
+                try self.endPackedPart(position);
+            } else if (plan.packing == .none or staged) try self.append("\n");
         }
-        if (!plan.pack_values) try self.append("}");
-        if (plan.pack_values and count <= 1) try self.append(")");
+        if (staged) {
+            for (0..count) |step| {
+                const position = try self.beginPackedPart(count, step);
+                try self.append(self.bindings.items[first_binding + step]);
+                try self.endPackedPart(position);
+            }
+        }
+        if (plan.packing == .none or staged) try self.append("}");
+        if (plan.packing != .none and count <= 1) try self.append(")");
         try self.endOrigin(loop_origin);
     }
 
@@ -2135,18 +2130,31 @@ const Renderer = struct {
         };
     }
 
-    fn appendPackedInput(self: *Renderer, state: RenderState) RenderError!void {
+    fn beginPackedPart(self: *Renderer, count: usize, index: usize) RenderError!PackedPosition {
+        const position = PackedPosition.of(count, index);
+        if (index != 0) try self.append(", ");
+        for (0..position.opens) |_| try self.append("(");
+        return position;
+    }
+
+    fn endPackedPart(self: *Renderer, position: PackedPosition) RenderError!void {
+        for (0..position.closes) |_| try self.append(")");
+    }
+
+    fn appendPackedParameter(self: *Renderer, state: RenderState, index: usize) RenderError!void {
         const case = state.case orelse return error.UnsupportedReflectionTarget;
         const component = state.component orelse return error.ComponentPlaceOutsideLoop;
         const at = self.component_types.offsets[ordinalIndex(case)] + ordinalIndex(component);
+        try self.appendCopied(self.component_types.parameter(at, index), state);
+    }
+
+    fn appendPackedInput(self: *Renderer, state: RenderState) RenderError!void {
         const count = signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len;
         if (count == 0) try self.append("()");
         for (0..count) |index| {
-            const position = PackedPosition.of(count, index);
-            if (index != 0) try self.append(", ");
-            for (0..position.opens) |_| try self.append("(");
-            try self.appendCopied(self.component_types.parameter(at, index), state);
-            for (0..position.closes) |_| try self.append(")");
+            const position = try self.beginPackedPart(count, index);
+            try self.appendPackedParameter(state, index);
+            try self.endPackedPart(position);
         }
     }
 

@@ -39,6 +39,14 @@ each tuple fits the ordinary component limit. A projection, its packed
 value and each selection use the same grouping. This lets
 the same descriptor represent operations of different arities.
 
+A library acquiring values through fallible expressions may request
+`method.pack(|parameter| expression, release: true)`. Ordinary local
+bindings commit each transfer before the next expression runs. The
+compiler schedules release of earlier values with `defer let` and
+moves the completed values into the packed result together. This lets
+a later failure unwind all previously acquired resources using the
+existing ownership rules.
+
 The library can exclude one leading parameter by its passing convention
 with `reflect.parameters: excluding_leading(inout)`, or select `read` or
 `sink` instead. A nonmatching first parameter stays in the projection.
