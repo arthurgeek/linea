@@ -1228,8 +1228,12 @@ one on output.
 For mixed signatures, mark each query, header, cookie or body parameter
 with `@http.query_param(name: ...)`, `@http.header(name: ...)`,
 `@http.cookie(name: ...)` or `@http.body`. Unannotated path arguments
-match the captured names in order. Up to eight inputs fit a packed
-signature. The state argument of a stateful method is separate.
+match the captured names in order. A stateful method's state stays
+separate. The client takes unit for zero inputs, a single value for one
+and a tuple for two through eight. For wider signatures the pack groups
+consecutive inputs into nested tuples. For example, nine values pack as
+`((a, b), (c, d), (e, f), (g, h), i)`. See the
+[ten-argument service](../tests/construction_derive/http_binding_arity.lin).
 `@http.repeated(name: ...)` binds a query collection to a
 `Vec[T, mem.SystemAllocator]`. The client writes the values in order and
 the server returns an empty vector for an omitted collection. A single

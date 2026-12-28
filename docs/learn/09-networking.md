@@ -2060,6 +2060,13 @@ request ID, the optional cookie and the JSON body. The router decodes
 each input before calling the method. The same bindings determine the
 parameter names, required flags and schemas in OpenAPI.
 
+For more than eight arguments, the client groups consecutive values into
+nested tuples. For example, a method taking nine path values and one query
+value takes `((a, b), (c, d), (e, f), (g, h), (i, page))` on the client.
+The service method still receives its ten arguments separately. The
+[ten-argument example](../../tests/construction_derive/http_binding_arity.lin)
+checks the target, dispatch and all ten documented parameters.
+
 A repeated query value uses `@http.repeated(name: "tag")` on a vector.
 The client writes one query pair per item. The router preserves the order
 of the values, gives an empty vector when the name is absent, and rejects

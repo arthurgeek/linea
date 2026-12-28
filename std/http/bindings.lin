@@ -30,21 +30,26 @@ pub fn cookie(name: Str) {
 @annotation(parameter)
 pub fn body() {}
 
-pub fn initial_inputs() -> [ParameterBinding; 8] {
-    mem.filled(entity())
-}
-
 pub fn bind_parameters[I, O: ResponseStatus](
     verb: Method,
     path: Str,
     status: Option[SuccessCode],
-    inputs: [ParameterBinding; 8],
+    lookup: BindingProjection,
     count: UInt64,
     protected: Bool,
     reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
     build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
-) -> ClientMethod[I, O] where carries(path, inputs, reverse, build) {
-    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count), protected: protected), reverse = copy(reverse), build = copy(build) }
+) -> ClientMethod[I, O] where carries(path, lookup, reverse, build) {
+    var inputs: [ParameterBinding; 8] = mem.filled(entity())
+    let projected = if count <= inputs.length() {
+        for index in UInt64(0)..count {
+            inputs[index] = lookup(index, path)
+        }
+        Option.None
+    } else {
+        Option.Some(copy(lookup))
+    }
+    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count), protected: protected, projection: projected), reverse = copy(reverse), build = copy(build) }
 }
 
 // Preserve the two-argument GET shorthand. An explicitly bound query

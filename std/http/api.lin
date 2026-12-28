@@ -792,14 +792,18 @@ fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where ca
     }
 }
 
-/// All consumers use the same independently validated bindings. A packed
-/// signature contains at most eight values, so validation needs no allocator.
+// Small and dynamic operations keep their bindings inline. A wider
+// signature supplies the same metadata by ordinal without allocating.
+pub alias BindingProjection = fn(index: UInt64, path: Str) -> ParameterBinding where carries(path)
+
+/// All consumers use the same independently validated bindings.
 @(opaque, copyable, derive(Release))
 struct OperationInfo {
     method: Method,
     success: SuccessCode,
     path: Str,
     inputs: [ParameterBinding; 8],
+    projection: Option[BindingProjection],
     count: UInt64,
     protected: Bool,
 }
@@ -831,12 +835,16 @@ impl OperationInfo {
         if index >= self.count {
             return .None
         }
+        if self.projection.is_some() {
+            let lookup = copy(self.projection).unwrap()
+            return .Some(lookup(index, self.path))
+        }
         .Some(copy(self.inputs[index]))
     }
 
     pub fn body_index(self: Self) -> Option[UInt64] {
         for index in UInt64(0)..self.count {
-            if self.inputs[index].location == .Body {
+            if self.binding(index).unwrap().location == .Body {
                 return .Some(index)
             }
         }
@@ -852,7 +860,7 @@ impl OperationInfo {
     pub fn refusal_statuses(self: Self) -> [Option[Status]; 6] {
         let body = self.body_index()
         let has_json = match read body {
-            Some(index) => self.inputs[index].media == "application/json",
+            Some(index) => self.binding(index).unwrap().media == "application/json",
             None => false,
         }
         [
@@ -932,7 +940,7 @@ impl Iterator for ParameterBindings {
 
     fn next(inout self: Self) -> Option[ParameterBinding] where carries(.Some: self.operation) {
         while self.offset < self.operation.count {
-            let input = copy(self.operation.inputs[self.offset])
+            let input = self.operation.binding(self.offset).unwrap()
             self.offset += 1
             if input.location != .Body {
                 return .Some(input)
@@ -962,27 +970,32 @@ fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[
 
 // Resolve unnamed captures supplied by the low-level constructors, and check
 // that every named capture agrees with the path grammar and its declaration.
-fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
+fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false, projection: Option[BindingProjection] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings, projection) {
     let count = copy(length).unwrap_or(n)
     let success = resolve_success[O](copy(status).unwrap_or(O.default_status()))?
-    if !path.starts_with("/") || path.find(r"...}").is_some() || count > 8 || count > bindings.length() {
+    if !path.starts_with("/") || path.find(r"...}").is_some() || (projection.is_none() && (count > 8 || count > bindings.length())) {
         return .Err(.InvalidPattern)
     }
-    let captures = parse_operation_pattern(path)?
     var inputs: [ParameterBinding; 8] = mem.filled(entity())
-    var captured = UInt64(0)
+    if projection.is_none() {
+        for index in UInt64(0)..count {
+            inputs[index] = copy(bindings[index])
+        }
+    }
+    let operation = OperationInfo { method = verb, success, path = copy(path), inputs, count, protected, projection = copy(projection) }
+    var captures = OperationCaptures { operation, next = 0 }
+    let _ = parse_with_index(path, &captures)?
+    let resolved = copy(captures.operation)
     var has_body = false
     for index in UInt64(0)..count {
-        var binding = copy(bindings[index])
+        let binding = resolved.binding(index).unwrap()
         if binding.repeated && (binding.location != .Query || binding.required) {
             return .Err(.InvalidPattern)
         }
         if binding.location == .Path {
-            if captured >= captures.count || !binding.required || (binding.name.length() != 0 && binding.name != captures.values[captured]) {
+            if index >= captures.next || !binding.required {
                 return .Err(.InvalidPattern)
             }
-            binding.name = copy(captures.values[captured])
-            captured += 1
         } else if binding.location == .Body {
             if has_body || !binding.required || binding.media.length() == 0 {
                 return .Err(.InvalidPattern)
@@ -993,17 +1006,17 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
                 return .Err(.InvalidPattern)
             }
             for prior in UInt64(0)..index {
-                if inputs[prior].location == binding.location && (inputs[prior].name == binding.name || (binding.location == .Header && binding.name.equals_ascii_folded(inputs[prior].name))) {
+                let previous = resolved.binding(prior).unwrap()
+                if previous.location == binding.location && (previous.name == binding.name || (binding.location == .Header && binding.name.equals_ascii_folded(previous.name))) {
                     return .Err(.InvalidPattern)
                 }
             }
         }
-        inputs[index] = binding
     }
-    if captured != captures.count || (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
+    if (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
         return .Err(.InvalidPattern)
     }
-    .Ok(.{ method = verb, success, path = copy(path), inputs, count, protected })
+    .Ok(resolved)
 }
 
 /// A projected operation has the original input and output types. The
@@ -1244,7 +1257,6 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                     "keep only one binding",
                 )
             }
-            method.require(method.parameter_count <= 8, "too many HTTP inputs", "use at most eight parameters in a packed signature")
             method.require(method.parameter_count > 0 || method.has_annotation([get, delete]), "this operation needs an argument", "supply a value or use an empty GET or DELETE")
             if method.has_annotation(delete) || method.parameter_count > 2 || method.has_parameter_annotation([query_param, repeated, header, cookie, body]) {
                 if method.has_annotation([post, put, patch]) {
@@ -1507,35 +1519,41 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                 } else {
                     .None
                 }
-                var inputs = initial_inputs()
-                for parameter in method.parameters {
-                    inputs[parameter.ordinal] = if parameter.has_annotation(header) {
-                        scalar_binding[parameter.Type](.Header, parameter.annotation(header, "name"))
-                    } else if parameter.has_annotation(cookie) {
-                        scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
-                    } else if parameter.has_annotation(repeated) {
-                        ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "" }
-                    } else if parameter.has_annotation(query_param) {
-                        scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
-                    } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                        entity_binding[parameter.Type]()
-                    } else if method.has_annotation(query) {
-                        scalar_binding[parameter.Type](.Query, parameter.name)
-                    } else if method.has_annotation(get, "header") && (method.parameter_count == 1 || parameter.ordinal == 1) {
-                        scalar_binding[parameter.Type](.Header, method.annotation(get, "header"))
-                    } else if method.has_annotation(get, "cookie") && (method.parameter_count == 1 || parameter.ordinal == 1) {
-                        scalar_binding[parameter.Type](.Cookie, method.annotation(get, "cookie"))
-                    } else if method.has_annotation(get) && method.parameter_count == 2 && parameter.ordinal == 1 && !method.has_parameter_annotation([query_param, repeated, header, cookie]) {
-                        legacy_get_input[parameter.Type](path, parameter.name)
-                    } else {
-                        scalar_binding[parameter.Type](.Path, parameter.name)
+                let lookup: BindingProjection = |index, path| {
+                    let _ = borrow path
+                    let _ = borrow index
+                    for parameter in method.parameters {
+                        if index == parameter.ordinal {
+                            return if parameter.has_annotation(header) {
+                                scalar_binding[parameter.Type](.Header, parameter.annotation(header, "name"))
+                            } else if parameter.has_annotation(cookie) {
+                                scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
+                            } else if parameter.has_annotation(repeated) {
+                                ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "" }
+                            } else if parameter.has_annotation(query_param) {
+                                scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
+                            } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
+                                entity_binding[parameter.Type]()
+                            } else if method.has_annotation(query) {
+                                scalar_binding[parameter.Type](.Query, parameter.name)
+                            } else if method.has_annotation(get, "header") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                                scalar_binding[parameter.Type](.Header, method.annotation(get, "header"))
+                            } else if method.has_annotation(get, "cookie") && (method.parameter_count == 1 || parameter.ordinal == 1) {
+                                scalar_binding[parameter.Type](.Cookie, method.annotation(get, "cookie"))
+                            } else if method.has_annotation(get) && method.parameter_count == 2 && parameter.ordinal == 1 && !method.has_parameter_annotation([query_param, repeated, header, cookie]) {
+                                legacy_get_input[parameter.Type](path, parameter.name)
+                            } else {
+                                scalar_binding[parameter.Type](.Path, parameter.name)
+                            }
+                        }
                     }
+                    panic("binding index outside the method signature")
                 }
                 let operation = bind_parameters[method.Input, method.Type](
                     verb,
                     path,
                     status,
-                    inputs,
+                    lookup,
                     method.parameter_count,
                     method.has_annotation(bearer),
                     |info, input| {
