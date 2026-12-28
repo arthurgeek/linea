@@ -2585,6 +2585,29 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         self.parse_projected[T](&cursor, keep_argument_record[T])
     }
 
+    // Both entry points admit the same command identity and defer the
+    // same checks. Their diagnostic lifetimes and reporting differ.
+    fn decoder(self: Self, parsed: ArgumentRawMatches) -> ArgumentMatches[T] where borrows(self, parsed) {
+        ArgumentMatches[T] {
+            matches = borrow parsed,
+            command = if self.command.can_defer_schema() {
+                .Some(borrow self.command)
+            } else {
+                .None
+            },
+            validated_until = 0,
+            depth = 0,
+            failure_depth = .None,
+            mixed_scope = !self.command.can_defer_values(),
+            custom_failure = false,
+            child_checked = false,
+            ancestor_checked = false,
+            identity = copy(self.command.identity),
+            expected = self.fields,
+            decoded = 0,
+        }
+    }
+
     pub fn parse_projected[U: Release](self: Self, inout cursor: ArgCursor, project: fn(sink options: T, presence: ArgumentPresence) -> U where carries(options)) -> Result[ArgumentResult[U], ArgumentRefusal] where carries(.Err: self, cursor) {
         var receipt: Option[UInt64] = .None
         defer let parsed = self.command.parse_inline_with_receipt(&cursor, &receipt) else |error| {
@@ -2605,24 +2628,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
             },
             None => (),
         }
-        var matches = ArgumentMatches[T] {
-            matches = borrow parsed,
-            command = if self.command.can_defer_schema() {
-                .Some(borrow self.command)
-            } else {
-                .None
-            },
-            validated_until = 0,
-            depth = 0,
-            failure_depth = .None,
-            mixed_scope = !self.command.can_defer_values(),
-            custom_failure = false,
-            child_checked = false,
-            ancestor_checked = false,
-            identity = copy(self.command.identity),
-            expected = self.fields,
-            decoded = 0,
-        }
+        var matches = self.decoder(parsed)
         let decoded = decode_arguments(&matches) else |error| {
             if matches.command.is_some() && !matches.custom_failure {
                 let depth = copy(matches.failure_depth).unwrap_or(UInt64(0))
@@ -2669,24 +2675,7 @@ impl[T: Arguments + Release] ArgumentSchema[T] {
         if parsed.version().is_some() {
             return .Err(parsed.print_version())
         }
-        var matches = ArgumentMatches[T] {
-            matches = borrow parsed,
-            command = if self.command.can_defer_schema() {
-                .Some(borrow self.command)
-            } else {
-                .None
-            },
-            validated_until = 0,
-            depth = 0,
-            failure_depth = .None,
-            mixed_scope = !self.command.can_defer_values(),
-            custom_failure = false,
-            child_checked = false,
-            ancestor_checked = false,
-            identity = copy(self.command.identity),
-            expected = self.fields,
-            decoded = 0,
-        }
+        var matches = self.decoder(parsed)
         match decode_arguments(&matches) {
             Ok(options) => .Ok(project(options, ArgumentPresence { matches = borrow parsed })),
             Err(error) => {
