@@ -2070,6 +2070,9 @@ Use `http.PlainText` for a UTF-8 body that travels as `text/plain`.
 The typed client sends the text without JSON quoting. The server checks
 the media type before decoding the body. The client checks it again on
 the response, and OpenAPI describes both bodies as strings.
+For a JSON success the typed client checks for a single `application/json`
+content type before decoding. A different media type produces
+`OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
 
 <!-- guide: excerpt tests/construction_derive/http_trait.lin -->
 ```linea

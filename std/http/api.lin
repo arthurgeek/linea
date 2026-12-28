@@ -1702,6 +1702,10 @@ fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Cli
         &client.discard(response)
         return .Err(.Status(status))
     }
+    if !has_media(response.headers(), "application/json") {
+        &client.discard(response)
+        return .Err(.Transport(.MalformedResponse))
+    }
     match &client.read_json[T](response, max_bytes) {
         Ok(value) => .Ok(value),
         Err(error) => .Err(.Response(error)),

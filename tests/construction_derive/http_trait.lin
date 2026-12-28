@@ -137,6 +137,15 @@ fn make_router() -> Result[http.Router[()], http.RouteError] {
             .Ok(response)
         },
     )?
+    &router.route_raw(
+        "GET /wrong-success",
+        |inout state, request, inout body| {
+            let _ = borrow state
+            let _ = borrow body
+            // This body could be decoded as a number, but the peer sent text.
+            http.text(request, "7")
+        },
+    )?
     .Ok(router)
 }
 
@@ -183,7 +192,12 @@ fn ask(port: UInt16) -> Bool {
     if !match read refused { Err(Status(status)) => status == .BadRequest, _ => false } {
         return false
     }
-    true
+    let wrong = http.bind_empty[UInt64]("/wrong-success")
+    defer let refusal = wrong.send(&client, origin, (), max_bytes: 128)
+    match read refusal {
+        Err(Transport(problem)) => match read problem { MalformedResponse => true, _ => false },
+        _ => false,
+    }
 }
 
 fn check_client() -> UInt8 {
@@ -194,7 +208,7 @@ fn check_client() -> UInt8 {
             me.send(ask(port)).close()
         },
     ).unwrap().start()
-    let limits = http.Limits { connections = .Some(1), idle_timeout_ms = 2000, ..http.Limits.default() }
+    let limits = http.Limits { connections = .Some(2), idle_timeout_ms = 2000, ..http.Limits.default() }
     http.serve(listener, make_router, limits: limits).unwrap()
     let (ok, done) = checking.recv()
     done.close()

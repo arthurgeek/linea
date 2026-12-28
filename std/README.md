@@ -1281,8 +1281,12 @@ The descriptor lists the adapter's own refusal statuses. A request body
 adds 413 and 415, and a JSON body adds 422 for an invalid shape. Protected
 operations also describe the 401 challenge.
 
-A JSON success defaults to 200. Specify `status: 201` for creation. Return
-`http.NoContent` or `Result[http.NoContent, E]` for a 204 response. The
+A JSON success defaults to 200. Specify `status: 201` for creation.
+For a JSON success the typed client checks for a single `application/json`
+content type before decoding. A different media type produces
+`OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
+
+Return `http.NoContent` or `Result[http.NoContent, E]` for a 204 response. The
 generated client finishes the response without decoding JSON, and OpenAPI
 omits the success content. A JSON output paired with 204 is invalid.
 When constructing a method directly, omit the status to use the output
