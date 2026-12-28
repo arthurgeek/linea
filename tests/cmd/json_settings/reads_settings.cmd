@@ -57,6 +57,18 @@ precedence even when the explicit value equals the declared default.
   service tuning options require --service
   [1]
 
+An explicitly supplied invalid value must fail before any default or
+configuration file can replace it.
+
+  $ ./settings --service --workers 0 > invalid.out 2> invalid.err
+  [1]
+  $ test ! -s invalid.out
+  $ grep -Fq "invalid value '0' for option '--workers'" invalid.err
+  $ ./settings --service --port bad > invalid.out 2> invalid.err
+  [1]
+  $ test ! -s invalid.out
+  $ grep -Fq "invalid value 'bad' for option '--port'" invalid.err
+
 Invalid UTF-8 in a present environment override is a refusal, even with an
 explicit CLI replacement.
 
