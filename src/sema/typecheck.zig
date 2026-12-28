@@ -24769,7 +24769,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.refinement_text or d == raw.refinement_data or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.type_identity or d == raw.type_spelling or d == raw.refinement_text or d == raw.refinement_data or d == raw.slot_column_extent or d == raw.slot_relocate_columns or raw.columnarSlotTransfer(d) != null or d == raw.slot_empty_columnar or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled or raw.relayout(d) != null) {
@@ -24814,7 +24814,7 @@ const Checker = struct {
         if (self.raw_accesses.erasure(d)) return self.validErasureSignature(d);
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
-        if (d == raw.type_identity or d == raw.refinement_text or d == raw.refinement_data) {
+        if (d == raw.type_identity or d == raw.type_spelling or d == raw.refinement_text or d == raw.refinement_data) {
             const parameters = self.ast.declTypeParams(d);
             const ps = self.ast.declParams(d);
             if (self.ast.declVisibility(d) != .private or parameters.len != 1 or

@@ -162,6 +162,15 @@ struct TypeIdentity {
 
 extern fn slot_type_identity[T](shape: SlotType[T]) -> UInt64
 
+extern fn slot_type_spelling[T](shape: SlotType[T]) -> Str where carries()
+
+// Qualified nominal and generic names for library metadata. The compiler
+// supplies a literal with static storage for the settled type.
+internal fn type_spelling[T]() -> Str where carries() {
+    let shape: SlotType[T] = .Type
+    slot_type_spelling(shape)
+}
+
 extern fn slot_refinement_data[T](shape: SlotType[T]) -> [UInt64; 4] where carries()
 
 extern fn slot_refinement_text[T](shape: SlotType[T]) -> Str where carries()

@@ -7017,6 +7017,14 @@ const Lowerer = struct {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
             return self.emit(.constant, .u64, span, .{ .constant = try self.mono.typeWitness(settled[0]) });
         }
+        if (d == self.library.raw.type_spelling) {
+            std.debug.assert(settled.len == 1 and settled[0] != .poison);
+            // Use the same qualified spelling as a concrete symbol, without
+            // the process-local type witness or its instantiation order.
+            const spelling = try self.types().mangledName(self.gpa, settled[0]);
+            defer self.gpa.free(spelling);
+            return self.strValue(try self.mono.internBytes(spelling), ty, span, null);
+        }
         if (d == self.library.raw.refinement_text or d == self.library.raw.refinement_data) {
             std.debug.assert(settled.len == 1 and settled[0] != .poison);
             // Use the same folded inclusive intervals as checked construction.
