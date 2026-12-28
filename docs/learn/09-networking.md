@@ -1935,6 +1935,11 @@ The router reads `count` from the path, `bytes` from the query string and
 the method argument. The router checks the `ChunkCount` refinement before
 calling `capacity`. A count of zero gives a 400 response.
 
+Use literal ASCII segments in route patterns. For example, a client can
+pass a title containing a space as a captured value. The reverse URL
+builder escapes the value and the router decodes it before calling the
+method. A tab in the pattern itself is invalid.
+
 A GET can capture both arguments from the path. Each capture names its
 argument in signature order. For example, a library can use this contract
 to identify a book by shelf and title.
@@ -2062,6 +2067,21 @@ the same status, the outer call returns `OperationError.Status`. The domain
 result is inside the result of the HTTP call. A connection failure or an
 unreadable body fails the outer call. A JSON success defaults to 200. For a creation
 operation, specify `status: 201` on `@http.post`.
+
+For a tagged JSON enum with several possible statuses, derive
+`http.FailureMapping` and implement `http.FailureStatuses`. For example,
+a missing artifact can return 404 and a stale revision can return 409.
+Map each zero-based variant ordinal to a distinct status in
+`status_at(index)`. The derive supplies the wire tag and selects the
+matching case for each value. The client checks the decoded variant
+against the response status. OpenAPI publishes only the matching variant
+for each status. If a malformed path and a domain error can both return
+400, the same OpenAPI response lists the plain-text refusal and the tagged
+JSON error under separate media types.
+
+For a deletion that has no response body, return `http.NoContent` from the
+method. The server answers 204, the client skips JSON decoding, and the
+OpenAPI response has a description without a `content` entry.
 
 <!-- guide: excerpt examples/storage_plan.lin -->
 ```linea

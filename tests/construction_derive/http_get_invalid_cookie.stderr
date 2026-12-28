@@ -2,4 +2,4 @@ error[T-Derive]: invalid HTTP cookie name
  --> tests/construction_derive/http_get_invalid_cookie.lin:5:41
   |
 5 |     @http.get(path: "/edition", cookie: "café")
-  |                                         ^^^^^^ use a nonempty cookie name
+  |                                         ^^^^^^ use ASCII HTTP token characters

@@ -1,0 +1,15 @@
+import std.http
+
+fn read_value(inout state: UInt64, value: Bool) -> UInt64 {
+    if value {
+        return state
+    }
+    0
+}
+
+fn main() -> UInt8 {
+    defer var router: http.StatefulRouter[UInt64] = http.Router.new()
+    let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}")
+    http.register_stateful_parameter[UInt64, Bool, UInt64](&router, lookup, read_value).unwrap()
+    0
+}

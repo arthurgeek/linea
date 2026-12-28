@@ -65,6 +65,11 @@ struct Pattern {
 // A route can omit its method. Otherwise the method and the leading slash
 // form one prefix. Check the derived groups' table against the ordinary
 // parser so dynamic registration still needs only one method lookup.
+// Literal routing patterns use ASCII URI path characters. Percent escapes
+// belong to captured request values, never to a literal pattern. The one
+// space allowed by the alphabet separates a method from its absolute path.
+pub let route_alphabet: Str = r"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/{} "
+
 pub let route_prefixes: [Str; 8] = ["/", "GET /", "HEAD /", "POST /", "PUT /", "PATCH /", "DELETE /", "OPTIONS /"]
 
 // Read `[METHOD ]PATH`. The method is one `Method` names other than `Other`.
@@ -135,6 +140,11 @@ fn parse_with_index[C: CaptureIndex](pattern: Str, inout names: C) -> Result[Pat
     if !raw.starts_with("/") || raw.find(" ").is_some() {
         return .Err(.InvalidPattern)
     }
+    for character in raw.scalars() {
+        if character.value > 127 || route_alphabet.find(raw.slice(character.offset, character.offset + 1).unwrap()).is_none() {
+            return .Err(.InvalidPattern)
+        }
+    }
     let path = raw.slice(1, raw.length()).unwrap()
     var start: UInt64 = 0
     loop {
@@ -143,7 +153,11 @@ fn parse_with_index[C: CaptureIndex](pattern: Str, inout names: C) -> Result[Pat
         if start == end && !last {
             return .Err(.InvalidPattern)
         }
-        let segment = segment_of(path.slice(start, end).unwrap()) else {
+        let part = path.slice(start, end).unwrap()
+        if part == "." || part == ".." {
+            return .Err(.InvalidPattern)
+        }
+        let segment = segment_of(part) else {
             return .Err(.InvalidPattern)
         }
         let capture = match segment {

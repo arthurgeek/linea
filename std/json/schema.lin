@@ -367,3 +367,34 @@ template impl Schema where reflect.target: enum, reflect.components: Schema {
         &encoder.end_object(&writer)
     }
 }
+
+/// Select the schema of a tagged enum case in declaration order. A custom
+/// schema must describe the same tag before it can be used for this case.
+pub fn tagged_case_schema[A: mem.Allocator](schema: Value[A], index: UInt64, tag: Str) -> Option[borrow Value[A]] where borrows(.Some: schema) {
+    // A bare arm can only stand alone when the root adds no constraints.
+    let root = schema.members() else {
+        return .None
+    }
+    if root.count() != 1 {
+        return .None
+    }
+    let cases = schema.get("oneOf") else {
+        return .None
+    }
+    let variant = cases.at(index) else {
+        return .None
+    }
+    let items = variant.get("prefixItems") else {
+        return .None
+    }
+    let first = items.at(0) else {
+        return .None
+    }
+    let name = first.get("const") else {
+        return .None
+    }
+    if name.as_str() != .Some(copy(tag)) {
+        return .None
+    }
+    .Some(variant)
+}

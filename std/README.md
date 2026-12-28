@@ -1160,6 +1160,14 @@ body continues to use `json.Schema`. Inspect the borrowed
 `document.operations()` view or add a service with `document.add[Description]()`.
 Composition rejects duplicate operation names and paths differing only in
 capture names. A failed addition leaves the document intact.
+
+The generated methods retain their input and output types through
+registration. Pass the method itself to `register_stateful_parameter` or
+`register_path_body`. Its `descriptor()` is for inspection. A handler
+whose parameter or return type differs from the method fails type checking.
+Literal route patterns use ASCII path characters. Put percent-encoded data
+in captured values. The router rejects backslashes, control characters and
+dot segments.
 Use `@openapi.details(summary: "List stock", tags: ["inventory"], deprecated: true)`
 to describe an operation. `Document.annotate` changes the same documentation
 by operation ID, leaving its route and schemas intact.
@@ -1221,13 +1229,23 @@ Use `openapi.docs[StorageDescribe](title: "Storage", version: "1")` to
 prepare owned documentation bytes. Pass its `view()` to `http.serve_api`.
 
 A trait operation may return `Result[T, E]`. Implement
-`http.DomainFailure` for `E` to supply its HTTP failure code. The server
-serializes a domain error as `application/vnd.linea.domain-error+json`.
-The client checks this media type and the status before decoding the inner
-error. A router refusal with the same status yields `OperationError.Status`.
-OpenAPI describes the success and domain failure bodies under their
-respective media types. A JSON success defaults to 200. Specify
-`status: 201` on the binding for a creation response.
+`http.DomainFailure` for a single failure status. For an error enum with
+several statuses, derive `http.FailureMapping` on the `@json.tagged` enum
+and implement `http.FailureStatuses`. Its `status_at(index)` maps each
+zero-based variant ordinal to a distinct status. The derive supplies the tag
+and selects the matching case for each value. The server writes the domain
+error as `application/vnd.linea.domain-error+json`. The client checks the
+media type, the declared status and the decoded error's mapping. A router
+refusal with the same status yields `OperationError.Status`. OpenAPI lists
+each status with its own variant's wire schema. When an HTTP refusal can
+share that status, the same response also describes its plain-text body.
+
+A JSON success defaults to 200. Specify `status: 201` for creation. Return
+`http.NoContent` or `Result[http.NoContent, E]` for a 204 response. The
+generated client finishes the response without decoding JSON, and OpenAPI
+omits the success content. A JSON output paired with 204 is invalid.
+When constructing a method directly, omit the status to use the output
+type's default or supply `status: .Some(http.SuccessCode(201))`.
 
 A service can derive `http.Api` on a record of typed operations. Implement
 `http.Procedure` with input, output and failure types, a domain operation

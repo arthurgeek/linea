@@ -5,6 +5,7 @@ import std.json
 import std.mem
 
 pub use http.Contract
+pub use http.NoContent
 pub use http.get
 pub use http.post
 pub use http.put
@@ -75,8 +76,40 @@ impl Display for Error {
 
 @derive(Release)
 pub struct FailureSchema {
-    code: http.FailureCode,
+    cases: Vec[http.FailureCase, mem.SystemAllocator],
     body: json.Value[mem.SystemAllocator],
+}
+
+fn is_schema(value: json.Value) -> Bool {
+    value.kind() == .Object || value.kind() == .Boolean
+}
+
+impl FailureSchema {
+    fn validate(self: Self) -> Result[(), Error] {
+        if self.cases.length() == 0 || !is_schema(self.body) {
+            return .Err(.InvalidState)
+        }
+        var seen: [Bool; 200] = mem.filled(false)
+        for read mapping in self.cases {
+            let offset = UInt64(mapping.code.as_status().code()) - 400
+            if seen[offset] {
+                return .Err(.InvalidState)
+            }
+            seen[offset] = true
+        }
+        for index in UInt64(0)..self.cases.length() {
+            let tag = copy(self.cases[index].tag) else {
+                if self.cases.length() != 1 {
+                    return .Err(.InvalidState)
+                }
+                break
+            }
+            if json.tagged_case_schema(self.body, index, tag).is_none() || self.body.get("oneOf").unwrap().elements().unwrap().length() != self.cases.length() {
+                return .Err(.InvalidState)
+            }
+        }
+        .Ok(())
+    }
 }
 
 @derive(Release)
@@ -95,10 +128,33 @@ default impl[T: json.Schema] ResponseSchema for T {
     }
 }
 
-impl[T: json.Schema, E: http.DomainFailure + json.Schema] ResponseSchema for Result[T, E] {
+impl ResponseSchema for NoContent {
     fn responses() -> Result[Responses, Error] {
-        defer let success = wire_schema[T](.Output)?
-        let failure = FailureSchema { code = E.status(), body = wire_schema[E](.Output)? }
+        .Ok(.{ success = json.Value.null(), failure = .None })
+    }
+}
+
+impl[T: ResponseSchema, E: http.FailureMapping + json.Schema] ResponseSchema for Result[T, E] {
+    fn responses() -> Result[Responses, Error] {
+        defer var cases: Vec[http.FailureCase, mem.SystemAllocator] = Vec.new()
+        for index in UInt64(0)..200 {
+            let mapping = E.case_at(index) else {
+                break
+            }
+            &cases.reserve(1)?
+            &cases.push(mapping).unwrap()
+        }
+        if cases.length() == 0 || E.case_at(cases.length()).is_some() {
+            return .Err(.InvalidState)
+        }
+        let Responses { success, failure: nested } = T.responses()?
+        defer success.release()
+        defer nested.release()
+        if nested.is_some() {
+            return .Err(.InvalidState)
+        }
+        let body = wire_schema[E](.Output)?
+        let failure = FailureSchema { cases, body }
         .Ok(.{ success, failure = .Some(failure) })
     }
 }
@@ -324,6 +380,15 @@ impl Document {
     fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator]) -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input) {
         defer input.release()
         let Responses { success, failure } = O.responses()?
+        defer success.release()
+        defer failure.release()
+        if !transport.success.as_status().is_bodyless() && !is_schema(success) {
+            return .Err(.InvalidState)
+        }
+        match read failure {
+            Some(schema) => schema.validate()?,
+            None => {},
+        }
         &self.append_operation(Operation {
             name = copy(name),
             description = copy(description),
@@ -477,7 +542,7 @@ fn member(inout encoder: json.Encoder, inout writer: Output, name: Str, value: S
     .Ok(())
 }
 
-fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[UInt64], media: Str = "application/json") -> Result[(), Error] where carries(.Err: writer) {
+fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value[mem.SystemAllocator], reference: Option[SchemaName], media: Str = "application/json", infrastructure: Bool = false) -> Result[(), Error] where carries(.Err: writer) {
     &encoder.key(&writer, "content")?
     &encoder.begin_object(&writer)?
     &encoder.key(&writer, media)?
@@ -485,7 +550,8 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
     &encoder.key(&writer, "schema")?
     if reference.is_some() {
         defer var path = String.new()
-        "#/components/schemas/Schema{copy(reference).unwrap()}".fmt(&path)?
+        "#/components/schemas/".fmt(&path)?
+        copy(reference).unwrap().write(&path)?
         &encoder.begin_object(&writer)?
         member(&encoder, &writer, "$ref", path.view())?
         &encoder.end_object(&writer)?
@@ -493,6 +559,16 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
         &encoder.value(&writer, schema)?
     }
     &encoder.end_object(&writer)?
+    if infrastructure {
+        // HTTP errors are written as UTF-8 plain text with a trailing newline.
+        &encoder.key(&writer, "text/plain")?
+        &encoder.begin_object(&writer)?
+        &encoder.key(&writer, "schema")?
+        &encoder.begin_object(&writer)?
+        member(&encoder, &writer, "type", "string")?
+        &encoder.end_object(&writer)?
+        &encoder.end_object(&writer)?
+    }
     &encoder.end_object(&writer)?
     .Ok(())
 }
@@ -551,20 +627,37 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     "{operation.transport.success.as_status().code()}".fmt(&success_key)?
     &encoder.key(&writer, success_key.view())?
     &encoder.begin_object(&writer)?
-    member(&encoder, &writer, "description", "Successful response")?
-    content(&encoder, &writer, operation.output, components.reference(refs.output))?
+    if operation.transport.success.as_status().is_bodyless() {
+        member(&encoder, &writer, "description", "No content")?
+    } else {
+        member(&encoder, &writer, "description", "Successful response")?
+        content(&encoder, &writer, operation.output, components.reference(refs.output))?
+    }
     &encoder.end_object(&writer)?
     match read operation.failure {
         Some(failure) => {
-            let status = failure.code.as_status()
-            let code = status.code()
-            defer var key = String.new()
-            "{code}".fmt(&key)?
-            &encoder.key(&writer, key.view())?
-            &encoder.begin_object(&writer)?
-            member(&encoder, &writer, "description", status.reason())?
-            content(&encoder, &writer, failure.body, components.reference(refs.failure), media: http.domain_failure_media_type)?
-            &encoder.end_object(&writer)?
+            for index in UInt64(0)..failure.cases.length() {
+                let mapped = copy(failure.cases[index])
+                let status = mapped.code.as_status()
+                let code = status.code()
+                defer var key = String.new()
+                "{code}".fmt(&key)?
+                &encoder.key(&writer, key.view())?
+                &encoder.begin_object(&writer)?
+                let infrastructure = operation.transport.can_refuse(status)
+                if infrastructure {
+                    member(&encoder, &writer, "description", "Domain failure or HTTP request failure")?
+                } else {
+                    member(&encoder, &writer, "description", status.reason())?
+                }
+                if mapped.tag.is_some() {
+                    let variant = json.tagged_case_schema(failure.body, index, copy(mapped.tag).unwrap()).unwrap()
+                    content(&encoder, &writer, *variant, .None, media: http.domain_failure_media_type, infrastructure: infrastructure)?
+                } else {
+                    content(&encoder, &writer, failure.body, components.reference(refs.failure), media: http.domain_failure_media_type, infrastructure: infrastructure)?
+                }
+                &encoder.end_object(&writer)?
+            }
         },
         None => {},
     }

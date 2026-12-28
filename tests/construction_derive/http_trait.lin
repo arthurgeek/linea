@@ -20,14 +20,19 @@ impl http.DomainFailure for MissingArtifact {
     }
 }
 
-@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
-struct InvalidArtifact {
-    code: UInt64,
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, http.FailureMapping)
+@json.tagged
+enum InvalidArtifact {
+    Invalid(UInt64),
+    Conflict(UInt64),
 }
 
-impl http.DomainFailure for InvalidArtifact {
-    fn status() -> http.FailureCode {
-        http.FailureCode(400)
+impl http.FailureStatuses for InvalidArtifact {
+    fn status_at(index: UInt64) -> http.FailureCode {
+        if index == 0 {
+            return http.FailureCode(400)
+        }
+        http.FailureCode(409)
     }
 }
 
@@ -58,7 +63,7 @@ pub trait ArtifactCatalog {
     fn browse(id: UInt64) -> Result[UInt64, InvalidArtifact]
 
     @http.delete(path: r"/artifacts/{id}")
-    fn remove(id: UInt64) -> Bool
+    fn remove(id: UInt64) -> http.NoContent
 }
 
 struct Catalog {}
@@ -66,7 +71,10 @@ struct Catalog {}
 impl ArtifactCatalog for Catalog {
     fn browse(id: UInt64) -> Result[UInt64, InvalidArtifact] {
         if id == 0 {
-            return .Err(.{ code = 42 })
+            return .Err(.Invalid(42))
+        }
+        if id == 1 {
+            return .Err(.Conflict(8))
         }
         .Ok(id)
     }
@@ -103,14 +111,26 @@ impl ArtifactCatalog for Catalog {
         size + 2
     }
 
-    fn remove(id: UInt64) -> Bool {
-        id == 7
+    fn remove(id: UInt64) -> http.NoContent {
+        let _ = borrow id
+        http.NoContent {}
     }
 }
 
 fn make_router() -> Result[http.Router[()], http.RouteError] {
     let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
-    server.router()
+    defer var router = server.router()?
+    &router.route_raw(
+        "GET /malformed",
+        |inout state, request, inout body| {
+            let _ = borrow state
+            let _ = borrow body
+            var response = http.text(request, "not JSON")?.with_status(.BadRequest)
+            &response.set_header("Content-Type", http.domain_failure_media_type)?
+            .Ok(response)
+        },
+    )?
+    .Ok(router)
 }
 
 fn ask(port: UInt16) -> Bool {
@@ -126,12 +146,22 @@ fn ask(port: UInt16) -> Bool {
     if created != 8 {
         return false
     }
+    defer let _removed = service.remove.send(&client, origin, UInt64(7), max_bytes: 0).unwrap()
     defer let domain = service.browse.send(&client, origin, UInt64(0), max_bytes: 128).unwrap()
-    if !match read domain { Err(failure) => failure.code == 42, Ok(_) => false } {
+    if !match read domain { Err(Invalid(code)) => code == 42, _ => false } {
+        return false
+    }
+    defer let conflict = service.browse.send(&client, origin, UInt64(1), max_bytes: 128).unwrap()
+    if !match read conflict { Err(Conflict(revision)) => revision == 8, _ => false } {
         return false
     }
     defer let answer = service.size_bytes.send(&client, origin, "missing", max_bytes: 128).unwrap()
     if !match read answer { Ok(_) => false, Err(missing) => missing.reason == 7 } {
+        return false
+    }
+    let broken = http.bind_empty[Result[UInt64, InvalidArtifact]]("/malformed")
+    defer let malformed_json = broken.send(&client, origin, (), max_bytes: 128)
+    if !match read malformed_json { Err(Response(_)) => true, _ => false } {
         return false
     }
     // A peer with an incompatible input type sends a malformed path value.
@@ -179,8 +209,18 @@ fn main() -> UInt8 {
     let responses = operation.get("responses").unwrap()
     let missing = responses.get("404").unwrap().get("content").unwrap().get(http.domain_failure_media_type).unwrap().get("schema").unwrap()
     let invalid = paths.get(r"/browse/{id}").unwrap().get("get").unwrap().get("responses").unwrap().get("400").unwrap().get("content").unwrap()
-    if invalid.get(http.domain_failure_media_type).is_none() || invalid.get("application/json").is_some() {
+    let conflict = paths.get(r"/browse/{id}").unwrap().get("get").unwrap().get("responses").unwrap().get("409").unwrap()
+    if conflict.get("content").unwrap().get(http.domain_failure_media_type).is_none() || invalid.get(http.domain_failure_media_type).is_none() || invalid.get("application/json").is_some() {
         return 24
+    }
+    let refusal = invalid.get("text/plain").unwrap().get("schema").unwrap()
+    if refusal.get("type").unwrap().as_str().unwrap() != "string" || conflict.get("content").unwrap().get("text/plain").is_some() {
+        return 29
+    }
+    let bad_tag = invalid.get(http.domain_failure_media_type).unwrap().get("schema").unwrap().get("prefixItems").unwrap().at(0).unwrap()
+    let stale_tag = conflict.get("content").unwrap().get(http.domain_failure_media_type).unwrap().get("schema").unwrap().get("prefixItems").unwrap().at(0).unwrap()
+    if bad_tag.get("const").unwrap().as_str().unwrap() != "Invalid" || stale_tag.get("const").unwrap().as_str().unwrap() != "Conflict" {
+        return 28
     }
     if responses.get("200").is_none() || missing.get("properties").unwrap().get("reason").is_none() {
         return 18
@@ -196,7 +236,14 @@ fn main() -> UInt8 {
     if collection.get("put").unwrap().get("requestBody").is_none() || collection.get("patch").unwrap().get("requestBody").is_none() || paths.get(r"/artifacts/{id}").unwrap().get("delete").unwrap().get("parameters").is_none() {
         return 20
     }
+    let deleted = paths.get(r"/artifacts/{id}").unwrap().get("delete").unwrap().get("responses").unwrap()
+    if deleted.get("204").unwrap().get("content").is_some() || deleted.get("200").is_some() {
+        return 26
+    }
     let service: ArtifactCatalogContract = http.Contract.contract()
+    if service.remove.descriptor().unwrap().success.as_status() != .NoContent {
+        return 27
+    }
     let origin = http.Origin.parse("https://example.test").unwrap()
     defer let put_request = service.replace.request(origin, UInt64(7)).unwrap()
     defer let patch_request = service.update.request(origin, UInt64(7)).unwrap()
@@ -254,8 +301,12 @@ fn main() -> UInt8 {
     defer var put = exchange.request("PUT", "/artifacts", body: "7", content_type: "application/json").unwrap()
     defer var patch = exchange.request("PATCH", "/artifacts", body: "7", content_type: "application/json").unwrap()
     defer var delete = exchange.request("DELETE", "/artifacts/7").unwrap()
-    if &put.send(&router).unwrap().text().unwrap() != "7" || &patch.send(&router).unwrap().text().unwrap() != "9" || &delete.send(&router).unwrap().text().unwrap() != "true" {
+    if &put.send(&router).unwrap().text().unwrap() != "7" || &patch.send(&router).unwrap().text().unwrap() != "9" || !http.expect_response(&delete.send(&router), .NoContent).is_ok() {
         return 22
+    }
+    defer var stale = exchange.request("GET", "/browse/1").unwrap()
+    if !http.expect_response(&stale.send(&router), http.Status.of(http.Code(409)), body: .Some(r#"["Conflict",8]"#), content_type: .Some(http.domain_failure_media_type)).is_ok() {
+        return 25
     }
     defer var lookup = exchange.request("GET", "/artifacts/a%20b/size").unwrap()
     defer var absent = exchange.request("GET", "/artifacts/missing/size").unwrap()

@@ -1,4 +1,7 @@
 import std.http
+import std.json
+import std.mem
+import std.openapi
 
 fn empty(inout state: UInt64) -> UInt64 {
     state
@@ -16,35 +19,66 @@ fn stateless(key: UInt64, value: UInt64) -> UInt64 {
     key + value
 }
 
+struct InvalidResponse {}
+
+impl openapi.ResponseSchema for InvalidResponse {
+    fn responses() -> Result[openapi.Responses, openapi.Error] {
+        let invalid = openapi.FailureSchema { cases = mem.Vec.new(), body = json.Value.object() }
+        .Ok(openapi.Responses { success = json.Value.object(), failure = .Some(invalid) })
+    }
+}
+
+@derive(http.Contract)
+trait BadSuccess {
+    @http.get(path: "/bad", status: 200)
+    fn remove() -> http.NoContent
+}
+
 fn main() -> UInt8 {
-    let health = http.bind_empty[UInt64]("/health").descriptor().unwrap()
-    let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}").descriptor().unwrap()
-    let update = http.bind_path_body[UInt64, UInt64, UInt64](r"/update/{id}").descriptor().unwrap()
-    let optional = http.bind_get[Option[UInt64], UInt64]("/filter", query_name: .Some("id")).descriptor().unwrap()
+    let invalid: BadSuccessContract = http.Contract.contract()
+    if invalid.remove.descriptor().is_ok() {
+        return 8
+    }
+    defer var document = openapi.Document.new("Invalid", "1")
+    if &document.empty("invalid", "", http.bind_empty[InvalidResponse]("/invalid")).is_ok() || document.operations().length() != 0 {
+        return 9
+    }
+    let body = http.bind_empty[UInt64]("/bad", status: .Some(http.SuccessCode(204)))
+    let empty_ok = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(200)))
+    let empty_created = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(201)))
+    if body.descriptor().is_ok() || empty_created.descriptor().is_ok() || empty_ok.descriptor().is_ok() {
+        return 7
+    }
+    for path in ["/inventory/\tcurrent", "/inventory/\rcurrent", "/inventory/\ncurrent", "/a/\u{7f}", "/a/\\x", "/a/%2e", "/a/./b", "/a/.."] {
+        defer let shape = http.route_shape(path)
+        if http.bind_empty[UInt64](path).descriptor().is_ok() || shape.is_ok() {
+            return 10
+        }
+    }
+    let health = http.bind_empty[UInt64]("/health")
+    let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}")
+    let update = http.bind_path_body[UInt64, UInt64, UInt64](r"/update/{id}")
+    let pair_lookup = http.bind_path_query[UInt64, UInt64, UInt64](r"/items/{id}", "query")
     defer var router: http.StatefulRouter[UInt64] = http.Router.new()
-    if http.register_stateful_empty(&router, copy(lookup), empty).is_ok() || http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, copy(health), input).is_ok() {
+    if http.register_stateful_body[UInt64, UInt64, UInt64](&router, lookup, input).is_ok() {
         return 1
     }
-    if http.register_stateful_body[UInt64, UInt64, UInt64](&router, copy(lookup), input).is_ok() || http.register_stateful_pair[UInt64, UInt64, UInt64, UInt64](&router, copy(update), pair).is_ok() || http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, copy(lookup), pair).is_ok() {
+    if http.register_stateful_pair[UInt64, UInt64, UInt64, UInt64](&router, update, pair).is_ok() || http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, pair_lookup, pair).is_ok() {
         return 2
     }
-    if http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, optional, input).is_ok() {
-        return 3
-    }
-    var invalid = copy(health)
-    invalid.path = "/a//b"
+    let invalid = http.bind_empty[UInt64]("/a//b")
     if http.register_stateful_empty(&router, invalid, empty).is_ok() {
         return 4
     }
     http.register_stateful_empty(&router, health, empty).unwrap()
-    http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, copy(lookup), input).unwrap()
-    http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, copy(update), pair).unwrap()
+    http.register_stateful_parameter[UInt64, UInt64, UInt64](&router, lookup, input).unwrap()
+    http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, update, pair).unwrap()
     defer var routes: http.ServiceRouter = http.Router.new()
-    if http.register_path_body[UInt64, UInt64, UInt64](&routes, lookup, stateless).is_ok() || http.register_path_query[UInt64, UInt64, UInt64](&routes, update, stateless).is_ok() {
+    if http.register_path_body[UInt64, UInt64, UInt64](&routes, pair_lookup, stateless).is_ok() || http.register_path_query[UInt64, UInt64, UInt64](&routes, update, stateless).is_ok() {
         return 5
     }
     http.register_path_body[UInt64, UInt64, UInt64](&routes, update, stateless).unwrap()
-    let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", http.SuccessCode(200))
+    let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", .Some(http.SuccessCode(200)))
     if duplicate.descriptor().is_ok() {
         return 6
     }

@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2285 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2286 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -860,6 +860,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.non ascii values without escapes read as sent
   ok    http.one connection is served and serve returns
   ok    http.only a timed out wait is a timeout
+  ok    http.only one matching response media type identifies a domain failure
   ok    http.only reads the single value whatever its name
   ok    http.owned request builders release allocations when an operation is refused
   ok    http.path segments preserve the result of successive appends
@@ -2290,4 +2291,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2251 passed, 0 failed
+  non-GPU: 2252 passed, 0 failed

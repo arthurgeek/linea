@@ -34,10 +34,21 @@ fn fingerprint(value: json.Value, inout digest: hash.Hasher) {
         Object => {
             &digest.write_byte(5)
             &digest.write_u64(value.members().unwrap().count())
+            // Object equality is independent of insertion order. Hash
+            // each key/value pair together, then sum the two limbs modulo
+            // 2^32 so neither order nor host byte layout affects the result.
+            let base = UInt64(4294967296)
+            var low = UInt64(0)
+            var high = UInt64(0)
             for entry in value.members().unwrap() {
-                &digest.write_u64(entry.key.hash())
-                fingerprint(entry.value, &digest)
+                var member = hash.Hasher.new()
+                &member.write_u64(entry.key.hash())
+                fingerprint(entry.value, &member)
+                let key = member.finish()
+                low = (low + key % base) % base
+                high = (high + key / base) % base
             }
+            &digest.write_u64(high * base + low)
         },
     }
 }
@@ -90,11 +101,28 @@ enum SchemaPosition {
 }
 
 @(copyable, derive(Release))
+struct SchemaName {
+    fingerprint: UInt64,
+    collision: UInt64,
+}
+
+impl SchemaName {
+    fn write(self: Self, inout output: Output) -> Result[(), Error] where carries(.Err: output) {
+        "Schema{self.fingerprint}".fmt(&output)?
+        if self.collision != 0 {
+            "_{self.collision}".fmt(&output)?
+        }
+        .Ok(())
+    }
+}
+
+@(copyable, derive(Release))
 struct SchemaUse {
     operation: UInt64,
     position: SchemaPosition,
     count: UInt64,
-    fingerprint: UInt64,
+    name: SchemaName,
+    previous: Option[UInt64],
 }
 
 impl SchemaUse {
@@ -149,7 +177,11 @@ impl Components {
             }
             let output = &index.record(operations, operation.output, id, .Output)?
             let failure = match read operation.failure {
-                Some(error) => &index.record(operations, error.body, id, .Failure)?,
+                Some(error) => if error.cases[0].tag.is_none() {
+                    &index.record(operations, error.body, id, .Failure)?
+                } else {
+                    .None
+                },
                 None => .None,
             }
             &index.references.push(.{ input, output, failure }).unwrap()
@@ -165,29 +197,40 @@ impl Components {
         var digest = hash.Hasher.new()
         fingerprint(schema, &digest)
         let key = digest.finish()
-        let found = self.names.get(key)
-        if found.is_some() {
-            let id = *found.unwrap()
-            if !same_schema(schema, *self.schemas[id].schema(operations)) {
-                return .Err(.InvalidState)
+        let first = self.names.get(key)
+        var previous: Option[UInt64] = if first.is_some() {
+            .Some(*first.unwrap())
+        } else {
+            .None
+        }
+        let head = copy(previous)
+        var collision = UInt64(0)
+        loop {
+            let id = match read previous {
+                Some(found) => found,
+                None => break,
             }
-            self.schemas[id].count += 1
-            self.shared = true
-            return .Ok(.Some(id))
+            if same_schema(schema, *self.schemas[id].schema(operations)) {
+                self.schemas[id].count += 1
+                self.shared = true
+                return .Ok(.Some(id))
+            }
+            collision += 1
+            previous = copy(self.schemas[id].previous)
         }
         let id = self.schemas.length()
         &self.schemas.reserve(1)?
         &self.names.insert(key, id).settled()?.release()
-        &self.schemas.push(SchemaUse { operation, position, count = 1, fingerprint = key }).unwrap()
+        &self.schemas.push(SchemaUse { operation, position, count = 1, name = SchemaName { fingerprint = key, collision }, previous = head }).unwrap()
         .Ok(.Some(id))
     }
 
-    fn reference(self: Self, id: Option[UInt64]) -> Option[UInt64] {
+    fn reference(self: Self, id: Option[UInt64]) -> Option[SchemaName] {
         let index = copy(id) else {
             return .None
         }
         if self.schemas[index].count > 1 {
-            return .Some(self.schemas[index].fingerprint)
+            return .Some(copy(self.schemas[index].name))
         }
         .None
     }
@@ -215,7 +258,7 @@ impl Components {
                 let entry = copy(self.schemas[id])
                 if entry.count > 1 {
                     defer var name = String.new()
-                    "Schema{entry.fingerprint}".fmt(&name)?
+                    entry.name.write(&name)?
                     &encoder.key(&writer, name.view())?
                     &encoder.value(&writer, *entry.schema(operations))?
                 }

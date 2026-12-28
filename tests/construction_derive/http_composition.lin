@@ -73,6 +73,15 @@ impl openapi.Describe for Refused {
     }
 }
 
+struct Reordered {}
+
+impl openapi.ResponseSchema for Reordered {
+    fn responses() -> Result[openapi.Responses, openapi.Error] {
+        let schema = json.parse(r#"{"allOf":[{},{"required":["value"]}],"properties":{"value":{"maximum":18446744073709551615,"minimum":0,"type":"integer"}},"additionalProperties":false,"type":"object"}"#)?
+        .Ok(.{ success = schema, failure = .None })
+    }
+}
+
 fn main() -> UInt8 {
     let client: FirstContract = http.Contract.contract()
     defer let target = client.details.target(UInt64(7)).unwrap()
@@ -125,6 +134,7 @@ fn main() -> UInt8 {
     }
     &document.empty("primary", "", http.bind_empty[Code]("/primary")).unwrap()
     &document.empty("backup", "", http.bind_empty[Code]("/backup")).unwrap()
+    &document.empty("reordered", "", http.bind_empty[Reordered]("/reordered")).unwrap()
     defer let shared = document.json().unwrap()
     defer let repeated = document.json().unwrap()
     if shared.view() != repeated.view() {
@@ -146,7 +156,7 @@ fn main() -> UInt8 {
         return 15
     }
     let entries = published.get("paths").unwrap()
-    for name in ["/primary", "/backup"] {
+    for name in ["/primary", "/backup", "/reordered"] {
         let response = entries.get(name).unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
         let reference = response.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap()
         if reference.get("$ref").unwrap().as_str().unwrap() != path {

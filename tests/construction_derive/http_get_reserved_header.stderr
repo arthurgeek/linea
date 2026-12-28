@@ -1,5 +1,5 @@
-error[T-Derive]: invalid HTTP header name
+error[T-Derive]: reserved HTTP header name
  --> tests/construction_derive/http_get_reserved_header.lin:5:41
   |
 5 |     @http.get(path: "/edition", header: "cOnTeNt-TyPe")
-  |                                         ^^^^^^^^^^^^^^ use a nonempty header name
+  |                                         ^^^^^^^^^^^^^^ choose a header the HTTP transport does not manage
