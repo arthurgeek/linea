@@ -188,7 +188,7 @@ pub fn typecheckLibraryPrefix(
     var arena = std.heap.ArenaAllocator.init(backing);
     errdefer arena.deinit();
     var seed: CheckSeed = undefined;
-    const typing = try typecheckInternal(arena.allocator(), program, resolution, sink, &seed, null, false);
+    const typing = try typecheckInternal(arena.allocator(), backing, program, resolution, sink, &seed, null, false);
     if (sink.hasErrors()) return error.InvalidLibraryPrefix;
     return .{ .arena = arena, .typing = typing, .seed = seed };
 }
@@ -199,7 +199,19 @@ pub fn typecheck(
     resolution: *const Resolution,
     sink: *Sink,
 ) !Typing {
-    return typecheckInternal(gpa, program, resolution, sink, null, null, false);
+    return typecheckWithScratch(gpa, gpa, program, resolution, sink);
+}
+
+/// The recurrence graph belongs to a single query. The driver can release
+/// its edges and relaxation buffers independently of the retained typing.
+pub fn typecheckWithScratch(
+    gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    sink: *Sink,
+) !Typing {
+    return typecheckInternal(gpa, scratch, program, resolution, sink, null, null, false);
 }
 
 /// Prepare all methods an editor can offer at a written selection. Normal
@@ -210,7 +222,7 @@ pub fn typecheckForEditor(
     resolution: *const Resolution,
     sink: *Sink,
 ) !Typing {
-    return typecheckInternal(gpa, program, resolution, sink, null, null, true);
+    return typecheckInternal(gpa, gpa, program, resolution, sink, null, null, true);
 }
 
 pub const ContinuedTyping = struct {
@@ -252,7 +264,7 @@ pub fn typecheckWithPrefix(
         };
         for (@constCast(retained.seed.binding_owners)) |*owner| owner.* = mapping.id(DeclId, owner.*);
     }
-    const typing = try typecheckInternal(gpa, program, resolution, sink, null, &retained, prepare_completions);
+    const typing = try typecheckInternal(gpa, backing, program, resolution, sink, null, &retained, prepare_completions);
     return .{ .arena = arena, .typing = typing };
 }
 
@@ -531,6 +543,7 @@ fn freeRefusedDemand(gpa: std.mem.Allocator, demand: types_mod.RefusedDemand) vo
 
 fn typecheckInternal(
     gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     program: *const ExpandedProgram,
     resolution: *const Resolution,
     sink: *Sink,
@@ -594,13 +607,9 @@ fn typecheckInternal(
         const constant_taken = try gpa.alloc(bool, resolution.bindingCount());
         errdefer gpa.free(constant_taken);
 
-        const callable_default_sites = try gpa.alloc(?Checker.CallableDefaultSite, ast.exprCount());
-        errdefer gpa.free(callable_default_sites);
-        @memset(callable_default_sites, null);
-
-        const callable_defaults_checked = try gpa.alloc(bool, ast.exprCount());
-        errdefer gpa.free(callable_defaults_checked);
-        @memset(callable_defaults_checked, false);
+        const callable_default_state = try gpa.alloc(Checker.DefaultState, ast.exprCount());
+        errdefer gpa.free(callable_default_state);
+        @memset(callable_default_state, .unseen);
 
         const call_of = try gpa.alloc(u32, ast.exprCount());
         errdefer gpa.free(call_of);
@@ -682,6 +691,7 @@ fn typecheckInternal(
 
         break :made .{
             .gpa = gpa,
+            .scratch = scratch,
             .retained = retained,
             .representation_source_owners = types_mod.RepresentationSourceOwners.empty,
             .program = program,
@@ -706,8 +716,7 @@ fn typecheckInternal(
             .ring_said = ring_said,
             .constant_refused = constant_refused,
             .constant_taken = constant_taken,
-            .callable_default_sites = callable_default_sites,
-            .callable_defaults_checked = callable_defaults_checked,
+            .callable_default_state = callable_default_state,
             .call_of = call_of,
             .recovery_of = recovery_of,
             .defaults_folded = defaults_folded,
@@ -962,8 +971,8 @@ fn typecheckInternal(
     defer gpa.free(c.ring_said);
     defer gpa.free(c.constant_refused);
     defer gpa.free(c.constant_taken);
-    defer gpa.free(c.callable_default_sites);
-    defer gpa.free(c.callable_defaults_checked);
+    defer c.callable_default_sites.deinit(scratch);
+    defer gpa.free(c.callable_default_state);
     defer c.constant_ring.deinit(gpa);
     defer {
         for (c.constant_dependencies.items) |dependencies| gpa.free(dependencies.bindings);
@@ -1675,9 +1684,10 @@ fn typecheckInternal(
     try c.checkAnnotations();
 
     c.callable_defaults_ready = true;
-    for (c.callable_default_sites) |site| {
-        if (site) |default| try c.checkCallableDefault(default);
-    }
+    // Preserve expression order even when signature discovery visits a
+    // later declaration first. Only written defaults enter the queue.
+    std.mem.sort(Checker.CallableDefaultSite, c.callable_default_sites.items, {}, Checker.CallableDefaultSite.before);
+    for (c.callable_default_sites.items) |site| try c.checkCallableDefault(site);
 
     // A template is source and its signature can be checked before any
     // generated signature is read. Do that first so an invalid template
@@ -6135,6 +6145,7 @@ const BoundAdmissionBuilder = struct {
 };
 
 const Checker = struct {
+    const DefaultState = enum(u8) { unseen, queued, checked };
     const CallableDefaultSite = struct {
         module: ModuleId,
         owner: node.DeclId,
@@ -6143,9 +6154,14 @@ const Checker = struct {
         written: node.TypeRef,
         convention: node.Convention,
         ty: TypeId,
+
+        fn before(_: void, left: CallableDefaultSite, right: CallableDefaultSite) bool {
+            return left.expr.index() < right.expr.index();
+        }
     };
 
     gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     retained: ?*const RetainedTyping = null,
     program: *const ExpandedProgram,
     raw_accesses: RawAccesses,
@@ -6592,8 +6608,8 @@ const Checker = struct {
     constant_taken: []bool,
     /// Each structural callable default, checked once after constants have
     /// their declared types and initializers have been checked.
-    callable_default_sites: []?CallableDefaultSite,
-    callable_defaults_checked: []bool,
+    callable_default_sites: std.ArrayList(CallableDefaultSite) = .empty,
+    callable_default_state: []DefaultState,
     callable_defaults_ready: bool = false,
     checking_width_default: bool = false,
     /// Whether every constant's written type has been read. Before that a
@@ -10006,7 +10022,7 @@ const Checker = struct {
 
     fn noteCallableDefault(self: *Checker, site: CallableDefaultSite) std.mem.Allocator.Error!void {
         const at = site.expr.index();
-        if (self.callable_defaults_checked[at]) return;
+        if (self.callable_default_state[at] == .checked) return;
         if (self.callable_defaults_ready) return self.checkCallableDefault(site);
         const requests = self.folded.width_requests;
         _ = try self.worth(site.expr);
@@ -10018,7 +10034,10 @@ const Checker = struct {
             defer self.checking_width_default = previous;
             return self.checkCallableDefault(site);
         }
-        if (self.callable_default_sites[at] == null) self.callable_default_sites[at] = site;
+        if (self.callable_default_state[at] == .unseen) {
+            try self.callable_default_sites.append(self.scratch, site);
+            self.callable_default_state[at] = .queued;
+        }
     }
 
     /// The type a parameter of `d` holds a default of when its declared type
@@ -10079,8 +10098,8 @@ const Checker = struct {
 
     fn checkCallableDefault(self: *Checker, site: CallableDefaultSite) std.mem.Allocator.Error!void {
         const at = site.expr.index();
-        if (self.callable_defaults_checked[at]) return;
-        self.callable_defaults_checked[at] = true;
+        if (self.callable_default_state[at] == .checked) return;
+        self.callable_default_state[at] = .checked;
 
         const outer_module = self.current;
         const outer_generic = self.generic;
@@ -39651,7 +39670,7 @@ const Checker = struct {
             self.origins.deinit(gpa);
             self.frames.deinit(gpa);
             self.queue.deinit(gpa);
-            self.edges.deinit(gpa);
+            self.edges.deinit(self.checker.scratch);
             self.alternatives.deinit(gpa);
         }
 
@@ -39709,7 +39728,7 @@ const Checker = struct {
         }
 
         fn edge(self: *Reachability, from: u32, to: u32, weight: Weight) !void {
-            const entry = try self.edges.getOrPut(self.checker.gpa, .{ .from = from, .to = to });
+            const entry = try self.edges.getOrPut(self.checker.scratch, .{ .from = from, .to = to });
             entry.value_ptr.* = if (entry.found_existing) @max(entry.value_ptr.*, weight) else weight;
         }
 
@@ -39766,7 +39785,7 @@ const Checker = struct {
         /// Maximum paths are finite unless a reachable positive cycle can
         /// reach an output. Checked additions bound intermediate relaxations.
         fn unboundedFrom(self: *Reachability, source: u32, check_positive: ?bool) !bool {
-            const gpa = self.checker.gpa;
+            const gpa = self.checker.scratch;
             const no_path = std.math.minInt(i128);
             const distance = try gpa.alloc(i128, self.vertices);
             defer gpa.free(distance);
@@ -43788,7 +43807,7 @@ fn typecheckSeeded(gpa: std.mem.Allocator, ctx: struct {
     defer arena.deinit();
     var sink = Sink.init(arena.allocator());
     var seed: CheckSeed = undefined;
-    var typing = try typecheckInternal(gpa, &ctx.resolved.expanded, &ctx.resolved.resolution, &sink, &seed, null, false);
+    var typing = try typecheckInternal(gpa, gpa, &ctx.resolved.expanded, &ctx.resolved.resolution, &sink, &seed, null, false);
     typing.deinit(gpa);
     freeRetained(gpa, seed);
 }

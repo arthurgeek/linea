@@ -22,7 +22,7 @@ const resolve = @import("../sema/resolve.zig").resolve;
 const Resolution = @import("../sema/resolve.zig").Resolution;
 const ExpandedProgram = @import("../syntax/expanded_program.zig").ExpandedProgram;
 const Typing = @import("../sema/types.zig").Typing;
-const typecheck = @import("../sema/typecheck.zig").typecheck;
+const typecheckWithScratch = @import("../sema/typecheck.zig").typecheckWithScratch;
 const checkOwnership = @import("../ownership/check.zig").check;
 const DisposalPlan = @import("../ownership/cfg.zig").DisposalPlan;
 const node = @import("../syntax/node.zig");
@@ -3691,7 +3691,7 @@ fn checkProgramInternal(
     } else if (prepare_completions)
         try @import("../sema/typecheck.zig").typecheckForEditor(gpa, &expanded, &res, passes_sink)
     else
-        try typecheck(gpa, &expanded, &res, passes_sink);
+        try typecheckWithScratch(gpa, scratch, &expanded, &res, passes_sink);
     z_typecheck.end();
     errdefer if (type_arena) |*arena| arena.deinit() else typing.deinit(gpa);
     try expanded.collapseGeneratedDiagnostics(sink);
