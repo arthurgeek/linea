@@ -1444,7 +1444,9 @@ rules out roots that cannot reach any cycle in O(declarations + calls + distinct
 candidate edges) work and storage. Remaining roots use declaration-local
 exact-or-unknown dispatch frames and a sparse graph of parameter heights, retaining outer type heads
 across joins. Canonical implementation-key origins transfer those heights
-through unknown suppliers. A maximum-path analysis refuses unbounded reentry;
+through unknown suppliers. The check computes each supplier's parameter paths
+once per implementation and shares them across its queries. Each query owns
+its frames and height edges. A maximum-path analysis refuses unbounded reentry;
 finite closed specializations remain bounded. The three height queries share
 an index of outgoing edges. Each round visits only vertices whose distance
 improved, and a final improvement seeds a single traversal to mark the

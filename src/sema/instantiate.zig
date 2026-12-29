@@ -9003,27 +9003,7 @@ const RequestPatterns = struct {
     }
 };
 
-/// Pass-local template-origin queries. A returned view is consumed before the
-/// next query; no origin table is keyed by a function or the whole program.
-const ImplementationOriginCache = struct {
-    entries: std.AutoHashMapUnmanaged(types_mod.ImplementationId, types_mod.ImplementationParameters) = .empty,
-    builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
-
-    fn deinit(self: *ImplementationOriginCache, gpa: std.mem.Allocator) void {
-        var values = self.entries.valueIterator();
-        while (values.next()) |value| value.deinit(gpa);
-        self.entries.deinit(gpa);
-    }
-
-    fn get(self: *ImplementationOriginCache, gpa: std.mem.Allocator, pool: anytype, rows: []const types_mod.Implementation, id: types_mod.ImplementationId) !*const types_mod.ImplementationParameters {
-        const entry = try self.entries.getOrPut(gpa, id);
-        if (entry.found_existing) return entry.value_ptr;
-        errdefer _ = self.entries.remove(id);
-        entry.value_ptr.* = try types_mod.ImplementationParameters.init(gpa, pool, rows[id.index()]);
-        if (@import("builtin").is_test) self.builds += 1;
-        return entry.value_ptr;
-    }
-};
+const ImplementationOriginCache = types_mod.ImplementationOriginCache;
 
 /// Normalizes accepted syntax recipes, not types. An environment is an
 /// interned ordered argument pattern for one lexical parameter owner. Child

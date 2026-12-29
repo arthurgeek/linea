@@ -15298,11 +15298,14 @@ const Checker = struct {
     /// One index: the relation above followed by the row, filled once where
     /// the implementations are collected.
     fn enclosingRow(self: *const Checker, d: node.DeclId) ?types_mod.Implementation {
-        if (d == node.DeclId.none) return null;
-        if (d.index() >= self.impl_of_decl.len) return null;
+        const id = self.enclosingImplementation(d) orelse return null;
+        return self.implementations[id.index()];
+    }
+
+    fn enclosingImplementation(self: *const Checker, d: node.DeclId) ?types_mod.ImplementationId {
+        if (d == node.DeclId.none or d.index() >= self.impl_of_decl.len) return null;
         const row = self.impl_of_decl[d.index()];
-        if (row == impl_of_none) return null;
-        return self.implementations[row];
+        return if (row == impl_of_none) null else @enumFromInt(row);
     }
 
     /// The trait a signature is written in.
@@ -39201,6 +39204,10 @@ const Checker = struct {
         defer self.gpa.free(may_recur);
         const component = try self.recurrenceComponents(owner);
         defer self.gpa.free(component);
+        // A supplier's paths depend only on its declared implementation.
+        // Reuse them across growing calls, keeping each query's frame local.
+        var origins: types_mod.ImplementationOriginCache = .{};
+        defer origins.deinit(self.gpa);
 
         for (self.calls.items, 0..) |call, row| {
             const from = owner[call.at.index()];
@@ -39220,7 +39227,7 @@ const Checker = struct {
                 }
             }
             if (!grows) continue;
-            if (!try self.reaches(call, from, starts, calls, component)) continue;
+            if (!try self.reaches(call, from, starts, calls, component, &origins)) continue;
 
             const name = self.ast.tokenText(self.ast.declName(to));
             _ = if (row < written_calls) try self.report(
@@ -39582,7 +39589,7 @@ const Checker = struct {
         component: []const u32,
         frames: std.AutoHashMapUnmanaged(DeclId, Frame) = .empty,
         queue: std.ArrayList(DeclId) = .empty,
-        origins: std.AutoHashMapUnmanaged(DeclId, types_mod.ImplementationParameters) = .empty,
+        origins: *types_mod.ImplementationOriginCache,
         edges: std.AutoHashMapUnmanaged(Edge, Weight) = .empty,
         alternatives: std.AutoHashMapUnmanaged(AlternativeKey, u32) = .empty,
         vertices: u32 = 3,
@@ -39665,9 +39672,6 @@ const Checker = struct {
                 freeSlots(gpa, frame.own_slots);
                 freeSlots(gpa, frame.impl_slots);
             }
-            var origins = self.origins.valueIterator();
-            while (origins.next()) |origin| origin.deinit(gpa);
-            self.origins.deinit(gpa);
             self.frames.deinit(gpa);
             self.queue.deinit(gpa);
             self.edges.deinit(self.checker.scratch);
@@ -40000,15 +40004,9 @@ const Checker = struct {
 
         fn supplierArguments(self: *Reachability, member: DeclId, key: types_mod.CallImpl, frame: Frame, scan: *Scan) !void {
             const c = self.checker;
-            const over = c.headParametersOf(member);
-            if (over == .none) return;
-            const entry = try self.origins.getOrPut(c.gpa, over);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = .{ .origins = &.{} };
-                const implementation = c.builder.view().implementationOf(member) orelse return;
-                entry.value_ptr.* = try types_mod.ImplementationParameters.init(c.gpa, &c.builder, implementation);
-            }
-            const origins = entry.value_ptr;
+            if (frame.implementation.len == 0) return;
+            const implementation = c.enclosingImplementation(member) orelse return;
+            const origins = try self.origins.get(c.gpa, &c.builder, c.implementations, implementation);
             for (0..frame.implementation.len) |i| {
                 const to: SlotKey = .{ .declaration = member, .implementation = true, .index = @intCast(i) };
                 const origin = if (i < origins.origins.len) origins.origins[i] else null;
@@ -40239,8 +40237,9 @@ const Checker = struct {
         starts: []const u32,
         calls: []const ExprId,
         component: []const u32,
+        origins: *types_mod.ImplementationOriginCache,
     ) std.mem.Allocator.Error!bool {
-        var reachability: Reachability = .{ .checker = self, .root = root, .starts = starts, .calls = calls, .component = component };
+        var reachability: Reachability = .{ .checker = self, .root = root, .starts = starts, .calls = calls, .component = component, .origins = origins };
         defer reachability.deinit();
         return reachability.run(first);
     }

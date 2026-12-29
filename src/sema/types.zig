@@ -3704,6 +3704,28 @@ pub const Implementation = struct {
     }
 };
 
+/// Pass-local template-origin queries. A returned view is consumed before the
+/// next query; no origin table is keyed by a function or the whole program.
+pub const ImplementationOriginCache = struct {
+    entries: std.AutoHashMapUnmanaged(ImplementationId, ImplementationParameters) = .empty,
+    builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+    pub fn deinit(self: *ImplementationOriginCache, gpa: std.mem.Allocator) void {
+        var values = self.entries.valueIterator();
+        while (values.next()) |value| value.deinit(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    pub fn get(self: *ImplementationOriginCache, gpa: std.mem.Allocator, pool: anytype, rows: []const Implementation, id: ImplementationId) !*const ImplementationParameters {
+        const entry = try self.entries.getOrPut(gpa, id);
+        if (entry.found_existing) return entry.value_ptr;
+        errdefer _ = self.entries.remove(id);
+        entry.value_ptr.* = try ImplementationParameters.init(gpa, pool, rows[id.index()]);
+        if (@import("builtin").is_test) self.builds += 1;
+        return entry.value_ptr;
+    }
+};
+
 /// Each implementation binder has one injective position in its complete key.
 /// Admission and argument-height transfer read the same positions.
 pub const ImplementationParameters = struct {
