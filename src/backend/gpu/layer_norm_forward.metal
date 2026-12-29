@@ -15,6 +15,9 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
     uint base = row * count.width;
     bool eligible = true;
     float low = INFINITY, high = -INFINITY, sum = 0.0f;
+    // Expose independent loads and square products to the compiler.
+    // Keep each sum in column order, including a partial final group.
+    #pragma clang loop unroll_count(8)
     for (uint column = 0u; column < count.width; ++column) {
         uint word = _input[base + column];
         bool admitted = linea_norm_admitted(word, 0x2f800000u, 0x4f800000u);
@@ -31,6 +34,7 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
         float anchor = low <= 0.0f && high >= 0.0f ? 0.0f : edge;
         if (anchor != 0.0f) {
             sum = 0.0f;
+            #pragma clang loop unroll_count(8)
             for (uint column = 0u; column < count.width; ++column)
                 sum += as_type<float>(_input[base + column]) - anchor;
         }
@@ -41,6 +45,7 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
         // subnormal, even when the hardware flushes the term to zero.
         bool normal_squares = true;
         float variance_sum = 0.0f;
+        #pragma clang loop unroll_count(8)
         for (uint column = 0u; column < count.width; ++column) {
             float centered = (as_type<float>(_input[base + column]) - anchor) - mean;
             uint magnitude = as_type<uint>(centered) & 0x7fffffffu;
@@ -51,6 +56,7 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
         uint squared = as_type<uint>(variance_sum);
         if (!normal_squares) {
             squared = 0u;
+            #pragma clang loop unroll_count(8)
             for (uint column = 0u; column < count.width; ++column) {
                 float centered = (as_type<float>(_input[base + column]) - anchor) - mean;
                 uint bits = as_type<uint>(centered);
@@ -60,6 +66,7 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
         uint inverse_bits = linea_layer_inverse(linea_norm_ordered_divide(squared, count.width), 0u, count.scalar);
         right[row] = linea_f32_eq(inverse_bits, 0u) ? linea_layer_inverse(0u, 0u, count.scalar) : inverse_bits;
         float inverse = as_type<float>(inverse_bits);
+        #pragma clang loop unroll_count(8)
         for (uint column = 0u; column < count.width; ++column)
             _output[base + column] = as_type<uint>(((as_type<float>(_input[base + column]) - anchor) - mean) * inverse);
         return;
