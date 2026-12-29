@@ -239,9 +239,15 @@ struct GenerationSelection {
     temperature: Float64,
 }
 
+impl GenerationSelection {
+    fn extends(self: Self, short: Self) -> Bool {
+        self.count > short.count && self.prompt.view() == short.prompt.view() && self.seed == short.seed && self.top_k == short.top_k && self.top_p == short.top_p && self.temperature == short.temperature
+    }
+}
+
 // A rolling clock counts only draws after the first eviction. The original
 // prompt and requested count are needed to establish complete raw output.
-fn generation_count(file: Observation, contract: ObservationContract, rolling: Bool) -> Option[UInt64] {
+fn generation_selection(file: Observation, contract: ObservationContract, rolling: Bool) -> Option[GenerationSelection] {
     if file.log_sha256.view() != contract.inputs_sha256.view() {
         return .None
     }
@@ -282,7 +288,7 @@ fn generation_count(file: Observation, contract: ObservationContract, rolling: B
     } else if selection.count > fill || selection.count != contract.units {
         return .None
     }
-    .Some(selection.count)
+    .Some(selection)
 }
 
 // An independent score is a single mean in nats. Native provenance
@@ -342,7 +348,8 @@ fn compare_outputs(files: ComparedArtifacts, contract: ObservationContract, meas
         let csv = contract.implementation.view() == "low_level" && measurement.starts_with("backend,")
         match read files.inputs {
             Some(file) => {
-                if generation_count(file, contract, rolling) != .Some(result.length()) {
+                defer let selection = generation_selection(file, contract, rolling)?
+                if selection.count != result.length() {
                     return .None
                 }
             },

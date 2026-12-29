@@ -78,7 +78,11 @@ execution environment. A schema-2 panel records the following fields.
   complete updates of 16,384 targets each. Use the same unit for all
   three implementations in a workload.
   Training, sampled validation, both generation modes and end-to-end work
-  require strictly more sustained units. For full validation, retain a
+  require strictly more sustained units. Sampled validation extends the
+  same window stream with the same seed and span. Generation keeps the
+  prompt, seed, top-k, top-p and temperature fixed. The longer reference
+  must begin with the entire short output, including the untimed prefix
+  and first eviction for rolling generation. For full validation, retain a
   separate, fixed-size replay of the complete corpus with the same target
   count and selection digest. This checks another complete pass. Retain
   independent stability observations for the sustained run.

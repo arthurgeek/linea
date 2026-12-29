@@ -163,8 +163,11 @@ struct PhaseInputs {
 
 // A sustained trial can extend the input set while retaining the same
 // initial weights. Within each phase every implementation must agree.
+@derive(Release)
 struct PanelEvidence {
     short: Option[Workload],
+    short_generation: Option[GenerationSelection],
+    short_validation: Option[ValidationSelection],
     short_inputs: Option[PhaseInputs],
     sustained_inputs: Option[PhaseInputs],
     torch_build: Option[hash.DigestWords],
@@ -172,7 +175,7 @@ struct PanelEvidence {
 
 impl PanelEvidence {
     fn empty() -> Self {
-        .{ short = .None, short_inputs = .None, sustained_inputs = .None, torch_build = .None }
+        .{ short = .None, short_generation = .None, short_validation = .None, short_inputs = .None, sustained_inputs = .None, torch_build = .None }
     }
 }
 
@@ -224,10 +227,15 @@ fn validation_region_matches(selection: ValidationSelection, validation: mem.Sli
     selection.sample_seed.is_some() || selection.targets == validation.length() - 1
 }
 
+// A longer sample draws more windows from the same deterministic stream.
+fn same_validation_stream(short: ValidationSelection, longer: ValidationSelection) -> Bool {
+    short.span == longer.span && short.sample_seed == longer.sample_seed && short.source == longer.source
+}
+
 // Within a phase every observation must match the same selection and
 // Strict reference. Verify that reference against the original files once
 // per phase, outside the measured intervals.
-fn evaluation_inputs_match(inputs: EvaluationInputs, contract: ObservationContract, reference: Observation) -> Bool {
+fn evaluation_inputs_match(inputs: EvaluationInputs, contract: ObservationContract, reference: Observation, inout evidence: PanelEvidence) -> Bool {
     if inputs.corpus.log_sha256.view() != contract.data_sha256.view() || inputs.checkpoint.log_sha256.view() != contract.weights_sha256.view() {
         return false
     }
@@ -275,7 +283,52 @@ fn evaluation_inputs_match(inputs: EvaluationInputs, contract: ObservationContra
     if model.digest != dataset.digest {
         return false
     }
-    validation_region_matches(score.validation, dataset.validation())
+    if !validation_region_matches(score.validation, dataset.validation()) {
+        return false
+    }
+    let selection = copy(score.validation)
+    match read evidence.short_validation {
+        Some(short) => return same_validation_stream(short, selection),
+        None => (),
+    }
+    evidence.short_validation = .Some(selection)
+    true
+}
+
+// The count is the only generation setting that may change. The first
+// eviction and all draws before it belong to the prefix for rolling runs.
+fn generation_extends(short: GenerationSelection, longer: GenerationSelection, reference: mem.Slice[UInt8], expected: ComparedReference) -> Option[()] {
+    if !longer.extends(short) || reference.length() != longer.count {
+        return .None
+    }
+    let prefix = reference.subspan(0, short.count)?
+    let digest = hash.sha256(prefix)?
+    defer let encoded = fmt.render_owned("{text.hex_encoded(digest.as_slice())}") else |_| {
+        return .None
+    }
+    if compared_reference(encoded.view(), short.count)? != expected {
+        return .None
+    }
+    .Some(())
+}
+
+fn check_generation(contract: ObservationContract, files: ComparedArtifacts, inout evidence: PanelEvidence) -> Option[()] {
+    let rolling = contract.workload.view() == "generation_rolling"
+    defer let selection = match read files.inputs {
+        Some(file) => generation_selection(file, contract, rolling)?,
+        None => return .None,
+    }
+    match read evidence.short_generation {
+        Some(short) => {
+            let expected = copy(evidence.short_inputs)?.comparison?
+            defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+            defer let reference = checked_log(files.reference, &seen)?
+            return generation_extends(short, selection, reference.as_slice(), expected)
+        },
+        None => (),
+    }
+    mem.replace(&evidence.short_generation, .Some(selection)).release()
+    .Some(())
 }
 
 fn verified_workload(panel: ProductionPanel, input: ReferenceInput, expected: Str, protocol: Str, units: UInt64, inout seen: mem.Vec[hash.DigestWords], inout evidence: PanelEvidence) -> Option[UInt64] {
@@ -303,13 +356,16 @@ fn verified_workload(panel: ProductionPanel, input: ReferenceInput, expected: St
     } else {
         evidence.short_inputs.is_none()
     }
-    if first && panel.evaluation_inputs.is_some() {
-        match read panel.evaluation_inputs {
-            Some(inputs) => match read proof.artifacts {
-                Some(files) => if !evaluation_inputs_match(inputs, proof.contract, files.reference) {
+    let generation = contract.workload.view() == "generation_cached" || contract.workload.view() == "generation_rolling"
+    if first && (generation || panel.evaluation_inputs.is_some()) {
+        match read proof.artifacts {
+            Some(files) => match read panel.evaluation_inputs {
+                Some(inputs) => if !evaluation_inputs_match(inputs, proof.contract, files.reference, &evidence) {
                     return .None
                 },
-                None => return .None,
+                None => {
+                    let _ = check_generation(proof.contract, files, &evidence)?
+                },
             },
             None => return .None,
         }
@@ -505,7 +561,7 @@ fn production_ratios(panel: ProductionPanel) -> Option[(Ratios, Ratios)] {
         return .None
     }
     defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
-    var training = PanelEvidence.empty()
+    defer var training = PanelEvidence.empty()
     defer var torch: mem.Vec[Float64] = mem.Vec.new()
     defer var low: mem.Vec[Float64] = mem.Vec.new()
     let first = panel.trials[0].linea_first
@@ -596,6 +652,26 @@ test "evaluation evidence binds the token order and the full validation extent" 
     testing.assert(!validation_region_matches(selection, changed.as_slice()), "different validation region accepted")
 }
 
+test "a longer validation sample keeps the original stream" {
+    let region = [UInt32(1), 2, 3, 4, 5, 6]
+    let short: ValidationSelection = .{
+        span = 4,
+        windows = 1,
+        targets = 4,
+        sample_seed = .Some(17),
+        source = nn.token_identity(region.as_slice()).unwrap(),
+    }
+    var longer = copy(short)
+    longer.windows = 2
+    longer.targets = 8
+    testing.assert(same_validation_stream(short, longer), "extended validation sample rejected")?
+    longer.sample_seed = .Some(21)
+    testing.assert(!same_validation_stream(short, longer), "changed validation seed accepted")?
+    longer.sample_seed = .Some(17)
+    longer.span = 2
+    testing.assert(!same_validation_stream(short, longer), "changed validation span accepted")
+}
+
 test "production evaluation requires retained outputs and a common oracle" {
     let raw = r#"{"schema_version":1,"measurement_sha256":"measurement","contract":{"implementation":"linea","identity":"example","protocol":"plan","architecture":{"vocabulary":65,"context":256,"depth":6,"width":384,"heads":6,"feed":1536,"tied":true},"batch":{"physical":8,"effective":64},"data_sha256":"data","workload":"evaluation_full","backend":"CPU","workers":8,"numerics":"accelerated","matrix_arithmetic":"accelerated","weights_sha256":"weights","inputs_sha256":"selection","units":300,"elapsed_ns":100},"reference_sha256":"expected","result_sha256":"actual","compared_values":1,"mismatches":0}"#
     defer var proof = json.decode[WorkloadProof](raw).unwrap()
@@ -603,7 +679,7 @@ test "production evaluation requires retained outputs and a common oracle" {
     let files = r#"{"reference":{"log":"oracle","log_sha256":"expected"},"result":{"log":"score","log_sha256":"actual"}}"#
     mem.replace(&proof.artifacts, .Some(json.decode[ComparedArtifacts](files).unwrap())).release()
     let reference = qualified_workload_reference(proof).unwrap()
-    var panel = PanelEvidence.empty()
+    defer var panel = PanelEvidence.empty()
     testing.assert(check_inputs(&panel, "weights", "selection", false, comparison: .Some(reference)).is_some(), "refused the initial comparison")?
     mem.replace(&proof.reference_sha256, "other".to_owned().unwrap()).release()
     let other = qualified_workload_reference(proof).unwrap()
@@ -614,8 +690,35 @@ test "production evaluation requires retained outputs and a common oracle" {
     testing.assert(check_inputs(&panel, "weights", "selection", false, comparison: .Some(different)).is_none(), "accepted another count")
 }
 
+test "sustained generation extends the same prompt and complete output" {
+    let raw = r#"{"prompt":"ABC","count":4,"seed":42,"top_k":65,"top_p":1.0,"temperature":0.8}"#
+    defer let short = json.decode[GenerationSelection](raw).unwrap()
+    defer var longer = json.decode[GenerationSelection](raw).unwrap()
+    longer.count = 8
+    let digest = hash.sha256("abcd".as_bytes()).unwrap()
+    defer let encoded = fmt.render_owned("{text.hex_encoded(digest.as_slice())}").unwrap()
+    let expected = compared_reference(encoded.view(), short.count).unwrap()
+    testing.assert(generation_extends(short, longer, "abcdefgh".as_bytes(), expected).is_some(), "extended output refused")?
+    testing.assert(generation_extends(short, longer, "axcdefgh".as_bytes(), expected).is_none(), "different prefix accepted")?
+    testing.assert(generation_extends(short, longer, "abcdefg".as_bytes(), expected).is_none(), "truncated output accepted")?
+    longer.seed = 43
+    testing.assert(!longer.extends(short), "different seed accepted")?
+    longer.seed = 42
+    longer.top_k = 17
+    testing.assert(!longer.extends(short), "different top-k accepted")?
+    longer.top_k = 65
+    longer.top_p = 0.9
+    testing.assert(!longer.extends(short), "different top-p accepted")?
+    longer.top_p = 1.0
+    longer.temperature = 1.0
+    testing.assert(!longer.extends(short), "different temperature accepted")?
+    longer.temperature = 0.8
+    mem.replace(&longer.prompt, "DEF".to_owned().unwrap()).release()
+    testing.assert(!longer.extends(short), "different prompt accepted")
+}
+
 test "production generation requires a common complete output within each phase" {
-    var evidence = PanelEvidence.empty()
+    defer var evidence = PanelEvidence.empty()
     let first: ComparedReference = .{ reference = hash.DigestWords.from_digest(hash.sha256("continuation".as_bytes()).unwrap()), values = 500 }
     let other: ComparedReference = .{ reference = hash.DigestWords.from_digest(hash.sha256("different".as_bytes()).unwrap()), values = 500 }
     testing.assert(check_inputs(&evidence, "weights", "prompt", false, comparison: .Some(copy(first))).is_some(), "short generation rejected")?
@@ -628,7 +731,7 @@ test "production generation requires a common complete output within each phase"
 }
 
 test "production training pins the PyTorch version and model across the panel" {
-    var evidence = PanelEvidence.empty()
+    defer var evidence = PanelEvidence.empty()
     defer let proof = example_evidence("torch")
     testing.assert(check_torch_build(&evidence, proof.torch_version, proof.model_git_blob).is_some(), "initial PyTorch build rejected")?
     testing.assert(check_torch_build(&evidence, proof.torch_version, proof.model_git_blob).is_some(), "repeated PyTorch build rejected")?

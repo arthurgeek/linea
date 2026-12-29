@@ -395,7 +395,7 @@ test "PyTorch workload clocks bind the independent build and preserve legacy ins
     defer old_version.release()
     defer old_blob.release()
     testing.assert(old_version.is_none() && old_blob.is_none(), "legacy clock invented provenance")?
-    var panel = PanelEvidence.empty()
+    defer var panel = PanelEvidence.empty()
     testing.assert(check_torch_build(&panel, old_version, old_blob).is_none(), "legacy clock qualified")?
     defer let measured = fmt.render_owned("{{\"contract\":{raw},\"torch\":\"2.15\",\"model_git_blob\":\"0123456789abcdef0123456789abcdef01234567\"}}").unwrap()
     let (version, blob) = measurement_build(measured.view(), contract).unwrap()
