@@ -140,6 +140,14 @@ a `panels` array of file records with `log` and `log_sha256`, each naming
 one complete schema-2 production panel. Every panel is checked against
 both references, with the same short and sustained limits as `--production`.
 
+Use one MiniGPT executable and execution environment per backend. The
+matrix checks the PyTorch version and model Git blob from the original
+measurements on that backend. It also pins each direct executable across
+its workload family. Training and end-to-end share one control, full and
+sampled evaluation share another, and both generation modes share a third.
+Use the same corpus for each profile across all backends. Different
+backends can have independent builds.
+
 The required profiles are characters at physical batch 8 and 32 and
 bytes at physical batch 8, all with effective batch 64. Each profile
 requires all six workloads on CPU, Metal and Vulkan, for 54 cells.

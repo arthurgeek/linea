@@ -165,7 +165,7 @@ fn assemble(sink request: PanelPaths) -> Option[ProductionPanel] {
         sustained,
     }
     // Retain an honest over-budget panel so the matrix can report it.
-    let _ = production_ratios(panel)?
+    let _ = verify_panel(panel)?
     .Some(panel)
 }
 

@@ -533,7 +533,13 @@ fn valid_exposure(workload: Str, short: UInt64, sustained: UInt64) -> Bool {
     sustained > short
 }
 
-fn production_ratios(panel: ProductionPanel) -> Option[(Ratios, Ratios)] {
+struct VerifiedPanel {
+    short: Ratios,
+    sustained: Ratios,
+    torch_build: hash.DigestWords,
+}
+
+fn verify_panel(panel: ProductionPanel) -> Option[VerifiedPanel] {
     let count = panel.trials.length()
     if panel.schema_version != 2 || count < 5 || count > 64 || !production_workload(panel.workload.view()) || !production_geometry(panel.architecture, panel.batch) {
         return .None
@@ -583,7 +589,7 @@ fn production_ratios(panel: ProductionPanel) -> Option[(Ratios, Ratios)] {
     if panel.workload.view() == "evaluation_full" && training.short_inputs != training.sustained_inputs {
         return .None
     }
-    .Some((median, long))
+    .Some(.{ short = median, sustained = long, torch_build = copy(training.torch_build)? })
 }
 
 fn qualify_production(encoded: Str) -> UInt8 {
@@ -592,12 +598,12 @@ fn qualify_production(encoded: Str) -> UInt8 {
         io.eprintln("invalid production comparison manifest")
         return 1
     }
-    let (short, long) = production_ratios(panel) else {
+    let verified = verify_panel(panel) else {
         io.eprintln("invalid V9 workload, timing order, execution identity or log evidence")
         return 1
     }
-    print_ratios(short, long)
-    if !short.within_budget() || !long.within_budget() {
+    print_ratios(verified.short, verified.sustained)
+    if !verified.short.within_budget() || !verified.sustained.within_budget() {
         io.eprintln("workload exceeds the 1.50 PyTorch or 1.05 low-level Linea limit")
         return 1
     }

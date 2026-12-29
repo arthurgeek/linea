@@ -68,6 +68,58 @@ fn report_slot(slot: UInt64, status: Str) {
     io.println("{profile} {backend} {workload} {status}").unwrap()
 }
 
+// The direct controls are separate executables. End-to-end uses the same
+// training binary as the interval measurement, with a different clock.
+fn control_index(workload: Str) -> UInt64 {
+    if workload == "training" || workload == "end_to_end" {
+        return 0
+    }
+    if workload == "evaluation_full" || workload == "evaluation_sampled" {
+        return 1
+    }
+    2
+}
+
+@(copyable, derive(Release, Equatable))
+struct BackendBuild {
+    linea: hash.DigestWords,
+    torch: hash.DigestWords,
+}
+
+struct MatrixEvidence {
+    builds: [Option[BackendBuild]; matrix_backends.length()],
+    controls: [Option[hash.DigestWords]; matrix_backends.length() * 3],
+    corpora: [Option[hash.DigestWords]; matrix_profiles.length()],
+}
+
+impl MatrixEvidence {
+    fn empty() -> Self {
+        .{ builds = mem.filled(.None), controls = mem.filled(.None), corpora = mem.filled(.None) }
+    }
+
+    fn matches(inout self: Self, slot: UInt64, linea: Str, low_level: Str, torch: hash.DigestWords, data: Str) -> Option[()] {
+        let device = (slot / matrix_workloads.length()) % matrix_backends.length()
+        let profile = slot / (matrix_workloads.length() * matrix_backends.length())
+        let control = device * 3 + control_index(matrix_workloads[slot % matrix_workloads.length()])
+        let build: BackendBuild = .{ linea = hash.DigestWords.from_digest(hash.sha256(linea.as_bytes())?), torch = copy(torch) }
+        let direct = hash.DigestWords.from_digest(hash.sha256(low_level.as_bytes())?)
+        let corpus = hash.DigestWords.from_digest(hash.sha256(data.as_bytes())?)
+        if self.builds[device].is_some() && self.builds[device] != .Some(copy(build)) {
+            return .None
+        }
+        if self.controls[control].is_some() && self.controls[control] != .Some(copy(direct)) {
+            return .None
+        }
+        if self.corpora[profile].is_some() && self.corpora[profile] != .Some(copy(corpus)) {
+            return .None
+        }
+        self.builds[device] = .Some(build)
+        self.controls[control] = .Some(direct)
+        self.corpora[profile] = .Some(corpus)
+        .Some(())
+    }
+}
+
 fn qualify_matrix(encoded: Str) -> UInt8 {
     defer let matrix = json.decode[MatrixManifest](encoded) else |error| {
         error.release()
@@ -80,6 +132,7 @@ fn qualify_matrix(encoded: Str) -> UInt8 {
     }
     defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
     var present: [Bool; supported_panels] = mem.filled(false)
+    var evidence = MatrixEvidence.empty()
     var passed = UInt64(0)
     var failed = false
     for record in matrix.panels.as_slice() {
@@ -104,12 +157,17 @@ fn qualify_matrix(encoded: Str) -> UInt8 {
             return 1
         }
         present[slot] = true
-        let (short, long) = production_ratios(panel) else {
+        let verified = verify_panel(panel) else {
             report_slot(slot, "invalid evidence")
             failed = true
             continue
         }
-        let acceptable = short.within_budget() && long.within_budget()
+        if (&evidence.matches(slot, panel.linea_identity.view(), panel.low_level_identity.view(), verified.torch_build, panel.data_sha256.view())).is_none() {
+            report_slot(slot, "inconsistent build or corpus")
+            failed = true
+            continue
+        }
+        let acceptable = verified.short.within_budget() && verified.sustained.within_budget()
         report_slot(
             slot,
             if acceptable {
@@ -118,7 +176,7 @@ fn qualify_matrix(encoded: Str) -> UInt8 {
                 "over budget"
             },
         )
-        print_ratios(short, long)
+        print_ratios(verified.short, verified.sustained)
         if acceptable {
             if slot < required_panels {
                 passed += 1
@@ -161,4 +219,33 @@ test "each V9 architecture, backend and workload has a distinct matrix slot" {
         testing.assert(present, "matrix slot skipped")?
     }
     .Ok(())
+}
+
+test "matrix evidence binds builds to backends, direct controls to workload families and corpora to profiles" {
+    let geometry = decoder_archive.DecoderGeometry.v9(vocabulary: .Characters)
+    let batch = nn.BatchGeometry.new(8, 64).unwrap()
+    let training = matrix_slot(geometry, batch, "CPU", "training").unwrap()
+    let process = matrix_slot(geometry, batch, "CPU", "end_to_end").unwrap()
+    let full = matrix_slot(geometry, batch, "CPU", "evaluation_full").unwrap()
+    let sampled = matrix_slot(geometry, batch, "CPU", "evaluation_sampled").unwrap()
+    let cached = matrix_slot(geometry, batch, "CPU", "generation_cached").unwrap()
+    let rolling = matrix_slot(geometry, batch, "CPU", "generation_rolling").unwrap()
+    let metal = matrix_slot(geometry, batch, "Metal", "training").unwrap()
+    let wider = matrix_slot(geometry, nn.BatchGeometry.new(32, 64).unwrap(), "CPU", "training").unwrap()
+    let torch = hash.DigestWords.from_digest(hash.sha256("torch".as_bytes()).unwrap())
+    let other = hash.DigestWords.from_digest(hash.sha256("other".as_bytes()).unwrap())
+    var evidence = MatrixEvidence.empty()
+    testing.assert((&evidence.matches(training, "app", "train", torch, "data")).is_some(), "initial build refused")?
+    testing.assert((&evidence.matches(process, "app", "other", torch, "data")).is_none(), "changed training control accepted")?
+    testing.assert((&evidence.matches(process, "app", "train", torch, "data")).is_some(), "shared training control refused")?
+    testing.assert((&evidence.matches(full, "other", "score", torch, "data")).is_none(), "changed application accepted")?
+    testing.assert((&evidence.matches(full, "app", "score", other, "data")).is_none(), "changed reference build accepted")?
+    testing.assert((&evidence.matches(full, "app", "score", torch, "data")).is_some(), "evaluation control refused")?
+    testing.assert((&evidence.matches(sampled, "app", "other", torch, "data")).is_none(), "changed scoring control accepted")?
+    testing.assert((&evidence.matches(cached, "app", "generate", torch, "data")).is_some(), "generation control refused")?
+    testing.assert((&evidence.matches(rolling, "app", "other", torch, "data")).is_none(), "changed generation control accepted")?
+    testing.assert((&evidence.matches(metal, "metal", "metal-train", other, "other")).is_none(), "changed corpus accepted")?
+    testing.assert((&evidence.matches(metal, "metal", "metal-train", other, "data")).is_some(), "independent backend refused")?
+    testing.assert((&evidence.matches(wider, "other", "train", torch, "data")).is_none(), "changed build across profiles accepted")?
+    testing.assert((&evidence.matches(wider, "app", "train", torch, "data")).is_some(), "shared build across profiles refused")
 }
