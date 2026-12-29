@@ -106,6 +106,7 @@ fn exercise(port: UInt16, amount: UInt64) -> Bool {
     let origin = http.Origin.parse(address.view()).unwrap()
     defer var client = http.Client.new()
     let meter: SharedMeterContract = http.Contract.contract()
+    defer http.Contract.release_contract(meter)
     meter.visit.send(&client, origin, amount, max_bytes: 64).unwrap() == 10
 }
 
@@ -144,6 +145,7 @@ fn network() -> Bool {
 
 fn main() -> UInt8 {
     let client: MeterContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     defer let target = client.next.target((UInt64(2), Option.Some(UInt64(3)))).unwrap()
     defer var router = http.stateful_router[Counter, MeterStatefulApi[Counting]]().unwrap()
     var counter = Counter { total = 1 }

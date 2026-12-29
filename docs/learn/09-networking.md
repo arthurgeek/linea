@@ -2226,6 +2226,7 @@ through the router and checks the result.
 ```linea
 test "the typed client targets the same query as the router" {
     let api: StorageContract = http.Contract.contract()
+    defer http.Contract.release_contract(api)
     defer let target = api.required.target(UInt64(4097)).unwrap()
     testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
     defer let spec = document().unwrap()

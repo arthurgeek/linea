@@ -22,6 +22,7 @@ trait WrongStatus {
 
 fn main() -> UInt8 {
     let invalid: WrongStatusContract = http.Contract.contract()
+    defer http.Contract.release_contract(invalid)
     let _ = borrow invalid
     0
 }

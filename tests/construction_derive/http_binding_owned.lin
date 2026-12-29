@@ -24,6 +24,7 @@ impl Inventory for Store {
 
 fn main() -> UInt8 {
     let client: InventoryContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     var text = String.new()
     &text.append("hello").unwrap()
     var tags: Vec[UInt64, mem.SystemAllocator] = Vec.new()

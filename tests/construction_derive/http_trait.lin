@@ -121,6 +121,7 @@ impl ArtifactCatalog for Catalog {
 
 fn make_router() -> Result[http.Router[()], http.RouteError] {
     let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer var router = server.router()?
     &router.route_raw(
         "GET /malformed",
@@ -149,6 +150,7 @@ fn ask(port: UInt16) -> Bool {
     let origin = http.Origin.parse(base.view()).unwrap()
     defer var client = http.Client.new()
     let service: ArtifactCatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(service)
     defer let checksum = service.checksum.send(&client, origin, "a", max_bytes: 128).unwrap()
     if checksum.view() != "abc" {
         return false
@@ -175,19 +177,19 @@ fn ask(port: UInt16) -> Bool {
     if !match read answer { Ok(_) => false, Err(missing) => missing.reason == 7 } {
         return false
     }
-    let broken = http.bind_empty[Result[UInt64, InvalidArtifact]]("/malformed")
+    defer let broken = http.bind_empty[Result[UInt64, InvalidArtifact]]("/malformed")
     defer let malformed_json = broken.send(&client, origin, (), max_bytes: 128)
     if !match read malformed_json { Err(Response(_)) => true, _ => false } {
         return false
     }
     // A peer with an incompatible input type sends a malformed path value.
     // The router answers the same status before it calls the application.
-    let malformed = http.bind_get[Str, Result[UInt64, InvalidArtifact]](r"/browse/{id}")
+    defer let malformed = http.bind_get[Str, Result[UInt64, InvalidArtifact]](r"/browse/{id}")
     defer let refused = malformed.send(&client, origin, "bad", max_bytes: 128)
     if !match read refused { Err(Status(status)) => status == .BadRequest, _ => false } {
         return false
     }
-    let wrong = http.bind_empty[UInt64]("/wrong-success")
+    defer let wrong = http.bind_empty[UInt64]("/wrong-success")
     defer let refusal = wrong.send(&client, origin, (), max_bytes: 128)
     match read refusal {
         Err(Transport(problem)) => match read problem { MalformedResponse => true, _ => false },
@@ -275,6 +277,7 @@ fn main() -> UInt8 {
         return 26
     }
     let service: ArtifactCatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(service)
     if service.remove.descriptor().unwrap().success().as_status() != .NoContent {
         return 27
     }
@@ -306,6 +309,7 @@ fn main() -> UInt8 {
         return 8
     }
     let server: ArtifactCatalogApi[Catalog] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
     // The request fits but materializing its body exceeds the exchange arena.

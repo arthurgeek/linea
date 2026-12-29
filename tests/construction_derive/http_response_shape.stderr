@@ -6,7 +6,7 @@ error[T-Bound]: `O.Body` requires `PermitsStatus[[UInt8; 200]]`, and `http.Empty
 14   |     fn empty() -> http.NoContent
      |        ----- the code was generated for this field
     ::: std/http/api.lin
-1581 |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+1705 |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
      |                                                   ----------------------------------------- generated from this template code for `WrongStatus.empty`
     ::: std/http/response_contract.lin
 84   | pub fn declared_response_status[O: ResponseShape, Code](value: SuccessCode) -> SuccessCode where O.Body: PermitsStatus[C ...
@@ -19,7 +19,7 @@ error[T-Bound]: `O.Body` requires `PermitsStatus[[UInt8; 204]]`, and `http.Entit
 17   |     fn value() -> UInt64
      |        ----- the code was generated for this field
     ::: std/http/api.lin
-1581 |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
+1705 |                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
      |                                                   ----------------------------------------- generated from this template code for `WrongStatus.value`
     ::: std/http/response_contract.lin
 84   | pub fn declared_response_status[O: ResponseShape, Code](value: SuccessCode) -> SuccessCode where O.Body: PermitsStatus[C ...
@@ -32,7 +32,7 @@ error[T-Bound]: `O.Layers` requires `ValidResponseLayers`, and `http.FailureResp
 20   |     fn nested() -> Result[Result[UInt64, Refused], Refused]
      |        ------ the code was generated for this field
     ::: std/http/api.lin
-1555 |             |method| {
+1679 |             |method| {
      |                      - generated from this template code for `WrongStatus.nested`
     ::: std/http/response_contract.lin
 80   | pub fn require_response_shape[O: ResponseShape]() where O.Layers: ValidResponseLayers {

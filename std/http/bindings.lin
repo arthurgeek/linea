@@ -1,5 +1,7 @@
+import std.fs
 import std.json as json_format
 import std.mem
+import std.testing
 
 /// Bind a method parameter to a named query value.
 @annotation(parameter)
@@ -40,16 +42,43 @@ pub fn bind_parameters[I, O: ResponseStatus](
     reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
     build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
 ) -> ClientMethod[I, O] where carries(path, lookup, reverse, build) {
+    var table = BindingTable.new()
+    let checked = snapshot_bindings[O](verb, path, status, lookup, count, protected, &table)
+    let kept: Option[BindingTable] = if count > 8 && checked.is_ok() {
+        .Some(table)
+    } else {
+        table.release()
+        .None
+    }
+    .{ table = kept, checked, reverse = copy(reverse), build = copy(build) }
+}
+
+fn snapshot_bindings[O: ResponseStatus](
+    verb: Method,
+    path: Str,
+    status: Option[SuccessCode],
+    lookup: BindingProjection,
+    count: UInt64,
+    protected: Bool,
+    inout table: BindingTable,
+) -> Result[OperationInfo, RouteError] where carries(.Ok: path, lookup), retains(table: table) {
     var inputs: [ParameterBinding; 8] = mem.filled(entity())
-    let projected = if count <= inputs.length() {
+    if count <= inputs.length() {
         for index in UInt64(0)..count {
             inputs[index] = lookup(index, path)
         }
-        Option.None
-    } else {
-        Option.Some(copy(lookup))
+        return checked_operation[O, 8](verb, path, status, inputs, length: .Some(count), protected: protected)
     }
-    .{ checked = checked_operation[O, 8](verb, path, status, inputs, length: .Some(count), protected: protected, projection: projected), reverse = copy(reverse), build = copy(build) }
+    &table.reserve(count)?
+    for index in UInt64(0)..count {
+        &table.append(lookup(index, path))?
+    }
+    var header = operation_info[O](verb, path, status, inputs, count, protected)?
+    var candidate = copy(header)
+    candidate.wide = .Some(table.view())
+    let checked = validate_operation(candidate)?
+    header.body = copy(checked.body)
+    .Ok(header)
 }
 
 // Preserve the two-argument GET shorthand. An explicitly bound query
@@ -317,20 +346,20 @@ default impl[T: json_format.Encode + EntityMedia] EntityEncoder for T {
     }
 }
 
-pub fn read_entity[T: EntityDecoder + EntityMedia](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
+pub fn read_entity[T: EntityDecoder + EntityMedia](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], media: Option[Str] = .None) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
     body.check_admission()?
-    if !has_media(request.headers(), T.entity_content_type()) {
+    let expected = copy(media).unwrap_or(T.entity_content_type())
+    if !has_media(request.headers(), expected) {
         return .Err(error(request, .UnsupportedMediaType, "expected the declared entity Content-Type"))
     }
     T.decode_entity(request, &body)
 }
 
-pub fn write_entity[T: EntityEncoder + EntityMedia](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
+pub fn write_entity[T: EntityEncoder + EntityMedia](inout request: ClientRequest[mem.SystemAllocator], value: T, media: Option[Str] = .None) -> Result[(), ClientError] where carries() {
     value.encode_entity(&request)?
-    let media = request.header("Content-Type") else {
-        return .Err(.InvalidRequest)
-    }
-    if !matches_media(media, T.entity_content_type()) {
+    let expected = copy(media).unwrap_or(T.entity_content_type())
+    let fields = Headers { stored = request.head.view(), fields = request.header_fields.as_slice(), index = 0 }
+    if !has_media(fields, expected) {
         return .Err(.InvalidRequest)
     }
     .Ok(())
@@ -344,15 +373,17 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
     sink authorize: Option[BearerCheck],
     sink decode: fn(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator], cookies: borrow BoundCookies, info: OperationInfo) -> Result[I, Error[mem.SystemAllocator]] where carries(.Ok: request, cookies), carries(.Err: request),
     sink invoke: fn(inout state: S, input: I) -> O where carries(input),
-) -> Result[(), RouteError] where carries(), retains(router: router, method, decode, invoke, authorize) {
+) -> Result[(), RouteError] where carries(), retains(router: router, decode, invoke, authorize) {
     let info = method.descriptor()?
     if info.protected && authorize.is_none() {
         return .Err(.InvalidPattern)
     }
     defer let pattern = operation_pattern(info)?
-    &router.route_raw(
+    let transport = info.snapshot()?
+    &router.route_owned(
         pattern.view(),
-        [sink info, sink decode, sink invoke, sink authorize] |inout state, request, inout body| {
+        [sink transport, sink decode, sink invoke, sink authorize] |inout state, request, inout body| {
+            let info = transport.view()
             if info.protected {
                 require_bearer(request, copy(authorize).unwrap())?
             }
@@ -361,8 +392,11 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
             defer let output = invoke(&state, input)
             let success = info.success.as_status()
             var response = output.respond(request, success)?
-            if response.status() == success && info.response_media.is_some() && !response.headers.matches_entity(copy(info.response_media).unwrap()) {
-                return .Err(Error.new(.InternalServerError))
+            let actual = response.status()
+            if actual.code() >= 200 && actual.code() < 300 {
+                if actual != success || (info.response_media.is_some() && !response.headers.matches_entity(copy(info.response_media).unwrap())) {
+                    return .Err(Error.new(.InternalServerError))
+                }
             }
             if info.protected && response.status() == .Unauthorized {
                 &response.set_header("WWW-Authenticate", "Bearer")?
@@ -370,4 +404,45 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
             .Ok(response)
         },
     )
+}
+
+fn file_dependent_binding(index: UInt64, path: Str) -> ParameterBinding where carries(path) {
+    if index < 8 {
+        let names: [Str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        return scalar_binding[UInt64](.Query, names[index])
+    }
+    defer let input = fs.read_file(fs.Path.from_str(path).unwrap(), max_bytes: 1).settled()
+    scalar_binding[UInt64](
+        .Query,
+        if input.is_ok() {
+            "a"
+        } else {
+            "original"
+        },
+    )
+}
+
+fn projected_target(info: OperationInfo, input: [UInt64; 9]) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
+    defer var target = TargetBuilder.new(info)
+    for index in UInt64(0)..input.length() {
+        &target.add(info.binding(index).unwrap(), input[index])?
+    }
+    &target.finish()
+}
+
+test "wide operation bindings own the validated projection" {
+    defer let filename = fs.scratch_path()
+    let path = fs.Path.from_str(filename.view()).unwrap()
+    defer fs.remove_scratch(path)
+    defer let operation = bind_parameters[[UInt64; 9], UInt64](.Get, filename.view(), .None, file_dependent_binding, 9, false, projected_target, no_fields[[UInt64; 9]])
+    let before = operation.descriptor().unwrap()
+    testing.assert_eq(before.binding(8).unwrap().name, "original", "the ninth binding was not captured")?
+    let _ = fs.write_file(path, "x".as_bytes(), .CreateNew).unwrap()
+    testing.assert_eq(file_dependent_binding(8, filename.view()).name, "a", "the supplied projection did not change")?
+    let after = operation.descriptor().unwrap()
+    testing.assert_eq(after.binding(8).unwrap().name, "original", "the projection ran again after validation")?
+    defer let target = operation.target(mem.filled[UInt64, 9](7)).unwrap()
+    testing.assert(target.view().ends_with("&original=7"), "the target builder used changed metadata")?
+    defer let rejected = bind_parameters[[UInt64; 9], UInt64](.Get, filename.view(), .None, file_dependent_binding, 9, false, projected_target, no_fields[[UInt64; 9]])
+    testing.assert(rejected.descriptor().is_err(), "duplicate names were accepted in a wide descriptor")
 }

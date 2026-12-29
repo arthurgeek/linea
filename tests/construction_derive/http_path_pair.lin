@@ -36,6 +36,7 @@ impl Library for Books {
 
 fn main() -> UInt8 {
     let client: LibraryContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     defer let target = client.entry.target((UInt64(7), "a/b+c")).unwrap()
     if target.view() != "/shelves/7/entries/a%2Fb%2Bc" {
         return 1
@@ -49,6 +50,7 @@ fn main() -> UInt8 {
         return 3
     }
     let api: LibraryApi[Books] = http.Api.contract()
+    defer http.Api.release_contract(api)
     defer var router = api.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var match_entry = exchange.request("GET", target.view()).unwrap()

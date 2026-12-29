@@ -154,8 +154,8 @@ impl SchemaUse {
     fn schema(self: Self, operations: mem.Slice[Operation]) -> borrow json.Value where borrows(operations) {
         let operation = borrow operations[self.operation]
         match read self.position {
-            Input => if operation.transport.count() > 1 {
-                operation.input.at(operation.transport.body_index().unwrap()).unwrap()
+            Input => if operation.transport.view().count() > 1 {
+                operation.input.at(operation.transport.view().body_index().unwrap()).unwrap()
             } else {
                 borrow operation.input
             },
@@ -193,12 +193,12 @@ impl Components {
                 index.bearer = true
             }
             let id = index.references.length()
-            let input: Option[UInt64] = if operation.transport.body_index().is_none() {
+            let input: Option[UInt64] = if operation.transport.view().body_index().is_none() {
                 .None
-            } else if operation.transport.count() == 1 {
+            } else if operation.transport.view().count() == 1 {
                 &index.record(operations, operation.input, id, .Input)?
             } else {
-                &index.record(operations, *operation.input.at(operation.transport.body_index().unwrap()).unwrap(), id, .Input)?
+                &index.record(operations, *operation.input.at(operation.transport.view().body_index().unwrap()).unwrap(), id, .Input)?
             }
             let output = &index.record(operations, operation.output, id, .Output)?
             let failure = match read operation.failure {
@@ -323,8 +323,10 @@ impl Components {
 
 test "colliding anonymous schemas keep distinct references and reuse equal entries" {
     defer var document = Document.new("Collisions", "1")
-    &document.empty("first", "", http.bind_empty[UInt64]("/first")).unwrap()
-    &document.empty("second", "", http.bind_empty[Bool]("/second")).unwrap()
+    defer let first = http.bind_empty[UInt64]("/first")
+    defer let second = http.bind_empty[Bool]("/second")
+    &document.empty("first", "", first).unwrap()
+    &document.empty("second", "", second).unwrap()
     let operations = document.operations()
     defer var index = Components.collect(operations).unwrap()
     let first = &index.record_key(operations, operations[0].output, 0, .Output, "", 17).unwrap()

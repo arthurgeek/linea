@@ -73,8 +73,10 @@ struct Refused {}
 
 impl openapi.Describe for Refused {
     fn describe(inout document: openapi.Document) -> Result[(), openapi.Error] {
-        &document.empty("one", "", http.bind_empty[UInt64]("/one"))?
-        &document.empty("two", "", http.bind_empty[UInt64]("/two"))?
+        defer let document_one = http.bind_empty[UInt64]("/one")
+        &document.empty("one", "", document_one)?
+        defer let document_two = http.bind_empty[UInt64]("/two")
+        &document.empty("two", "", document_two)?
         .Err(.Allocation(.Exhausted))
     }
 }
@@ -90,12 +92,14 @@ impl openapi.ResponseSchema for Reordered {
 
 fn main() -> UInt8 {
     let client: FirstContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     defer let target = client.details.target(UInt64(7)).unwrap()
     if target.view() != "/products/7" {
         return 8
     }
     defer var document = openapi.generate[FirstDescribe](title: "Products", version: "1").unwrap()
-    &document.empty("list", "", http.bind_empty[UInt64]("/inventory")).unwrap()
+    defer let document_list = http.bind_empty[UInt64]("/inventory")
+    &document.empty("list", "", document_list).unwrap()
     &document.annotate("list", "Inventory", ["stock"].as_slice()).unwrap()
     defer let before = document.json().unwrap()
     if &document.annotate("list", "Bad replacement", ["bad", ""].as_slice()).is_ok() || &document.annotate("missing", "Missing", ["stock"].as_slice()).is_ok() {
@@ -109,17 +113,18 @@ fn main() -> UInt8 {
     if result.is_ok() || document.operations().length() != 2 {
         return 1
     }
-    let bad = http.bind_get[UInt64, UInt64](r"/products/item{id}")
+    defer let bad = http.bind_get[UInt64, UInt64](r"/products/item{id}")
     defer let bad_target = bad.target(UInt64(1))
     if bad.descriptor().is_ok() || bad_target.is_ok() {
         return 2
     }
-    let post = http.bind_post[UInt64, UInt64](r"/products/{id}")
+    defer let post = http.bind_post[UInt64, UInt64](r"/products/{id}")
     defer let post_target = post.target(UInt64(1))
     if post.descriptor().is_ok() || post_target.is_ok() {
         return 3
     }
-    &document.operation("inventory", "", http.bind_post[UInt64, UInt64]("/inventory")).unwrap()
+    defer let document_inventory = http.bind_post[UInt64, UInt64]("/inventory")
+    &document.operation("inventory", "", document_inventory).unwrap()
     &document.add[SearchDescribe]().unwrap()
     defer let protected = document.json().unwrap()
     defer let contract = json.parse(protected.view()).unwrap()
@@ -138,9 +143,12 @@ fn main() -> UInt8 {
     if unsecured.get("components").is_some() {
         return 13
     }
-    &document.empty("primary", "", http.bind_empty[Code]("/primary")).unwrap()
-    &document.empty("backup", "", http.bind_empty[Code]("/backup")).unwrap()
-    &document.empty("reordered", "", http.bind_empty[Reordered]("/reordered")).unwrap()
+    defer let document_primary = http.bind_empty[Code]("/primary")
+    &document.empty("primary", "", document_primary).unwrap()
+    defer let document_backup = http.bind_empty[Code]("/backup")
+    &document.empty("backup", "", document_backup).unwrap()
+    defer let document_reordered = http.bind_empty[Reordered]("/reordered")
+    &document.empty("reordered", "", document_reordered).unwrap()
     defer let shared = document.json().unwrap()
     defer let repeated = document.json().unwrap()
     if shared.view() != repeated.view() {
@@ -149,10 +157,12 @@ fn main() -> UInt8 {
     defer let published = json.parse(shared.view()).unwrap()
     let schemas = published.get("components").unwrap().get("schemas").unwrap()
     defer var extended = openapi.Document.new("Extended", "1")
-    &extended.empty("other", "", http.bind_empty[Option[Code]]("/other")).unwrap()
-    &extended.empty("more", "", http.bind_empty[Option[Code]]("/more")).unwrap()
-    &extended.empty("primary", "", http.bind_empty[Code]("/primary")).unwrap()
-    &extended.empty("backup", "", http.bind_empty[Code]("/backup")).unwrap()
+    defer let extended_other = http.bind_empty[Option[Code]]("/other")
+    &extended.empty("other", "", extended_other).unwrap()
+    defer let extended_more = http.bind_empty[Option[Code]]("/more")
+    &extended.empty("more", "", extended_more).unwrap()
+    &extended.empty("primary", "", document_primary).unwrap()
+    &extended.empty("backup", "", document_backup).unwrap()
     defer let extra = extended.json().unwrap()
     defer let expanded = json.parse(extra.view()).unwrap()
     let primary = expanded.get("paths").unwrap().get("/primary").unwrap().get("get").unwrap().get("responses").unwrap().get("200").unwrap()
@@ -170,12 +180,14 @@ fn main() -> UInt8 {
         }
     }
     let service: SearchContract = http.Contract.contract()
+    defer http.Contract.release_contract(service)
     defer let absent = service.search.target(.None).unwrap()
     defer let supplied = service.search.target(.Some(Code { value = 7 })).unwrap()
     if absent.view() != "/search" || supplied.view() != "/search?code=7" {
         return 4
     }
     let server: SearchApi[Catalog] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var empty = exchange.request("GET", absent.view()).unwrap()
@@ -188,7 +200,7 @@ fn main() -> UInt8 {
     }
     let operations = document.operations()
     let operation = borrow operations[3]
-    if operation.transport.binding(0).unwrap().required || operation.input.get("type").unwrap().as_str().unwrap() != "string" {
+    if operation.transport.view().binding(0).unwrap().required || operation.input.get("type").unwrap().as_str().unwrap() != "string" {
         return 5
     }
     let count = document.operations().length()
@@ -196,12 +208,14 @@ fn main() -> UInt8 {
     if refused.is_ok() || document.operations().length() != count {
         return 9
     }
-    &document.empty("one", "", http.bind_empty[UInt64]("/one")).unwrap()
-    &document.empty("two", "", http.bind_empty[UInt64]("/two")).unwrap()
-    let numeric = http.bind_get[Option[Float32], UInt64]("/numeric", query_name: .Some("value"))
+    defer let document_one = http.bind_empty[UInt64]("/one")
+    defer let document_two = http.bind_empty[UInt64]("/two")
+    &document.empty("one", "", document_one).unwrap()
+    &document.empty("two", "", document_two).unwrap()
+    defer let numeric = http.bind_get[Option[Float32], UInt64]("/numeric", query_name: .Some("value"))
     &document.parameter("numeric", "Value", numeric).unwrap()
     let extended = document.operations()
-    if extended[count + 2].transport.binding(0).unwrap().required || extended[count + 2].input.get("type").unwrap().as_str().unwrap() != "number" {
+    if extended[count + 2].transport.view().binding(0).unwrap().required || extended[count + 2].input.get("type").unwrap().as_str().unwrap() != "number" {
         return 8
     }
     0

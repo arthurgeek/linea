@@ -114,6 +114,7 @@ fn authorize(token: Str) -> Bool {
 
 fn main() -> UInt8 {
     let client: InventoryContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     let origin = http.Origin.parse("https://example.test").unwrap()
     let credential = http.ScopedBearer.new(origin, "example-token")
     defer let secured = client.private_count.request(origin, (), credential: .Some(copy(credential))).unwrap()
@@ -158,6 +159,7 @@ fn main() -> UInt8 {
         return 2
     }
     let server: InventoryApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer let unprotected = server.router()
     if unprotected.is_ok() {
         return 16

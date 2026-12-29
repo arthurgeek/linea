@@ -40,6 +40,7 @@ impl Inventory for Store {
 
 fn main() -> UInt8 {
     let client: InventoryContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     let origin = http.Origin.parse("https://example.test").unwrap()
     defer let target = client.store.target(("a/b", Stock { quantity = 5 })).unwrap()
     defer let request = client.store.request(origin, ("a/b", Stock { quantity = 5 })).unwrap()
@@ -47,6 +48,7 @@ fn main() -> UInt8 {
         return 1
     }
     let server: InventoryApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var incoming = exchange.request("PUT", target.view(), body: r#"{"quantity":5}"#, content_type: "application/json").unwrap()

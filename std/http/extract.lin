@@ -454,7 +454,7 @@ fn decode_json_bytes[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request
 fn read_json_body[P: Allocator, T: json_format.Decode[mem.Handle[P]]](request: Request[P], inout body: RequestBody[P], contract: Bool = false, media: Str = "application/json") -> Result[T, Error[P]] where carries(request), retains(body: body) {
     body.check_admission()?
     if contract {
-        if !has_media(request.headers(), media) {
+        if !has_media(request.headers(), media, utf8: true) {
             return .Err(error(request, .UnsupportedMediaType, "expected the declared JSON Content-Type"))
         }
     } else {

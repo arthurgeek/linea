@@ -1,4 +1,6 @@
+import std.collections
 import std.fmt
+import std.hash
 import std.json as json_format
 import std.mem
 
@@ -331,10 +333,22 @@ pub trait Operation {
 pub trait Api {
     fn contract() -> Self
 
+    fn release_contract(sink self: Self)
+
     fn router(self: Self, authorize: Option[BearerCheck] = .None) -> Result[ServiceRouter, RouteError] where carries(self, authorize)
 }
 
 template impl Api where reflect.target: struct, reflect.components: Operation {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
     fn contract() -> Self {
         reflect.construct(
             reflect.product,
@@ -692,12 +706,22 @@ fn json_media(media: Str) -> Bool {
 }
 
 fn utf8_charset(value: Str) -> Bool {
-    let name = if value.byte(0) == .Some(ascii_quote) {
-        value.slice(1, value.length() - 1).unwrap()
-    } else {
-        copy(value)
+    if value.byte(0) != .Some(ascii_quote) {
+        return value.equals_ascii_folded("utf-8")
     }
-    name.equals_ascii_folded("utf-8")
+    let quoted = value.slice(1, value.length() - 1).unwrap()
+    let utf8 = "utf-8"
+    var start = UInt64(0)
+    for index in UInt64(0)..utf8.length() {
+        if quoted.byte(start) == .Some(ascii_backslash) {
+            start += 1
+        }
+        if start >= quoted.length() || !quoted.slice(start, start + 1).unwrap().equals_ascii_folded(utf8.slice(index, index + 1).unwrap()) {
+            return false
+        }
+        start += 1
+    }
+    start == quoted.length()
 }
 
 fn valid_media_parameters(parameters: Str, utf8: Bool) -> Bool {
@@ -728,22 +752,22 @@ fn valid_media_parameters(parameters: Str, utf8: Bool) -> Bool {
     true
 }
 
-fn matches_media(value: Str, expected: Str) -> Bool {
+fn matches_media(value: Str, expected: Str, utf8: Bool = false) -> Bool {
     let (media, parameters) = value.split_once(";") else {
         return value.trim_ascii().equals_ascii_folded(expected)
     }
-    media.trim_ascii().equals_ascii_folded(expected) && valid_media_parameters(parameters, json_media(expected) || expected.equals_ascii_folded("text/plain"))
+    media.trim_ascii().equals_ascii_folded(expected) && valid_media_parameters(parameters, utf8 || json_media(expected) || expected.equals_ascii_folded("text/plain"))
 }
 
 fn is_domain_failure(sink headers: Headers) -> Bool {
     has_media(headers, domain_failure_media_type)
 }
 
-fn has_media(sink headers: Headers, expected: Str) -> Bool {
+fn has_media(sink headers: Headers, expected: Str, utf8: Bool = false) -> Bool {
     var matched = false
     for field in headers {
         if field.name.equals_ascii_folded("Content-Type") {
-            if matched || !matches_media(field.value, expected) {
+            if matched || !matches_media(field.value, expected, utf8: utf8) {
                 return false
             }
             matched = true
@@ -837,8 +861,8 @@ fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where ca
     }
 }
 
-// Small and dynamic operations keep their bindings inline. A wider
-// signature supplies the same metadata by ordinal without allocating.
+/// Supplies declaration metadata during construction. It is invoked exactly
+/// once for each binding and is never retained by an operation.
 pub alias BindingProjection = fn(index: UInt64, path: Str) -> ParameterBinding where carries(path)
 
 /// All consumers use the same independently validated bindings.
@@ -849,8 +873,9 @@ struct OperationInfo {
     response_media: Option[Str],
     path: Str,
     inputs: [ParameterBinding; 8],
-    projection: Option[BindingProjection],
+    wide: Option[BindingTableView],
     count: UInt64,
+    body: Option[UInt64],
     protected: Bool,
 }
 
@@ -885,20 +910,14 @@ impl OperationInfo {
         if index >= self.count {
             return .None
         }
-        if self.projection.is_some() {
-            let lookup = copy(self.projection).unwrap()
-            return .Some(lookup(index, self.path))
+        match read self.wide {
+            Some(table) => .Some(table.binding(index)),
+            None => .Some(copy(self.inputs[index])),
         }
-        .Some(copy(self.inputs[index]))
     }
 
     pub fn body_index(self: Self) -> Option[UInt64] {
-        for index in UInt64(0)..self.count {
-            if self.binding(index).unwrap().location == .Body {
-                return .Some(index)
-            }
-        }
-        .None
+        copy(self.body)
     }
 
     pub fn requires_bearer(self: Self) -> Bool {
@@ -1031,29 +1050,104 @@ fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[
     check_named_binding[B](info)
 }
 
-// Resolve unnamed captures supplied by the low-level constructors, and check
-// that every named capture agrees with the path grammar and its declaration.
-fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false, projection: Option[BindingProjection] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings, projection) {
-    let count = copy(length).unwrap_or(n)
+fn operation_info[O: ResponseStatus](verb: Method, path: Str, status: Option[SuccessCode], inputs: [ParameterBinding; 8], count: UInt64, protected: Bool) -> Result[OperationInfo, RouteError] where carries(.Ok: path, inputs) {
     let success = resolve_success[O](copy(status).unwrap_or(O.default_status()), protected: protected)?
     let response_media = O.response_media()
     if response_media.is_some() == success.as_status().is_bodyless() || (response_media.is_some() && !valid_entity_media(copy(response_media).unwrap())) {
         return .Err(.InvalidPattern)
     }
-    if !path.starts_with("/") || path.find(r"...}").is_some() || (projection.is_none() && (count > 8 || count > bindings.length())) {
+    if !path.starts_with("/") || path.find(r"...}").is_some() {
+        return .Err(.InvalidPattern)
+    }
+    .Ok(.{ method = verb, success, response_media, path = copy(path), inputs = copy(inputs), count, body = .None, protected, wide = .None })
+}
+
+// Resolve unnamed captures supplied by the low-level constructors, and check
+// that every named capture agrees with the path grammar and its declaration.
+fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings) {
+    let count = copy(length).unwrap_or(n)
+    if count > 8 || count > bindings.length() {
         return .Err(.InvalidPattern)
     }
     var inputs: [ParameterBinding; 8] = mem.filled(entity())
-    if projection.is_none() {
-        for index in UInt64(0)..count {
-            inputs[index] = copy(bindings[index])
+    for index in UInt64(0)..count {
+        inputs[index] = copy(bindings[index])
+    }
+    validate_operation(operation_info[O](verb, path, status, inputs, count, protected)?)
+}
+
+@(copyable, derive(Release))
+struct BindingName {
+    location: ParameterLocation,
+    name: Str,
+}
+
+impl Equatable for BindingName {
+    fn equals(self: Self, other: Self) -> Bool {
+        self.location == other.location && (self.name == other.name || (self.location == .Header && self.name.equals_ascii_folded(other.name)))
+    }
+}
+
+impl Equivalent for BindingName {}
+
+impl hash.Hash for BindingName {
+    fn hash(self: Self) -> UInt64 {
+        if self.location != .Header {
+            return hash.Hash.hash(self.name)
+        }
+        var digest = hash.Hasher.new()
+        for unit in self.name.as_bytes() {
+            let byte = *unit
+            let folded = if byte >= 65 && byte <= 90 {
+                byte + 32
+            } else {
+                byte
+            }
+            &digest.write_byte(folded)
+        }
+        digest.finish()
+    }
+}
+
+fn unique_bindings(operation: OperationInfo) -> Result[(), RouteError] where carries() {
+    if operation.wide.is_none() {
+        for index in UInt64(0)..operation.count {
+            let binding = copy(operation.inputs[index])
+            if binding.location == .Body {
+                continue
+            }
+            let name = BindingName { location = binding.location, name = copy(binding.name) }
+            for prior in UInt64(0)..index {
+                let earlier = copy(operation.inputs[prior])
+                let other = BindingName { location = earlier.location, name = copy(earlier.name) }
+                if name == other {
+                    return .Err(.InvalidPattern)
+                }
+            }
+        }
+        return .Ok(())
+    }
+    defer var names: collections.Map[BindingName, ()] = collections.Map.new()
+    for index in UInt64(0)..operation.count {
+        let binding = operation.binding(index).unwrap()
+        if binding.location != .Body {
+            let name = BindingName { location = binding.location, name = copy(binding.name) }
+            let previous = &names.insert(name, ()).settled()?
+            if previous.is_some() {
+                return .Err(.InvalidPattern)
+            }
         }
     }
-    let operation = OperationInfo { method = verb, success, response_media, path = copy(path), inputs, count, protected, projection = copy(projection) }
-    var captures = OperationCaptures { operation, next = 0 }
+    .Ok(())
+}
+
+fn validate_operation(operation: OperationInfo) -> Result[OperationInfo, RouteError] where carries(.Ok: operation) {
+    let path = operation.path()
+    let count = operation.count()
+    let verb = operation.method()
+    var captures = OperationCaptures { operation = copy(operation), next = 0 }
     let _ = parse_with_index(path, &captures)?
-    let resolved = copy(captures.operation)
-    var has_body = false
+    var resolved = copy(captures.operation)
     for index in UInt64(0)..count {
         let binding = resolved.binding(index).unwrap()
         if binding.repeated && (binding.location != .Query || binding.required) {
@@ -1064,35 +1158,36 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
                 return .Err(.InvalidPattern)
             }
         } else if binding.location == .Body {
-            if has_body || !binding.required || !valid_entity_media(binding.media) {
+            if resolved.body.is_some() || !binding.required || !valid_entity_media(binding.media) {
                 return .Err(.InvalidPattern)
             }
-            has_body = true
+            resolved.body = .Some(index)
         } else {
             if binding.name.length() == 0 || (binding.location != .Query && !valid_binding_name(binding.name, binding.location == .Header)) {
                 return .Err(.InvalidPattern)
             }
-            for prior in UInt64(0)..index {
-                let previous = resolved.binding(prior).unwrap()
-                if previous.location == binding.location && (previous.name == binding.name || (binding.location == .Header && binding.name.equals_ascii_folded(previous.name))) {
-                    return .Err(.InvalidPattern)
-                }
-            }
         }
     }
+    let has_body = resolved.body.is_some()
     if (has_body && verb != .Post && verb != .Put && verb != .Patch) || (!has_body && verb != .Get && verb != .Delete) {
         return .Err(.InvalidPattern)
     }
+    unique_bindings(resolved)?
     .Ok(resolved)
 }
 
 /// A projected operation has the original input and output types. The
 /// request builder is selected once from the method's transport annotation.
-@(opaque, copyable, derive(Release))
+@(opaque, derive(Release))
 struct ClientMethod[I, phantom O] {
     checked: Result[OperationInfo, RouteError],
+    table: Option[BindingTable],
     reverse: fn(info: OperationInfo, input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries(),
     build: fn(inout request: ClientRequest[mem.SystemAllocator], info: OperationInfo, input: I) -> Result[(), ClientError] where carries(),
+}
+
+pub fn clone_client_method[I, O](method: ClientMethod[I, O]) -> ClientMethod[I, O] where carries(method) {
+    method.clone()
 }
 
 fn literal_target[I](info: OperationInfo, _input: I) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
@@ -1108,7 +1203,7 @@ fn no_fields[I](inout _request: ClientRequest, _info: OperationInfo, _input: I) 
 
 pub fn bind_empty[O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(), O] where carries(path) {
     let bindings: [ParameterBinding; 0] = []
-    .{ checked = checked_operation[O, 0](.Get, path, status, bindings), reverse = literal_target[()], build = no_fields[()] }
+    .{ table = .None, checked = checked_operation[O, 0](.Get, path, status, bindings), reverse = literal_target[()], build = no_fields[()] }
 }
 
 fn post_request[I: json_format.Encode](inout request: ClientRequest, _info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
@@ -1126,7 +1221,7 @@ pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O: ResponseStat
         Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() },
         None => capture(),
     }
-    .{ checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
+    .{ table = .None, checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
 }
 
 fn field_request[I: ParamValue + ParamText + Equatable + Release](inout request: ClientRequest, info: OperationInfo, input: I) -> Result[(), ClientError] where carries() {
@@ -1142,13 +1237,13 @@ fn path_field_request[A, B: ParamValue + ParamText + Equatable + Release](inout 
 pub fn bind_field[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[I, O] where carries(path, field) {
     defer let absent: Option[I] = ParamValue.missing()
     let bindings: [ParameterBinding; 1] = [named_field(field, absent.is_none())]
-    .{ checked = checked_operation[O, 1](.Get, path, status, bindings), reverse = literal_target[I], build = field_request[I] }
+    .{ table = .None, checked = checked_operation[O, 1](.Get, path, status, bindings), reverse = literal_target[I], build = field_request[I] }
 }
 
 pub fn bind_path_field[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, field: FieldBinding, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, field) {
     defer let absent: Option[B] = ParamValue.missing()
     let bindings: [ParameterBinding; 2] = [capture(), named_field(field, absent.is_none())]
-    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = paired_path_target[A, B], build = path_field_request[A, B] }
 }
 
 fn path_query_target[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release](info: OperationInfo, input: (A, B)) -> Result[String[mem.SystemAllocator], ClientError] where carries() {
@@ -1180,13 +1275,13 @@ pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
         return bind_path_query[A, B, O](path, second_name, status: status)
     }
     let bindings: [ParameterBinding; 2] = [capture(), capture()]
-    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, query_name) {
     defer let absent: Option[B] = ParamValue.missing()
     let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() }]
-    .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
+    .{ table = .None, checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
 /// The second argument of a header, cookie or body binding is private
@@ -1201,7 +1296,7 @@ fn path_body_request[A, B: json_format.Encode](inout request: ClientRequest, _in
 
 pub fn bind_path_body[A: ParamValue + ParamText + Equatable + Release, B: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[(A, B), O] where carries(path) {
     let bindings: [ParameterBinding; 2] = [capture(), entity()]
-    .{ checked = checked_operation[O, 2](verb, path, status, bindings), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
+    .{ table = .None, checked = checked_operation[O, 2](verb, path, status, bindings), reverse = paired_path_target[A, B], build = path_body_request[A, B] }
 }
 
 pub fn post_method[I: json_format.Encode, O: ResponseStatus](path: Str, handler: fn(input: I) -> O where carries(input)) -> ClientMethod[I, O] where carries(path) {
@@ -1211,17 +1306,37 @@ pub fn post_method[I: json_format.Encode, O: ResponseStatus](path: Str, handler:
 
 pub fn bind_post[I: json_format.Encode, O: ResponseStatus](path: Str, status: Option[SuccessCode] = .None, verb: Method = .Post) -> ClientMethod[I, O] where carries(path) {
     let bindings: [ParameterBinding; 1] = [entity()]
-    .{ checked = checked_operation[O, 1](verb, path, status, bindings), reverse = literal_target[I], build = post_request[I] }
+    .{ table = .None, checked = checked_operation[O, 1](verb, path, status, bindings), reverse = literal_target[I], build = post_request[I] }
 }
 
 impl[I, O] ClientMethod[I, O] {
-    pub fn descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self) {
-        copy(self.checked)
+    pub fn descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self), borrows(.Ok: self) {
+        var info = copy(self.checked)?
+        match read self.table {
+            Some(table) => info.wide = .Some(table.view()),
+            None => {},
+        }
+        .Ok(info)
+    }
+
+    /// Clone the immutable bindings, sharing the typed builder functions.
+    /// An inline operation needs no allocation.
+    pub fn clone(self: Self) -> Self where carries(self) {
+        let table: Option[BindingTable] = match read self.table {
+            Some(source) => {
+                let snapshot = source.view().clone() else |oom| {
+                    return .{ checked = .Err(.Allocation(oom)), table = .None, reverse = copy(self.reverse), build = copy(self.build) }
+                }
+                .Some(snapshot)
+            },
+            None => Option.None,
+        }
+        .{ checked = copy(self.checked), table, reverse = copy(self.reverse), build = copy(self.build) }
     }
 
     fn public_descriptor(self: Self) -> Result[OperationInfo, RouteError] where carries(.Ok: self) {
-        let info = self.descriptor()?
-        if info.protected {
+        let info = copy(self.checked)?
+        if info.protected || self.table.is_some() {
             return .Err(.InvalidPattern)
         }
         .Ok(info)
@@ -1245,8 +1360,8 @@ impl[I, O] ClientMethod[I, O] {
         .Ok(request)
     }
 
-    fn check_request(self: Self) -> Result[OperationInfo, ClientError] where carries(.Ok: self) {
-        match read self.checked {
+    fn check_request(self: Self) -> Result[OperationInfo, ClientError] where carries(.Ok: self), borrows(.Ok: self) {
+        match read self.descriptor() {
             Ok(info) => .Ok(copy(info)),
             Err(reason) => if reason.is_refusal() {
                 .Err(.Allocation)
@@ -1285,9 +1400,21 @@ impl[I, O: ClientResult] ClientMethod[I, O] {
 /// A client's typed operations depend only on the published signatures.
 pub trait Contract {
     fn contract() -> Self
+
+    fn release_contract(sink self: Self)
 }
 
 template impl Contract where reflect.target: trait, reflect.implementation: none, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
     fn contract() -> Self {
         for method in reflect.product.components {
             method.require(
@@ -1648,7 +1775,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                         defer var cookies = String.new()
                         for parameter in method.parameters {
                             if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                                write_entity(&request, parameter.of(input))?
+                                write_entity(&request, parameter.of(input), media: .Some(info.binding(parameter.ordinal).unwrap().media))?
                             } else if !parameter.has_annotation(repeated) {
                                 write_field(&request, &cookies, info.binding(parameter.ordinal).unwrap(), parameter.of(input))?
                             }
@@ -1664,12 +1791,23 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
 }
 
 template impl Api where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
     fn contract() -> Self {
         let bindings = reflect.product.projected(Contract, Contract.contract())
+        defer Contract.release_contract(bindings)
         reflect.construct(
             reflect.product,
             |method| {
-                let operation = copy(method.projected(Contract, borrow bindings))
+                let operation = clone_client_method(method.projected(Contract, borrow bindings))
                 operation
             },
             {},
@@ -1692,7 +1830,7 @@ template impl Api where reflect.target: trait, reflect.project: ClientMethod, re
                             let _ = borrow cookies
                             let input: method.Input = method.pack(
                                 |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                                    read_entity[parameter.Type](request, &body_stream)?
+                                    read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
                                 } else if parameter.has_annotation(repeated) {
                                     read_repeated(request, info.binding(parameter.ordinal).unwrap())?
                                 } else {
@@ -1808,7 +1946,7 @@ fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Cli
         &client.discard(response)
         return .Err(.Status(status))
     }
-    if !has_media(response.headers(), media) {
+    if !has_media(response.headers(), media, utf8: true) {
         &client.discard(response)
         return .Err(.Transport(.MalformedResponse))
     }

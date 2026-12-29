@@ -20,6 +20,7 @@ impl Catalog for Store {
 
 fn main() -> UInt8 {
     let client: CatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     let input = ((UInt64(1), UInt64(2)), (UInt64(3), UInt64(4)), (UInt64(5), UInt64(6)), (UInt64(7), UInt64(8)), (UInt64(9), UInt64(10)))
     defer let target = client.lookup.target(input).unwrap()
     if target.view() != "/items/1/2/3/4/5/6/7/8/9?page=10" {
@@ -30,6 +31,7 @@ fn main() -> UInt8 {
         return 2
     }
     let server: CatalogApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
     defer var router = server.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var incoming = exchange.request("GET", target.view()).unwrap()

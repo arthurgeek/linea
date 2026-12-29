@@ -27,6 +27,7 @@ impl Catalog for Store {
 
 fn main() -> UInt8 {
     let client: CatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     let origin = http.Origin.parse("https://example.test").unwrap()
     defer let edition = client.edition.request(origin, 42).unwrap()
     defer let item = client.item.request(origin, (UInt64(7), Option.Some("a+b c"))).unwrap()
@@ -39,6 +40,7 @@ fn main() -> UInt8 {
         return 2
     }
     let api: CatalogApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(api)
     defer var routes = api.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var first = exchange.request("GET", "/edition").unwrap()

@@ -1159,12 +1159,22 @@ whose `http.ParamValue.missing()` supplies a value is optional. Use
 body continues to use `json.Schema`. Inspect the borrowed
 `document.operations()` view or add a service with `document.add[Description]()`.
 Composition rejects duplicate operation names and paths differing only in
-capture names. A failed addition leaves the document intact.
+capture names. A failed addition leaves the document intact. Component
+names default to the compiler's qualified type spelling. Implement
+`openapi.SchemaIdentity` to pin a public model name independently of that
+spelling. The input, output and failure components use distinct suffixes.
 
 The generated methods retain their input and output types through
 registration. Pass the method itself to `register_stateful_parameter` or
-`register_path_body`. Its `descriptor()` is for inspection. A handler
-whose parameter or return type differs from the method fails type checking.
+`register_path_body`. Its borrowed `descriptor()` provides inspection. A
+handler whose parameter or return type differs from the method fails type
+checking.
+
+A wide method owns its validated binding table. Release a projected
+companion with `Contract.release_contract`, `Api.release_contract` or
+`StatefulApi.release_contract`. Use `defer let` for an individually
+constructed method. Router registration and OpenAPI composition keep
+their own metadata, so both can outlive a released companion.
 Literal route patterns use ASCII path characters. Put percent-encoded data
 in captured values. The router rejects backslashes, control characters and
 dot segments.
@@ -1290,15 +1300,16 @@ separate middleware layer enforces the policy.
 Use `http.PlainText` for an owned UTF-8 request or response body. The
 client and server send the string directly as `text/plain`, and the
 document shows the string schema under that media type. Other body types
-default to JSON. A custom body type can implement `http.EntityMedia`,
-`http.EntityEncoder` and `http.EntityDecoder` for its request format.
-The encoder can call `&request.put_body(media, bytes)` to set the
-entity and its Content-Type together. JSON-only manual registration
-helpers require an application/json binding. Use the generated API for
-custom request formats. Declare a concrete media type such as `application/vnd.catalog+json`
-without parameters. Generated JSON operations require a single
-`application/json` Content-Type and validate its parameters. The general
-`http.Json` extractor also accepts `application/*+json` subtypes.
+default to JSON. Implement `http.EntityMedia` to use a custom media type
+with the default JSON codecs. Implement `http.EntityEncoder` and
+`http.EntityDecoder` for a different request representation. The encoder
+can call `&request.put_body(media, bytes)` to replace the entity and its
+Content-Type together. `http.EntityRefusals` adds decoder-specific
+statuses to OpenAPI. Typed JSON and plain text accept an absent charset
+or a single explicit UTF-8 charset. Other media leave charset
+interpretation to the codec and still reject duplicate charset
+parameters. JSON-only manual registration helpers require an
+application/json binding. Use the generated API for custom media.
 
 Wrap a success value in `http.WithHeader[T, H, Name]` to send a required
 response header. For example, `http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]`
@@ -1306,32 +1317,34 @@ returns a JSON number and a `Location` field. The client checks that the
 header occurs once and decodes it before releasing the response. OpenAPI
 publishes the field under the success status.
 
-A trait operation may return `Result[T, E]`. A nested `Result` is rejected
-because a single HTTP response cannot distinguish the two failure layers.
-Implement `http.DomainFailure` for a single failure status. For an error
-enum with several statuses, derive `http.FailureMapping` on the `@json.tagged` enum
-and implement `http.FailureStatuses`. Its `status_at(index)` maps each
-zero-based variant ordinal to a distinct status. The derive supplies the tag
-and selects the matching case for each value. The server writes the domain
-error as `application/vnd.linea.domain-error+json`. The client checks the
-media type, the declared status and the decoded error's mapping. A router
-refusal with the same status yields `OperationError.Status`. OpenAPI lists
-each status with its own variant's wire schema. When an HTTP refusal can
-share that status, the same response also describes its plain-text body.
-The descriptor lists the adapter's own refusal statuses. A request body
-adds 413 and 415, and a JSON body adds 422 for an invalid shape. Protected
-operations also describe the 401 challenge.
+A trait operation may return `Result[T, E]`. The compiler rejects
+nested failure layers on a derived operation. Implement
+`http.DomainFailure` for a single status. For an error enum, derive
+`http.FailureMapping` with `@json.tagged` and annotate the variants with
+`@http.failure_code(409)`, for example. Several variants can share one
+status. Existing `http.FailureStatuses` implementations can still
+supply statuses by declaration ordinal for unannotated variants.
 
-A JSON success defaults to 200. Specify `status: 201` for creation.
-For a JSON success the typed client checks for a single `application/json`
-content type before decoding. A different media type produces
-`OperationError.Transport(.MalformedResponse)` even if the bytes parse as JSON.
+The server writes the domain error as
+`application/vnd.linea.domain-error+json`. The client checks the media
+type, the declared status and the decoded error's mapping. A router
+refusal with the same status yields `OperationError.Status`. OpenAPI
+groups variants sharing a status with `oneOf` and includes the plain-text
+response when the transport can use the same status. A request body adds
+413 and 415, and the default JSON decoder adds 422 for an invalid shape.
+Protected operations also describe the 401 challenge.
 
-Return `http.NoContent` or `Result[http.NoContent, E]` for a 204 response. The
-generated client finishes the response without decoding JSON, and OpenAPI
-omits the success content. A JSON output paired with 204 is invalid.
-When constructing a method directly, omit the status to use the output
-type's default or supply `status: .Some(http.SuccessCode(201))`.
+An entity success defaults to 200. Specify `status: 201` for creation.
+The typed client checks for one Content-Type matching the declared
+format before decoding. A mismatch produces
+`OperationError.Transport(.MalformedResponse)`.
+
+Return `http.NoContent` or `Result[http.NoContent, E]` for a 204 response.
+The generated client finishes without decoding a body, and OpenAPI
+omits the success content. A derived `NoContent` contract uses 204 and
+an entity output uses 200–203. When constructing a method directly,
+omit the status to use the output type's default or supply
+`status: .Some(http.SuccessCode(201))`.
 
 A service can derive `http.Api` on a record of typed operations. Implement
 `http.Procedure` with input, output and failure types, a domain operation

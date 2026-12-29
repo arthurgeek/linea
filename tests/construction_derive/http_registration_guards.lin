@@ -197,57 +197,60 @@ impl openapi.ResponseSchema for InvalidResponse {
 }
 
 fn main() -> UInt8 {
-    let nested_result = http.bind_empty[Result[Result[UInt64, Refused], Refused]]("/nested-result")
+    defer let nested_result = http.bind_empty[Result[Result[UInt64, Refused], Refused]]("/nested-result")
     if nested_result.descriptor().is_ok() {
         return 14
     }
-    let nested = http.bind_empty[http.WithHeader[Result[UInt64, Refused], UInt64, http.Location]]("/failure")
+    defer let nested = http.bind_empty[http.WithHeader[Result[UInt64, Refused], UInt64, http.Location]]("/failure")
     if nested.descriptor().is_ok() {
         return 12
     }
-    let duplicate_header = http.bind_empty[http.WithHeader[http.WithHeader[UInt64, UInt64, http.Location], UInt64, http.Location]]("/duplicate-header")
+    defer let duplicate_header = http.bind_empty[http.WithHeader[http.WithHeader[UInt64, UInt64, http.Location], UInt64, http.Location]]("/duplicate-header")
     if duplicate_header.descriptor().is_ok() {
         return 13
     }
     let media: MediaDeclarationsContract = http.Contract.contract()
+    defer http.Contract.release_contract(media)
     if media.upload.descriptor().is_ok() {
         return 15
     }
     if !media.folded.descriptor().unwrap().can_refuse(.UnprocessableContent) {
         return 22
     }
-    let public = http.bind_empty[Result[UInt64, Expired]]("/expired")
+    defer let public = http.bind_empty[Result[UInt64, Expired]]("/expired")
     if public.descriptor().is_ok() {
         return 14
     }
-    let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
+    defer let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
     if ambiguous.descriptor().is_err() {
         return 11
     }
     defer var document = openapi.Document.new("Invalid", "1")
-    if &document.empty("invalid", "", http.bind_empty[InvalidResponse]("/invalid")).is_ok() || document.operations().length() != 0 {
+    defer let invalid_contract = http.bind_empty[InvalidResponse]("/invalid")
+    if &document.empty("invalid", "", invalid_contract).is_ok() || document.operations().length() != 0 {
         return 9
     }
-    let invalid_response = http.bind_empty[InvalidMedia]("/invalid-media")
+    defer let invalid_response = http.bind_empty[InvalidMedia]("/invalid-media")
     if &document.empty("invalid-media", "", invalid_response).is_ok() || document.operations().length() != 0 {
         return 16
     }
-    let body = http.bind_empty[UInt64]("/bad", status: .Some(http.SuccessCode(204)))
-    let empty_ok = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(200)))
-    let empty_created = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(201)))
+    defer let body = http.bind_empty[UInt64]("/bad", status: .Some(http.SuccessCode(204)))
+    defer let empty_ok = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(200)))
+    defer let empty_created = http.bind_empty[http.NoContent]("/bad", status: .Some(http.SuccessCode(201)))
     if body.descriptor().is_ok() || empty_created.descriptor().is_ok() || empty_ok.descriptor().is_ok() {
         return 7
     }
     for path in ["/inventory/\tcurrent", "/inventory/\rcurrent", "/inventory/\ncurrent", "/a/\u{7f}", "/a/\\x", "/a/%2e", "/a/./b", "/a/.."] {
         defer let shape = http.route_shape(path)
-        if http.bind_empty[UInt64](path).descriptor().is_ok() || shape.is_ok() {
+        defer let method = http.bind_empty[UInt64](path)
+        if method.descriptor().is_ok() || shape.is_ok() {
             return 10
         }
     }
-    let health = http.bind_empty[UInt64]("/health")
-    let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}")
-    let update = http.bind_path_body[UInt64, UInt64, UInt64](r"/update/{id}")
-    let pair_lookup = http.bind_path_query[UInt64, UInt64, UInt64](r"/items/{id}", "query")
+    defer let health = http.bind_empty[UInt64]("/health")
+    defer let lookup = http.bind_get[UInt64, UInt64](r"/lookup/{id}")
+    defer let update = http.bind_path_body[UInt64, UInt64, UInt64](r"/update/{id}")
+    defer let pair_lookup = http.bind_path_query[UInt64, UInt64, UInt64](r"/items/{id}", "query")
     defer var router: http.StatefulRouter[UInt64] = http.Router.new()
     if http.register_stateful_body[UInt64, UInt64, UInt64](&router, lookup, input).is_ok() {
         return 1
@@ -255,7 +258,7 @@ fn main() -> UInt8 {
     if http.register_stateful_pair[UInt64, UInt64, UInt64, UInt64](&router, update, pair).is_ok() || http.register_stateful_path_body[UInt64, UInt64, UInt64, UInt64](&router, pair_lookup, pair).is_ok() {
         return 2
     }
-    let invalid = http.bind_empty[UInt64]("/a//b")
+    defer let invalid = http.bind_empty[UInt64]("/a//b")
     if http.register_stateful_empty(&router, invalid, empty).is_ok() {
         return 4
     }
@@ -267,7 +270,7 @@ fn main() -> UInt8 {
         return 5
     }
     http.register_path_body[UInt64, UInt64, UInt64](&routes, update, stateless).unwrap()
-    let post = http.bind_post[UInt64, UInt64]("/manual")
+    defer let post = http.bind_post[UInt64, UInt64]("/manual")
     http.register_post(&routes, post, manual).unwrap()
     defer let exchange = http.TestExchange.open()
     defer var conflict = exchange.request("POST", "/manual", body: "7", content_type: "application/json").unwrap()
@@ -276,6 +279,7 @@ fn main() -> UInt8 {
         return 17
     }
     let vendor: VendorContract = http.Contract.contract()
+    defer http.Contract.release_contract(vendor)
     defer let vendor_spec = openapi.generate[VendorDescribe](title: "Vendor", version: "1").unwrap()
     defer let spec = vendor_spec.json().unwrap()
     defer let tree = json.parse(spec.view()).unwrap()
@@ -292,6 +296,7 @@ fn main() -> UInt8 {
         return 20
     }
     let vendor_server: VendorApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(vendor_server)
     defer var vendor_router = vendor_server.router().unwrap()
     defer var record = exchange.request("POST", "/vendor", body: "count=7", content_type: vendor_media).unwrap()
     if !http.expect_response(&record.send(&vendor_router), .Ok, body: .Some("7")).is_ok() {
@@ -310,6 +315,7 @@ fn main() -> UInt8 {
         return 23
     }
     let typed_server: VendorJsonApiApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(typed_server)
     defer var typed_router = typed_server.router().unwrap()
     defer let typed_request = typed_server.record.request(origin, VendorJson { value = 8 }).unwrap()
     if typed_request.header("Content-Type") != .Some(vendor_json) {
@@ -329,7 +335,7 @@ fn main() -> UInt8 {
     if !http.expect_handler_error(&wrong_shape.send(&typed_router), .UnprocessableContent).is_ok() {
         return 27
     }
-    let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", .Some(http.SuccessCode(200)))
+    defer let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", .Some(http.SuccessCode(200)))
     if duplicate.descriptor().is_ok() {
         return 6
     }

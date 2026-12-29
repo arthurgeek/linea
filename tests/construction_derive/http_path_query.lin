@@ -36,6 +36,7 @@ impl Catalog for Store {
 
 fn main() -> UInt8 {
     let client: CatalogContract = http.Contract.contract()
+    defer http.Contract.release_contract(client)
     defer let present = client.size.target((UInt64(7), Option.Some("a+b c"))).unwrap()
     defer let absent = client.size.target((UInt64(7), Option.None)).unwrap()
     if present.view() != "/items/7/size?unit=a%2Bb%20c" || absent.view() != "/items/7/size" {
@@ -47,6 +48,7 @@ fn main() -> UInt8 {
         return 2
     }
     let api: CatalogApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(api)
     defer var routes = api.router().unwrap()
     defer let exchange = http.TestExchange.open()
     defer var with_query = exchange.request("GET", present.view()).unwrap()

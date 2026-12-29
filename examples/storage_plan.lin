@@ -78,6 +78,7 @@ fn document(yaml: Bool = false) -> Result[String[mem.SystemAllocator], openapi.E
 
 fn router(document: Str) -> Result[http.Router[()], http.RouteError] where carries(.Ok: document) {
     let api: StorageApi[Disk] = http.Api.contract()
+    defer http.Api.release_contract(api)
     defer var routes = api.router()?
     openapi.publish(&routes, document)?
     .Ok(routes)
@@ -148,6 +149,7 @@ test "the router serves the exported document and the typed API" {
 
 test "the typed client targets the same query as the router" {
     let api: StorageContract = http.Contract.contract()
+    defer http.Contract.release_contract(api)
     defer let target = api.required.target(UInt64(4097)).unwrap()
     testing.assert_eq(target.view(), "/chunks?bytes=4097", "query encoding changed")?
     defer let spec = document().unwrap()
@@ -163,6 +165,7 @@ test "documentation can serve a local UI without a CDN" {
     let ui = openapi.scalar(bundle, script_path: "/assets/scalar.js")
     defer let publication = openapi.docs[StorageDescribe](title: "Storage planning", version: "1.0.0", path: "/reference", spec_path: "/api/schema.json", ui: .Some(ui)).unwrap()
     let api: StorageApi[Disk] = http.Api.contract()
+    defer http.Api.release_contract(api)
     defer var routes = api.router().unwrap()
     publication.view().install(&routes).unwrap()
 

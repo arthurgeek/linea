@@ -9,23 +9,37 @@ pub alias StatefulRouter[S] = Router[S, mem.SystemAllocator]
 pub trait StatefulApi[S] {
     fn contract() -> Self
 
+    fn release_contract(sink self: Self)
+
     fn router(self: Self, authorize: Option[BearerCheck] = .None) -> Result[StatefulRouter[S], RouteError] where carries(self, authorize)
 }
 
 /// Build the server companion without supplying an instance of the state.
-pub fn stateful_router[S, A: StatefulApi[S] + Discardable](authorize: Option[BearerCheck] = .None) -> Result[StatefulRouter[S], RouteError] where carries(.Ok: authorize) {
+pub fn stateful_router[S, A: StatefulApi[S]](authorize: Option[BearerCheck] = .None) -> Result[StatefulRouter[S], RouteError] where carries(.Ok: authorize) {
     let api = A.contract()
+    defer A.release_contract(api)
     let built: Result[StatefulRouter[S], RouteError] = api.router(authorize: authorize)
     built
 }
 
 template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: ClientMethod, reflect.parameters: excluding_leading(inout) {
+    fn release_contract(sink self: Self) {
+        match self {
+            reflect.case => {
+                for method in reflect.components.reversed {
+                    Release.release(method.of(self))
+                }
+            },
+        }
+    }
+
     fn contract() -> Self {
         let bindings = reflect.product.projected(Contract, Contract.contract())
+        defer Contract.release_contract(bindings)
         reflect.construct(
             reflect.product,
             |method| {
-                let operation = copy(method.projected(Contract, borrow bindings))
+                let operation = clone_client_method(method.projected(Contract, borrow bindings))
                 operation
             },
             {},
@@ -37,10 +51,9 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
         match read self {
             reflect.case => {
                 for method in reflect.components {
-                    let operation = copy(method.of(self))
                     register_bound[S, method.Input, method.Type](
                         &router,
-                        operation,
+                        method.of(self),
                         copy(authorize),
                         |request, inout body_stream, cookies, info| {
                             let _ = borrow request
@@ -49,7 +62,7 @@ template impl[S] StatefulApi[S] where reflect.target: trait, reflect.project: Cl
                             let _ = borrow cookies
                             let input: method.Input = method.pack(
                                 |parameter| if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
-                                    read_entity[parameter.Type](request, &body_stream)?
+                                    read_entity[parameter.Type](request, &body_stream, media: .Some(info.binding(parameter.ordinal).unwrap().media))?
                                 } else if parameter.has_annotation(repeated) {
                                     read_repeated(request, info.binding(parameter.ordinal).unwrap())?
                                 } else {

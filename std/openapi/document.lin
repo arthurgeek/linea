@@ -209,7 +209,7 @@ pub struct Operation {
     tags: Vec[Output, mem.SystemAllocator],
     deprecated: Bool,
     bearer: Bool,
-    transport: http.OperationInfo,
+    transport: http.OperationSnapshot,
     input_model: Str,
     output_model: Str,
     media: Str,
@@ -302,7 +302,7 @@ impl Document {
         let slot = self.names.get(name) else {
             return .Err(.InvalidState)
         }
-        if !required && self.operations[*slot].transport.requires_bearer() {
+        if !required && self.operations[*slot].transport.view().requires_bearer() {
             return .Err(.InvalidState)
         }
         self.operations[*slot].bearer = required
@@ -371,7 +371,7 @@ impl Document {
         }
     }
 
-    pub fn operation[I: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn operation[I: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
         let transport = method.descriptor()?
         if transport.count() != 1 || transport.body_index().is_none() {
             return .Err(.InvalidState)
@@ -380,7 +380,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, input, model: I.schema_name())
     }
 
-    pub fn empty[O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn empty[O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
         let transport = method.descriptor()?
         if transport.count() != 0 {
             return .Err(.InvalidState)
@@ -388,7 +388,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, json.Value.null())
     }
 
-    pub fn path_body[A: http.ParamSchema, B: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn path_body[A: http.ParamSchema, B: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
         let transport = method.descriptor()?
         if transport.count() != 2 || transport.body_index() != Option.Some(UInt64(1)) || transport.binding(0).unwrap().location != .Path {
             return .Err(.InvalidState)
@@ -404,7 +404,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, input, model: B.schema_name())
     }
 
-    pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description) {
         let transport = method.descriptor()?
         if transport.count() == 0 || transport.body_index().is_some() {
             return .Err(.InvalidState)
@@ -425,7 +425,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, input)
     }
 
-    pub fn bindings[I, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O], schemas: Str, model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, method, model) {
+    pub fn bindings[I, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O], schemas: Str, model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, model) {
         let transport = method.descriptor()?
         defer let input = json.parse(schemas)?
         if transport.count() == 1 {
@@ -448,7 +448,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, input, model: model)
     }
 
-    fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator], model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, transport, input, model) {
+    fn add_operation[O: ResponseSchema](inout self: Self, name: Str, description: Str, transport: http.OperationInfo, sink input: json.Value[mem.SystemAllocator], model: Str = "") -> Result[(), Error] where carries(), retains(self: self, name, description, input, model) {
         defer input.release()
         let Responses { success, failure, model: output_model, media, headers } = O.responses()?
         defer headers.release()
@@ -461,6 +461,7 @@ impl Document {
             Some(schema) => schema.validate()?,
             None => {},
         }
+        let stored = transport.snapshot()?
         &self.append_operation(Operation {
             name = copy(name),
             description = copy(description),
@@ -468,7 +469,7 @@ impl Document {
             tags = Vec.new(),
             deprecated = false,
             bearer = transport.requires_bearer(),
-            transport = copy(transport),
+            transport = stored,
             input_model = copy(model),
             output_model,
             media,
@@ -482,7 +483,7 @@ impl Document {
     fn append_operation(inout self: Self, sink item: Operation) -> Result[(), Error] where carries(), retains(self: item) {
         defer let operation = item
         let name = copy(operation.name)
-        let transport = copy(operation.transport)
+        let transport = operation.transport.view()
         let method = method_slot(transport.method()) else {
             return .Err(.InvalidState)
         }
@@ -495,7 +496,7 @@ impl Document {
         let group = if found.is_some() {
             let slot = *found.unwrap()
             let previous = borrow self.operations[self.paths[slot].first]
-            if previous.transport.path() != transport.path() || self.paths[slot].slots[method].is_some() {
+            if previous.transport.view().path() != transport.path() || self.paths[slot].slots[method].is_some() {
                 return .Err(.InvalidState)
             }
             slot
@@ -549,7 +550,7 @@ impl Document {
         &encoder.key(&output, "paths")?
         &encoder.begin_object(&output)?
         for read group in self.paths {
-            &encoder.key(&output, self.operations[group.first].transport.path())?
+            &encoder.key(&output, self.operations[group.first].transport.view().path())?
             &encoder.begin_object(&output)?
             for slot in copy(group.slots) {
                 if slot.is_some() {
@@ -568,7 +569,7 @@ impl Document {
 }
 
 fn write_operation(inout encoder: json.Encoder, inout output: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: output) {
-    let method = match read operation.transport.method() {
+    let method = match read operation.transport.view().method() {
         Get => "get",
         Post => "post",
         Put => "put",
@@ -726,7 +727,7 @@ fn parameter_entry(inout encoder: json.Encoder, inout writer: Output, binding: h
 }
 
 fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operation, components: Components, refs: References) -> Result[(), Error] where carries(.Err: writer) {
-    let transport = copy(operation.transport)
+    let transport = operation.transport.view()
     if transport.count() > 1 || (transport.count() == 1 && transport.body_index().is_none()) {
         &encoder.key(&writer, "parameters")?
         &encoder.begin_array(&writer)?
@@ -770,7 +771,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
     &encoder.key(&writer, "responses")?
     &encoder.begin_object(&writer)?
     defer var success_key = String.new()
-    "{operation.transport.success().as_status().code()}".fmt(&success_key)?
+    "{operation.transport.view().success().as_status().code()}".fmt(&success_key)?
     &encoder.key(&writer, success_key.view())?
     &encoder.begin_object(&writer)?
     if operation.headers.length() != 0 {
@@ -787,7 +788,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         }
         &encoder.end_object(&writer)?
     }
-    if operation.transport.success().as_status().is_bodyless() {
+    if operation.transport.view().success().as_status().is_bodyless() {
         member(&encoder, &writer, "description", "No content")?
     } else {
         member(&encoder, &writer, "description", "Successful response")?
@@ -906,6 +907,7 @@ impl BindingSchemas {
 template impl Describe where reflect.target: trait, reflect.implementation: none, reflect.parameters: excluding_leading(inout) {
     fn describe(inout document: Document) -> Result[(), Error] where carries(), retains(document: document) {
         let bindings = reflect.product.projected(Contract, Contract.contract())
+        defer Contract.release_contract(bindings)
         for method in reflect.product.components {
             if method.parameter_count == 0 {
                 &document.empty(method.name, method.documentation, method.projected(Contract, borrow bindings))?

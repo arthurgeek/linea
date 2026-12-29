@@ -398,6 +398,10 @@ impl[S, P: Allocator] Router[S, P] {
             return .Err(refused)
         }
         let kept = Closure.open_in(self.allocator, handler)?
+        &self.publish_slot(slot, kept)
+    }
+
+    fn publish_slot(inout self: Self, slot: Slot, sink kept: Closure[Route[S, P], P]) -> Result[(), RouteError] where carries(), retains(self: self, kept) {
         let index = &self.add_handler(slot.path, .Dynamic(kept))?
         &self.nodes[slot.node].exact.register(slot.method, index)
         .Ok(())
@@ -1158,4 +1162,15 @@ fn visit[P: Allocator](inout visits: Visits, request: Request[P], inout body: Re
     let _ = borrow body
     visits.count += 1
     text(request, "visit {visits.count}")
+}
+
+impl[S] Router[S, mem.SystemAllocator] {
+    fn route_owned[H: Route[S, mem.SystemAllocator] + Release](inout self: Self, pattern: Str, sink handler: H) -> Result[(), RouteError] where carries(), retains(self: self, handler) {
+        let slot = &self.claim(pattern) else |refused| {
+            handler.release()
+            return .Err(refused)
+        }
+        let kept = Closure.open(handler)?
+        &self.publish_slot(slot, kept)
+    }
 }

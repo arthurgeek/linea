@@ -117,16 +117,10 @@ impl CaptureIndex for OperationCaptures {
             if binding.location != .Path {
                 continue
             }
-            if binding.name.length() == 0 && self.operation.projection.is_none() {
+            if binding.name.length() == 0 && self.operation.wide.is_none() {
                 self.operation.inputs[index].name = copy(name)
             } else if binding.name != name {
                 return .Err(.InvalidPattern)
-            }
-            for prior in UInt64(0)..index {
-                let earlier = self.operation.binding(prior).unwrap()
-                if earlier.location == .Path && earlier.name == name {
-                    return .Err(.InvalidPattern)
-                }
             }
             return .Ok(())
         }
@@ -240,10 +234,12 @@ test "a pattern splits into its method and path" {
 
 test "operation patterns reject repeated and excess captures" {
     for pattern in [r"/items/{id}/{key}", r"/{a}/{b}"] {
-        testing.assert(bind_get_pair[UInt64, UInt64, UInt64](pattern, "key").descriptor().is_ok(), pattern)?
+        defer let method = bind_get_pair[UInt64, UInt64, UInt64](pattern, "key")
+        testing.assert(method.descriptor().is_ok(), pattern)?
     }
     for pattern in [r"/{a}/{a}", r"/{a}/{b}/{c}"] {
-        testing.assert(bind_get_pair[UInt64, UInt64, UInt64](pattern, "key").descriptor().is_err(), pattern)?
+        defer let method = bind_get_pair[UInt64, UInt64, UInt64](pattern, "key")
+        testing.assert(method.descriptor().is_err(), pattern)?
     }
     .Ok(())
 }
