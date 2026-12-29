@@ -11005,7 +11005,7 @@ const Resolver = struct {
     /// Project one type argument at each matching application on the leading
     /// result chain. Resolve aliases before examining either argument. Following
     /// a single child keeps alias substitution from expanding a tree of copies.
-    fn resultChain(self: *const Resolver, written: node.TypeRef, reading: Reading, projection: reflection.ResultSelection, out: *std.ArrayList(DeclId), remaining: u32) !bool {
+    fn resultChain(self: *const Resolver, written: node.TypeRef, reading: Reading, projection: reflection.ResultSelection, out: *std.ArrayList(reflection.ResultSite), remaining: u32) !bool {
         const ast = self.ast;
         const ty = ast.withoutTypeGroups(written);
         if (remaining == 0) return false;
@@ -11021,7 +11021,14 @@ const Resolver = struct {
         if (head.kind != .declared_type or head.decl == .none) return true;
         if (head.decl == projection.family and projection.argument < args.len) {
             const argument = self.reflectedTypeInfo(args[projection.argument], reading, true, max_answer_links);
-            if (argument.decl != .none) try out.append(self.gpa, argument.decl);
+            if (argument.decl != .none) {
+                if (!projection.cases) {
+                    try out.append(self.gpa, .{ .name = ast.declName(argument.decl), .annotations = ast.declAnnotationRange(argument.decl) });
+                } else if (ast.declTag(argument.decl) == .enum_) {
+                    for (ast.declVariants(argument.decl)) |variant|
+                        try out.append(self.gpa, .{ .name = variant.name, .annotations = variant.annotations });
+                }
+            }
         }
         return self.resultChain(args[0], reading, projection, out, remaining - 1);
     }
@@ -11032,20 +11039,20 @@ const Resolver = struct {
             const fields = self.ast.declFields(target);
             const offsets = try self.gpa.alloc(u32, fields.len + 1);
             errdefer self.gpa.free(offsets);
-            var declarations: std.ArrayList(DeclId) = .empty;
-            defer declarations.deinit(self.gpa);
+            var sites: std.ArrayList(reflection.ResultSite) = .empty;
+            defer sites.deinit(self.gpa);
             for (fields, 0..) |field, i| {
-                offsets[i] = @intCast(declarations.items.len);
-                if (!try self.resultChain(field.written, .{}, projection, &declarations, max_answer_links)) {
+                offsets[i] = @intCast(sites.items.len);
+                if (!try self.resultChain(field.written, .{}, projection, &sites, max_answer_links)) {
                     try self.sink.addError(.t_derive, self.ast.fileOf(field.name), self.ast.tokenSpan(field.name), "shorten the result type chain", "the reflected result chain exceeds the answer depth");
                     self.gpa.free(offsets);
                     return false;
                 }
             }
-            offsets[fields.len] = @intCast(declarations.items.len);
-            const owned = try declarations.toOwnedSlice(self.gpa);
+            offsets[fields.len] = @intCast(sites.items.len);
+            const owned = try sites.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(owned);
-            try chains.put(self.gpa, loop.loop, .{ .offsets = offsets, .declarations = owned });
+            try chains.put(self.gpa, loop.loop, .{ .offsets = offsets, .sites = owned });
         };
         return true;
     }
@@ -12501,7 +12508,7 @@ const Resolver = struct {
                     var it = result_chains.valueIterator();
                     while (it.next()) |chain| {
                         self.gpa.free(chain.offsets);
-                        self.gpa.free(chain.declarations);
+                        self.gpa.free(chain.sites);
                     }
                     result_chains.deinit(self.gpa);
                 }
@@ -15932,7 +15939,7 @@ const Resolver = struct {
         else
             false;
         const result_site = if (parameter and context.active_loop.?.result != null) context.active_loop.?.loop else ExprId.none;
-        if (parameter and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation") and !std.mem.eql(u8, name, "annotation_count")) return false;
+        if (parameter and !(result_site != .none and std.mem.eql(u8, name, "matches_literal")) and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation") and !std.mem.eql(u8, name, "annotation_count")) return false;
         if (!product and !component and !parameter) return false;
         if ((component or product) and std.mem.eql(u8, name, "projected")) {
             if (context.target_shape != .trait_ or call.args.len != 2 or self.ast.callMarked(id) or
@@ -16020,7 +16027,7 @@ const Resolver = struct {
             try context.metadata.append(self.gpa, check);
             return true;
         }
-        if (component and (std.mem.eql(u8, name, "matches_literal") or std.mem.eql(u8, name, "finite") or std.mem.eql(u8, name, "is_constant") or std.mem.eql(u8, name, "ordered"))) {
+        if ((component or result_site != .none) and (std.mem.eql(u8, name, "matches_literal") or std.mem.eql(u8, name, "finite") or std.mem.eql(u8, name, "is_constant") or std.mem.eql(u8, name, "ordered"))) {
             const kind: MetadataPlan.Kind = if (std.mem.eql(u8, name, "finite"))
                 .component_finite
             else if (std.mem.eql(u8, name, "is_constant"))
@@ -16031,7 +16038,7 @@ const Resolver = struct {
                 .component_matches_literal;
             const count: usize = if (kind == .component_finite or kind == .component_is_constant) 1 else 2;
             const names = self.ast.callNames(id);
-            if (context.target_shape != .struct_ or self.ast.callMarked(id) or call.args.len < count or
+            if ((context.target_shape != .struct_ and result_site == .none) or self.ast.callMarked(id) or call.args.len < count or
                 call.args.len > count + @as(usize, @intFromBool(kind == .component_ordered)) or
                 names[0] != .none or (count == 2 and names[1] != .none))
             {
@@ -16053,10 +16060,17 @@ const Resolver = struct {
                     try self.reportReflection(arg, "select an annotation value or field default", "a literal comparison requires a value from this field");
                     return true;
                 }
+                if (descriptors[0].result_site != result_site or descriptors[0].parameter_site) {
+                    try self.reportReflection(arg, "choose a value on the same descriptor", "a literal comparison needs the selected declaration's metadata");
+                    return true;
+                }
                 if (index == 0) check.annotation = descriptors[0].annotation else check.other = descriptors[0].annotation;
             }
-            if (kind == .component_matches_literal and self.ast.exprTag(call.args[1]) != .bool_literal and self.ast.exprTag(call.args[1]) != .variant_ref) {
-                try self.reportReflection(call.args[1], "supply a Boolean or variant literal", "a literal comparison requires a literal");
+            check.result_site = result_site;
+            if (kind == .component_matches_literal and self.ast.exprTag(call.args[1]) != .bool_literal and self.ast.exprTag(call.args[1]) != .variant_ref and
+                (self.ast.exprTag(call.args[1]) != .int_literal or reflection.integerLiteral(self.ast, call.args[1]) == null))
+            {
+                try self.reportReflection(call.args[1], "supply a Boolean, unsigned integer or variant literal", "a literal comparison requires a literal");
                 return true;
             }
             if (call.args.len == 3) {
@@ -18519,14 +18533,18 @@ const Resolver = struct {
                     const context = validation.reflection;
                     const loop = context.active_loop orelse break :blk null;
                     if (context.target_shape != .trait_ or loop.kind == .method_parameters) break :blk null;
-                    const result_call = self.ast.exprTag(f.callee) == .call;
-                    const receiver = if (result_call) self.ast.call(f.callee).callee else f.callee;
+                    const cases = reflection.selectedField(self.ast, f.callee, "cases");
+                    const traversal_expr = cases orelse f.callee;
+                    const result_call = self.ast.exprTag(traversal_expr) == .call;
+                    if (cases != null and !result_call) break :blk null;
+                    const receiver = if (result_call) self.ast.call(traversal_expr).callee else traversal_expr;
                     const method = reflection.selectedField(self.ast, receiver, if (result_call) "result_chain" else "parameters") orelse break :blk null;
                     if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
                     context.component_receiver = true;
                     defer context.component_receiver = false;
                     try self.expr(method);
-                    const result = if (result_call) try self.resultSelection(f.callee) orelse return else null;
+                    var result = if (result_call) try self.resultSelection(traversal_expr) orelse return else null;
+                    if (result) |*projection| projection.cases = cases != null;
                     break :blk reflection.ComponentTraversal{ .reversed = false, .kind = .parameters, .result = result };
                 };
 

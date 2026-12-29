@@ -1262,16 +1262,18 @@ Inspect a client operation with `method.descriptor()?`. Its
 `body_index()` identifies the entity when present.
 
 When building a method directly with `bind_parameters`, supply a
-`BindingProjection` and the number of inputs. The projection must return
-the same binding for each index and path throughout the operation's
-lifetime. The descriptor stores up to eight bindings inline and consults
-the projection by ordinal for wider signatures. A custom `ResponseStatus`
+`BindingProjection` and the number of inputs. Construction reads each
+binding once in ordinal order. The descriptor stores up to eight bindings
+inline and owns an indexed table for wider signatures. Later reads use
+that snapshot. A custom `ResponseStatus`
 implementation returns true from `has_domain_failure()` when its response
 already maps a domain error to an HTTP failure. This prevents a second
 `Result` layer from introducing ambiguous failure statuses. The
 `success_status(declared, protected)` check receives whether the operation
 requires a bearer token. A domain mapping to 401 requires that protection
-so the server and document both supply the challenge.
+so the server and document both supply the challenge. The compiler checks
+declared variant codes on derived operations. Construction checks dynamic
+mappings as well.
 
 For a two-argument `@http.get`, the path may capture both names in
 signature order. With only the first name in the path, the second argument

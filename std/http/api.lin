@@ -1453,6 +1453,18 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
 
     fn contract() -> Self {
         for method in reflect.product.components {
+            if !method.has_annotation(bearer) {
+                for failure in method.result_chain(Result, 1).cases {
+                    if failure.has_annotation(failure_code) {
+                        method.require(
+                            !failure.matches_literal(failure.annotation(failure_code, "code"), 401),
+                            "a 401 domain failure requires a bearer challenge",
+                            "add @http.bearer to the method or choose another failure status",
+                            at: failure.annotation(failure_code, "code"),
+                        )
+                    }
+                }
+            }
             for marker in method.result_chain(WithHeader, 2) {
                 if marker.has_annotation(response_header) {
                     method.require_unique(marker.annotation(response_header, "name"), "duplicate HTTP response header name", "use a distinct response header name", group: "response_headers", folded: true)

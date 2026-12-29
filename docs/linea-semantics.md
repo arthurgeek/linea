@@ -4139,7 +4139,14 @@ The descriptor supplies `ordinal`, `has_annotation`, `annotation` and
 `annotation_count`. The ordinal counts visits from zero within the
 method. The annotations belong to the selected type declaration. A
 uniqueness check in the walk is scoped to the method, as in a parameter
-loop. See [ADR 0471](adr/0471-reflect-annotations-on-result-type-arguments.md).
+loop. Appending `.cases` visits the variants of each selected enum in
+declaration order. Other arguments contribute no cases. The ordinal counts
+all visits in the method, including repeated occurrences. The same selectors
+then read variant annotations. A requirement anchored to an annotation
+argument points at its original source. A result descriptor also supports
+`matches_literal` on its own annotation values.
+See [ADR 0471](adr/0471-reflect-annotations-on-result-type-arguments.md)
+and [ADR 0472](adr/0472-reflect-cases-of-result-arguments.md).
 
 A type-only sum loop iterates over `reflect.sum.cases` or
 `reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,
@@ -4261,9 +4268,11 @@ or field default folds to a value during expansion. It answers false for
 an absent expression, a computation that needs execution or a constant
 expression without a value. The test never runs the initializer.
 `component.matches_literal(value, literal)` compares a selected
-annotation value or field default with a Boolean or variant literal. It
-uses the folded truth value for a Boolean and the written spelling for
-a variant. A Boolean expression that cannot be folded does not match.
+annotation value or field default with a Boolean, unsigned integer or
+variant literal. An integer literal must fit in UInt64. The comparison
+uses the folded truth or integer value, including named constants, and the
+written spelling for a variant. A value that cannot be folded does not
+match a Boolean or integer literal.
 An absent expression does not match. A component name, annotation name or
 active case name, including its lowercase spelling, may be compared with
 another name or a string literal using `==` or `!=`. A sum requirement inside

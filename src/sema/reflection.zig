@@ -41,6 +41,7 @@ pub const ReflectedCasePlan = struct {
 pub const ResultSelection = struct {
     family: DeclId,
     argument: u32,
+    cases: bool = false,
 };
 
 /// Reflected traversal spellings, before lexical validation.
@@ -361,8 +362,8 @@ pub fn collectMetadataExpressions(
                 }
                 if (metadata.result_site != .none) {
                     const chain = result_chains.get(metadata.result_site) orelse unreachable;
-                    for (chain.declarations) |decl| {
-                        const value = annotationValue(ast, annotation_ids, ast.declAnnotationRange(decl), metadata.annotation);
+                    for (chain.sites) |site| {
+                        const value = annotationValue(ast, annotation_ids, site.annotations, metadata.annotation);
                         if (value != .none) try out.put(gpa, value, {});
                     }
                     continue;
@@ -573,7 +574,7 @@ pub fn decimalOrdinal(ast: *const Ast, id: ExprId) ?u32 {
     return std.math.cast(u32, integerLiteral(ast, id) orelse return null);
 }
 
-fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
+pub fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
     return std.fmt.parseInt(u64, ast.tokenText(ast.exprMain(id)), 0) catch null;
 }
 
@@ -681,12 +682,18 @@ pub const LocalRename = struct {
     source: BindingId = .none,
 };
 
+/// A selected type or case, retaining its authored diagnostic position.
+pub const ResultSite = struct {
+    name: token.TokenId,
+    annotations: node.AnnotationRange,
+};
+
 pub const ResultChain = struct {
     offsets: []const u32,
-    declarations: []const DeclId,
+    sites: []const ResultSite,
 
-    fn at(self: ResultChain, method: usize) []const DeclId {
-        return self.declarations[self.offsets[method]..self.offsets[method + 1]];
+    fn at(self: ResultChain, method: usize) []const ResultSite {
+        return self.sites[self.offsets[method]..self.offsets[method + 1]];
     }
 };
 
@@ -809,7 +816,7 @@ const RenderState = struct {
     case: ?CaseOrdinal = null,
     component: ?ComponentOrdinal = null,
     parameter: ?u32 = null,
-    result_decl: DeclId = .none,
+    result: ?ResultSite = null,
 
     fn ordinal(self: RenderState) RenderError!usize {
         if (self.parameter) |index| return index;
@@ -1380,7 +1387,7 @@ const Renderer = struct {
         const results = if (plan.result != null)
             (self.component_types.result_chains.get(plan.loop) orelse return error.UnsupportedReflectionTarget).at(ordinalIndex(state.component.?))
         else
-            &[_]DeclId{};
+            &[_]ResultSite{};
         const count = if (static_cases) try self.caseCount() else if (plan.result != null) results.len else if (parameters)
             signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len
         else
@@ -1397,7 +1404,7 @@ const Renderer = struct {
             const child_state: RenderState = if (static_cases)
                 .{ .case = @enumFromInt(index) }
             else if (parameters)
-                .{ .case = case, .component = state.component, .parameter = @intCast(index), .result_decl = if (plan.result != null) results[index] else .none }
+                .{ .case = case, .component = state.component, .parameter = @intCast(index), .result = if (plan.result != null) results[index] else null }
             else
                 .{ .case = case, .component = @enumFromInt(index) };
             const child_origin = try self.beginOrigin(plan.body, child_state);
@@ -1613,8 +1620,7 @@ const Renderer = struct {
     fn annotationAnchor(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!token.TokenId {
         if (plan.product) return self.ast.declName(self.target);
         if (plan.result_site != .none) {
-            if (state.result_decl == .none) return error.UnsupportedReflectionTarget;
-            return self.ast.declName(state.result_decl);
+            return (state.result orelse return error.UnsupportedReflectionTarget).name;
         }
         if (plan.parameter_site) return (try self.annotationParameter(state)).name;
         return (try self.componentField(state)).name;
@@ -1623,8 +1629,7 @@ const Renderer = struct {
     fn annotationSite(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!node.AnnotationRange {
         if (plan.variant_site) return self.caseAnnotations(state);
         if (plan.result_site != .none) {
-            if (state.result_decl == .none) return error.UnsupportedReflectionTarget;
-            return self.ast.declAnnotationRange(state.result_decl);
+            return (state.result orelse return error.UnsupportedReflectionTarget).annotations;
         }
         if (plan.parameter_site) return (try self.annotationParameter(state)).annotations;
         return (try self.componentField(state)).annotations;
@@ -2206,12 +2211,18 @@ const Renderer = struct {
                 break :ordered @intFromBool(try self.ordered(left, right, plan.strict));
             },
             .component_matches_literal => matched: {
-                const value = try self.selectedValue(state, plan.annotation);
+                const value = if (plan.result_site != .none)
+                    try self.observe(try self.annotationSite(plan, state), plan.annotation, true)
+                else
+                    try self.selectedValue(state, plan.annotation);
                 if (value == .none) break :matched 0;
                 const expected = ast.call(plan.expression).args[1];
-                if (ast.exprTag(expected) == .bool_literal) {
+                if (ast.exprTag(expected) == .bool_literal or ast.exprTag(expected) == .int_literal) {
                     const folded = try constfold.foldConstant(self.gpa, ast, self.names, self.folded, value);
-                    break :matched @intFromBool(folded == .truth and folded.truth == ast.boolIsTrue(expected));
+                    if (ast.exprTag(expected) == .bool_literal)
+                        break :matched @intFromBool(folded == .truth and folded.truth == ast.boolIsTrue(expected));
+                    const literal = integerLiteral(ast, expected) orelse return error.UnsupportedReflectionTarget;
+                    break :matched @intFromBool(folded == .integer and folded.integer == literal);
                 }
                 break :matched @intFromBool(ast.exprTag(value) == ast.exprTag(expected) and
                     std.mem.eql(u8, ast.tokenText(ast.exprMain(value)), ast.tokenText(ast.exprMain(expected))));

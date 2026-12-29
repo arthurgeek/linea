@@ -1151,10 +1151,12 @@ handwritten response header name, run when the operation is constructed.
 
 A result-chain traversal projects a nominal argument along the leading
 type path of each method. Resolution follows written aliases and stores
-the matched declaration IDs in a flat list with per-method offsets.
-The renderer reads the selected declarations through ordinary annotation
-selectors. The HTTP library uses the same method-scoped uniqueness check
-for declared response headers that it uses for request parameters.
+annotation ranges and their source tokens in a flat list with per-method
+offsets. A case traversal records one entry per variant of each selected
+enum. The renderer uses ordinary annotation selectors for both traversals.
+The HTTP library uses method-scoped uniqueness for declared response
+headers and checks the status of declared failure variants against the
+method's authentication policy.
 
 The first library predicates are ordinary functions over closed scalar
 metadata. The resolver checks the callable's identity, primitive signature

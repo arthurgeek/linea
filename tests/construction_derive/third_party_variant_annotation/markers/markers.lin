@@ -41,3 +41,24 @@ template impl TotalScore where reflect.target: enum {
         total
     }
 }
+
+pub struct Layer[phantom Value, phantom Role] {}
+
+pub trait Weights {
+    fn total_weight(self: Self) -> UInt64
+}
+
+template impl Weights where reflect.target: trait, reflect.implementation: none {
+    fn total_weight(self: Self) -> UInt64 {
+        let _ = borrow self
+        var total = UInt64(0)
+        for method in reflect.product.components {
+            for variant in method.result_chain(Layer, 1).cases {
+                if variant.has_annotation(score) && !variant.matches_literal(variant.annotation(score, "value"), 35) {
+                    total += variant.annotation(score, "value") * (variant.ordinal + 1)
+                }
+            }
+        }
+        total
+    }
+}

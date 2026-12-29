@@ -2159,8 +2159,10 @@ the method. Supply `authorize: .Some(verify)` to `router()` or
 a `Bool`. A missing verifier prevents installation. A missing or rejected
 credential gives 401 with a `WWW-Authenticate: Bearer` challenge before
 the server decodes any arguments. A domain error mapped to 401 also
-requires this protection. A public operation with that mapping fails
-descriptor validation.
+requires this protection. For a variant annotated with
+`@http.failure_code(401)`, the compiler points to the code if the
+method lacks `@http.bearer`. A mapping supplied by a function is
+checked when the operation is constructed.
 
 <!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
 ```linea
