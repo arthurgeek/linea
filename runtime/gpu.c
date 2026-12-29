@@ -3838,6 +3838,15 @@ static long native_dispatch(struct gpu_buffer *a, struct gpu_buffer *b, struct g
         struct gpu_kernel_selection kernel, const char *entry, const uint32_t *push, uint32_t push_bytes,
         unsigned long groups, uint32_t grid_rows, struct gpu_submission *predecessor, struct gpu_submission *right_predecessor) {
     struct gpu_native_entry selected;
+    // Two 32-lane SIMD groups per workgroup. Limit the flattened launch
+    // to one grid row and the contraction to the accelerated envelope.
+    if (kernel.matrix_accelerated && kernel.matrix_layout == 1 && a->device->native_guarded &&
+        !a->device->metal_disabled && push_bytes == 16 && push[1] == 1 &&
+        push[2] >= 32 && push[2] <= (1u << 20) && push[0] && push[0] <= UINT32_MAX / 32 &&
+        native_entry(kernel.native_entries, "linea_matmul_rows", &selected)) {
+        return native_dispatch_selected(a, b, c, kernel, selected, "linea_matmul_rows", push, push_bytes,
+            ceil_div(push[0], 2), 0, predecessor, right_predecessor);
+    }
     if (!native_arithmetic_entry(a->device, kernel.native_entries, entry, &selected)) return -ENODEV;
     return native_dispatch_selected(a, b, c, kernel, selected, entry, push, push_bytes, groups, grid_rows, predecessor, right_predecessor);
 }

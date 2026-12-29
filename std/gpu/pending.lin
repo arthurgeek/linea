@@ -1622,6 +1622,31 @@ test "pending left transposed products preserve rectangular batched layouts and 
     .Ok(())
 }
 
+test "pending transposed row products keep batches separate and exceptional dots strict" {
+    defer let device = compiled_test_device()?
+    let width = UInt64(65)
+    defer var a = mem.Vec.filled(2 * width, Float32(1.0)).unwrap()
+    defer var b = mem.Vec.filled(6 * width, Float32(1.0)).unwrap()
+    a[width] = 2.0
+    b[width + 64] = Float32.from_bits(1)
+    b[2 * width + 1] = Float32.from_bits(2143289345)
+    b[3 * width + 2] = Float32.from_bits(2139095040)
+    b[4 * width + 3] = Float32.from_bits(1400897537)
+    b[5 * width + 64] = -1.0
+    defer let rows = device.upload(a.as_slice(), [UInt64(2), 1, width]).unwrap()
+    defer let columns = device.upload(b.as_slice(), [UInt64(2), 3, width]).unwrap()
+    defer let strict = ready(rows).unwrap().batched_matmul_right_transposed(ready(columns).unwrap(), policy: .Strict).unwrap().wait().unwrap()
+    defer let accelerated = ready(rows).unwrap().batched_matmul_right_transposed(ready(columns).unwrap(), policy: .Accelerated).unwrap().wait().unwrap()
+    defer let expected = download(strict).unwrap()
+    defer let actual = download(accelerated).unwrap()
+    testing.assert_eq(actual[0], Float32(65.0), "first dot missed a tail element")?
+    testing.assert_eq(actual[5], Float32(64.0), "last dot mixed batches")?
+    for i in UInt64(1)..5 {
+        testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "out-of-range dot changed strict arithmetic")?
+    }
+    .Ok(())
+}
+
 test "pending batched products preserve batch order and reject oversized results" {
     defer let device = match Device.open() {
         Ok(value) => value,

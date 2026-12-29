@@ -183,6 +183,35 @@ pub const native_packed_classifier = std.fmt.comptimePrint(
     .{ accelerated_minimum, accelerated_maximum },
 ) ++ @embedFile("matmul_classify_packed.metal");
 
+pub const native_rows_entry = "linea_matmul_rows";
+pub const native_rows_source = std.fmt.comptimePrint(
+    "#define LINEA_ADMISSION_MIN {d}u\n#define LINEA_ADMISSION_MAX {d}u\n",
+    .{ accelerated_minimum, accelerated_maximum },
+) ++ @embedFile("matmul_rows.metal");
+
+/// Use the checked software translation for the ordered fallback, including
+/// exceptional values. No variant is emitted for an unrecognized prefix.
+pub fn nativeRows(gpa: std.mem.Allocator, software: []const u8) !?[]u8 {
+    const begin = std.mem.indexOf(u8, software, "kernel void linea_batched_matmul_rhs_transposed(") orelse return null;
+    const prefix = software[0..begin];
+    if (std.mem.indexOf(u8, prefix, "linea_f32_add(") == null or
+        std.mem.indexOf(u8, prefix, "linea_f32_mul(") == null) return null;
+    return try std.mem.concat(gpa, u8, &.{ prefix, native_rows_source });
+}
+
+test "native row products require both ordered software helpers" {
+    const t = std.testing;
+    const launch = "kernel void linea_batched_matmul_rhs_transposed() {}";
+    const add = "uint linea_f32_add(uint x, uint y) { return x + y; }\n";
+    const mul = "uint linea_f32_mul(uint x, uint y) { return x * y; }\n";
+    try t.expectEqual(null, try nativeRows(t.allocator, add ++ launch));
+    try t.expectEqual(null, try nativeRows(t.allocator, mul ++ launch));
+    const rows = (try nativeRows(t.allocator, add ++ mul ++ launch)).?;
+    defer t.allocator.free(rows);
+    try t.expect(std.mem.startsWith(u8, rows, add ++ mul));
+    try t.expect(std.mem.indexOf(u8, rows, "kernel void " ++ native_rows_entry ++ "(") != null);
+}
+
 fn writeClassifier(w: *std.Io.Writer, accelerated: bool) !void {
     const Field = enum { suffix, admission };
     var parts = std.mem.splitScalar(u8, @embedFile("matmul_classify.mlir"), '$');

@@ -59,6 +59,7 @@ const Intermediates = struct {
         }
         if (self.fma_image == null) {
             for (metal_image.names) |entry| removeMetal(gpa, io, self.image, entry);
+            removeMetal(gpa, io, self.image, matmul.native_rows_entry);
             removeMetal(gpa, io, self.image, gelu_pair.entry);
             for (layer_norm.entries) |entry| removeMetal(gpa, io, self.image, entry);
             removeMetal(gpa, io, self.image, softmax_adjoint.entry);
@@ -273,6 +274,12 @@ fn appendNativeEntry(gpa: std.mem.Allocator, io: std.Io, bytes: []const u8, path
     defer gpa.free(source);
     if (try metal_image.bindingLayout(bytes, source, entry)) |layout| {
         try (metal_image.Entry{ .name = name, .source = source, .bindings = layout }).append(gpa, out);
+        if (std.mem.eql(u8, name, "linea_batched_matmul_rhs_transposed")) {
+            if (try matmul.nativeRows(gpa, source)) |rows| {
+                defer gpa.free(rows);
+                try appendSpecializedEntry(gpa, io, bytes, path, matmul.native_rows_entry, rows, layout, out);
+            }
+        }
         if (std.mem.eql(u8, entry, metal_image.matrix_classifier)) {
             const packed_source = matmul.native_packed_classifier;
             if ((try metal_image.bindingLayout(bytes, packed_source, entry)) == layout) {
