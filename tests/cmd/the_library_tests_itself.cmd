@@ -793,7 +793,6 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.body adapters serialize independent typed results
   ok    http.bodyless statuses are recognised
   ok    http.bodyless statuses emit no content type and no body
-  ok    http.bounded operation patterns reject repeated and excess captures
   ok    http.buffers in an arena last for any number of requests
   ok    http.bulk path construction avoids rebuilding each prefix
   ok    http.canonical query appends reuse the stored target
@@ -862,6 +861,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    http.only a timed out wait is a timeout
   ok    http.only one matching response media type identifies a domain failure
   ok    http.only reads the single value whatever its name
+  ok    http.operation patterns reject repeated and excess captures
   ok    http.owned request builders release allocations when an operation is refused
   ok    http.path segments preserve the result of successive appends
   ok    http.path values belong to the request answered

@@ -4028,7 +4028,7 @@ const Parser = struct {
         }
 
         if (result_end) |end| {
-            if (returns.wasWritten()) end.* = self.justPassed();
+            if (returns.wasWritten()) end.* = self.cursor.previousToken();
         }
 
         const where_clause = try self.parseFunctionWhere();
@@ -5467,7 +5467,7 @@ const Parser = struct {
                 recovered = true;
             }
 
-            const type_end = if (written.wasWritten()) self.justPassed() else TokenId.none;
+            const type_end = if (written.wasWritten()) self.cursor.previousToken() else TokenId.none;
             var default: ExprId = ExprId.none;
             const eq = self.cursor.current();
             if (self.cursor.eat(.equal) != null) {
