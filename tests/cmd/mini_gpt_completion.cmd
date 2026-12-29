@@ -49,7 +49,7 @@ Weights alone must reproduce the checkpoint's scores and seeded sample.
   $ grep -E '^(validation|training) targets ' weights.log > weights.scores
   $ cmp checkpoint.scores weights.scores
   $ ./demo generate first ABC --device cpu --tokens 8 --seed 42 > checkpoint.sample
-  $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 > weights.sample
+  $ ./demo generate weights ABC --device cpu --tokens 8 --seed 42 --buffered > weights.sample
   $ cmp checkpoint.sample weights.sample
   $ ./demo evaluate resumed corpus --device cpu --training-probe --profile --provenance eval.json > eval.log
   $ grep -c '^layer ' eval.log

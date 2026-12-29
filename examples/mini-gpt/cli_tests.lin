@@ -1,7 +1,10 @@
 import std.cli
+import std.io
 import std.mem
 import std.nn
 import std.testing
+
+use nn.GenerationSink
 
 fn parse_cli_test(words: mem.Slice[Str]) -> DecoderArguments {
     defer let schema = cli.argument_schema[DecoderArguments]().unwrap()
@@ -159,7 +162,18 @@ test "canonical CLI resolves evaluation and generation requests" {
     let bytes = GenerationInvocation.decode(*child, .Bytes).unwrap()
     testing.assert(characters.sampling.top_k == DecoderVocabulary.Characters.size() && bytes.sampling.top_k == 200, "sampling must respect the archive vocabulary")?
     testing.assert(bytes.sampling.top_p == 1.0 && bytes.sampling.temperature == 0.8, "sampling defaults changed")?
-    testing.assert(bytes.count == 500 && bytes.seed == 1337 && bytes.prompt == "prompt", "generation defaults changed")
+    testing.assert(bytes.count == 500 && bytes.seed == 1337 && bytes.prompt == "prompt", "generation defaults changed")?
+    testing.assert(!characters.buffered && !bytes.buffered, "generation should stream by default")?
+    let buffered = ["generate", "model", "prompt", "--buffered"]
+    defer let buffered_matches = parse_cli_test(buffered.as_slice())
+    let request = GenerationInvocation.decode(*derived_generation(buffered_matches), .Characters).unwrap()
+    testing.assert(request.buffered, "buffered generation was ignored")
+}
+
+test "streaming generation reports a failed output descriptor" {
+    defer var receiver = TokenOutput { vocabulary = .Bytes, output = io.descriptor(-1), failure = .None }
+    testing.assert(!&receiver.accept(195), "accepted a token on a closed descriptor")?
+    testing.assert(receiver.failure.is_some(), "lost the output error")
 }
 
 test "canonical CLI rejects invalid command relationships and sampling" {

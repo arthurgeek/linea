@@ -21,6 +21,17 @@ to select a different device. An explicit device request requires that
 backend. Fresh training uses Accelerated numerics and matrix products.
 For an ordered reference, select `--numerics strict --matrix-arithmetic strict`.
 
+Generation writes each sampled token to stdout as soon as it is ready.
+The prompt is excluded. Character mode emits one character per token;
+byte mode preserves the original bytes, including split UTF-8 sequences.
+Use `--buffered` to wait for successful generation before writing. Timed
+generation always buffers the continuation to keep output outside the
+measurement. A streaming failure can leave a partial continuation on stdout.
+
+```fish
+./mini-gpt generate step100.safetensors "JULIET:" --device metal --tokens 128 --seed 42
+```
+
 ## Architecture and training
 
 The default model has 256 positions, width 384, six pre-normalized blocks,

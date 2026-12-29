@@ -228,6 +228,7 @@ struct GenerationInvocation {
     prompt: Str,
     count: UInt64,
     seed: UInt64,
+    buffered: Bool,
     sampling: nn.GenerationSampling[256],
 }
 
@@ -239,10 +240,10 @@ impl GenerationInvocation {
         let requested_k = value_of[UInt64](values.top_k.view(), "--top-k")?
         let top_p = value_of[Float32](values.top_p.view(), "--top-p")?
         let temperature = value_of[Float32](values.temperature.view(), "--temperature")?
-        GenerationInvocation.new(prompt, count, seed, requested_k, top_p, temperature, vocabulary)
+        GenerationInvocation.new(prompt, count, seed, requested_k, top_p, temperature, vocabulary, values.buffered)
     }
 
-    fn new(prompt: Str, count: UInt64, seed: UInt64, requested_k: UInt64, top_p: Float32, temperature: Float32, vocabulary: DecoderVocabulary) -> Result[Self, cli.CliError] where carries(.Ok: prompt) {
+    fn new(prompt: Str, count: UInt64, seed: UInt64, requested_k: UInt64, top_p: Float32, temperature: Float32, vocabulary: DecoderVocabulary, buffered: Bool) -> Result[Self, cli.CliError] where carries(.Ok: prompt) {
         let top_k = if requested_k > vocabulary.size() {
             vocabulary.size()
         } else {
@@ -252,7 +253,7 @@ impl GenerationInvocation {
         if !sampling.valid(vocabulary.size()) {
             return .Err(.InvalidValue("invalid generation sampling policy"))
         }
-        .Ok(.{ prompt = copy(prompt), count, seed, sampling })
+        .Ok(.{ prompt = copy(prompt), count, seed, sampling, buffered })
     }
 }
 

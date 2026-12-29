@@ -1229,6 +1229,10 @@ prepared decoder; a full-prefix refusal preserves it. The definition declares it
 uses bounded candidate sampling with an explicit random key and checked
 context. It uses the cache while the prefix fits and replays a fixed-span
 full-context forward plan after eviction, when learned position indices shift.
+`nn.generate_tokens_into` uses the same sampling and context rules, passing
+each token to an `nn.GenerationSink` without retaining the continuation.
+Returning false from `accept` stops generation and reports the number of
+accepted tokens. A later prediction failure leaves earlier deliveries visible.
 `nn.generate_tokens_timed` returns the same continuation and an interval
 with the number of measured tokens and elapsed nanoseconds. For a cached
 prefix it includes the first prediction and subsequent draws. For rolling

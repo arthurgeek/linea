@@ -378,10 +378,28 @@ fn restore_model(config: TrainingConfig, archive: safetensors.Archive, kind: Arc
     .Ok(.{ parameters = model, layers = definition })
 }
 
+@derive(Release)
+struct TokenOutput {
+    vocabulary: DecoderVocabulary,
+    output: io.Descriptor,
+    failure: Option[io.IoError],
+}
+
+impl nn.GenerationSink for TokenOutput {
+    fn accept(inout self: Self, token: UInt32) -> Bool {
+        let byte = [self.vocabulary.token_byte(token).unwrap()]
+        let _ = io.write_all(&self.output, byte.as_slice()) else |failure| {
+            self.failure = copy(failure.reason)
+            return false
+        }
+        true
+    }
+}
+
 fn generate_command(sink invocation: GenerationInvocation, request: PolicyRequest, archive: safetensors.Archive, info: ModelInfo, archive_bytes: mem.Slice[UInt8], protocol: Option[Str]) -> Result[CommandOutcome, AppError] where carries() {
     let config = copy(info.config)
     let vocabulary = config.geometry.vocabulary
-    let { prompt, count, seed, sampling } = invocation
+    let { prompt, count, seed, sampling, buffered } = invocation
     let selected = resolve_policy(config, request, archived: true)
     defer let tokens = vocabulary.encode_tokens(prompt.as_bytes())?
     if tokens.length() == 0 {
@@ -390,6 +408,17 @@ fn generate_command(sink invocation: GenerationInvocation, request: PolicyReques
     defer let device = request.device.open()?
     defer let model = restore_model(config, archive, info.kind)?
     let key = tensor.RandomKey.from_seed(seed)
+    if !buffered && protocol.is_none() {
+        defer var receiver = TokenOutput { vocabulary, output = io.stdout(), failure = .None }
+        let accepted = nn.generate_tokens_into(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, &receiver, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
+        if accepted != count {
+            let reason = copy(receiver.failure) else {
+                return .Err(.RawOutput)
+            }
+            return .Err(.Output(reason))
+        }
+        return .Ok(.Exit(0))
+    }
     let (generated, timing) = if protocol.is_some() {
         let (measured, clock) = nn.generate_tokens_timed(model.parameters, model.layers, tokens.as_slice(), config.geometry.context, count, key, sampling, device: device, numerics: selected.numerics, matrix_arithmetic: .Some(selected.arithmetic), workers: config.workers)?
         (measured, Option.Some(clock))

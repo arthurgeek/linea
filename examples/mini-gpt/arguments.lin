@@ -151,6 +151,9 @@ struct GenerationArguments {
     /// sampling temperature
     @cli.option("--temperature")
     temperature: String = "0.8",
+    /// write the continuation only after generation succeeds
+    @cli.option("--buffered")
+    buffered: Bool,
     /// measure cached or sustained rolling generation for this protocol SHA-256
     @cli.option("--timings")
     timings: Option[String],
