@@ -190,6 +190,46 @@ pub fn decode_timing_log(log: Str) -> Option[TimingReceipt] {
     .Some(receipt)
 }
 
+test "timing logs contain exactly one complete typed training receipt" {
+    var config = fresh_config()
+    config.geometry = .{ vocabulary = .Characters, context = 4, depth = 2, width = 4, heads = 2, feed = 8, tied = true }
+    config.batch = nn.BatchGeometry.new(1, 2).unwrap()
+    let cursor = nn.WindowSampler.replay(config.sampling_seed, 100, 6).unwrap()
+    defer let receipt: TimingReceipt = .{
+        schema_version = 2,
+        mode = "training_only".to_owned().unwrap(),
+        execution_identity = "fixture".to_owned().unwrap(),
+        numerics = "accelerated".to_owned().unwrap(),
+        matrix_arithmetic = "accelerated".to_owned().unwrap(),
+        from_update = 1,
+        end_update = 3,
+        targets = 16,
+        state = config.state(cursor, 3),
+        contract = DecoderTimingContract.resolved(config).unwrap(),
+        starting_archive = .None,
+        data_sha256 = "fixture".to_owned().unwrap(),
+        elapsed_ns = 1,
+    }
+    defer var encoded = String.new()
+    json.encode(&encoded, receipt).unwrap()
+    defer let line = fmt.render_owned("timing {encoded.view()}\n").unwrap()
+    defer let decoded = decode_timing_log(line.view()).unwrap()
+    testing.assert(decoded.state.valid(config, 3), "training state changed")?
+    testing.assert(decoded.contract.equivalent(receipt.contract), "optimizer contract changed")?
+    config.geometry.tied = false
+    testing.assert(!decoded.state.valid(config, 3), "accepted changed weight tying")?
+    config.geometry.tied = true
+    config.geometry.vocabulary = .Bytes
+    testing.assert(!decoded.state.valid(config, 3), "accepted a changed vocabulary")?
+    defer let repeated = fmt.render_owned("{line.view()}{line.view()}").unwrap()
+    defer let duplicate = decode_timing_log(repeated.view())
+    testing.assert(duplicate.is_none(), "accepted duplicate timing lines")?
+    for invalid in ["timing bad\n", r"timing {}", "embedded timing bad\n"] {
+        defer let result = decode_timing_log(invalid)
+        testing.assert(result.is_none(), "accepted a malformed timing log")?
+    }
+}
+
 test "timing initialization accepts one source and checks its settings" {
     for invalid in [
         r#"{}"#,

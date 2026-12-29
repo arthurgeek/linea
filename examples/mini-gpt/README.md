@@ -140,44 +140,6 @@ is the SHA-256 of the compact JSON containing `prompt`, `count`, `seed`,
 The probability and temperature are widened from their resolved Float32
 values to Float64 before JSON encoding.
 
-Use the `mini-gpt-compare` tool to check matched training receipts and
-summarize candidate-to-baseline elapsed ratios from alternating pairs.
-[Comparison manifest format](../../tools/mini-gpt-compare/README.md)
-
-The offline converter supports checkpoints with application schemas
-`linea-causal-decoder-2`, `linea-causal-decoder-3` and `linea-causal-decoder-4`,
-and weights with `linea-causal-decoder-weights-1` or `linea-causal-decoder-weights-2`.
-Use a fresh destination. A decoder-2 checkpoint requires its original
-corpus. The converter verifies the corpus SHA-256, replays the sampler and
-checks the resulting cursor before recording the raw draw count. Passing a
-corpus for decoder-3 or decoder-4 also verifies the recorded draw count.
-Without a corpus, these newer checkpoints use the recorded sampler state.
-The converter still validates the tensor values, groups and optimizer moments.
-
-Before replay the converter checks the progress record, update clock, batch
-and geometry. The default budget allows 1,000,000 accepted windows, including
-optional verification of decoder-3 and decoder-4 archives. For a larger
-known run, explicitly set `--max-replay-windows N` to a positive limit at
-least as large as the completed updates times the effective batch. A mismatch
-or exhausted budget refuses conversion before publishing a destination.
-
-```fish
-linea build tools/mini-gpt-upgrade -o mini-gpt-upgrade
-./mini-gpt-upgrade previous.safetensors converted.safetensors corpus.txt
-./mini-gpt-upgrade previous-weights.safetensors converted-weights.safetensors
-./mini-gpt describe converted.safetensors
-```
-
-Before publication the tool reads the resulting archive through the same typed
-contract as the application. It checks the full serialized extent, tensor names,
-shapes and values, optimizer groups and moments, batch geometry, sampler and
-lineage. The seven-word layout needs an expanded payload buffer.
-This can require nearly 4 GiB of additional memory for the largest accepted
-archive. Other layouts borrow the existing payload. It preserves the source file, model
-weights, optimizer state and recorded execution identity. For a seven-word
-`2-indexed` archive it also appends the verified effective batch to
-`training.progress`, producing the current eight-word format. A different
-executable identity requires `--numerical-continuation` for training resume.
-Only the listed V9 formats are supported. After conversion use `describe`,
-`evaluate` and `generate` with either archive kind, or use `--init-from`
-with weights to start a new training run.
+The application reads `linea-causal-decoder-5` training checkpoints and
+`linea-causal-decoder-weights-3` weights. Earlier V9 archives require
+conversion with a compatible external reader before use.

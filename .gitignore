@@ -27,6 +27,3 @@ editor-support/tree-sitter-linea/src/*
 # Local experiment and measurement tools.
 /tools/*
 !/tools/target-plan/
-!/tools/mini-gpt-upgrade/
-!/tools/mini-gpt-qualification/
-!/tools/mini-gpt-compare/

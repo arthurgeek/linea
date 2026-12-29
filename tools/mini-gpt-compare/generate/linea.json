@@ -1,1 +1,0 @@
-{ "dependencies": { "decoder_archive": { "path": "../../../examples/mini-gpt/archive" }, "controls": { "path": "../controls" } } }

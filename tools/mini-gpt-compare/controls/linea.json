@@ -1,1 +1,0 @@
-{ "kind": "library", "name": "controls", "dependencies": { "decoder_archive": { "path": "../../../examples/mini-gpt/archive" } } }
