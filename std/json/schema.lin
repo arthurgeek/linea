@@ -326,8 +326,7 @@ pub fn accepts_missing_member[T: MemberPresence]() -> Bool where carries() {
 
 impl[T, V: MemberPresence, S] FieldCodec[T, V, S] {
     pub fn accepts_missing(self: Self) -> Bool where carries() {
-        let _ = borrow self
-        V.accepts_missing()
+        !self.required && V.accepts_missing()
     }
 }
 

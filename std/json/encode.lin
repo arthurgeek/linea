@@ -107,26 +107,29 @@ impl[T, A: Allocator] EmptyMember for Vec[T, A] {
 /// A pair of typed conversions between a domain value and its JSON wire
 /// type. The encoder can borrow from the domain value for the duration of
 /// the write. The decoder takes ownership of the decoded wire value.
+/// Use `required: true` when the codec requires a present member even
+/// though its wire type supplies a missing value.
 @(opaque, copyable, derive(Release))
 struct FieldCodec[T, W, phantom S] {
     encode: fn(value: T) -> W where carries(value),
     decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire),
+    required: Bool,
 }
 
-pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, W] {
-    .{ encode = copy(encode), decode = copy(decode) }
+pub fn codec[T, W](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, W] {
+    .{ encode = copy(encode), decode = copy(decode), required }
 }
 
 /// Explicitly describe a codec with a schema more specific than its wire type.
 /// The conversion still owns validation. The schema applies to both directions.
-pub fn codec_with_schema[T, W, S: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, S] {
-    .{ encode = copy(encode), decode = copy(decode) }
+pub fn codec_with_schema[T, W, S: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, S] {
+    .{ encode = copy(encode), decode = copy(decode), required }
 }
 
 /// Supply separate accepted and emitted schemas for a codec that
 /// normalizes older wire values into a narrower canonical representation.
-pub fn codec_with_schemas[T, W, I: Schema, O: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire)) -> FieldCodec[T, W, DirectionalSchema[I, O]] {
-    .{ encode = copy(encode), decode = copy(decode) }
+pub fn codec_with_schemas[T, W, I: Schema, O: Schema](encode: fn(value: T) -> W where carries(value), decode: fn(sink wire: W) -> Result[T, DecodeReason] where carries(.Ok: wire), required: Bool = false) -> FieldCodec[T, W, DirectionalSchema[I, O]] {
+    .{ encode = copy(encode), decode = copy(decode), required }
 }
 
 impl[T, V: Encode + Release, S] FieldCodec[T, V, S] {

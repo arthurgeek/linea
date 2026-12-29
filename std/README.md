@@ -1226,7 +1226,11 @@ The codec remains responsible for enforcing the published constraints.
 Use `json.codec_with_schemas[T, W, Input, Output]` when the decoder
 accepts a wider representation than the encoder emits. A legacy switch
 can accept every `UInt8` and publish only the refined range zero through
-one on output.
+one on output. A codec over a wire type
+with a missing value can set `required: true` to require a member in both
+decoding and the input schema. A field default still applies when the
+member is absent. Explicit null and present values follow the codec and its
+wire schema.
 
 For mixed signatures, mark each query, header, cookie or body parameter
 with `@http.query_param(name: ...)`, `@http.header(name: ...)`,

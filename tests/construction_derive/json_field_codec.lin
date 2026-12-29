@@ -86,6 +86,29 @@ struct OptionalWire {
     value: Bool,
 }
 
+fn present_number(sink wire: Option[UInt64]) -> Result[UInt64, json.DecodeReason] {
+    let value = wire else {
+        return .Err(.WrongKind)
+    }
+    .Ok(value)
+}
+
+fn encode_present_number(value: UInt64) -> Option[UInt64] {
+    .Some(value)
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct PresentWire {
+    @json.field(codec: json.codec_with_schema[UInt64, Option[UInt64], UInt64](encode_present_number, present_number, required: true))
+    value: UInt64,
+}
+
+@derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema)
+struct DefaultedWire {
+    @json.field(codec: json.codec_with_schema[UInt64, Option[UInt64], UInt64](encode_present_number, present_number, required: true))
+    value: UInt64 = 42,
+}
+
 @derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, json.MemberPresence)
 type Amount = Option[UInt64]
 
@@ -96,6 +119,21 @@ struct Payment {
 }
 
 fn main() -> UInt8 {
+    defer let absent_wire = json.decode[PresentWire](r#"{}"#)
+    defer let null_wire = json.decode[PresentWire](r#"{"value":null}"#)
+    defer let present_wire = json.decode[PresentWire](r#"{"value":9}"#).unwrap()
+    defer let defaulted_wire = json.decode[DefaultedWire](r#"{}"#).unwrap()
+    defer let explicit_null = json.decode[DefaultedWire](r#"{"value":null}"#)
+    if absent_wire.is_ok() || null_wire.is_ok() || explicit_null.is_ok() || defaulted_wire.value != 42 || present_wire.value != 9 {
+        return 18
+    }
+    defer var presence = String.new()
+    json.schema[PresentWire, String](&presence, .Input).unwrap()
+    defer let required_wire = json.parse(presence.view()).unwrap()
+    let required_value = required_wire.get("allOf").unwrap().at(1).unwrap().get("required").unwrap().at(0).unwrap().as_str().unwrap()
+    if required_value != "value" || required_wire.get("properties").unwrap().get("value").unwrap().get("type").unwrap().as_str().unwrap() != "integer" {
+        return 19
+    }
     defer let absent_payment = json.decode[Payment](r#"{}"#).unwrap()
     defer var input_schema = String.new()
     json.schema[Payment, String](&input_schema, .Input).unwrap()
