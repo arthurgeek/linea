@@ -1,3 +1,4 @@
+import std.fmt
 import std.http
 import std.json
 import std.mem
@@ -34,6 +35,7 @@ impl http.DomainFailure for Refused {
 }
 
 @derive(http.FailureMapping)
+@json.tagged
 enum Ambiguous {
     First,
     Second,
@@ -85,9 +87,9 @@ trait MediaDeclarations {
     fn upload(body: InvalidMedia) -> UInt64
 }
 
-let vendor_media = "application/vnd.linea.record+json"
+let vendor_media = "application/vnd.linea.raw-count"
 
-@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]], json.Schema)
+@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]])
 struct VendorRecord {
     value: UInt64,
 }
@@ -98,10 +100,21 @@ impl http.EntityMedia for VendorRecord {
     }
 }
 
+impl json.Schema for VendorRecord {
+    fn describe[W: Writer](inout encoder: json.Encoder, inout writer: W, direction: json.SchemaDirection) -> Result[(), json.EncodeError[W.Error]] {
+        json.schema_describe[Str, W](&encoder, &writer, direction)
+    }
+}
+
+impl http.EntityRefusals for VendorRecord {
+    fn entity_refusals() -> [Option[http.FailureCode]; 4] {
+        [.Some(http.FailureCode(422)), .None, .None, .None]
+    }
+}
+
 impl http.EntityEncoder for VendorRecord {
     fn encode_entity(self: Self, inout request: http.ClientRequest[mem.SystemAllocator]) -> Result[(), http.ClientError] {
-        defer var bytes = String.new()
-        if !json.encode(&bytes, self).is_ok() {
+        defer let bytes = fmt.render_owned("count={self.value}") else |_| {
             return .Err(.Allocation)
         }
         &request.put_body(vendor_media, bytes.view().as_bytes())
@@ -110,15 +123,17 @@ impl http.EntityEncoder for VendorRecord {
 
 impl http.EntityDecoder for VendorRecord {
     fn decode_entity(request: http.Request[mem.SystemAllocator], inout body: http.RequestBody[mem.SystemAllocator]) -> Result[Self, http.Error[mem.SystemAllocator]] {
-        if request.header("Content-Type") != .Some(vendor_media) {
-            return .Err(http.error(request, .UnsupportedMediaType, "expected vendor record"))
-        }
         let text = &body.text(request)?
-        let result = json.decode_in[mem.Handle[mem.SystemAllocator], VendorRecord](request.allocator(), text) else |reason| {
-            reason.release()
-            return .Err(http.error(request, .BadRequest, "invalid vendor record"))
+        let (prefix, count) = text.split_once("=") else {
+            return .Err(http.error(request, .UnprocessableContent, "expected a count"))
         }
-        .Ok(result)
+        if prefix != "count" {
+            return .Err(http.error(request, .UnprocessableContent, "expected a count"))
+        }
+        let value: UInt64 = http.ParamValue.from_param(count) else |_| {
+            return .Err(http.error(request, .UnprocessableContent, "invalid count"))
+        }
+        .Ok(.{ value })
     }
 }
 
@@ -140,6 +155,38 @@ fn vendor_manual(item: VendorRecord) -> UInt64 {
     item.value
 }
 
+let vendor_json = "application/vnd.linea.typed+json"
+
+@(copyable, derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]], json.Schema))
+struct VendorJson {
+    value: UInt64,
+}
+
+impl http.EntityMedia for VendorJson {
+    fn entity_content_type() -> Str {
+        vendor_json
+    }
+}
+
+@derive(http.Api, openapi.Describe)
+trait VendorJsonApi {
+    @http.post(path: "/typed")
+    fn record(body: VendorJson) -> VendorJson
+
+    @openapi.get(path: "/health")
+    fn health() -> UInt64
+}
+
+impl VendorJsonApi for Store {
+    fn record(body: VendorJson) -> VendorJson {
+        copy(body)
+    }
+
+    fn health() -> UInt64 {
+        1
+    }
+}
+
 struct InvalidResponse {}
 
 impl openapi.ResponseSchema for InvalidResponse {
@@ -147,12 +194,6 @@ impl openapi.ResponseSchema for InvalidResponse {
         let invalid = openapi.FailureSchema { model = "", cases = mem.Vec.new(), body = json.Value.object() }
         .Ok(openapi.Responses { headers = mem.Vec.new(), model = "", media = "application/json", success = json.Value.object(), failure = .Some(invalid) })
     }
-}
-
-@derive(http.Contract)
-trait BadSuccess {
-    @http.get(path: "/bad", status: 200)
-    fn remove() -> http.NoContent
 }
 
 fn main() -> UInt8 {
@@ -180,12 +221,8 @@ fn main() -> UInt8 {
         return 14
     }
     let ambiguous = http.bind_empty[Result[UInt64, Ambiguous]]("/ambiguous")
-    if ambiguous.descriptor().is_ok() {
+    if ambiguous.descriptor().is_err() {
         return 11
-    }
-    let invalid: BadSuccessContract = http.Contract.contract()
-    if invalid.remove.descriptor().is_ok() {
-        return 8
     }
     defer var document = openapi.Document.new("Invalid", "1")
     if &document.empty("invalid", "", http.bind_empty[InvalidResponse]("/invalid")).is_ok() || document.operations().length() != 0 {
@@ -243,7 +280,7 @@ fn main() -> UInt8 {
     defer let spec = vendor_spec.json().unwrap()
     defer let tree = json.parse(spec.view()).unwrap()
     let operation = tree.get("paths").unwrap().get("/vendor").unwrap().get("post").unwrap()
-    if operation.get("requestBody").unwrap().get("content").unwrap().get(vendor_media).is_none() {
+    if operation.get("requestBody").unwrap().get("content").unwrap().get(vendor_media).is_none() || operation.get("responses").unwrap().get("422").is_none() {
         return 18
     }
     let origin = http.Origin.parse("https://example.test").unwrap()
@@ -256,9 +293,41 @@ fn main() -> UInt8 {
     }
     let vendor_server: VendorApi[Store] = http.Api.contract()
     defer var vendor_router = vendor_server.router().unwrap()
-    defer var record = exchange.request("POST", "/vendor", body: r#"{"value":7}"#, content_type: vendor_media).unwrap()
+    defer var record = exchange.request("POST", "/vendor", body: "count=7", content_type: vendor_media).unwrap()
     if !http.expect_response(&record.send(&vendor_router), .Ok, body: .Some("7")).is_ok() {
         return 21
+    }
+    defer var bad_record = exchange.request("POST", "/vendor", body: "count=no", content_type: vendor_media).unwrap()
+    if !http.expect_handler_error(&bad_record.send(&vendor_router), .UnprocessableContent).is_ok() {
+        return 28
+    }
+    defer let typed_spec = openapi.generate[VendorJsonApiDescribe](title: "Typed vendor JSON", version: "1").unwrap()
+    defer let typed_text = typed_spec.json().unwrap()
+    defer let typed_document = json.parse(typed_text.view()).unwrap()
+    let typed = typed_document.get("paths").unwrap().get("/typed").unwrap().get("post").unwrap()
+    let responses = typed.get("responses").unwrap()
+    if typed.get("requestBody").unwrap().get("content").unwrap().get(vendor_json).is_none() || responses.get("200").unwrap().get("content").unwrap().get(vendor_json).is_none() || responses.get("422").is_none() {
+        return 23
+    }
+    let typed_server: VendorJsonApiApi[Store] = http.Api.contract()
+    defer var typed_router = typed_server.router().unwrap()
+    defer let typed_request = typed_server.record.request(origin, VendorJson { value = 8 }).unwrap()
+    if typed_request.header("Content-Type") != .Some(vendor_json) {
+        return 24
+    }
+    defer var accepted = exchange.request("POST", "/typed", body: r#"{"value":8}"#, content_type: "Application/Vnd.Linea.Typed+Json; charset=\"UTF-8\"").unwrap()
+    if !http.expect_response(&accepted.send(&typed_router), .Ok, body: .Some(r#"{"value":8}"#), content_type: .Some(vendor_json)).is_ok() {
+        return 25
+    }
+    for media in ["application/json", "application/vnd.linea.typed+json; charset=iso-8859-1", "application/vnd.linea.typed+json; charset=UTF-8; Charset=UTF-8"] {
+        defer var refused = exchange.request("POST", "/typed", body: r#"{"value":8}"#, content_type: media).unwrap()
+        if !http.expect_handler_error(&refused.send(&typed_router), .UnsupportedMediaType).is_ok() {
+            return 26
+        }
+    }
+    defer var wrong_shape = exchange.request("POST", "/typed", body: r#"{"value":"invalid"}"#, content_type: vendor_json).unwrap()
+    if !http.expect_handler_error(&wrong_shape.send(&typed_router), .UnprocessableContent).is_ok() {
+        return 27
     }
     let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", .Some(http.SuccessCode(200)))
     if duplicate.descriptor().is_ok() {

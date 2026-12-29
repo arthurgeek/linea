@@ -8,6 +8,7 @@ pub use http.Contract
 pub use http.NoContent
 pub use http.WithHeader
 pub use http.body
+pub use http.get
 pub use http.post
 pub use http.put
 pub use http.patch
@@ -91,14 +92,6 @@ impl FailureSchema {
         if self.cases.length() == 0 || !is_schema(self.body) {
             return .Err(.InvalidState)
         }
-        var seen: [Bool; 200] = mem.filled(false)
-        for read mapping in self.cases {
-            let offset = UInt64(mapping.code.as_status().code()) - 400
-            if seen[offset] {
-                return .Err(.InvalidState)
-            }
-            seen[offset] = true
-        }
         for index in UInt64(0)..self.cases.length() {
             let tag = copy(self.cases[index].tag) else {
                 if self.cases.length() != 1 {
@@ -129,13 +122,27 @@ pub struct Responses {
     failure: Option[FailureSchema],
 }
 
+/// The public base name of a model in an OpenAPI document. Override it
+/// when the name is an external contract. The default follows Linea's
+/// qualified type spelling. OpenAPI appends the input, output or failure
+/// suffix and escapes names as component keys.
+pub trait SchemaIdentity {
+    fn schema_name() -> Str where carries()
+}
+
+default impl[T] SchemaIdentity for T {
+    fn schema_name() -> Str {
+        mem.type_spelling[T]()
+    }
+}
+
 pub trait ResponseSchema {
     fn responses() -> Result[Responses, Error] where carries()
 }
 
-default impl[T: json.Schema + http.EntityMedia] ResponseSchema for T {
+default impl[T: json.Schema + http.EntityMedia + SchemaIdentity] ResponseSchema for T {
     fn responses() -> Result[Responses, Error] {
-        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None, model = mem.type_spelling[T](), media = http.entity_media[T](), headers = Vec.new() })
+        .Ok(.{ success = wire_schema[T](.Output)?, failure = .None, model = T.schema_name(), media = http.entity_media[T](), headers = Vec.new() })
     }
 }
 
@@ -167,7 +174,7 @@ impl[T: ResponseSchema, H: http.ParamSchema, N: http.HeaderName] ResponseSchema 
     }
 }
 
-impl[T: ResponseSchema, E: http.FailureMapping + json.Schema] ResponseSchema for Result[T, E] {
+impl[T: ResponseSchema, E: http.FailureMapping + json.Schema + SchemaIdentity] ResponseSchema for Result[T, E] {
     fn responses() -> Result[Responses, Error] {
         defer var cases: Vec[http.FailureCase, mem.SystemAllocator] = Vec.new()
         for index in UInt64(0)..200 {
@@ -188,7 +195,7 @@ impl[T: ResponseSchema, E: http.FailureMapping + json.Schema] ResponseSchema for
             return .Err(.InvalidState)
         }
         let body = wire_schema[E](.Output)?
-        let failure = FailureSchema { cases, body, model = mem.type_spelling[E]() }
+        let failure = FailureSchema { cases, body, model = E.schema_name() }
         .Ok(.{ success, failure = .Some(failure), model, media, headers })
     }
 }
@@ -364,13 +371,13 @@ impl Document {
         }
     }
 
-    pub fn operation[I: json.Schema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn operation[I: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
         if transport.count() != 1 || transport.body_index().is_none() {
             return .Err(.InvalidState)
         }
         let input = wire_schema[I](.Input)?
-        &self.add_operation[O](name, description, transport, input, model: mem.type_spelling[I]())
+        &self.add_operation[O](name, description, transport, input, model: I.schema_name())
     }
 
     pub fn empty[O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
@@ -381,7 +388,7 @@ impl Document {
         &self.add_operation[O](name, description, transport, json.Value.null())
     }
 
-    pub fn path_body[A: http.ParamSchema, B: json.Schema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
+    pub fn path_body[A: http.ParamSchema, B: json.Schema + SchemaIdentity, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[(A, B), O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
         let transport = method.descriptor()?
         if transport.count() != 2 || transport.body_index() != Option.Some(UInt64(1)) || transport.binding(0).unwrap().location != .Path {
             return .Err(.InvalidState)
@@ -394,7 +401,7 @@ impl Document {
         &encoder.end_array(&bytes)?
         &encoder.finish[mem.Oom]()?
         let input = json.parse(bytes.view())?
-        &self.add_operation[O](name, description, transport, input, model: mem.type_spelling[B]())
+        &self.add_operation[O](name, description, transport, input, model: B.schema_name())
     }
 
     pub fn parameter[I: http.ParamSchema, O: ResponseSchema](inout self: Self, name: Str, description: Str, method: http.ClientMethod[I, O]) -> Result[(), Error] where carries(), retains(self: self, name, description, method) {
@@ -447,7 +454,7 @@ impl Document {
         defer headers.release()
         defer success.release()
         defer failure.release()
-        if !transport.success().as_status().is_bodyless() && (!is_schema(success) || !http.valid_entity_media(media)) {
+        if !transport.success().as_status().is_bodyless() && (!is_schema(success) || !media.equals_ascii_folded(transport.response_media().unwrap_or(""))) {
             return .Err(.InvalidState)
         }
         match read failure {
@@ -635,6 +642,43 @@ fn content(inout encoder: json.Encoder, inout writer: Output, schema: json.Value
     .Ok(())
 }
 
+fn failure_variants(inout encoder: json.Encoder, inout writer: Output, failure: FailureSchema, index: UInt64, infrastructure: Bool) -> Result[(), Error] where carries(.Err: writer) {
+    let mapped = copy(failure.cases[index])
+    let variant = json.tagged_case_schema(failure.body, index, copy(mapped.tag).unwrap()).unwrap()
+    var alternatives = UInt64(0)
+    for read item in failure.cases {
+        if item.code == mapped.code {
+            alternatives += 1
+        }
+    }
+    if alternatives == 1 {
+        return content(&encoder, &writer, *variant, .None, media: http.domain_failure_media_type, infrastructure: infrastructure)
+    }
+    &encoder.key(&writer, "content")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, http.domain_failure_media_type)?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "schema")?
+    &encoder.begin_object(&writer)?
+    &encoder.key(&writer, "oneOf")?
+    &encoder.begin_array(&writer)?
+    for ordinal in UInt64(0)..failure.cases.length() {
+        let item = copy(failure.cases[ordinal])
+        if item.code == mapped.code {
+            let schema = json.tagged_case_schema(failure.body, ordinal, copy(item.tag).unwrap()).unwrap()
+            &encoder.value(&writer, *schema)?
+        }
+    }
+    &encoder.end_array(&writer)?
+    &encoder.end_object(&writer)?
+    &encoder.end_object(&writer)?
+    if infrastructure {
+        plain_error(&encoder, &writer)?
+    }
+    &encoder.end_object(&writer)?
+    .Ok(())
+}
+
 fn plain_error(inout encoder: json.Encoder, inout writer: Output) -> Result[(), Error] where carries(.Err: writer) {
     // HTTP errors are written as UTF-8 plain text with a trailing newline.
     &encoder.key(&writer, "text/plain")?
@@ -757,11 +801,15 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
                 let mapped = copy(failure.cases[index])
                 let status = mapped.code.as_status()
                 let code = status.code()
+                let offset = UInt64(code) - 400
+                if declared[offset] {
+                    continue
+                }
+                declared[offset] = true
                 defer var key = String.new()
                 "{code}".fmt(&key)?
                 &encoder.key(&writer, key.view())?
                 &encoder.begin_object(&writer)?
-                declared[UInt64(code) - 400] = true
                 if transport.requires_bearer() && status == .Unauthorized {
                     bearer_challenge(&encoder, &writer)?
                 }
@@ -772,8 +820,7 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
                     member(&encoder, &writer, "description", status.reason())?
                 }
                 if mapped.tag.is_some() {
-                    let variant = json.tagged_case_schema(failure.body, index, copy(mapped.tag).unwrap()).unwrap()
-                    content(&encoder, &writer, *variant, .None, media: http.domain_failure_media_type, infrastructure: infrastructure)?
+                    failure_variants(&encoder, &writer, failure, index, infrastructure)?
                 } else {
                     content(&encoder, &writer, failure.body, components.reference(refs.failure), media: http.domain_failure_media_type, infrastructure: infrastructure)?
                 }
@@ -786,9 +833,11 @@ fn describe(inout encoder: json.Encoder, inout writer: Output, operation: Operat
         let status = copy(candidate) else {
             continue
         }
-        if declared[UInt64(status.code()) - 400] {
+        let offset = UInt64(status.code()) - 400
+        if declared[offset] {
             continue
         }
+        declared[offset] = true
         defer var key = String.new()
         "{status.code()}".fmt(&key)?
         &encoder.key(&writer, key.view())?
@@ -827,8 +876,8 @@ impl BindingSchemas {
         .Ok(.{ encoder, bytes, model = "", many })
     }
 
-    pub fn entity[T: json.Schema](inout self: Self) -> Result[(), Error] where carries() {
-        self.model = mem.type_spelling[T]()
+    pub fn entity[T: json.Schema + SchemaIdentity](inout self: Self) -> Result[(), Error] where carries() {
+        self.model = T.schema_name()
         T.describe(&self.encoder, &self.bytes, .Input)?
         .Ok(())
     }

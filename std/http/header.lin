@@ -210,6 +210,19 @@ impl[A: Allocator] ResponseHeaders[A] {
         .Ok(())
     }
 
+    fn matches_entity(self: Self, media: Str) -> Bool {
+        var matched = false
+        for header in self.fields.as_slice() {
+            if header.name.equals_ascii_folded("Content-Type") {
+                if matched || !matches_media(header.value.view(), media) {
+                    return false
+                }
+                matched = true
+            }
+        }
+        matched
+    }
+
     // `get` returns the first value of `name`, compared under ASCII case folding.
     fn get(self: Self, name: Str) -> Option[Str] where borrows(.Some: self) {
         for header in self.fields.as_slice() {

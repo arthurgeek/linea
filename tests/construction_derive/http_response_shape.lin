@@ -1,0 +1,27 @@
+import std.http
+
+struct Refused {}
+
+impl http.DomainFailure for Refused {
+    fn status() -> http.FailureCode {
+        http.FailureCode(409)
+    }
+}
+
+@derive(http.Contract)
+trait WrongStatus {
+    @http.get(path: "/empty", status: 200)
+    fn empty() -> http.NoContent
+
+    @http.get(path: "/value", status: 204)
+    fn value() -> UInt64
+
+    @http.get(path: "/nested")
+    fn nested() -> Result[Result[UInt64, Refused], Refused]
+}
+
+fn main() -> UInt8 {
+    let invalid: WrongStatusContract = http.Contract.contract()
+    let _ = borrow invalid
+    0
+}

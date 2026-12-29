@@ -63,7 +63,7 @@ pub fn legacy_get_input[T: ParamValue + Release](path: Str, name: Str) -> Parame
 
 pub fn scalar_binding[T: ParamValue + Release](location: ParameterLocation, name: Str) -> ParameterBinding where carries(name) {
     defer let absent: Option[T] = ParamValue.missing()
-    .{ location, name = copy(name), required = location == .Path || absent.is_none(), repeated = false, media = "" }
+    .{ location, name = copy(name), required = location == .Path || absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() }
 }
 
 /// Build a target in signature order. The query has its own buffer so
@@ -260,6 +260,29 @@ pub trait EntityMedia {
     fn entity_content_type() -> Str where carries()
 }
 
+/// Extra HTTP responses produced by an entity decoder, beyond the
+/// framing and admission refusals shared by every request body.
+pub trait EntityRefusals {
+    fn entity_refusals() -> [Option[FailureCode]; 4] where carries()
+}
+
+default impl[T: EntityMedia] EntityRefusals for T {
+    fn entity_refusals() -> [Option[FailureCode]; 4] {
+        if json_media(T.entity_content_type()) {
+            return json_refusals()
+        }
+        no_entity_refusals()
+    }
+}
+
+fn no_entity_refusals() -> [Option[FailureCode]; 4] {
+    [.None, .None, .None, .None]
+}
+
+fn json_refusals() -> [Option[FailureCode]; 4] {
+    [.Some(FailureCode(422)), .None, .None, .None]
+}
+
 default impl[T] EntityMedia for T {
     fn entity_content_type() -> Str {
         "application/json"
@@ -270,17 +293,17 @@ pub fn entity_media[T: EntityMedia]() -> Str where carries() {
     T.entity_content_type()
 }
 
-pub fn entity_binding[T: EntityMedia]() -> ParameterBinding where carries() {
-    entity(entity_media[T]())
+pub fn entity_binding[T: EntityMedia + EntityRefusals]() -> ParameterBinding where carries() {
+    entity(entity_media[T](), refusals: .Some(T.entity_refusals()))
 }
 
 pub trait EntityDecoder {
     fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[Self, Error[mem.SystemAllocator]] where carries(request), retains(body: body)
 }
 
-default impl[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + Release] EntityDecoder for T {
+default impl[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + EntityMedia + Release] EntityDecoder for T {
     fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] {
-        read_json_body[mem.SystemAllocator, T](request, &body, contract: true)
+        read_json_body[mem.SystemAllocator, T](request, &body, contract: true, media: T.entity_content_type())
     }
 }
 
@@ -288,18 +311,29 @@ pub trait EntityEncoder {
     fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] where carries()
 }
 
-default impl[T: json_format.Encode] EntityEncoder for T {
+default impl[T: json_format.Encode + EntityMedia] EntityEncoder for T {
     fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] {
-        &request.put_json(self)
+        &request.put_json(self, media: T.entity_content_type())
     }
 }
 
-pub fn read_entity[T: EntityDecoder](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
+pub fn read_entity[T: EntityDecoder + EntityMedia](request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] where carries(request), retains(body: body) {
+    body.check_admission()?
+    if !has_media(request.headers(), T.entity_content_type()) {
+        return .Err(error(request, .UnsupportedMediaType, "expected the declared entity Content-Type"))
+    }
     T.decode_entity(request, &body)
 }
 
-pub fn write_entity[T: EntityEncoder](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
-    value.encode_entity(&request)
+pub fn write_entity[T: EntityEncoder + EntityMedia](inout request: ClientRequest[mem.SystemAllocator], value: T) -> Result[(), ClientError] where carries() {
+    value.encode_entity(&request)?
+    let media = request.header("Content-Type") else {
+        return .Err(.InvalidRequest)
+    }
+    if !matches_media(media, T.entity_content_type()) {
+        return .Err(.InvalidRequest)
+    }
+    .Ok(())
 }
 
 /// Typed adapters bind one packed input. The same registration procedure
@@ -325,7 +359,11 @@ pub fn register_bound[S, I: Release, O: ApiResponse + ResponseStatus + Release](
             defer let cookies = read_cookies(request, info)?
             defer let input = decode(request, &body, borrow cookies, info)?
             defer let output = invoke(&state, input)
-            var response = output.respond(request, info.success.as_status())?
+            let success = info.success.as_status()
+            var response = output.respond(request, success)?
+            if response.status() == success && info.response_media.is_some() && !response.headers.matches_entity(copy(info.response_media).unwrap()) {
+                return .Err(Error.new(.InternalServerError))
+            }
             if info.protected && response.status() == .Unauthorized {
                 &response.set_header("WWW-Authenticate", "Bearer")?
             }

@@ -20,7 +20,7 @@ pub struct NoContent {}
 
 /// Resolve the declared success status before any consumer uses the operation.
 /// The default status on an unannotated success is selected by its output type.
-pub trait ResponseStatus {
+pub trait ResponseStatus: ResponseShape {
     fn default_status() -> SuccessCode where carries()
 
     /// Only one layer can map domain failures onto the HTTP response.
@@ -31,7 +31,7 @@ pub trait ResponseStatus {
     fn success_status(declared: SuccessCode, protected: Bool = false) -> Result[SuccessCode, RouteError] where carries()
 }
 
-default impl[T] ResponseStatus for T {
+default impl[T: ResponseShape] ResponseStatus for T {
     fn has_domain_failure() -> Bool {
         false
     }
@@ -138,10 +138,16 @@ pub fn failure_status_at[E: FailureStatuses](index: UInt64) -> FailureCode {
     E.status_at(index)
 }
 
-/// A tagged enum derives its own discriminators and ordinals. The
-/// application supplies only the status for each variant.
+/// Assign an HTTP failure status to a variant of a tagged error.
+@annotation(variant)
+pub fn failure_code(code: UInt16) {
+    let _ = borrow code
+}
+
+/// A tagged enum derives its own discriminators and ordinal lookup.
 template impl FailureMapping where reflect.target: enum {
     fn case_index(self: Self) -> UInt64 {
+        reflect.sum.require(reflect.sum.has_annotation(json_format.tagged), "HTTP failure variants need tagged JSON", "add @json.tagged to the error enum")
         match read self {
             reflect.case => reflect.case.ordinal,
         }
@@ -150,7 +156,12 @@ template impl FailureMapping where reflect.target: enum {
     fn case_at(index: UInt64) -> Option[FailureCase] {
         for variant in reflect.sum.cases {
             if variant.ordinal == index {
-                return .Some(FailureCase { code = failure_status_at[Self](index), tag = .Some(variant.name) })
+                let code = if variant.has_annotation(failure_code) {
+                    FailureCode(variant.annotation(failure_code, "code"))
+                } else {
+                    failure_status_at[Self](index)
+                }
+                return .Some(FailureCase { code, tag = .Some(variant.name) })
             }
         }
         .None
@@ -173,18 +184,22 @@ default impl[E: DomainFailure] FailureMapping for E {
 
 /// Reject malformed tables consistently on both sides of the connection.
 fn valid_failure_table[E: FailureMapping](status: Option[Status], protected: Bool = true) -> Bool {
-    var seen: [Bool; 200] = mem.filled(false)
+    let first = E.case_at(0) else {
+        return false
+    }
+    if first.tag.is_none() {
+        let mapped = first.code.as_status()
+        return (protected || mapped != .Unauthorized) && (status.is_none() || status == .Some(mapped)) && E.case_at(1).is_none()
+    }
     var found = status.is_none()
     for index in UInt64(0)..200 {
         let mapping = E.case_at(index) else {
-            return index != 0 && found
+            return found
         }
         let mapped = mapping.code.as_status()
-        let offset = UInt64(mapped.code()) - 400
-        if seen[offset] || (mapped == .Unauthorized && !protected) {
+        if mapping.tag.is_none() || (mapped == .Unauthorized && !protected) {
             return false
         }
-        seen[offset] = true
         if status == .Some(mapped) {
             found = true
         }
@@ -204,12 +219,12 @@ pub trait ApiResponse {
     fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] where carries(request)
 }
 
-default impl[T: json_format.Encode] ApiResponse for T {
+default impl[T: json_format.Encode + EntityMedia] ApiResponse for T {
     fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
         if success.is_bodyless() {
             return .Err(Error.new(.InternalServerError))
         }
-        .Ok(json(request, self)?.with_status(success))
+        .Ok(json_entity(request, self, T.entity_content_type())?.with_status(success))
     }
 }
 
@@ -229,9 +244,6 @@ impl[T: ApiResponse, E: FailureMapping + json_format.Encode] ApiResponse for Res
             Ok(value) => value.respond(request, success),
             Err(failure) => {
                 let status = failure_status(failure) else {
-                    return .Err(Error.new(.InternalServerError))
-                }
-                if !valid_failure_table[E](.Some(copy(status))) {
                     return .Err(Error.new(.InternalServerError))
                 }
                 var response = json(request, failure)?.with_status(status)
@@ -613,11 +625,11 @@ pub trait ClientResult {
     fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self.Value, OperationError] where carries(.Ok: client), carries(.Err: client)
 }
 
-default impl[T: json_format.Decode[mem.SystemAllocator]] ClientResult for T {
+default impl[T: json_format.Decode[mem.SystemAllocator] + EntityMedia] ClientResult for T {
     type Value = T
 
     fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[T, OperationError] {
-        receive_success[T](&client, response, max_bytes, success)
+        receive_success[T](&client, response, max_bytes, success, media: T.entity_content_type())
     }
 }
 
@@ -675,14 +687,25 @@ pub fn valid_entity_media(media: Str) -> Bool where carries() {
     is_token(kind) && is_token(subtype) && kind != "*" && subtype != "*"
 }
 
-fn matches_media(value: Str, expected: Str) -> Bool {
-    let (media, parameters) = value.split_once(";") else {
-        return value.trim_ascii().equals_ascii_folded(expected)
+fn json_media(media: Str) -> Bool {
+    media.equals_ascii_folded("application/json") || (media.length() > 5 && media.slice(media.length() - 5, media.length()).unwrap().equals_ascii_folded("+json"))
+}
+
+fn utf8_charset(value: Str) -> Bool {
+    let name = if value.byte(0) == .Some(ascii_quote) {
+        value.slice(1, value.length() - 1).unwrap()
+    } else {
+        copy(value)
     }
-    if !media.trim_ascii().equals_ascii_folded(expected) || parameters.length() == 0 || parameters.ends_with(";") {
+    name.equals_ascii_folded("utf-8")
+}
+
+fn valid_media_parameters(parameters: Str, utf8: Bool) -> Bool {
+    if parameters.length() == 0 || parameters.ends_with(";") {
         return false
     }
     var start = UInt64(0)
+    var charset = false
     while start < parameters.length() {
         let end = separator_at(parameters, start, ascii_semicolon) else {
             return false
@@ -694,9 +717,22 @@ fn matches_media(value: Str, expected: Str) -> Bool {
         if !is_token(name) || !media_parameter(argument) {
             return false
         }
+        if name.equals_ascii_folded("charset") {
+            if charset || (utf8 && !utf8_charset(argument)) {
+                return false
+            }
+            charset = true
+        }
         start = end + 1
     }
     true
+}
+
+fn matches_media(value: Str, expected: Str) -> Bool {
+    let (media, parameters) = value.split_once(";") else {
+        return value.trim_ascii().equals_ascii_folded(expected)
+    }
+    media.trim_ascii().equals_ascii_folded(expected) && valid_media_parameters(parameters, json_media(expected) || expected.equals_ascii_folded("text/plain"))
 }
 
 fn is_domain_failure(sink headers: Headers) -> Bool {
@@ -783,20 +819,21 @@ pub struct ParameterBinding {
     required: Bool,
     repeated: Bool,
     media: Str,
+    refusals: [Option[FailureCode]; 4],
 }
 
 fn capture() -> ParameterBinding {
-    .{ location = .Path, name = "", required = true, repeated = false, media = "" }
+    .{ location = .Path, name = "", required = true, repeated = false, media = "", refusals = no_entity_refusals() }
 }
 
-fn entity(media: Str = "application/json") -> ParameterBinding where carries(media) {
-    .{ location = .Body, name = "", required = true, repeated = false, media = copy(media) }
+fn entity(media: Str = "application/json", refusals: Option[[Option[FailureCode]; 4]] = .None) -> ParameterBinding where carries(media) {
+    .{ location = .Body, name = "", required = true, repeated = false, media = copy(media), refusals = copy(refusals).unwrap_or(json_refusals()) }
 }
 
 fn named_field(field: FieldBinding, required: Bool) -> ParameterBinding where carries(field) {
     match read field {
-        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false, media = "" },
-        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false, media = "" },
+        Header(name) => .{ location = .Header, name = copy(name), required, repeated = false, media = "", refusals = no_entity_refusals() },
+        Cookie(name) => .{ location = .Cookie, name = copy(name), required, repeated = false, media = "", refusals = no_entity_refusals() },
     }
 }
 
@@ -809,6 +846,7 @@ pub alias BindingProjection = fn(index: UInt64, path: Str) -> ParameterBinding w
 struct OperationInfo {
     method: Method,
     success: SuccessCode,
+    response_media: Option[Str],
     path: Str,
     inputs: [ParameterBinding; 8],
     projection: Option[BindingProjection],
@@ -829,6 +867,10 @@ impl OperationInfo {
 
     pub fn success(self: Self) -> SuccessCode {
         copy(self.success)
+    }
+
+    pub fn response_media(self: Self) -> Option[Str] where carries(.Some: self) {
+        copy(self.response_media)
     }
 
     pub fn path(self: Self) -> Str where carries(self) {
@@ -864,14 +906,14 @@ impl OperationInfo {
     }
 
     /// Predictable HTTP failures independent of application error variants.
-    /// Only JSON decoding distinguishes malformed syntax from an invalid shape.
-    pub fn refusal_statuses(self: Self) -> [Option[Status]; 6] {
+    /// The declared format may add refusals specific to its entity decoder.
+    pub fn refusal_statuses(self: Self) -> [Option[Status]; 9] {
         let body = self.body_index()
-        let has_json = match read body {
-            Some(index) => self.json_body(index),
-            None => false,
+        let entity_refusals = match read body {
+            Some(index) => self.binding(index).unwrap().refusals,
+            None => [.None, .None, .None, .None],
         }
-        [
+        var statuses: [Option[Status]; 9] = [
             .Some(.BadRequest),
             if self.protected {
                 .Some(.Unauthorized)
@@ -888,13 +930,19 @@ impl OperationInfo {
             } else {
                 .None
             },
-            if has_json {
-                .Some(.UnprocessableContent)
-            } else {
-                .None
-            },
             .Some(.InternalServerError),
+            .None,
+            .None,
+            .None,
+            .None,
         ]
+        for index in UInt64(0)..entity_refusals.length() {
+            statuses[5 + index] = match read entity_refusals[index] {
+                Some(code) => .Some(code.as_status()),
+                None => .None,
+            }
+        }
+        statuses
     }
 
     pub fn can_refuse(self: Self, status: Status) -> Bool {
@@ -988,6 +1036,10 @@ fn check_paired_binding[B: ParamValue + Release](info: OperationInfo) -> Result[
 fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, status: Option[SuccessCode], bindings: [ParameterBinding; n], length: Option[UInt64] = .None, protected: Bool = false, projection: Option[BindingProjection] = .None) -> Result[OperationInfo, RouteError] where carries(.Ok: path, bindings, projection) {
     let count = copy(length).unwrap_or(n)
     let success = resolve_success[O](copy(status).unwrap_or(O.default_status()), protected: protected)?
+    let response_media = O.response_media()
+    if response_media.is_some() == success.as_status().is_bodyless() || (response_media.is_some() && !valid_entity_media(copy(response_media).unwrap())) {
+        return .Err(.InvalidPattern)
+    }
     if !path.starts_with("/") || path.find(r"...}").is_some() || (projection.is_none() && (count > 8 || count > bindings.length())) {
         return .Err(.InvalidPattern)
     }
@@ -997,7 +1049,7 @@ fn checked_operation[O: ResponseStatus, let n: UInt64](verb: Method, path: Str, 
             inputs[index] = copy(bindings[index])
         }
     }
-    let operation = OperationInfo { method = verb, success, path = copy(path), inputs, count, protected, projection = copy(projection) }
+    let operation = OperationInfo { method = verb, success, response_media, path = copy(path), inputs, count, protected, projection = copy(projection) }
     var captures = OperationCaptures { operation, next = 0 }
     let _ = parse_with_index(path, &captures)?
     let resolved = copy(captures.operation)
@@ -1071,7 +1123,7 @@ pub fn get_method[I: ParamValue + ParamText + Equatable + Release, O: ResponseSt
 pub fn bind_get[I: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Option[Str] = .None, status: Option[SuccessCode] = .None, verb: Method = .Get) -> ClientMethod[I, O] where carries(path, query_name) {
     defer let absent: Option[I] = ParamValue.missing()
     let binding = match read query_name {
-        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false, media = "" },
+        Some(name) => ParameterBinding { location = .Query, name = copy(name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() },
         None => capture(),
     }
     .{ checked = checked_operation[O, 1](verb, path, status, [binding]), reverse = get_target[I], build = no_fields[I] }
@@ -1133,7 +1185,7 @@ pub fn bind_get_pair[A: ParamValue + ParamText + Equatable + Release, B: ParamVa
 
 pub fn bind_path_query[A: ParamValue + ParamText + Equatable + Release, B: ParamValue + ParamText + Equatable + Release, O: ResponseStatus](path: Str, query_name: Str, status: Option[SuccessCode] = .None) -> ClientMethod[(A, B), O] where carries(path, query_name) {
     defer let absent: Option[B] = ParamValue.missing()
-    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false, media = "" }]
+    let bindings: [ParameterBinding; 2] = [capture(), ParameterBinding { location = .Query, name = copy(query_name), required = absent.is_none(), repeated = false, media = "", refusals = no_entity_refusals() }]
     .{ checked = checked_operation[O, 2](.Get, path, status, bindings), reverse = path_query_target[A, B], build = no_fields[(A, B)] }
 }
 
@@ -1220,7 +1272,13 @@ impl[I, O: ClientResult] ClientMethod[I, O] {
         let response = &client.send(request) else |error| {
             return .Err(.Transport(error))
         }
-        O.receive_response(&client, response, max_bytes, copy(self.checked).unwrap().success.as_status())
+        let contract = copy(self.checked).unwrap()
+        let success = contract.success.as_status()
+        if success == response.status() && contract.response_media.is_some() && !has_media(response.headers(), copy(contract.response_media).unwrap()) {
+            &client.discard(response)
+            return .Err(.Transport(.MalformedResponse))
+        }
+        O.receive_response(&client, response, max_bytes, success)
     }
 }
 
@@ -1519,18 +1577,19 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                 } else {
                     method.annotation(post, "path")
                 }
+                require_response_shape[method.Type]()
                 let status: Option[SuccessCode] = if method.has_annotation(get, "status") {
-                    .Some(SuccessCode(method.annotation(get, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(get, "status"))]](SuccessCode(method.annotation(get, "status"))))
                 } else if method.has_annotation(query, "status") {
-                    .Some(SuccessCode(method.annotation(query, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(query, "status"))]](SuccessCode(method.annotation(query, "status"))))
                 } else if method.has_annotation(put, "status") {
-                    .Some(SuccessCode(method.annotation(put, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(put, "status"))]](SuccessCode(method.annotation(put, "status"))))
                 } else if method.has_annotation(patch, "status") {
-                    .Some(SuccessCode(method.annotation(patch, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(patch, "status"))]](SuccessCode(method.annotation(patch, "status"))))
                 } else if method.has_annotation(delete, "status") {
-                    .Some(SuccessCode(method.annotation(delete, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(delete, "status"))]](SuccessCode(method.annotation(delete, "status"))))
                 } else if method.has_annotation(post, "status") {
-                    .Some(SuccessCode(method.annotation(post, "status")))
+                    .Some(declared_response_status[method.Type, [UInt8; UInt64(method.annotation(post, "status"))]](SuccessCode(method.annotation(post, "status"))))
                 } else {
                     .None
                 }
@@ -1544,7 +1603,7 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
                             } else if parameter.has_annotation(cookie) {
                                 scalar_binding[parameter.Type](.Cookie, parameter.annotation(cookie, "name"))
                             } else if parameter.has_annotation(repeated) {
-                                ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "" }
+                                ParameterBinding { location = .Query, name = parameter.annotation(repeated, "name"), required = false, repeated = true, media = "", refusals = [.None, .None, .None, .None] }
                             } else if parameter.has_annotation(query_param) {
                                 scalar_binding[parameter.Type](.Query, parameter.annotation(query_param, "name"))
                             } else if parameter.has_annotation(body) || (method.has_annotation([post, put, patch]) && !method.has_parameter_annotation(body) && (method.parameter_count == 1 || parameter.ordinal == 1)) {
@@ -1743,13 +1802,13 @@ fn receive[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.
     receive_success[T](&client, response, max_bytes, .Ok)
 }
 
-fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
+fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status, media: Str = "application/json") -> Result[T, OperationError] where carries(.Ok: client), carries(.Err: client) {
     let status = response.status()
     if status != success {
         &client.discard(response)
         return .Err(.Status(status))
     }
-    if !has_media(response.headers(), "application/json") {
+    if !has_media(response.headers(), media) {
         &client.discard(response)
         return .Err(.Transport(.MalformedResponse))
     }

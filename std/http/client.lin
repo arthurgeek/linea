@@ -642,12 +642,12 @@ impl[A: Allocator] ClientRequest[A] {
 
     // Hold `value` encoded as JSON as the body in place; `with_json` says
     // how.
-    fn put_json[T: json_format.Encode](inout self: Self, value: T) -> Result[(), ClientError] where carries() {
+    fn put_json[T: json_format.Encode](inout self: Self, value: T, media: Str = "application/json") -> Result[(), ClientError] where carries() {
         defer var text = String.new_in(self.allocator)
         if !json_format.encode(&text, value).is_ok() {
             return .Err(.Allocation)
         }
-        &self.replace_content_type("application/json")?
+        &self.replace_content_type(media)?
         mem.exchange(&self.body, text.into_bytes()).release()
         .Ok(())
     }

@@ -23,17 +23,12 @@ impl http.DomainFailure for MissingArtifact {
 @derive(Release, json.Encode, json.Decode[mem.SystemAllocator], json.Schema, http.FailureMapping)
 @json.tagged
 enum InvalidArtifact {
+    @http.failure_code(409)
+    Stale(UInt64),
+    @http.failure_code(400)
     Invalid(UInt64),
+    @http.failure_code(409)
     Conflict(UInt64),
-}
-
-impl http.FailureStatuses for InvalidArtifact {
-    fn status_at(index: UInt64) -> http.FailureCode {
-        if index == 0 {
-            return http.FailureCode(400)
-        }
-        http.FailureCode(409)
-    }
 }
 
 @derive(http.Api, openapi.Describe)
@@ -254,8 +249,10 @@ fn main() -> UInt8 {
         return 29
     }
     let bad_tag = invalid.get(http.domain_failure_media_type).unwrap().get("schema").unwrap().get("prefixItems").unwrap().at(0).unwrap()
-    let stale_tag = conflict.get("content").unwrap().get(http.domain_failure_media_type).unwrap().get("schema").unwrap().get("prefixItems").unwrap().at(0).unwrap()
-    if bad_tag.get("const").unwrap().as_str().unwrap() != "Invalid" || stale_tag.get("const").unwrap().as_str().unwrap() != "Conflict" {
+    let alternatives = conflict.get("content").unwrap().get(http.domain_failure_media_type).unwrap().get("schema").unwrap().get("oneOf").unwrap()
+    let stale_tag = alternatives.at(0).unwrap().get("prefixItems").unwrap().at(0).unwrap()
+    let conflict_tag = alternatives.at(1).unwrap().get("prefixItems").unwrap().at(0).unwrap()
+    if bad_tag.get("const").unwrap().as_str().unwrap() != "Invalid" || stale_tag.get("const").unwrap().as_str().unwrap() != "Stale" || conflict_tag.get("const").unwrap().as_str().unwrap() != "Conflict" || alternatives.at(2).is_some() {
         return 28
     }
     let schemas = spec.get("components").unwrap().get("schemas").unwrap()

@@ -139,10 +139,14 @@ struct Greeting {
 // `json` answers 200 with `value` encoded as JSON in the request's arena, and
 // sets `Content-Type: application/json`.
 pub fn json[P: Allocator, T: json_format.Encode](request: Request[P], value: T) -> Result[Response[P], Error[P]] {
+    json_entity(request, value, "application/json")
+}
+
+fn json_entity[P: Allocator, T: json_format.Encode](request: Request[P], value: T, media: Str) -> Result[Response[P], Error[P]] where carries(request) {
     var encoded = String.new_in(request.allocator())
     json_format.encode(&encoded, value)?
     var response = held(request, encoded.into_bytes())
-    &response.set_header("Content-Type", "application/json")?
+    &response.set_header("Content-Type", media)?
     .Ok(response)
 }
 
