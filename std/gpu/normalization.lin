@@ -999,6 +999,51 @@ test "resident row class losses retain extreme and tiny losses without gradients
     testing.assert(foreign.is_err(), "foreign device accepted resident logits")
 }
 
+test "masked softmax preserves the ordered fold through holes and SIMD boundaries" {
+    defer let device = compiled_test_device()?
+    let width = UInt64(256)
+    let ends = [UInt64(0), 1, 31, 32, 33, 127, 128, 129, 255, 256, 256]
+    let shape = [ends.length(), width]
+    let count = shape[0] * width
+    defer var logits = mem.Vec.filled(count, Float32.from_bits(2143289344)).unwrap()
+    defer var mask = mem.Vec.filled(count, Float32(1.0)).unwrap()
+    defer var excluded = mem.Vec.filled(count, true).unwrap()
+    for row in UInt64(0)..ends.length() {
+        let end = ends[row]
+        for column in UInt64(0)..end {
+            let index = row * width + column
+            if column % 7 != 3 || column + 1 == end {
+                excluded[index] = false
+                mask[index] = 0.0
+                logits[index] = Float32(column % 19) * -0.125
+            }
+        }
+        if end > 6 && row + 1 < ends.length() {
+            // Exercise both sides of the first hole. The last row stays
+            // entirely normal. A visible underflow must still be folded.
+            let column = if row % 2 == 0 {
+                UInt64(1)
+            } else {
+                UInt64(4)
+            }
+            logits[row * width + column] = -100.0
+            logits[row * width + column + 1] = -1000.0
+        }
+    }
+    defer var tape: tensor.GradientTape[Float32, 2] = tensor.GradientTape.new()
+    let node = &tape.input_slice(logits.as_slice(), shape).unwrap()
+    let softmax = &tape.masked_softmax(node, 1, excluded.as_slice()).unwrap()
+    let expected = tape.value_slice(softmax, shape).unwrap()
+    defer let input = device.upload(logits.as_slice(), shape).unwrap()
+    defer let masks = device.upload(mask.as_slice(), shape).unwrap()
+    defer let result = ready(input).unwrap().then_masked_softmax(masks, 1, .Accelerated).unwrap().wait().unwrap()
+    defer let actual = download(result).unwrap()
+    for index in UInt64(0)..count {
+        testing.assert_eq(actual[index].to_bits(), expected[index].to_bits(), "masked row changed probability bits")?
+    }
+    .Ok(())
+}
+
 test "masked pending softmax omits excluded compensation terms and preserves visible zero weights" {
     defer let device = compiled_test_device()?
     let score = Float32.from_bits(3230428331)

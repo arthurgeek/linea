@@ -46,10 +46,12 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
     uint values[8];
     bool visible[8];
     bool invalid = false;
+    uint last = 0u;
     uint maximum_key = linea_softmax_ordered_key(0xff800000u);
     for (uint i = 0u; i < 8u; ++i) {
         uint column = lane + 32u * i;
         visible[i] = column < count.width && (count.explicit_mask == 0u || (right[base + column] & 0x7fffffffu) == 0u);
+        if (visible[i]) last = column + 1u;
         uint word = visible[i] ? _input[base + column] : 0xff800000u;
         bool bad = (word & 0x7fffffffu) > 0x7f800000u || word == 0x7f800000u;
         invalid = invalid || bad;
@@ -57,6 +59,7 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
         maximum_key = max(maximum_key, linea_softmax_ordered_key(bad ? 0xff800000u : word));
     }
     invalid = simd_any(invalid);
+    uint extent = simd_max(last);
     uint maximum = linea_softmax_from_key(simd_max(maximum_key));
     if (invalid || maximum == 0xff800000u) {
         if (count.explicit_mask != 0u) {
@@ -77,12 +80,15 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
     }
 
     threadgroup uint weights[2][256];
+    // The exponential is positive or +0. Use the negative zero word
+    // only in scratch so visible underflows still advance compensation.
+    const uint excluded = 0x80000000u;
     for (uint i = 0u; i < 8u; ++i) {
         uint column = lane + 32u * i;
         if (column < count.width) {
             uint weight = visible[i] ? linea_native_entry(maximum, values[i], 0u) : 0u;
             values[i] = weight;
-            weights[simd][column] = weight;
+            weights[simd][column] = visible[i] ? weight : excluded;
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -94,9 +100,11 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
         // term instead of flushing it or recomputing the entire sum.
         float sum = 0.0f, correction = 0.0f;
         uint column = 0u;
-        for (; column < count.width; ++column) {
-            if (count.explicit_mask != 0u && (right[base + column] & 0x7fffffffu) != 0u) continue;
+        // Ignore a masked suffix without assuming the visible prefix
+        // is contiguous. Neither pass needs to reread the device mask.
+        for (; column < extent; ++column) {
             uint word = weights[simd][column];
+            if (word == excluded) continue;
             uint magnitude = word & 0x7fffffffu;
             if (magnitude != 0u && magnitude < 0x0d800000u) break;
             float value = as_type<float>(word) - correction;
@@ -106,9 +114,10 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
         }
         total = as_type<uint>(sum);
         uint lost = as_type<uint>(correction);
-        for (; column < count.width; ++column) {
-            if (count.explicit_mask != 0u && (right[base + column] & 0x7fffffffu) != 0u) continue;
-            uint value = linea_soft_f32_sub(weights[simd][column], lost);
+        for (; column < extent; ++column) {
+            uint word = weights[simd][column];
+            if (word == excluded) continue;
+            uint value = linea_soft_f32_sub(word, lost);
             uint next = linea_soft_f32_add(total, value);
             lost = linea_soft_f32_sub(linea_soft_f32_sub(next, total), value);
             total = next;
