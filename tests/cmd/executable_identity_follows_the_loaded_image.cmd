@@ -2,7 +2,10 @@ Execution identity follows the loaded image independently of the spelling
 of the process argument. Replacing the path after startup must retain the
 original inode on Linux or refuse the changed image on Darwin.
 
-  $ linea build -O3 "$LINEA_ROOT/tests/cmd/fixtures/executable_identity" -o identity
+  $ mkdir identity-src
+  $ cp "$LINEA_ROOT/tests/cmd/fixtures/executable_identity/linea.json" identity-src/
+  $ cp "$LINEA_ROOT/tests/cmd/fixtures/executable_identity/main.fixture" identity-src/main.lin
+  $ linea build -O3 identity-src -o identity
   $ ./identity > relative
   $ "$PWD/identity" > absolute
   $ cmp relative absolute
