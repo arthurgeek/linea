@@ -1601,7 +1601,12 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
                 if (is_build or is_run) {
                     if (!sink.hasErrors()) {
-                        if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program)) |lowered| {
+                        // As with test dispatchers, instance discovery and
+                        // lowering can release their temporary tables before
+                        // the frontend arena and the emitted module retire.
+                        if (try lower(process.gpa, &settled.expanded, res, typing, disposals, &sink, .program)) |module| {
+                            var lowered = module;
+                            defer lowered.deinit(process.gpa);
                             // Each run owns a directory under the scratch root,
                             // keeping overlapping invocations' builds and cleanup
                             // separate and the source tree untouched.

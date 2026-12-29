@@ -24037,11 +24037,10 @@ fn checkCase(
     // instances can settle, so a case can still be rejected below.
     var rejected = sink.hasErrors();
     var lowered: ?MirModule = null;
-    // The source check outlives emission, but the original lowering does not.
-    // A walk rewrite lowers the whole module again and can need comparable
-    // scratch, so release the original lowering's arena first.
-    var lowering = std.heap.ArenaAllocator.init(scratch_parent);
-    defer lowering.deinit();
+    // Instance discovery and lowering release their own temporary tables.
+    // Keep just the finished module until emission, then release it before
+    // a walk rewrite can lower the same program again.
+    defer if (lowered) |*module| module.deinit(scratch_parent);
 
     // The dumps print syntax IDs and the order types were minted in, which
     // a check resumed from the checked library numbers after the whole
@@ -24089,7 +24088,7 @@ fn checkCase(
         }
 
         const lower_zone = tracy.beginZone(@src(), "case.lower");
-        lowered = try lower(lowering.allocator(), &settled.expanded, res, typing, disposals, &sink, .program);
+        lowered = try lower(scratch_parent, &settled.expanded, res, typing, disposals, &sink, .program);
         lower_zone.end();
         rejected = sink.hasErrors();
 
@@ -24817,7 +24816,10 @@ fn checkCase(
         }
     }
     backend_zone.end();
-    _ = lowering.reset(.free_all);
+    if (lowered) |*module| {
+        module.deinit(scratch_parent);
+        lowered = null;
+    }
 
     // Property: every float literal in a materialized case body reaches the
     // backend as the double it means. Checked where the case emitted one;
