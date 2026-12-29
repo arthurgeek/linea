@@ -11002,6 +11002,54 @@ const Resolver = struct {
         );
     }
 
+    /// Project one type argument at each matching application on the leading
+    /// result chain. Resolve aliases before examining either argument. Following
+    /// a single child keeps alias substitution from expanding a tree of copies.
+    fn resultChain(self: *const Resolver, written: node.TypeRef, reading: Reading, projection: reflection.ResultSelection, out: *std.ArrayList(DeclId), remaining: u32) !bool {
+        const ast = self.ast;
+        const ty = ast.withoutTypeGroups(written);
+        if (remaining == 0) return false;
+        if (parameterReading(ast, reading, ty)) |parameter|
+            return self.resultChain(parameter.written, parameter.reading, projection, out, remaining - 1);
+        if (aliasUsed(ast, Coherence{ .res = self }, &reading, ty)) |alias|
+            return self.resultChain(ast.declReturnRef(alias), aliasReading(ast, alias, ty, &reading), projection, out, remaining - 1);
+        const args = ast.typeArgs(ty.args);
+        if (args.len == 0) return true;
+        const binding = self.writtenBinding(ty.name);
+        if (binding == .none) return true;
+        const head = self.bindings.items[binding.index()];
+        if (head.kind != .declared_type or head.decl == .none) return true;
+        if (head.decl == projection.family and projection.argument < args.len) {
+            const argument = self.reflectedTypeInfo(args[projection.argument], reading, true, max_answer_links);
+            if (argument.decl != .none) try out.append(self.gpa, argument.decl);
+        }
+        return self.resultChain(args[0], reading, projection, out, remaining - 1);
+    }
+
+    fn resultChains(self: *Resolver, target: DeclId, members: []const reflection.ReflectionMemberPlan, chains: *reflection.ResultChains) !bool {
+        for (members) |plan| for (plan.loops) |loop| {
+            const projection = loop.result orelse continue;
+            const fields = self.ast.declFields(target);
+            const offsets = try self.gpa.alloc(u32, fields.len + 1);
+            errdefer self.gpa.free(offsets);
+            var declarations: std.ArrayList(DeclId) = .empty;
+            defer declarations.deinit(self.gpa);
+            for (fields, 0..) |field, i| {
+                offsets[i] = @intCast(declarations.items.len);
+                if (!try self.resultChain(field.written, .{}, projection, &declarations, max_answer_links)) {
+                    try self.sink.addError(.t_derive, self.ast.fileOf(field.name), self.ast.tokenSpan(field.name), "shorten the result type chain", "the reflected result chain exceeds the answer depth");
+                    self.gpa.free(offsets);
+                    return false;
+                }
+            }
+            offsets[fields.len] = @intCast(declarations.items.len);
+            const owned = try declarations.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(owned);
+            try chains.put(self.gpa, loop.loop, .{ .offsets = offsets, .declarations = owned });
+        };
+        return true;
+    }
+
     /// Follow the same alias applications as coherence, including substitutions
     /// into a unary type argument. Inspect only one level of type arguments.
     fn reflectedTypeInfo(self: *const Resolver, written: node.TypeRef, reading: Reading, nested: bool, links: u32) reflection.FieldInfo {
@@ -12448,9 +12496,19 @@ const Resolver = struct {
                     .start = field.written.at,
                     .end = TokenId.at(field.type_end.index() + 1),
                 });
+                var result_chains: reflection.ResultChains = .empty;
+                defer {
+                    var it = result_chains.valueIterator();
+                    while (it.next()) |chain| {
+                        self.gpa.free(chain.offsets);
+                        self.gpa.free(chain.declarations);
+                    }
+                    result_chains.deinit(self.gpa);
+                }
+                if (!try self.resultChains(target, template_plan.reflection_members, &result_chains)) continue;
                 var metadata_ids: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
                 defer metadata_ids.deinit(self.gpa);
-                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, excluded_leading, &metadata_ids);
+                try reflection.collectMetadataExpressions(self.gpa, &self.program.ast, &self.annotation_ids, target, template_plan.reflection_members, &result_chains, excluded_leading, &metadata_ids);
                 const metadata_order = try self.gpa.alloc(ExprId, metadata_ids.count());
                 defer self.gpa.free(metadata_order);
                 var metadata_iterator = metadata_ids.keyIterator();
@@ -12523,6 +12581,7 @@ const Resolver = struct {
                     try self.appendCopiedType(&component_type_text, range, &replacements);
                 }
                 const copied_types: reflection.ComponentTypes = .{
+                    .result_chains = &result_chains,
                     .offsets = component_offsets.items,
                     .text = component_type_text.items[0..parameter_base],
                     .parameter_offsets = parameter_offsets.items,
@@ -15872,6 +15931,7 @@ const Resolver = struct {
                     self.isReflectedComponentName(self.ast.exprMain(receiver)) and (loop.typeOnly() or context.recipe_floor != null or context.target_shape == .struct_ or context.target_shape == .trait_))
         else
             false;
+        const result_site = if (parameter and context.active_loop.?.result != null) context.active_loop.?.loop else ExprId.none;
         if (parameter and !std.mem.eql(u8, name, "annotation") and !std.mem.eql(u8, name, "has_annotation") and !std.mem.eql(u8, name, "annotation_count")) return false;
         if (!product and !component and !parameter) return false;
         if ((component or product) and std.mem.eql(u8, name, "projected")) {
@@ -16092,6 +16152,7 @@ const Resolver = struct {
             }
             check.annotation = descriptors[0].annotation;
             check.parameter_site = descriptors[0].parameter_site;
+            check.result_site = descriptors[0].result_site;
             check.uniqueness.transform = descriptors[0].kind;
             if (check.uniqueness.element != null and descriptors[0].kind != .component_annotation) {
                 try self.reportReflection(call.args[0], "select an annotation argument with tuple elements", "a tuple projection needs a value selector");
@@ -16253,6 +16314,7 @@ const Resolver = struct {
             }
             check.annotation = descriptors[0].annotation;
             check.parameter_site = descriptors[0].parameter_site;
+            check.result_site = descriptors[0].result_site;
             try context.metadata.append(self.gpa, check);
             return true;
         }
@@ -16284,6 +16346,7 @@ const Resolver = struct {
             var anchor: reflection.AnnotationSelector = .{};
             var anchor_default = false;
             var parameter_site = false;
+            var result_anchor = ExprId.none;
             if (call.args.len == 4) {
                 try self.expr(call.args[3]);
                 const descriptors = context.metadata.items[end..];
@@ -16293,6 +16356,7 @@ const Resolver = struct {
                 }
                 anchor = descriptors[0].annotation;
                 parameter_site = descriptors[0].parameter_site;
+                result_anchor = descriptors[0].result_site;
                 anchor_default = descriptors[0].kind == .component_default;
             }
             try context.metadata.append(self.gpa, .{
@@ -16301,6 +16365,7 @@ const Resolver = struct {
                 .product = product,
                 .annotation = anchor,
                 .parameter_site = parameter_site,
+                .result_site = result_anchor,
                 .anchor_default = anchor_default,
                 .requirement = requirement,
             });
@@ -16345,7 +16410,7 @@ const Resolver = struct {
             defer context.component_receiver = false;
             try self.expr(receiver);
         }
-        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter, .across_parameters = across });
+        try context.metadata.append(self.gpa, .{ .expression = id, .kind = kind, .annotation = selector, .parameter_site = parameter and result_site == .none, .result_site = result_site, .across_parameters = across });
         return true;
     }
 
@@ -16408,6 +16473,7 @@ const Resolver = struct {
                 return true;
             }
             if (self.ast.tokenName(self.ast.exprMain(receiver)) != self.bindings.items[active_loop.binder.index()].name) return false;
+            if (active_loop.result != null and !std.mem.eql(u8, name, "ordinal")) return false;
             const kind: MetadataPlan.Kind = if (active_loop.kind == .method_parameters) blk: {
                 if (std.mem.eql(u8, name, "name")) break :blk .parameter_name;
                 if (std.mem.eql(u8, name, "ordinal")) break :blk .component_ordinal;
@@ -16576,6 +16642,7 @@ const Resolver = struct {
         const context = self.template_validation.?.reflection;
         const descriptor = context.active_loop.?;
         if (context.recipe_floor == null and !descriptor.typeOnly() and context.target_shape != .trait_) return false;
+        if (descriptor.result != null) return false;
         const method = descriptor.kind != .method_parameters and context.target_shape == .trait_ and ref.name != .none;
         const parameter = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Parameter");
         const pack_input = method and std.mem.eql(u8, self.ast.tokenText(ref.name), "Input");
@@ -16895,8 +16962,28 @@ const Resolver = struct {
         };
     }
 
-    /// Resolves a component descriptor call when the receiver is the active
-    /// reflected loop binder.
+    /// A result traversal selects a nominal family and one declared argument.
+    fn resultSelection(self: *Resolver, id: ExprId) !?reflection.ResultSelection {
+        const call = self.ast.call(id);
+        if (call.args.len != 2 or self.ast.callMarked(id) or self.ast.callNames(id)[0] != .none or self.ast.callNames(id)[1] != .none or self.ast.exprTag(call.args[1]) != .int_literal) {
+            try self.reportReflection(id, "write method.result_chain(Type, index)", "select a declared type and a literal argument index");
+            return null;
+        }
+        try self.expr(call.args[0]);
+        const binding = self.throughAlias(self.targets.items[call.args[0].index()]);
+        if (binding == .none or self.bindings.items[binding.index()].kind != .declared_type) {
+            try self.reportReflection(call.args[0], "name a nominal type family", "the result chain needs a type declaration");
+            return null;
+        }
+        const family = self.bindings.items[binding.index()].decl;
+        const index = reflection.decimalOrdinal(self.ast, call.args[1]) orelse std.math.maxInt(u32);
+        if (family == .none or index >= self.ast.declTypeParams(family).len) {
+            try self.reportReflection(call.args[1], "choose a declared type argument", "the result argument index is out of range");
+            return null;
+        }
+        return .{ .family = family, .argument = index };
+    }
+
     /// Pack a signature with an expression per parameter, select a packed
     /// place, or invoke the implementation using those places. No argument
     /// expression can be evaluated once per tuple member by accident.
@@ -16910,6 +16997,7 @@ const Resolver = struct {
         const receiver = self.ast.unaryOperand(call.callee);
         if (self.ast.exprTag(receiver) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(receiver))) return false;
         const name = self.ast.tokenText(self.ast.exprMain(call.callee));
+        if (method.result != null) return false;
         const parameter = method.kind == .method_parameters;
         const pack = !parameter and std.mem.eql(u8, name, "pack");
         const invoke = !parameter and std.mem.eql(u8, name, "invoke");
@@ -18431,12 +18519,15 @@ const Resolver = struct {
                     const context = validation.reflection;
                     const loop = context.active_loop orelse break :blk null;
                     if (context.target_shape != .trait_ or loop.kind == .method_parameters) break :blk null;
-                    const method = reflection.selectedField(self.ast, f.callee, "parameters") orelse break :blk null;
+                    const result_call = self.ast.exprTag(f.callee) == .call;
+                    const receiver = if (result_call) self.ast.call(f.callee).callee else f.callee;
+                    const method = reflection.selectedField(self.ast, receiver, if (result_call) "result_chain" else "parameters") orelse break :blk null;
                     if (self.ast.exprTag(method) != .name_ref or !self.isReflectedComponentName(self.ast.exprMain(method))) break :blk null;
                     context.component_receiver = true;
                     defer context.component_receiver = false;
                     try self.expr(method);
-                    break :blk reflection.ComponentTraversal{ .reversed = false, .kind = .parameters };
+                    const result = if (result_call) try self.resultSelection(f.callee) orelse return else null;
+                    break :blk reflection.ComponentTraversal{ .reversed = false, .kind = .parameters, .result = result };
                 };
 
                 // A walk lending its places writably writes through what it
@@ -18520,6 +18611,7 @@ const Resolver = struct {
                         .binder = self.targets.items[f.args[0].index()],
                         .body = f.args[1],
                         .reversed = traversal.reversed,
+                        .result = traversal.result,
                         .kind = switch (traversal.kind) {
                             .parameters => .method_parameters,
                             .product => .product_components,
@@ -19954,6 +20046,22 @@ test "structural reflection evaluates scalar predicates and keeps ordinary calls
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, generated, "ordinary("));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 1"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 2"));
+}
+
+test "structural reflection rejects an impossible result argument" {
+    try expectReflectionError(
+        \\struct Layer[T] { value: T }
+        \\trait Inspect { fn inspect() -> Self }
+        \\template impl Inspect where reflect.target: trait, reflect.implementation: none {
+        \\    fn inspect() -> Self {
+        \\        for method in reflect.product.components {
+        \\            for marker in method.result_chain(Layer, 1) { let _ = marker.ordinal }
+        \\        }
+        \\        .{}
+        \\    }
+        \\}
+        \\fn main() -> UInt8 { 0 }
+    );
 }
 
 test "structural reflection renders ordinary members" {

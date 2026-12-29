@@ -1,0 +1,5 @@
+error[T-Derive]: duplicate HTTP response header name
+ --> tests/construction_derive/http_duplicate_response_header.lin:4:29
+  |
+4 | @http.response_header(name: "lOcAtIoN")
+  |                             ^^^^^^^^^^ use a distinct response header name

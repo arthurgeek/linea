@@ -1453,6 +1453,11 @@ template impl Contract where reflect.target: trait, reflect.implementation: none
 
     fn contract() -> Self {
         for method in reflect.product.components {
+            for marker in method.result_chain(WithHeader, 2) {
+                if marker.has_annotation(response_header) {
+                    method.require_unique(marker.annotation(response_header, "name"), "duplicate HTTP response header name", "use a distinct response header name", group: "response_headers", folded: true)
+                }
+            }
             method.require(
                 method.has_annotation(get) || method.has_annotation(query) || method.has_annotation(post) || method.has_annotation(put) || method.has_annotation(patch) || method.has_annotation(delete),
                 "an operation needs an HTTP binding",

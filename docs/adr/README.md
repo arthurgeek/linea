@@ -454,8 +454,9 @@ ones most likely to be superseded as the compiler grows.
 | [0466](0466-site-annotations-resolve-declarations.md) | Site annotations resolve declarations | Accepted; extends 0462; partially supersedes 0450; extended by 0468 |
 | [0467](0467-reflected-literal-requirements.md) | Reflected literal requirements | Accepted; extends 0463; partially supersedes 0443; extended by 0468 |
 | [0468](0468-structural-validation-follows-expansion.md) | Structural validation follows expansion | Accepted; extends 0424, 0463, 0466 and 0467 and supersedes the enum mapping restriction in 0141; extended by 0469 and 0470 |
-| [0469](0469-reflect-trait-methods-through-static-companions.md) | Reflect trait methods through static companions | Accepted. Extends 0424 and 0468; extended by 0470 |
+| [0469](0469-reflect-trait-methods-through-static-companions.md) | Reflect trait methods through static companions | Accepted. Extends 0424 and 0468; extended by 0470 and 0471 |
 | [0470](0470-scalar-predicates-in-structural-templates.md) | Scalar predicates in structural templates | Accepted. Extends 0468 and 0469 |
+| [0471](0471-reflect-annotations-on-result-type-arguments.md) | Reflect annotations on result type arguments | Accepted. Extends 0469 |
 
 ## Open questions
 

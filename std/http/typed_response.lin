@@ -22,13 +22,9 @@ template impl HeaderName where reflect.target: struct {
     }
 }
 
+@derive(HeaderName)
+@http.response_header(name: "Location")
 pub struct Location {}
-
-impl HeaderName for Location {
-    fn name() -> Str {
-        "Location"
-    }
-}
 
 /// The client must own a decoded field after it retires the response.
 pub trait HeaderValue {

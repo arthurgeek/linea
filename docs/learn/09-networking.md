@@ -2098,6 +2098,24 @@ The creation operation returns a JSON number with a required `Location`
 header. The client returns the number in `value` and an owned string in
 `header`. Both appear under the 201 response in the document.
 
+To name another response header, declare a marker and use it as the
+last type argument of `http.WithHeader`. This marker declares the same
+wire name as `http.Location`.
+
+<!-- guide: excerpt tests/construction_derive/http_bindings.lin -->
+```linea
+@derive(http.HeaderName)
+@http.response_header(name: "Location")
+struct CreatedLocation {}
+```
+
+Nest `http.WithHeader` to return several fields. The compiler compares
+declared names without regard to case within each operation. Using both
+`CreatedLocation` and `http.Location` in one response is a duplicate.
+Different operations can use the same header. For a handwritten
+`http.HeaderName` implementation, the operation checks the returned
+name when it constructs the descriptor.
+
 To use a different wire representation, put the format beside the value
 type. This service sends an integer as the bytes of `count=7`.
 

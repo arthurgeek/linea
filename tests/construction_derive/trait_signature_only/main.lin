@@ -4,6 +4,7 @@ import types as domain
 use provider.Count
 use provider.Inspect
 use provider.Labels
+use provider.Roles
 
 @derive(provider.Count[UInt64])
 trait Search {
@@ -22,6 +23,13 @@ trait Search {
 @derive(provider.Count[UInt64], provider.Inspect)
 trait Catalog {
     fn find(id: domain.Identifier, color: Str) -> domain.ResultText
+}
+
+@derive(provider.Roles)
+trait NestedRoles {
+    fn first() -> domain.Wrapped[provider.Layer[UInt64, domain.Inner]]
+
+    fn second() -> provider.Layer[UInt64, domain.Outer]
 }
 
 trait FirstParameter {
@@ -217,6 +225,10 @@ fn main() -> UInt8 {
     let execute: ArithmeticExecute[Calculator] = .{}
     if execute.run() != 45 {
         return 5
+    }
+    let roles: NestedRolesRoles = .{}
+    if roles.describe_roles() != "inner" {
+        return 8
     }
     let marked: MarkedLabels = .{}
     let label = marked.find_label()

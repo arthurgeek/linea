@@ -1149,6 +1149,13 @@ from reflected metadata and uses `require`, `require_text` and
 diagnostic text. Checks that depend on a callable's runtime result, such as a
 handwritten response header name, run when the operation is constructed.
 
+A result-chain traversal projects a nominal argument along the leading
+type path of each method. Resolution follows written aliases and stores
+the matched declaration IDs in a flat list with per-method offsets.
+The renderer reads the selected declarations through ordinary annotation
+selectors. The HTTP library uses the same method-scoped uniqueness check
+for declared response headers that it uses for request parameters.
+
 The first library predicates are ordinary functions over closed scalar
 metadata. The resolver checks the callable's identity, primitive signature
 and the expression's eligibility in its declaring module. The renderer

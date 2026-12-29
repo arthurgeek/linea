@@ -4124,6 +4124,23 @@ consumption checks apply as for method metadata. The parameter keeps its
 declared passing convention and the callable's type is independent of
 the annotation.
 
+A template traversing a trait product may use
+`for marker in method.result_chain(Family, 1)` to read annotations on
+result type arguments. Supply a nominal family and a zero-based literal
+index into its declared arguments. The traversal starts at the method's
+written result and follows the first written type argument at each
+nominal application. It reads aliases with their substitutions. At each
+application of the selected family it visits the nominal declaration of
+the selected written argument, if present. The walk visits the outside
+wrapper first and preserves repeated occurrences. It uses the existing
+answer depth bound.
+
+The descriptor supplies `ordinal`, `has_annotation`, `annotation` and
+`annotation_count`. The ordinal counts visits from zero within the
+method. The annotations belong to the selected type declaration. A
+uniqueness check in the walk is scoped to the method, as in a parameter
+loop. See [ADR 0471](adr/0471-reflect-annotations-on-result-type-arguments.md).
+
 A type-only sum loop iterates over `reflect.sum.cases` or
 `reflect.sum.cases.reversed` in a template declaring `reflect.target: enum`,
 outside any reflected case, component loop or construction recipe. Its

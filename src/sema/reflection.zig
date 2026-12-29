@@ -36,8 +36,16 @@ pub const ReflectedCasePlan = struct {
     body: ExprId,
 };
 
+/// Project one argument from each occurrence of a nominal family on the
+/// leading type-argument chain of a method result.
+pub const ResultSelection = struct {
+    family: DeclId,
+    argument: u32,
+};
+
 /// Reflected traversal spellings, before lexical validation.
 pub const ComponentTraversal = struct {
+    result: ?ResultSelection = null,
     reversed: bool,
     kind: Kind,
 
@@ -71,6 +79,7 @@ pub const ComponentLoopPlan = struct {
     body: ExprId,
     reversed: bool,
     packing: enum { none, direct, releasing } = .none,
+    result: ?ResultSelection = null,
     kind: Kind = .active_components,
 
     pub const Kind = enum { active_components, product_components, static_cases, static_components, method_parameters };
@@ -138,6 +147,7 @@ pub const MetadataPlan = struct {
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
     parameter_site: bool = false,
+    result_site: ExprId = .none,
     variant_site: bool = false,
     across_parameters: bool = false,
     type_head: DeclId = .none,
@@ -331,6 +341,7 @@ pub fn collectMetadataExpressions(
     annotation_ids: *const AnnotationIds,
     target: DeclId,
     members: []const ReflectionMemberPlan,
+    result_chains: *const ResultChains,
     excluded_leading: ?node.Convention,
     out: *std.AutoHashMapUnmanaged(ExprId, void),
 ) std.mem.Allocator.Error!void {
@@ -344,6 +355,14 @@ pub fn collectMetadataExpressions(
                 if (metadata.variant_site) {
                     for (ast.declVariants(target)) |variant| {
                         const value = annotationValue(ast, annotation_ids, variant.annotations, metadata.annotation);
+                        if (value != .none) try out.put(gpa, value, {});
+                    }
+                    continue;
+                }
+                if (metadata.result_site != .none) {
+                    const chain = result_chains.get(metadata.result_site) orelse unreachable;
+                    for (chain.declarations) |decl| {
+                        const value = annotationValue(ast, annotation_ids, ast.declAnnotationRange(decl), metadata.annotation);
                         if (value != .none) try out.put(gpa, value, {});
                     }
                     continue;
@@ -662,7 +681,19 @@ pub const LocalRename = struct {
     source: BindingId = .none,
 };
 
+pub const ResultChain = struct {
+    offsets: []const u32,
+    declarations: []const DeclId,
+
+    fn at(self: ResultChain, method: usize) []const DeclId {
+        return self.declarations[self.offsets[method]..self.offsets[method + 1]];
+    }
+};
+
+pub const ResultChains = std.AutoHashMapUnmanaged(ExprId, ResultChain);
+
 pub const ComponentTypes = struct {
+    result_chains: *const ResultChains,
     offsets: []const u32,
     text: []const []const u8,
     parameter_offsets: []const u32 = &.{},
@@ -778,6 +809,7 @@ const RenderState = struct {
     case: ?CaseOrdinal = null,
     component: ?ComponentOrdinal = null,
     parameter: ?u32 = null,
+    result_decl: DeclId = .none,
 
     fn ordinal(self: RenderState) RenderError!usize {
         if (self.parameter) |index| return index;
@@ -1345,7 +1377,11 @@ const Renderer = struct {
         };
         std.debug.assert((state.component != null) == parameters);
         const body = self.ast.exprSpan(plan.body);
-        const count = if (static_cases) try self.caseCount() else if (parameters)
+        const results = if (plan.result != null)
+            (self.component_types.result_chains.get(plan.loop) orelse return error.UnsupportedReflectionTarget).at(ordinalIndex(state.component.?))
+        else
+            &[_]DeclId{};
+        const count = if (static_cases) try self.caseCount() else if (plan.result != null) results.len else if (parameters)
             signatureParameters(self.ast, (try self.componentField(state)).signature, self.excluded_leading).len
         else
             try self.componentCount(case.?);
@@ -1361,7 +1397,7 @@ const Renderer = struct {
             const child_state: RenderState = if (static_cases)
                 .{ .case = @enumFromInt(index) }
             else if (parameters)
-                .{ .case = case, .component = state.component, .parameter = @intCast(index) }
+                .{ .case = case, .component = state.component, .parameter = @intCast(index), .result_decl = if (plan.result != null) results[index] else .none }
             else
                 .{ .case = case, .component = @enumFromInt(index) };
             const child_origin = try self.beginOrigin(plan.body, child_state);
@@ -1574,8 +1610,22 @@ const Renderer = struct {
         return params[index];
     }
 
+    fn annotationAnchor(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!token.TokenId {
+        if (plan.product) return self.ast.declName(self.target);
+        if (plan.result_site != .none) {
+            if (state.result_decl == .none) return error.UnsupportedReflectionTarget;
+            return self.ast.declName(state.result_decl);
+        }
+        if (plan.parameter_site) return (try self.annotationParameter(state)).name;
+        return (try self.componentField(state)).name;
+    }
+
     fn annotationSite(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!node.AnnotationRange {
         if (plan.variant_site) return self.caseAnnotations(state);
+        if (plan.result_site != .none) {
+            if (state.result_decl == .none) return error.UnsupportedReflectionTarget;
+            return self.ast.declAnnotationRange(state.result_decl);
+        }
         if (plan.parameter_site) return (try self.annotationParameter(state)).annotations;
         return (try self.componentField(state)).annotations;
     }
@@ -1864,7 +1914,7 @@ const Renderer = struct {
         if (value == .none) {
             const args = self.ast.call(plan.expression).args;
             self.rejection.* = .{
-                .field = if (plan.product) self.ast.declName(self.target) else if (plan.parameter_site) (try self.annotationParameter(state)).name else (try self.componentField(state)).name,
+                .field = try self.annotationAnchor(plan, state),
                 .message = args[1],
                 .label = args[2],
             };
@@ -2331,7 +2381,7 @@ const Renderer = struct {
                 if (!try self.evaluateCondition(args[0], plan.requirement, state)) {
                     const field = if (plan.product) null else try self.componentField(state);
                     const range = if (field != null) try self.annotationSite(plan, state) else self.ast.declAnnotationRange(self.target);
-                    const anchor = if (plan.parameter_site) (try self.annotationParameter(state)).name else if (field) |f| f.name else if (state.case != null and self.ast.declTag(self.target) == .enum_)
+                    const anchor = if (field != null) try self.annotationAnchor(plan, state) else if (state.case != null and self.ast.declTag(self.target) == .enum_)
                         self.ast.declVariants(self.target)[ordinalIndex(state.case.?)].name
                     else
                         self.ast.declName(self.target);

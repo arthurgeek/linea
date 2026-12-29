@@ -1332,9 +1332,10 @@ publishes the field under the success status.
 
 For a custom header, derive `http.HeaderName` on a marker struct with
 `@http.response_header(name: "X-Edition")`. The compiler checks the
-declared spelling and rejects transport-managed headers. An operation
-validates handwritten header names and checks for duplicates when it is
-constructed.
+declared spelling, rejects transport-managed headers and checks for repeated
+names across nested response headers on the same method. Names compare
+case-insensitively. Construction also checks the actual names, including
+those returned by handwritten implementations.
 
 A trait operation may return `Result[T, E]`. The compiler rejects
 nested failure layers on a derived operation. Implement

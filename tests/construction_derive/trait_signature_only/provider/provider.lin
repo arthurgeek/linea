@@ -114,3 +114,42 @@ template impl Labels where reflect.target: trait, reflect.implementation: none {
         result
     }
 }
+
+@annotation(product)
+pub fn role(text: Str) {
+    let _ = borrow text
+}
+
+pub trait NamedRole {
+    fn role_name() -> Str where carries()
+}
+
+template impl NamedRole where reflect.target: struct {
+    fn role_name() -> Str {
+        reflect.product.annotation(role, "text")
+    }
+}
+
+pub struct Layer[phantom Value, phantom Role] {}
+
+pub trait Roles {
+    fn describe_roles(self: Self) -> Str
+}
+
+template impl Roles where reflect.target: trait, reflect.implementation: none {
+    fn describe_roles(self: Self) -> Str {
+        let _ = borrow self
+        var result: Str = ""
+        for method in reflect.product.components {
+            for role_type in method.result_chain(Layer, 1) {
+                if role_type.has_annotation(role) {
+                    method.require_unique(role_type.annotation(role, "text"), "duplicate role", "choose distinct roles", group: "roles")
+                    if role_type.ordinal == 1 {
+                        result = role_type.annotation(role, "text")
+                    }
+                }
+            }
+        }
+        result
+    }
+}
