@@ -1,3 +1,7 @@
+fn accepts_key(count: UInt64) -> Bool {
+    count == 1
+}
+
 trait Signature {
     fn signature() -> Self
 }
@@ -5,7 +9,7 @@ trait Signature {
 template impl Signature where reflect.target: trait, reflect.implementation: none {
     fn signature() -> Self {
         for method in reflect.product.components {
-            method.require(method.parameter_count == 1, "a signature needs an argument", "supply a key")
+            method.require(accepts_key(method.parameter_count), "a signature needs an argument", "supply a key")
         }
         .{}
     }

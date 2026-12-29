@@ -4380,8 +4380,22 @@ the same branch in a `reflect.components.reversed` loop as in a forward one.
 An integer comparison is decided only when an operand is a descriptor, which
 gives a literal on the other side the descriptor's type `UInt64`; two literals
 compared are `Int64`, as anywhere, so that comparison is ordinary code and a
-condition holding one is not decided. Any other condition is ordinary code over
-the descriptors' values. Case and
+condition holding one is not decided.
+
+A structural `if` or `require` condition may also be a direct call to an
+ordinary scalar predicate, optionally negated. The function must be a
+non-generic top-level function without a where clause. Its read parameters
+are `Bool` or `UInt64` without defaults, and its result is `Bool`. Its body
+contains just a single expression using those parameters, the literals and
+the operators above. In that expression a parameter acts as a descriptor
+of its declared type. The positional arguments must be decidable expressions
+of the corresponding types and together must read at least one descriptor.
+Expansion uses the function's own parameter names and evaluates its arguments
+once, in source order. The ordinary function is still checked as declared.
+An unsupported call is ordinary code in an `if`, and cannot supply a
+`require` condition. See [ADR 0470](adr/0470-scalar-predicates-in-structural-templates.md).
+
+Any other condition is ordinary code over the descriptors' values. Case and
 component ordinals follow declaration order. `reflect.ordinal_of(value)` is
 available only outside reflected cases and component loops and evaluates its
 argument once before selecting that value's case ordinal.

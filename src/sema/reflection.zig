@@ -10,6 +10,7 @@ const expanded = @import("../syntax/expanded_program.zig");
 const literal_text = @import("../support/text.zig");
 const name_case = @import("../support/name_case.zig");
 
+const StringId = @import("../support/interner.zig").StringId;
 const BindingId = ids.BindingId;
 const DeclId = node.DeclId;
 const ExprId = node.ExprId;
@@ -179,8 +180,7 @@ pub const MetadataPlan = struct {
     } = .{},
     other: AnnotationSelector = .{},
     strict: bool = false,
-    requirement_start: u32 = 0,
-    requirement_end: u32 = 0,
+    requirement: Condition = .{},
 
     pub const Kind = enum {
         case_has_annotation,
@@ -392,14 +392,18 @@ pub const TextPlan = struct {
     metadata_start: u32,
 };
 
-/// An `if` whose condition reads descriptors and literals alone. Expansion
-/// evaluates the condition for each case and component and writes only the
-/// branch it selects. The condition's descriptors are
-/// `ReflectionMemberPlan.metadata[metadata_start..metadata_end]`.
+/// A branch or requirement reads the descriptors in this slice of the
+/// member's metadata. A direct predicate binds the resulting arguments to
+/// the ordinary function's parameters.
+pub const Condition = struct {
+    metadata_start: u32 = 0,
+    metadata_end: u32 = 0,
+    predicate: ?Predicate = null,
+};
+
 pub const DecisionPlan = struct {
     conditional: ExprId,
-    metadata_start: u32,
-    metadata_end: u32,
+    condition: Condition,
 };
 
 /// A `let` or `var` a template member declares and uses. Where expansion
@@ -414,6 +418,53 @@ pub const ErasableLocal = struct {
 pub const ErasableUse = struct {
     local: u32,
     at: token.TokenId,
+};
+
+/// The resolved function and the call which supplies its scalar inputs.
+/// The declaration, rather than the spelling at the call, identifies the
+/// body to evaluate. Only a single expression is admitted.
+pub const Predicate = struct {
+    function: DeclId,
+    call: ExprId,
+    inverted: bool,
+
+    fn body(self: Predicate, ast: *const Ast) ExprId {
+        return ast.blockOf(ast.declBody(self.function)).tail;
+    }
+
+    pub fn admits(self: Predicate, gpa: std.mem.Allocator, ast: *const Ast, metadata: []const MetadataPlan) !bool {
+        const params = ast.declParams(self.function);
+        const args = ast.call(self.call).args;
+        if (params.len != args.len) return false;
+        for (ast.callNames(self.call)) |name| if (name != .none) return false;
+        const block = ast.blockOf(ast.declBody(self.function));
+        if (block.stmts.len() != 0 or block.tail == .none) return false;
+        var descriptors: u32 = 0;
+        for (params, args) |param, arg| {
+            if (param.convention != .read or param.default != .none) return false;
+            if (decidable(ast, arg, metadata, &descriptors, .{}) != inputKind(ast, param)) return false;
+        }
+        if (descriptors == 0) return false;
+        var scratch = std.heap.stackFallback(512, gpa);
+        const allocator = scratch.get();
+        var names = try ast.parameterNames(allocator, params);
+        defer names.deinit(allocator);
+        return decidable(ast, block.tail, &.{}, &descriptors, .{ .params = params, .names = names }) == .boolean;
+    }
+
+    fn inputKind(ast: *const Ast, param: node.Param) Decidable {
+        return if (std.mem.eql(u8, ast.tokenText(param.written.name), "Bool")) .boolean else .integer;
+    }
+};
+
+const Inputs = struct {
+    params: []const node.Param = &.{},
+    names: std.AutoHashMapUnmanaged(StringId, u32) = .empty,
+    values: []const u64 = &.{},
+
+    fn index(self: Inputs, ast: *const Ast, id: ExprId) ?u32 {
+        return self.names.get(ast.tokenName(ast.exprMain(id)));
+    }
 };
 
 /// What a decidable condition's subexpression evaluates to.
@@ -434,33 +485,34 @@ fn descriptorCategory(kind: MetadataPlan.Kind) ?Decidable {
 /// literal, or `!`, `&&`, `||`, `==` and `!=` over two values of one kind,
 /// an order comparison of two integers, or parentheses over those. `descriptors` counts the descriptors read, so a caller can
 /// refuse a condition that reads none.
-fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descriptors: *u32) ?Decidable {
+fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descriptors: *u32, inputs: Inputs) ?Decidable {
     switch (ast.exprTag(id)) {
-        .grouped => return decidable(ast, ast.unaryOperand(id), metadata, descriptors),
-        .not => return if (decidable(ast, ast.unaryOperand(id), metadata, descriptors) == .boolean) .boolean else null,
+        .grouped => return decidable(ast, ast.unaryOperand(id), metadata, descriptors, inputs),
+        .not => return if (decidable(ast, ast.unaryOperand(id), metadata, descriptors, inputs) == .boolean) .boolean else null,
         .logical_and, .logical_or => {
             const operands = ast.binary(id);
-            if (decidable(ast, operands.lhs, metadata, descriptors) != .boolean) return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != .boolean) return null;
+            if (decidable(ast, operands.lhs, metadata, descriptors, inputs) != .boolean) return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != .boolean) return null;
             return .boolean;
         },
         .eq, .ne => {
             const operands = ast.binary(id);
-            const lhs = decidable(ast, operands.lhs, metadata, descriptors) orelse return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != lhs) return null;
-            if (lhs != .boolean and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
+            const lhs = decidable(ast, operands.lhs, metadata, descriptors, inputs) orelse return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != lhs) return null;
+            if (lhs != .boolean and !comparesDescriptor(ast, operands.lhs, operands.rhs, metadata, inputs)) return null;
             return .boolean;
         },
         .lt, .le, .gt, .ge => {
             const operands = ast.binary(id);
-            if (decidable(ast, operands.lhs, metadata, descriptors) != .integer) return null;
-            if (decidable(ast, operands.rhs, metadata, descriptors) != .integer) return null;
-            if (!comparesDescriptor(ast, operands.lhs, operands.rhs, metadata)) return null;
+            if (decidable(ast, operands.lhs, metadata, descriptors, inputs) != .integer) return null;
+            if (decidable(ast, operands.rhs, metadata, descriptors, inputs) != .integer) return null;
+            if (!comparesDescriptor(ast, operands.lhs, operands.rhs, metadata, inputs)) return null;
             return .boolean;
         },
         .bool_literal => return .boolean,
         .str_literal => return .name,
         .int_literal => return if (integerLiteral(ast, id) != null) .integer else null,
+        .name_ref => return Predicate.inputKind(ast, inputs.params[inputs.index(ast, id) orelse return null]),
         .field, .call => {
             const kind = descriptorKind(id, metadata) orelse return null;
             descriptors.* += 1;
@@ -474,7 +526,10 @@ fn decidable(ast: *const Ast, id: ExprId, metadata: []const MetadataPlan, descri
 /// reads a literal on the other side as the descriptor's `UInt64`. Two
 /// literals compared are `Int64`, which may refuse a literal expansion could
 /// read, so that comparison is ordinary code.
-fn comparesDescriptor(ast: *const Ast, lhs: ExprId, rhs: ExprId, metadata: []const MetadataPlan) bool {
+fn comparesDescriptor(ast: *const Ast, lhs: ExprId, rhs: ExprId, metadata: []const MetadataPlan, inputs: Inputs) bool {
+    if (inputs.params.len != 0) {
+        return ast.exprTag(ast.withoutGroups(lhs)) == .name_ref or ast.exprTag(ast.withoutGroups(rhs)) == .name_ref;
+    }
     return descriptorKind(ast.withoutGroups(lhs), metadata) != null or descriptorKind(ast.withoutGroups(rhs), metadata) != null;
 }
 
@@ -508,7 +563,7 @@ fn integerLiteral(ast: *const Ast, id: ExprId) ?u64 {
 /// no descriptor is ordinary code.
 pub fn decidesCondition(ast: *const Ast, condition: ExprId, metadata: []const MetadataPlan) bool {
     var descriptors: u32 = 0;
-    return decidable(ast, condition, metadata, &descriptors) == .boolean and descriptors != 0;
+    return decidable(ast, condition, metadata, &descriptors, .{}) == .boolean and descriptors != 0;
 }
 
 pub const OrdinalPlan = struct {
@@ -2273,8 +2328,7 @@ const Renderer = struct {
             },
             .component_requirement => {
                 const args = self.ast.call(plan.expression).args;
-                const descriptors = self.plan.metadata[plan.requirement_start..plan.requirement_end];
-                if (try self.evaluate(args[0], descriptors, state) == 0) {
+                if (!try self.evaluateCondition(args[0], plan.requirement, state)) {
                     const field = if (plan.product) null else try self.componentField(state);
                     const range = if (field != null) try self.annotationSite(plan, state) else self.ast.declAnnotationRange(self.target);
                     const anchor = if (plan.parameter_site) (try self.annotationParameter(state)).name else if (field) |f| f.name else if (state.case != null and self.ast.declTag(self.target) == .enum_)
@@ -2478,8 +2532,7 @@ const Renderer = struct {
     fn renderDecision(self: *Renderer, plan: DecisionPlan, state: RenderState) RenderError!void {
         const origin = try self.beginOrigin(plan.conditional, state);
         const conditional = self.ast.conditional(plan.conditional);
-        const metadata = self.plan.metadata[plan.metadata_start..plan.metadata_end];
-        const selected = try self.evaluate(conditional.cond, metadata, state) != 0;
+        const selected = try self.evaluateCondition(conditional.cond, plan.condition, state);
         if (conditional.otherwise == ExprId.none) {
             if (selected) {
                 const span = self.ast.exprSpan(conditional.then);
@@ -2496,17 +2549,34 @@ const Renderer = struct {
         try self.endOrigin(origin);
     }
 
-    /// Evaluates a condition `decidesCondition` accepted, a `Bool` as 0 or 1.
-    fn evaluate(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState) RenderError!u64 {
+    fn evaluateCondition(self: *Renderer, expression: ExprId, condition: Condition, state: RenderState) RenderError!bool {
+        const metadata = self.plan.metadata[condition.metadata_start..condition.metadata_end];
+        const predicate = condition.predicate orelse return try self.evaluate(expression, metadata, state, .{}) != 0;
+        const args = self.ast.call(predicate.call).args;
+        var scratch = std.heap.stackFallback(512, self.gpa);
+        const allocator = scratch.get();
+        const params = self.ast.declParams(predicate.function);
+        var names = try self.ast.parameterNames(allocator, params);
+        defer names.deinit(allocator);
+        const values = try allocator.alloc(u64, args.len);
+        defer allocator.free(values);
+        for (args, values) |arg, *value| value.* = try self.evaluate(arg, metadata, state, .{});
+        const inputs: Inputs = .{ .params = params, .names = names, .values = values };
+        const answer = try self.evaluate(predicate.body(self.ast), &.{}, state, inputs);
+        return (answer != 0) != predicate.inverted;
+    }
+
+    /// Evaluate a checked scalar expression, representing a Bool as 0 or 1.
+    fn evaluate(self: *Renderer, id: ExprId, metadata: []const MetadataPlan, state: RenderState, inputs: Inputs) RenderError!u64 {
         switch (self.ast.exprTag(id)) {
-            .grouped => return self.evaluate(self.ast.unaryOperand(id), metadata, state),
-            .not => return @intFromBool(try self.evaluate(self.ast.unaryOperand(id), metadata, state) == 0),
+            .grouped => return self.evaluate(self.ast.unaryOperand(id), metadata, state, inputs),
+            .not => return @intFromBool(try self.evaluate(self.ast.unaryOperand(id), metadata, state, inputs) == 0),
             .logical_and, .logical_or => {
                 const operands = self.ast.binary(id);
-                const lhs = try self.evaluate(operands.lhs, metadata, state) != 0;
+                const lhs = try self.evaluate(operands.lhs, metadata, state, inputs) != 0;
                 if (self.ast.exprTag(id) == .logical_and and !lhs) return 0;
                 if (self.ast.exprTag(id) == .logical_or and lhs) return 1;
-                return self.evaluate(operands.rhs, metadata, state);
+                return self.evaluate(operands.rhs, metadata, state, inputs);
             },
             .eq, .ne, .lt, .le, .gt, .ge => |tag| {
                 const operands = self.ast.binary(id);
@@ -2523,8 +2593,8 @@ const Renderer = struct {
                         return @intFromBool(std.mem.eql(u8, lhs, rhs) == (tag == .eq));
                     }
                 }
-                const lhs = try self.evaluate(operands.lhs, metadata, state);
-                const rhs = try self.evaluate(operands.rhs, metadata, state);
+                const lhs = try self.evaluate(operands.lhs, metadata, state, inputs);
+                const rhs = try self.evaluate(operands.rhs, metadata, state, inputs);
                 return @intFromBool(switch (tag) {
                     .eq => lhs == rhs,
                     .ne => lhs != rhs,
@@ -2537,6 +2607,7 @@ const Renderer = struct {
             },
             .bool_literal => return @intFromBool(std.mem.eql(u8, self.ast.tokenText(self.ast.exprMain(id)), "true")),
             .int_literal => return integerLiteral(self.ast, id) orelse unreachable,
+            .name_ref => return inputs.values[inputs.index(self.ast, id) orelse unreachable],
             .field, .call => {
                 for (metadata) |plan| {
                     if (plan.expression != id) continue;

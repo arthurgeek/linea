@@ -3,6 +3,10 @@ pub struct Signature[I, phantom O] {
     input: I,
 }
 
+pub fn without_inputs(count: UInt64) -> Bool {
+    count == 0
+}
+
 pub trait Inspect {
     fn inspect() -> Self
 }
@@ -17,7 +21,7 @@ template impl Inspect where
         reflect.construct(
             reflect.product,
             |method| {
-                let entry = if method.parameter_count == 0 {
+                let entry = if without_inputs(method.parameter_count) {
                     Signature[(), method.Type] { input = () }
                 } else {
                     let first: method.Parameter[0] = 7
@@ -76,6 +80,15 @@ pub fn label(text: Str) {
     let _ = borrow text
 }
 
+pub fn selected(explicit: Bool, arity: UInt64, position: UInt64) -> Bool {
+    explicit && position < arity
+}
+
+pub fn runtime_check(enabled: Bool, count: UInt64) -> Bool {
+    let present = count > 0
+    enabled && present
+}
+
 pub trait Labels {
     fn find_label(self: Self) -> Str
 }
@@ -85,9 +98,12 @@ template impl Labels where reflect.target: trait, reflect.implementation: none {
         let _ = borrow self
         var result: Str = ""
         for method in reflect.product.components {
-            method.require(method.has_parameter_annotation(label), "missing parameter label", "label an argument")
+            method.require(selected(method.has_parameter_annotation(label), method.parameter_count, 0), "missing parameter label", "label an argument")
+            if !runtime_check(true, method.parameter_count) {
+                return ""
+            }
             for parameter in method.parameters {
-                if parameter.has_annotation(label) {
+                if selected(parameter.has_annotation(label), method.parameter_count, parameter.ordinal) {
                     method.require(parameter.annotation_count(label, "text") == 1, "invalid label count", "supply one label")
                     method.require_text(parameter.annotation(label, "text"), "bad label", "supply a name", minimum: 1)
                     method.require_unique(parameter.annotation(label, "text"), "duplicate label", "choose distinct labels", group: "labels")

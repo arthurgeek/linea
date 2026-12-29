@@ -1,5 +1,5 @@
 error[T-Derive]: a signature needs an argument
-  --> tests/construction_derive/trait_companion_failure.lin:28:8
+  --> tests/construction_derive/trait_companion_failure.lin:32:8
    |
-28 |     fn lookup() -> Str
+32 |     fn lookup() -> Str
    |        ^^^^^^ supply a key

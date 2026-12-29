@@ -16277,10 +16277,10 @@ const Resolver = struct {
             const start = self.reflectionMetadataCount();
             try self.expr(call.args[0]);
             const end = self.reflectionMetadataCount();
-            if (!reflection.decidesCondition(self.ast, call.args[0], context.metadata.items[start..end])) {
+            const requirement = (try self.reflectionCondition(call.args[0], context.metadata.items, start, end)) orelse {
                 try self.reportReflection(call.args[0], "use a condition decided by structural metadata", "a field requirement must be decidable during expansion");
                 return true;
-            }
+            };
             var anchor: reflection.AnnotationSelector = .{};
             var anchor_default = false;
             var parameter_site = false;
@@ -16302,8 +16302,7 @@ const Resolver = struct {
                 .annotation = anchor,
                 .parameter_site = parameter_site,
                 .anchor_default = anchor_default,
-                .requirement_start = start,
-                .requirement_end = end,
+                .requirement = requirement,
             });
             return true;
         }
@@ -16483,13 +16482,57 @@ const Resolver = struct {
         try context.texts.append(self.gpa, .{ .literal = id, .metadata_start = metadata_start });
     }
 
+    fn predicateType(self: *const Resolver, module: ModuleId, ty: node.TypeRef) ?TypeId {
+        if (ty.kind != .named or ty.name == .none or ty.args.len() != 0) return null;
+        // Template expansion precedes the ordinary signature walk. Resolve
+        // these non-generic types in the declaring module's completed scope.
+        const binding = self.here_named.get(hereKey(module, self.ast.tokenName(ty.name))) orelse return null;
+        const primitive = self.builtinOf(binding) orelse return null;
+        return switch (primitive) {
+            .bool_, .u64 => primitive,
+            else => null,
+        };
+    }
+
+    /// Only direct, ordinary functions of scalar inputs can be evaluated
+    /// before the generated branches are checked. Other calls keep their
+    /// ordinary runtime meaning.
+    fn reflectionPredicate(self: *const Resolver, condition: ExprId, metadata: []const MetadataPlan) std.mem.Allocator.Error!?reflection.Predicate {
+        if (metadata.len == 0) return null;
+        const ast = self.ast;
+        const test_expr = ast.withoutGroups(condition);
+        const inverted = ast.exprTag(test_expr) == .not;
+        const call = if (inverted) ast.withoutGroups(ast.unaryOperand(test_expr)) else test_expr;
+        if (ast.exprTag(call) != .call or ast.callMarked(call) or ast.callFallible(call)) return null;
+        const callee = ast.call(call).callee;
+        if (ast.exprTag(callee) != .name_ref) return null;
+        const target = self.throughAlias(self.targets.items[callee.index()]);
+        if (target == .none) return null;
+        const held = self.bindings.items[target.index()];
+        if (held.kind != .function or held.decl == .none) return null;
+        const d = held.decl;
+        if (ast.declTag(d) != .function or ast.declOwner(d) != .none or ast.declTypeParams(d).len != 0 or ast.declWhereToken(d) != .none) return null;
+        if (ast.declBody(d) == .none or ast.exprTag(ast.declBody(d)) != .block) return null;
+        const module = self.program.moduleOf(d);
+        if (self.predicateType(module, ast.declReturnRef(d)) != .bool_) return null;
+        for (ast.declParams(d)) |param| if (self.predicateType(module, param.written) == null) return null;
+        const predicate: reflection.Predicate = .{ .function = d, .call = call, .inverted = inverted };
+        return if (try predicate.admits(self.gpa, ast, metadata)) predicate else null;
+    }
+
+    fn reflectionCondition(self: *const Resolver, expression: ExprId, descriptors: []const reflection.MetadataPlan, start: u32, end: u32) std.mem.Allocator.Error!?reflection.Condition {
+        const metadata = descriptors[start..end];
+        const predicate = if (reflection.decidesCondition(self.ast, expression, metadata)) null else (try self.reflectionPredicate(expression, metadata)) orelse return null;
+        return .{ .metadata_start = start, .metadata_end = end, .predicate = predicate };
+    }
+
     /// Records an `if` whose condition expansion evaluates from descriptors.
     fn planReflectionDecision(self: *Resolver, id: ExprId, condition: ExprId, metadata_start: u32) std.mem.Allocator.Error!void {
         const validation = self.template_validation orelse return;
         const context = validation.reflection;
         const metadata_end: u32 = @intCast(context.metadata.items.len);
-        if (!reflection.decidesCondition(self.ast, condition, context.metadata.items[metadata_start..metadata_end])) return;
-        try context.decisions.append(self.gpa, .{ .conditional = id, .metadata_start = metadata_start, .metadata_end = metadata_end });
+        const selected = (try self.reflectionCondition(condition, context.metadata.items, metadata_start, metadata_end)) orelse return;
+        try context.decisions.append(self.gpa, .{ .conditional = id, .condition = selected });
     }
 
     // Identifies a selected component descriptor by its lexical binding. The
@@ -19878,6 +19921,39 @@ test "construction hygiene reserves deriving type parameter names" {
     try testing.expectEqual(@as(u32, 1), result.errors);
     const generated = result.tree.expanded.generated_sources.get(0);
     try testing.expect(std.mem.indexOf(u8, generated, "let _linea_derive_4_0_0_0:") == null);
+}
+
+test "structural reflection evaluates scalar predicates and keeps ordinary calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try resolveSource(arena.allocator(),
+        \\fn first(position: UInt64) -> Bool { position == 0 }
+        \\fn ordinary(position: UInt64) -> Bool {
+        \\    let present = position == 0
+        \\    present
+        \\}
+        \\trait Measure { fn count() -> UInt64 }
+        \\template impl Measure where reflect.target: struct {
+        \\    fn count() -> UInt64 {
+        \\        var count = UInt64(0)
+        \\        for field in reflect.product.components {
+        \\            if first(field.ordinal) { count += 1 }
+        \\            if !first(field.ordinal) { count += 2 }
+        \\            if ordinary(field.ordinal) { count += 3 }
+        \\        }
+        \\        count
+        \\    }
+        \\}
+        \\@derive(Measure)
+        \\struct Pair { x: UInt64, y: UInt64 }
+        \\fn main() -> UInt8 { if Pair.count() == 6 { 0 } else { 1 } }
+    );
+    try testing.expectEqual(@as(u32, 0), result.errors);
+    const generated = result.tree.expanded.generated_sources.get(0);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "first("));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, generated, "ordinary("));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 1"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, " += 2"));
 }
 
 test "structural reflection renders ordinary members" {
