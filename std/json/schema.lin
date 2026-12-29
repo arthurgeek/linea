@@ -500,8 +500,8 @@ template impl Schema where reflect.target: enum, reflect.components: Schema {
                 &encoder.string(&writer, "array")?
                 &encoder.key(&writer, "minItems")?
                 &encoder.integer(&writer, variant.component_count + 1)?
-                &encoder.key(&writer, "items")?
-                &encoder.boolean(&writer, false)?
+                &encoder.key(&writer, "maxItems")?
+                &encoder.integer(&writer, variant.component_count + 1)?
                 &encoder.key(&writer, "prefixItems")?
                 &encoder.begin_array(&writer)?
                 &encoder.begin_object(&writer)?

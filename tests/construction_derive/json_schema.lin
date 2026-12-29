@@ -66,7 +66,11 @@ fn main() -> UInt8 {
     defer var event = String.new()
     json.schema[Event, String[mem.SystemAllocator]](&event).unwrap()
     defer let tagged = json.parse(event.view()).unwrap()
-    let payload = tagged.get("oneOf").unwrap().at(1).unwrap().get("prefixItems").unwrap().at(1).unwrap()
+    let tagged_case = tagged.get("oneOf").unwrap().at(1).unwrap()
+    if tagged_case.get("minItems").unwrap().as_uint64().unwrap() != 2 || tagged_case.get("maxItems").unwrap().as_uint64().unwrap() != 2 {
+        return 7
+    }
+    let payload = tagged_case.get("prefixItems").unwrap().at(1).unwrap()
     if payload.get("minimum").unwrap().as_uint64().unwrap() != 1 {
         return 4
     }
