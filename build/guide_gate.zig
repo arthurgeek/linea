@@ -9,9 +9,10 @@ const std = @import("std");
 const source = @import("source.zig");
 const pool = @import("pool.zig");
 
-/// Longest a pasted program may take to compile and run. A program that needs
-/// more is a server or a loop, and is excluded by name.
-const program_timeout_seconds = 120;
+/// The limit includes compilation. A cold build of the typed XOR trainer
+/// with GPU support took 160 seconds on an M1 Pro before printing its
+/// classification count. Keep a finite deadline for a hung program.
+const program_timeout_seconds = 240;
 
 const Outcome = struct {
     failure: ?[]const u8 = null,
