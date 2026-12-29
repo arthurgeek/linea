@@ -4113,8 +4113,10 @@ the marker or argument. It follows the same projection as the parameter
 traversal.
 
 A library can declare `@annotation(parameter)` for a trait method's
-parameters. Write the annotation before the parameter's passing convention
-and name. Inside `for parameter in method.parameters`, the selectors
+parameters. The method may be a signature or have a default body in the trait.
+Ordinary function declarations and implementation methods have no parameter
+metadata. Write the annotation before the parameter's passing convention and
+name. Inside `for parameter in method.parameters`, the selectors
 `parameter.has_annotation(marker)`, `parameter.annotation(marker, "key")`
 and `parameter.annotation_count(marker, "key")` read the annotation on
 that parameter. The same target, argument and

@@ -55,6 +55,13 @@ trait Marked {
     fn locate(id: UInt64, @provider.label(text: "note") value: Str) -> UInt64
 }
 
+@derive(provider.Labels)
+trait Provided {
+    fn locate(@provider.label(text: "defaulted") value: UInt64) -> UInt64 {
+        value
+    }
+}
+
 trait Execute {
     fn run(self: Self) -> UInt64
 }
@@ -213,7 +220,8 @@ fn main() -> UInt8 {
     }
     let marked: MarkedLabels = .{}
     let label = marked.find_label()
-    if label != "note" {
+    let provided: ProvidedLabels = .{}
+    if label != "note" || provided.find_label() != "defaulted" {
         return 4
     }
     let selected: SelectiveFirstParameter = .{}
