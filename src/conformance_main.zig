@@ -18580,7 +18580,10 @@ fn runConformance(gpa: std.mem.Allocator, scratch_backing: std.mem.Allocator, io
             // is 10.4GB, and two runs at once is more memory than the machine
             // that runs them has. Nothing needed it -- a case is answered
             // before the next one starts, and only its record is read later.
-            var per_case = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            // The lowering pass also uses the child allocator directly.
+            // Its small per-projection tables need the process allocator's
+            // sub-page storage, just as they do in an ordinary build.
+            var per_case = std.heap.ArenaAllocator.init(settings_.libraries.backing);
             defer per_case.deinit();
             const a = per_case.allocator();
 
@@ -21506,10 +21509,14 @@ fn compareWalkLoops(
     const table = &loaded.table;
     const sink = &loaded.sink;
     const settled = &loaded.semantics;
-    const mir = if (sink.hasErrors())
+    // A rewritten program can be as large as the original. Keep its MIR
+    // through emission, but return the discovery tables to the backing
+    // allocator as soon as lowering finishes.
+    var mir = if (sink.hasErrors())
         null
     else
-        try lower(scratch, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, sink, .program);
+        try lower(ownership_scratch, &settled.expanded, &settled.res, &settled.typing, &settled.disposals, sink, .program);
+    defer if (mir) |*module| module.deinit(ownership_scratch);
 
     const rules = try rulesNamedIn(scratch, sink.items());
     if (!std.mem.eql(u8, subject.rules, rules)) {
@@ -21530,10 +21537,12 @@ fn compareWalkLoops(
     }
 
     const run = subject.ran orelse return true;
-    const module = mir orelse return true;
+    const module = if (mir) |*value| value else return true;
     if (sink.hasErrors()) return true;
     var ir: std.Io.Writer.Allocating = .init(scratch);
-    if (!try emitOrRecord(gpa, failures, &ir, &module, table, sink, subject.display_path, sanitize, subject.foreign_symbols)) return true;
+    if (!try emitOrRecord(gpa, failures, &ir, module, table, sink, subject.display_path, sanitize, subject.foreign_symbols)) return true;
+    module.deinit(ownership_scratch);
+    mir = null;
     const suffix = try std.fmt.allocPrint(scratch, "walks{d}", .{k});
     _ = try compareRewrittenRun(gpa, scratch, io, cache, run.env, failures, run.answered, suffix, why, ir.written());
     return true;
