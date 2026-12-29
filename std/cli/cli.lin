@@ -319,8 +319,9 @@ impl[T] RepeatedField[T] {
 struct TypedDef[A: Allocator] {
     key: FieldKey,
     type_witness: mem.TypeIdentity,
-    // Append-only field slots stay valid for the life of this command.
-    deferred_slot: Option[FieldSlot],
+    // The key supplies the kind. Its index in the corresponding append-only
+    // field list stays valid for the life of this command.
+    deferred_slot: Option[UInt64],
     default: Option[String[A]],
     native_bytes: Bool,
     invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()],
@@ -2764,7 +2765,7 @@ impl[A: Allocator] Command[A] {
         if self.typed[definition].type_witness != witness || self.typed[definition].native_bytes != native || varied != repeated {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type or cardinality"))
         }
-        self.typed[definition].deferred_slot = .Some(slot)
+        self.typed[definition].deferred_slot = .Some(slot.index)
         .Ok(())
     }
 

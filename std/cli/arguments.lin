@@ -1052,9 +1052,9 @@ impl[T] ArgumentMatches[T] {
         let slot = copy((*definition).deferred_slot) else {
             return .Ok(.None)
         }
-        let varied = match slot.kind {
-            Option => command.options[slot.index].repeatable,
-            Positional => command.positionals[slot.index].variadic,
+        let varied = match kind {
+            Option => command.options[slot].repeatable,
+            Positional => command.positionals[slot].variadic,
             Flag => false,
         }
         if varied != repeated || definition.native_bytes != native || expected != index || definition.type_witness != witness || definition.inline_constraint_kind() != policy {
