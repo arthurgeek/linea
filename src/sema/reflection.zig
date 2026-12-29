@@ -137,6 +137,7 @@ pub const MetadataPlan = struct {
     subject: BindingId = .none,
     annotation: AnnotationSelector = .{},
     parameter_site: bool = false,
+    variant_site: bool = false,
     across_parameters: bool = false,
     type_head: DeclId = .none,
     signature_only: bool = false,
@@ -340,6 +341,13 @@ pub fn collectMetadataExpressions(
                 if (value != .none) try out.put(gpa, value, {});
             },
             .component_default, .component_annotation => {
+                if (metadata.variant_site) {
+                    for (ast.declVariants(target)) |variant| {
+                        const value = annotationValue(ast, annotation_ids, variant.annotations, metadata.annotation);
+                        if (value != .none) try out.put(gpa, value, {});
+                    }
+                    continue;
+                }
                 if (ast.declTag(target) != .struct_ and ast.declTag(target) != .trait_) continue;
                 for (ast.declFields(target)) |field| {
                     if (metadata.parameter_site) {
@@ -1512,6 +1520,7 @@ const Renderer = struct {
     }
 
     fn annotationSite(self: *const Renderer, plan: MetadataPlan, state: RenderState) RenderError!node.AnnotationRange {
+        if (plan.variant_site) return self.caseAnnotations(state);
         if (plan.parameter_site) return (try self.annotationParameter(state)).annotations;
         return (try self.componentField(state)).annotations;
     }

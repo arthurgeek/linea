@@ -16588,25 +16588,35 @@ const Resolver = struct {
     fn reflectionCaseAnnotation(self: *Resolver, id: ExprId) !bool {
         const call = self.ast.call(id);
         const interpolate = self.fieldOver(call.callee, "interpolate");
-        const receiver = interpolate orelse self.fieldOver(call.callee, "has_annotation") orelse return false;
-        if (!self.isReflectedCase(receiver)) return false;
+        const argument = self.fieldOver(call.callee, "annotation");
+        const receiver = interpolate orelse argument orelse self.fieldOver(call.callee, "has_annotation") orelse return false;
+        const active_case = self.isReflectedCase(receiver);
+        if (!active_case and !try self.staticCaseReceiver(receiver)) return false;
         const validation = self.template_validation orelse {
             try self.reportReflection(id, "use variant metadata within a structural template", "no reflected case is active");
             return true;
         };
         const context = validation.reflection;
-        const expected: usize = if (interpolate != null) 2 else 1;
-        if (call.args.len != expected or context.active_case_depth == 0 or context.active_loop != null or context.recipe_floor != null) {
-            try self.reportReflection(id, "select a variant annotation in an active case", "the case annotation needs an active subject and a declared selector");
+        const expected: usize = if (interpolate != null or argument != null) 2 else 1;
+        if (call.args.len != expected or (active_case and context.active_case_depth == 0) or context.active_loop != null or context.recipe_floor != null or (interpolate != null and !active_case)) {
+            try self.reportReflection(id, "select a variant annotation in a reflected case", "interpolation needs a matched subject");
             return true;
         }
-        const declaration = try self.annotationDeclaration(call.args[expected - 1]);
+        const selector_index: usize = if (interpolate != null) 1 else 0;
+        const declaration = try self.annotationDeclaration(call.args[selector_index]);
         if (declaration == .none) return true;
         if (self.ast.annotationTarget(declaration) != .variant) {
             try self.reportReflection(id, "select an annotation for variants", "the annotation has a different target");
             return true;
         }
-        var plan: MetadataPlan = .{ .expression = id, .kind = .case_has_annotation, .annotation = .{ .declaration = declaration } };
+        var plan: MetadataPlan = .{ .expression = id, .kind = .case_has_annotation, .annotation = .{ .declaration = declaration }, .variant_site = true };
+        if (argument != null) {
+            plan.annotation.key = self.annotationSelectorToken(call.args[1]) orelse {
+                try self.reportReflection(call.args[1], "name the declared variant annotation argument", "an annotation argument selector must be literal");
+                return true;
+            };
+            plan.kind = .component_annotation;
+        }
         if (interpolate != null) {
             if (self.ast.declParams(declaration).len != 1) {
                 try self.reportReflection(id, "declare a single format parameter", "case interpolation selects one format");

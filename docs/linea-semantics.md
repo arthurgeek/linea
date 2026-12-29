@@ -4154,6 +4154,8 @@ respectively a `Str`, `UInt64`, `Bool` and `UInt64`. Inside a component loop,
 and underscores replaced by hyphens. Inside an
 active case, `reflect.case.has_annotation(marker)` is a `Bool` descriptor that
 says whether the selected enum variant carries the declared annotation.
+`reflect.case.annotation(marker, "key")` selects its typed argument.
+A static case in a loop accepts these same two selectors on the loop binder.
 `reflect.case.interpolate(subject, marker)` expands to the annotation's literal or
 ordinary interpolation using the selected case's bound payload places.
 It takes the active named subject outside a component loop or recipe.

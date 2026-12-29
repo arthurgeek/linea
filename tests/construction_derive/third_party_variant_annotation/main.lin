@@ -1,11 +1,16 @@
 import markers
 
 use markers.Description
+use markers.TotalScore
 
-@derive(Description)
+let present_score = UInt64(35)
+
+@derive(Description, TotalScore)
 enum Event {
+    @markers.score(present_score)
     @markers.label(text: "Count {0}")
     Ready(UInt64),
+    @markers.score
     @markers.label("Missing")
     Missing,
 }
@@ -15,7 +20,7 @@ fn main() -> UInt8 {
     defer let text = event.describe()
     let missing: Event = .Missing
     defer let description = missing.describe()
-    if text.view() == "Count 42" && description.view() == "Missing" {
+    if text.view() == "Count 42" && description.view() == "Missing" && Event.total() == 42 {
         0
     } else {
         1

@@ -20,3 +20,25 @@ template impl Description where reflect.target: enum {
         }
     }
 }
+
+
+@annotation(variant)
+pub fn score(value: UInt64 = 7) {
+    let _ = borrow value
+}
+
+pub trait TotalScore {
+    fn total() -> UInt64 where carries()
+}
+
+template impl TotalScore where reflect.target: enum {
+    fn total() -> UInt64 {
+        var total = UInt64(0)
+        for variant in reflect.sum.cases {
+            if variant.has_annotation(score) {
+                total += variant.annotation(score, "value")
+            }
+        }
+        total
+    }
+}
