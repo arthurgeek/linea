@@ -20051,8 +20051,9 @@ test "component requirement resolution rejects reflection descriptor arguments" 
         \\template impl Structural where reflect.components: Required[reflect.components] {}
         \\fn main() -> UInt8 { 0 }
     , &sink);
-    try testing.expect(sink.error_count > 0);
-    try testing.expect(diagnosticCodeCount(&sink, .s_type) > 0);
+    try testing.expectEqual(@as(u32, 2), sink.error_count);
+    try testing.expectEqual(@as(usize, 1), diagnosticCodeCount(&sink, .t_reflection));
+    try testing.expectEqual(@as(usize, 1), diagnosticCodeCount(&sink, .t_template));
 }
 
 test "component requirement resolution preserves undefined and non-trait diagnostics" {

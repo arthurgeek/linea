@@ -1095,7 +1095,9 @@ test "an allocation, a descriptor and an address of bytes are confined to the mo
 
 test "unclassified native boundaries have unknown migration behavior" {
     for (internal_functions) |signature| {
-        if (std.mem.eql(u8, signature.symbol, task_start_migratable_signature.symbol)) {
+        if (std.mem.eql(u8, signature.symbol, task_start_migratable_signature.symbol) or
+            std.mem.eql(u8, signature.symbol, math_sqrt_packet_signature.symbol))
+        {
             try testing.expectEqual(MigrationContract.neutral, signature.migration_contract);
         } else try testing.expectEqual(MigrationContract.unknown, signature.migration_contract);
     }

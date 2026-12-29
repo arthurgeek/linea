@@ -6,6 +6,8 @@ import std.tensor
 import std.testing
 
 use tensor.OuterMapKernel
+pub use tensor.OuterComputeObserver
+pub use tensor.OuterConstant
 use mem.PushFailure
 
 impl Context {
@@ -132,24 +134,12 @@ impl Context {
     }
 }
 
-/// Observe computation completion immediately before resident readback (or
-/// immediately after a direct host write). The ordinary mapping path uses a
-/// statically specialized no-op observer and reads no clock.
-pub trait OuterComputeObserver {
-    fn computed(inout self: Self)
-}
-
 struct IgnoreOuterCompute {}
 
 impl OuterComputeObserver for IgnoreOuterCompute {
     fn computed(inout self: Self) {
         let _ = borrow self
     }
-}
-
-/// A statically known constant shared by the host fill and resident kernel.
-pub trait OuterConstant[T]: Copyable {
-    fn value() -> T where carries()
 }
 
 trait OuterConstantKernel[L, R, T] {
