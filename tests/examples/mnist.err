@@ -3,6 +3,9 @@ usage: mnist <dataset> [options]
 
 Train and evaluate a handwritten digit classifier.
 
+arguments:
+  <dataset>          Directory with the four uncompressed MNIST IDX files
+
 options:
   --cpu                     Train and evaluate on the CPU (default)
   --gpu                     Train and evaluate on the selected GPU

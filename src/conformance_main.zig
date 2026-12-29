@@ -24485,17 +24485,20 @@ fn checkCase(
             var ir: std.Io.Writer.Allocating = .init(gpa);
             if (try emitOrRecord(gpa, &w.failures, &ir, &mir, &table, &sink, display_path, env.sanitize, foreign_symbols)) {
                 const mlir_golden = try std.mem.concat(gpa, u8, &.{ stem, ".mlir" });
+                const size_golden = try std.mem.concat(gpa, u8, &.{ stem, ".size" });
+                const expected_mlir = try readIfExists(io, gpa, mlir_golden);
+                const expected_size = try readIfExists(io, gpa, size_golden);
                 var matching_mlir = false;
                 var native_verified = false;
-                if (try readIfExists(io, gpa, mlir_golden)) |expected| {
-                    // A golden records the module a build without a sanitizer
-                    // emits. A sanitized walk marks every function with its
-                    // sanitizer, so it emits the module again to compare.
-                    var plain: std.Io.Writer.Allocating = .init(gpa);
-                    const recorded_ir = if (env.sanitize == null) ir.written() else written: {
-                        if (!try emitMlir(gpa, &plain.writer, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols })) @panic("a module the emitter wrote once was refused the second time");
-                        break :written plain.written();
-                    };
+                // Both goldens describe the uninstrumented module. A sanitizer
+                // adds attributes to functions, changing the line count too.
+                // Emit the plain form at most once, only when a golden needs it.
+                var plain: std.Io.Writer.Allocating = .init(gpa);
+                const recorded_ir = if (env.sanitize == null or (expected_mlir == null and expected_size == null)) ir.written() else written: {
+                    if (!try emitMlir(scratch_parent, &plain.writer, &mir, &table, &sink, .{ .foreign_symbols = foreign_symbols })) @panic("a module the emitter wrote once was refused the second time");
+                    break :written plain.written();
+                };
+                if (expected_mlir) |expected| {
                     if (try compare(gpa, io, &w.failures, display_path, "mlir", mlir_golden, expected, recorded_ir, env.update, false)) {
                         std.debug.print("updated {s}\n", .{mlir_golden});
                     }
@@ -24503,10 +24506,9 @@ fn checkCase(
                     matching_mlir = std.mem.eql(u8, expected, recorded_ir);
                 }
 
-                const size_golden = try std.mem.concat(gpa, u8, &.{ stem, ".size" });
-                if (try readIfExists(io, gpa, size_golden)) |expected| {
+                if (expected_size) |expected| {
                     const size_update: SizeUpdate = if (!env.update) .none else if (env.narrowed) .any else .shrink;
-                    if (try compareSize(gpa, io, &w.failures, display_path, size_golden, expected, ir.written(), size_update)) |change| {
+                    if (try compareSize(gpa, io, &w.failures, display_path, size_golden, expected, recorded_ir, size_update)) |change| {
                         std.debug.print("updated {s}: {s}\n", .{ size_golden, change });
                     }
                 }
@@ -24880,7 +24882,9 @@ fn checkCase(
                 if (std.mem.eql(u8, table.get(part.file).path, cf.path)) break part.file;
             } else null;
         }
-        walks_written_out = try checkWalkLoops(gpa, scratch_parent, io, env.cache, env.library, env.sanitize, &w.failures, .{
+        // Rewriting a walk changes only the body. The imports stay fixed, so
+        // each rewritten file can use the checked library chosen for this case.
+        walks_written_out = try checkWalkLoops(gpa, scratch_parent, io, env.cache, resumed_from, env.sanitize, &w.failures, .{
             .display_path = display_path,
             .entry = case.entry,
             .files = case.files,
