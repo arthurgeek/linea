@@ -16,30 +16,33 @@ struct CpuPartitionSelection {
     minimum_units_per_worker: UInt64,
 }
 
+impl CpuPartitionSelection {
+    fn parallel(self: Self) -> Bool {
+        self.policy.worker_limit() > 1
+    }
+}
+
 impl CpuPartition {
     // A kernel may still use its bulk traversal with one worker.
     fn bulk(self: Self, length: UInt64) -> Bool {
-        length >= self.minimum_elements
-    }
-
-    fn parallel(self: Self, length: UInt64, workers: task.Policy) -> Bool {
-        self.bulk(length) && workers.worker_limit() > 1
-    }
-
-    fn choose(self: Self, length: UInt64, workers: task.Policy) -> task.Policy {
-        if !self.bulk(length) {
-            .Sequential
-        } else {
-            copy(workers)
-        }
+        length != 0 && length >= self.minimum_elements
     }
 
     fn units(self: Self, width: UInt64) -> UInt64 {
+        // Empty axes never dispatch work. They have no positive row width.
+        if width == 0 {
+            return 1
+        }
         1 + (self.elements_per_worker - 1) / width
     }
 
     fn resolve(self: Self, length: UInt64, width: UInt64, workers: task.Policy) -> CpuPartitionSelection {
-        .{ policy = self.choose(length, workers), minimum_units_per_worker = self.units(width) }
+        let policy = if self.bulk(length) {
+            copy(workers)
+        } else {
+            task.Policy.Sequential
+        }
+        .{ policy, minimum_units_per_worker = self.units(width) }
     }
 }
 
@@ -81,12 +84,13 @@ test "CPU replay partitions complete rows with independent grain sizes" {
     testing.assert(below.policy == .Sequential && at.policy == .Threads(3) && wide.policy == .Threads(3), "threshold did not select the worker policy")?
     testing.assert(below.minimum_units_per_worker == 2 && at.minimum_units_per_worker == 2 && wide.minimum_units_per_worker == 1, "worker grain did not follow row width independently")?
     testing.assert(!cpu_binary.bulk(8191) && cpu_binary.bulk(8192), "pointwise threshold changed")?
-    testing.assert(cpu_binary.bulk(8192) && !cpu_binary.parallel(8192, .Sequential), "single-worker traversal became parallel")?
-    testing.assert(!cpu_gelu.parallel(8191, .Threads(2)) && cpu_gelu.parallel(8192, .Threads(2)), "GELU threshold changed")?
+    testing.assert(cpu_binary.bulk(8192) && !cpu_binary.resolve(8192, 1, .Sequential).parallel(), "single-worker traversal became parallel")?
+    testing.assert(!cpu_gelu.resolve(8191, 1, .Threads(2)).parallel() && cpu_gelu.resolve(8192, 1, .Threads(2)).parallel(), "GELU threshold changed")?
+    testing.assert(!cpu_copy_rows.resolve(0, 0, .Threads(3)).parallel(), "empty axis selected workers")?
     testing.assert_eq(cpu_transpose.units(4097), UInt64(1), "one full output row")?
     testing.assert_eq(cpu_normalization.units(127), UInt64(33), "rounded up worker grain")?
     testing.assert_eq(cpu_dropout.units(4), UInt64(1024), "Philox blocks")?
     testing.assert_eq(cpu_binary.units(1), UInt64(4096), "pointwise grain")?
-    testing.assert(cpu_copy_rows.choose(1, .Threads(3)) == .Threads(3), "copy worker policy changed")?
+    testing.assert(cpu_copy_rows.resolve(1, 1, .Threads(3)).policy == .Threads(3), "copy worker policy changed")?
     testing.assert_eq(product_minimum_rows(.Automatic, 100, 100), UInt64(101), "automatic contraction grain")
 }

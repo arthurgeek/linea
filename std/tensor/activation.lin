@@ -20,7 +20,7 @@ impl[let rank: UInt64] GradientTape[Float32, rank] {
     }
 
     pub fn activate(inout self: Self, input: UInt64, kind: GradientActivation) -> Result[UInt64, GradientError] {
-        let parallel = !self.planning && input < self.nodes.length() && cpu_gelu.parallel(self.nodes[input].count, self.host_policy)
+        let parallel = !self.planning && input < self.nodes.length() && cpu_gelu.resolve(self.nodes[input].count, 1, self.host_policy).parallel()
         match kind {
             Relu => &self.record_pointwise(input, relu_with_derivative, .Activation(.Relu)),
             Gelu => if parallel {

@@ -338,7 +338,7 @@ impl CpuMatrixForwardPlan {
                         mem.replace(&self.values[source], .Some(input)).release()
                         output
                     },
-                    GeluBackward(pair) => host_binary(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), .Multiply, self.workers)?,
+                    GeluBackward(pair) => host_zip(*self.matrix_at(pair[0]), *self.matrix_at(pair[1]), multiply_host, self.workers, cpu_gelu, kind: .Some(.Multiply))?,
                     _ => return .Err(.Shape),
                 }
             } else {

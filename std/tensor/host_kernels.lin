@@ -15,7 +15,8 @@ fn host_sum_axis(source: HostMatrix, axis: UInt64, workers: task.Policy) -> Resu
     let reduced = shape[axis]
     let count = shape[1 - axis]
     var values = mem.Vec.filled(count, Float32(0.0)).map_err(gradient_oom)?
-    var fill = inout [data, axis, rows, width, reduced, workers] |inout output: mem.View[Float32], inout _: mem.View[Float32]| {
+    let partition = cpu_reduction.resolve(data.length(), reduced, workers)
+    var fill = inout [data, axis, rows, width, partition] |inout output: mem.View[Float32], inout _: mem.View[Float32]| {
         let work = [data, axis, rows, width] |inout part: mem.View[Float32], first: UInt64| {
             if axis == 0 {
                 for row in UInt64(0)..rows {
@@ -37,7 +38,7 @@ fn host_sum_axis(source: HostMatrix, axis: UInt64, workers: task.Policy) -> Resu
                 }
             }
         }
-        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_reduction.units(reduced), policy: workers)
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
     }
     &values.split(count, &fill)
     cpu_matrix_from_vec(
@@ -52,10 +53,10 @@ fn host_sum_axis(source: HostMatrix, axis: UInt64, workers: task.Policy) -> Resu
 
 fn host_binary(left: HostMatrix, right: HostMatrix, op: GradientBinary, workers: task.Policy) -> Result[HostMatrix, GradientError] {
     match op {
-        Add => host_zip(left, right, add_gradient[Float32], workers, kind: .Some(op)),
-        Subtract => host_zip(left, right, subtract_gradient[Float32], workers, kind: .Some(op)),
-        Multiply => host_zip(left, right, multiply_host, workers, kind: .Some(op)),
-        Divide => host_zip(left, right, divide_host, workers, kind: .Some(op)),
+        Add => host_zip(left, right, add_gradient[Float32], workers, cpu_binary, kind: .Some(op)),
+        Subtract => host_zip(left, right, subtract_gradient[Float32], workers, cpu_binary, kind: .Some(op)),
+        Multiply => host_zip(left, right, multiply_host, workers, cpu_binary, kind: .Some(op)),
+        Divide => host_zip(left, right, divide_host, workers, cpu_binary, kind: .Some(op)),
     }
 }
 
@@ -113,13 +114,14 @@ fn host_scale(input: @simd mem.Slice[Float32], factor: Float32, inout output: @s
 
 // Read both inputs through checked broadcast strides. In particular,
 // a single row shared by the batch need not be copied for every row.
-fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Float32 where carries()](left: HostMatrix, right: HostMatrix, operation: F, workers: task.Policy, kind: Option[GradientBinary] = .None) -> Result[HostMatrix, GradientError] where F.Element == Float32 {
-    if left.dimensions() == right.dimensions() && cpu_binary.bulk(left.values().length()) {
+fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Float32 where carries()](left: HostMatrix, right: HostMatrix, operation: F, workers: task.Policy, policy: CpuPartition, kind: Option[GradientBinary] = .None) -> Result[HostMatrix, GradientError] where F.Element == Float32 {
+    if left.dimensions() == right.dimensions() && policy.bulk(left.values().length()) {
         let lhs = left.values()
         let rhs = right.values()
         let count = lhs.length()
         defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
-        var fill = inout [lhs, rhs, operation, workers, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let partition = policy.resolve(count, 1, workers)
+        var fill = inout [lhs, rhs, operation, partition, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
             let work = [lhs, rhs, operation, kind] |inout part: mem.View[Float32], first: UInt64| {
                 let a = lhs.subspan(first, part.length()).unwrap()
                 let b = rhs.subspan(first, part.length()).unwrap()
@@ -130,7 +132,7 @@ fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Flo
                     },
                 }
             }
-            let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_binary.units(1), policy: workers)
+            let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
             .Ok(())
         }
         &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
@@ -146,7 +148,7 @@ fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Flo
         return .Err(.Shape)
     }
     let count = a.length()
-    if !cpu_binary.bulk(count) {
+    if !policy.bulk(count) {
         return left.zip_broadcast(right, operation).map_err(gradient_error)
     }
     let lhs = left.values()
@@ -155,7 +157,8 @@ fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Flo
     let right_strides = b.source_strides()
     let width = shape[1]
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
-    var fill = inout [lhs, rhs, left_strides, right_strides, width, operation, workers, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    let partition = policy.resolve(count, width, workers)
+    var fill = inout [lhs, rhs, left_strides, right_strides, width, operation, partition, kind] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         let work = [lhs, rhs, left_strides, right_strides, width, operation, kind] |inout part: mem.View[Float32], first: UInt64| {
             if kind == .Some(.Multiply) {
                 if rhs.length() == 1 {
@@ -191,7 +194,7 @@ fn host_zip[F: BinaryBody + Shareable + fn(left: Float32, right: Float32) -> Flo
                 }
             }
         }
-        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_binary.units(width), policy: workers)
+        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
     }
     &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
@@ -228,7 +231,8 @@ fn host_copy_rows[F: Shareable + fn(row: UInt64) -> UInt64 where carries()](inpu
     }
     let source = input.values()
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
-    var fill = inout [source, width, offset, workers, count] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    let partition = cpu_copy_rows.resolve(count, width, workers)
+    var fill = inout [source, width, offset, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         let work = [source, width, offset] |inout part: mem.View[Float32], first: UInt64| {
             for row in UInt64(0)..part.length() / width {
                 let values = source.subspan(offset(first + row), width).unwrap()
@@ -238,7 +242,7 @@ fn host_copy_rows[F: Shareable + fn(row: UInt64) -> UInt64 where carries()](inpu
                 &part.with_span(row * width, width, &write)
             }
         }
-        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_copy_rows.units(width), policy: cpu_copy_rows.choose(count, workers))
+        let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
     }
     &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
@@ -293,7 +297,8 @@ fn host_stacked_transpose(source: HostMatrix, planes: UInt64, workers: task.Poli
         return Tensor.from_storage(moved, result).map_err(gradient_error)
     }
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
-    var fill = inout [data, rows, width, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    let partition = cpu_transpose.resolve(count, rows, workers)
+    var fill = inout [data, rows, width, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         let work = [data, rows, width] |inout part: mem.View[Float32], first: UInt64| {
             for row in UInt64(0)..part.length() / rows {
                 let column = first + row
@@ -303,7 +308,7 @@ fn host_stacked_transpose(source: HostMatrix, planes: UInt64, workers: task.Poli
                 }
             }
         }
-        let _ = task.reduce_view(&output, rows, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_transpose.units(rows), policy: workers)
+        let _ = task.reduce_view(&output, rows, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
     }
     &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
@@ -391,10 +396,10 @@ fn host_layer_norm_state(input: HostMatrix, epsilon: Float32, save: Bool, worker
     if save {
         &inverses.reserve(shape[0]).map_err(gradient_oom)?
     }
-    var fill = inout [input_values, shape, width, epsilon, save, workers, count, inout inverses] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
-        let parallel = cpu_normalization.parallel(count, workers)
+    let partition = cpu_normalization.resolve(count, width, workers)
+    var fill = inout [input_values, shape, width, epsilon, save, partition, inout inverses] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        let parallel = partition.parallel()
         if save && parallel {
-            let partition = cpu_normalization.resolve(count, width, workers)
             var stats = inout [input_values, width, epsilon, partition, inout output] |_: mem.Slice[Float32], inout saved: mem.View[Float32]| -> Result[(), mem.Oom] {
                 let work = [input_values, width, epsilon] |inout rows: mem.View[Float32], inout deviations: mem.View[Float32], first: UInt64| {
                     for row in UInt64(0)..deviations.length() {
@@ -413,7 +418,7 @@ fn host_layer_norm_state(input: HostMatrix, epsilon: Float32, save: Bool, worker
                     let _ = normalize_host_row(source, epsilon, row * width, &part)
                 }
             }
-            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_normalization.units(width), policy: workers)
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         } else {
             for row in UInt64(0)..shape[0] {
                 let base = row * width
@@ -514,8 +519,9 @@ fn host_softmax_pullback(incoming: HostMatrix, probability: HostMatrix, axis: UI
     let upstream = incoming.values()
     let probabilities = probability.values()
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), line.length()).map_err(gradient_oom)?
-    var fill = inout [line, upstream, probabilities, mask, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
-        if line.stride() != 1 || !cpu_softmax.parallel(line.length(), workers) {
+    let partition = cpu_softmax.resolve(line.length(), line.width(), workers)
+    var fill = inout [line, upstream, probabilities, mask, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        if line.stride() != 1 || !partition.parallel() {
             host_softmax_pullback_rows(line, upstream, probabilities, mask, 0, &output)
         } else {
             let width = line.width()
@@ -523,7 +529,7 @@ fn host_softmax_pullback(incoming: HostMatrix, probability: HostMatrix, axis: UI
                 let rows = AxisScanPlan { count = part.length(), axis_width = width, axis_stride = 1 }
                 host_softmax_pullback_rows(rows, upstream, probabilities, mask, first * width, &part)
             }
-            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_softmax.units(width), policy: workers)
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         }
         .Ok(())
     }
@@ -570,7 +576,8 @@ fn host_dropout_mask(rule: Dropout, key: RandomKey, shape: [UInt64; 2], workers:
     let count = float_count(shape) else {
         return .Err(.Shape)
     }
-    if count % 4 != 0 || !cpu_dropout.parallel(count, workers) {
+    let partition = cpu_dropout.resolve(count, 4, workers)
+    if count % 4 != 0 || !partition.parallel() {
         return rule.mask(key, shape).map_err(gradient_error)
     }
     let probability = rule.probability
@@ -579,7 +586,7 @@ fn host_dropout_mask(rule: Dropout, key: RandomKey, shape: [UInt64; 2], workers:
     let (_, _, offset) = key.parameters()
     let aligned = offset % 4 == 0
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), count).map_err(gradient_oom)?
-    var fill = inout [key, aligned, threshold, scale, probability, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    var fill = inout [key, aligned, threshold, scale, probability, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         let work = [key, aligned, threshold, scale, probability] |inout part: mem.View[Float32], first: UInt64| {
             for block in UInt64(0)..part.length() / 4 {
                 if aligned {
@@ -603,7 +610,7 @@ fn host_dropout_mask(rule: Dropout, key: RandomKey, shape: [UInt64; 2], workers:
                 }
             }
         }
-        let _ = task.reduce_view(&output, 4, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_dropout.units(4), policy: workers)
+        let _ = task.reduce_view(&output, 4, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
     }
     &values.initialize_reserved_tail(count, &fill).map_err(gradient_oom)?
@@ -675,7 +682,7 @@ fn host_gelu_backward(incoming: HostMatrix, input: HostMatrix, workers: task.Pol
     if incoming.dimensions() != input.dimensions() {
         return .Err(.Shape)
     }
-    host_zip(incoming, input, gelu_backward, workers)
+    host_zip(incoming, input, gelu_backward, workers, cpu_gelu)
 }
 
 fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.View[Float32]) {
@@ -691,16 +698,17 @@ fn host_gelu_values(input: @simd mem.Slice[Float32], inout output: @simd mem.Vie
 // slope. Partition only the output, retaining the scalar GELU contract.
 fn host_gelu(input: HostMatrix, workers: task.Policy) -> Result[HostMatrix, GradientError] {
     let source = input.values()
-    if !cpu_gelu.parallel(source.length(), workers) {
+    let partition = cpu_gelu.resolve(source.length(), 1, workers)
+    if !partition.parallel() {
         return input.map(gelu).map_err(gradient_error)
     }
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), source.length()).map_err(gradient_oom)?
-    var fill = inout [source, workers] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+    var fill = inout [source, partition] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
         let work = [source] |inout part: mem.View[Float32], first: UInt64| {
             let input = source.subspan(first, part.length()).unwrap()
             host_gelu_values(input, &part)
         }
-        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: cpu_gelu.units(1), policy: workers)
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         .Ok(())
     }
     &values.initialize_reserved_tail(source.length(), &fill).map_err(gradient_oom)?
@@ -734,7 +742,7 @@ fn normalize_host_axis(line: AxisScanPlan, source: mem.Slice[Float32], mask: Opt
     let value_at = [source, start] |index: UInt64| source[start + index]
     match read mask {
         Some(excluded) => {
-            if prefix && line.stride() == 1 && line.width() != 0 && cpu_softmax.bulk(line.length()) {
+            if prefix {
                 let width = line.width()
                 for row in UInt64(0)..line.length() / width {
                     let first = row * width
@@ -758,17 +766,19 @@ fn host_softmax(input: HostMatrix, axis: UInt64, mask: Option[mem.Slice[Float32]
     let line = axis_line_plan(input.dimensions(), axis).unwrap()
     let input_values = input.values()
     defer var values: mem.Vec[Float32] = mem.Vec.allocate(mem.system(), line.length()).map_err(gradient_oom)?
-    var fill = inout [line, input_values, mask, workers, prefix] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
-        if line.stride() != 1 || !cpu_softmax.parallel(line.length(), workers) {
-            normalize_host_axis(line, input_values, mask, 0, &output, prefix)
+    let partition = cpu_softmax.resolve(line.length(), line.width(), workers)
+    // Select the algorithm from the complete tensor, before dividing rows.
+    let use_prefix = prefix && line.stride() == 1 && line.width() != 0 && cpu_softmax.bulk(line.length())
+    var fill = inout [line, input_values, mask, partition, use_prefix] |_: mem.Slice[Float32], inout output: mem.View[Float32]| -> Result[(), mem.Oom] {
+        if line.stride() != 1 || !partition.parallel() {
+            normalize_host_axis(line, input_values, mask, 0, &output, use_prefix)
         } else {
             let width = line.width()
-            let work = [input_values, mask, width, prefix] |inout part: mem.View[Float32], first: UInt64| {
+            let work = [input_values, mask, width, use_prefix] |inout part: mem.View[Float32], first: UInt64| {
                 let rows = AxisScanPlan { count = part.length(), axis_width = width, axis_stride = 1 }
-                normalize_host_axis(rows, input_values, mask, first * width, &part, prefix)
+                normalize_host_axis(rows, input_values, mask, first * width, &part, use_prefix)
             }
-            let minimum = cpu_softmax.units(width)
-            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: minimum, policy: workers)
+            let _ = task.reduce_view(&output, width, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
         }
         .Ok(())
     }

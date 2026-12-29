@@ -165,9 +165,9 @@ pub fn class_losses[S: CpuValues[Float32]](logits: Matrix[Float32, S], targets: 
     }
     let values = logits.values()
     let width = shape[1]
-    let policy = cpu_class_losses.choose(values.length(), workers)
+    let partition = cpu_class_losses.resolve(values.length(), width, workers)
     var result: mem.Vec[Float64] = mem.Vec.filled(shape[0], Float64(0.0)).map_err(|sink error| CpuError.Allocation(error))?
-    var fill = inout [values, width, targets, policy] |inout _: mem.View[Float64], inout output: mem.View[Float64]| {
+    var fill = inout [values, width, targets, partition] |inout _: mem.View[Float64], inout output: mem.View[Float64]| {
         let work = [values, width, targets] |inout part: mem.View[Float64], first: UInt64| {
             for index in UInt64(0)..part.length() {
                 let row = first + index
@@ -175,8 +175,7 @@ pub fn class_losses[S: CpuValues[Float32]](logits: Matrix[Float32, S], targets: 
                 part[index] = class_loss(scores, targets[row]).unwrap_or(Float64.from_bits(9221120237041090560))
             }
         }
-        let minimum = cpu_class_losses.units(width)
-        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: minimum, policy: policy)
+        let _ = task.reduce_view(&output, 1, work, |sink _: (), sink _: ()| {}, minimum_units_per_worker: partition.minimum_units_per_worker, policy: partition.policy)
     }
     &result.split(0, &fill)
     .Ok(result)
