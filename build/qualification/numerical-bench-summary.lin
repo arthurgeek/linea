@@ -834,11 +834,14 @@ fn runtime_provider_document_evidence(document: borrow json.Value, runtime_only:
         if stages.get(key).is_some() { return .None }
         let name = event.get("name")?.as_str()?
         let classifier = name == "linea_matmul_classify" || name == "linea_matmul_classify_accelerated"
-        let product = name == "linea_matmul" || name == "linea_batched_matmul" || (name == "linea_batched_matmul_rhs_transposed" || name == "linea_batched_matmul_lhs_transposed" || name == "linea_batched_matmul_both_transposed")
+        let row_product = name == "linea_matmul_rows"
+        let standalone = row_product || name == "linea_batched_matmul_seeded"
+        let product = standalone || name == "linea_matmul" || name == "linea_batched_matmul" || (name == "linea_batched_matmul_rhs_transposed" || name == "linea_batched_matmul_lhs_transposed" || name == "linea_batched_matmul_both_transposed")
         let hardware = name == "linea_metal_matrix_product" || name == "linea_mps_matrix_product"
         let tiled = name.starts_with("linea_matmul_tiled")
         let accelerated_classifier = name == "linea_matmul_classify_accelerated"
         let native = category == "gpu.metal.command"
+        if standalone && (stage != 0 || outcome != -1 || (row_product && !native)) { return .None }
         if outcome < -1 || outcome > 1 { return .None }
         let start_ns = if scope > 0 { args.get("metal_command_start_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
         let end_ns = if scope > 0 { args.get("metal_command_end_ns")?.as_str()?.parse[UInt64]().unwrap_or(0) } else { UInt64(0) }
@@ -1157,6 +1160,17 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
     for counts in [copy(ordered), copy(accelerated), copy(mps), copy(metal), copy(tiled), copy(portable)] {
         stage_total += counts[0] + counts[1] + counts[2]
     }
+    // Older summaries omit both independent product counters. Neither
+    // standalone kernel participates in the classifier triplets.
+    var standalone = UInt64(0)
+    if stages.get("row_product").is_some() || stages.get("seeded_product").is_some() {
+        let rows = summary_stage_count(stages, "row_product", observed)?
+        let seeded = summary_stage_count(stages, "seeded_product", observed)?
+        if rows[1] != 0 || rows[2] != 0 || seeded[1] != 0 || seeded[2] != 0 { return .None }
+        if rows[0] != 0 && (backend != "metal" || policy == "strict") { return .None }
+        standalone = rows[0] + seeded[0]
+        stage_total += standalone
+    }
     if stage_total > observed { return .None }
     for outcome in UInt64(1)..3 {
         let classified = ordered[outcome] + accelerated[outcome]
@@ -1192,7 +1206,7 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
         None => (),
     }
     if policy == "strict" && (admitted != 0 || accelerated[1] != 0 || accelerated[2] != 0) { return .None }
-    let products = ordered[1] + ordered[2] + accelerated[1] + accelerated[2] + tiled[0] + portable[0]
+    let products = ordered[1] + ordered[2] + accelerated[1] + accelerated[2] + tiled[0] + portable[0] + standalone
     if products == 0 || (expected.is_some() && expected != .Some(products)) { return .None }
     .Some(.{ admitted, rejected, mps = mps[2], products, native_backend = backend == "metal" })
 }
@@ -1200,6 +1214,14 @@ fn runtime_provider_summary(summary: Str, policy: Str, expected: Option[UInt64] 
 test "compact provider provenance rejects incomplete aggregate outcomes" {
     let valid = r#"{"traceEvents":[],"linea":{"schema":2,"runtime_gpu_only":true,"runtime_summary_only":true,"classifier_readback":true,"gpu_requested":true,"dropped_events":0,"dropped_gpu_events":0,"dropped_host_events":0,"gpu_devices":[{"device_id":1,"backend":"metal","requested_matrix_provider":"mps","float32_mode":"guarded","metal_registry_id":"000000000000002a","storage":{"complete":true,"allocated_bytes":"0","live_bytes":"0"},"observed_events":"4000","provider_stages":{"ordered_classifier":{"unknown":"0","rejected":"0","admitted":"0"},"accelerated_classifier":{"unknown":"0","rejected":"500","admitted":"500"},"mps_product":{"unknown":"0","rejected":"500","admitted":"500"},"metal_product":{"unknown":"0","rejected":"0","admitted":"0"},"tiled_product":{"unknown":"0","rejected":"0","admitted":"0"},"portable_product":{"unknown":"0","rejected":"500","admitted":"500"}}}]}}"#
     let evidence = runtime_provider_summary(valid, "accelerated").unwrap()
+    let (prefix, suffix) = valid.split_once("\"portable_product\":").unwrap()
+    let extra = r#""row_product":{"unknown":"7","rejected":"0","admitted":"0"},"seeded_product":{"unknown":"3","rejected":"0","admitted":"0"},"#
+    defer let standalone = fmt.render_owned("{prefix}{extra}\"portable_product\":{suffix}").unwrap()
+    testing.assert(runtime_provider_summary(standalone.view(), "accelerated", expected: .Some(UInt64(1010))).is_some(), "standalone products count once")?
+    testing.assert(runtime_provider_summary(standalone.view(), "accelerated", expected: .Some(UInt64(1000))).is_none(), "standalone products cannot be ignored")?
+    let invalid = r#""row_product":{"unknown":"7","rejected":"0","admitted":"1"},"seeded_product":{"unknown":"3","rejected":"0","admitted":"0"},"#
+    defer let classified = fmt.render_owned("{prefix}{invalid}\"portable_product\":{suffix}").unwrap()
+    testing.assert(runtime_provider_summary(classified.view(), "accelerated").is_none(), "standalone products have no classifier")?
     let (before, after) = valid.split_once("\"requested_matrix_provider\":\"mps\"").unwrap()
     defer let generated = fmt.render_owned("{before}\"requested_matrix_provider\":\"generated\"{after}").unwrap()
     testing.assert(runtime_provider_summary(generated.view(), "accelerated").is_none(), "generated cannot admit MPS")?

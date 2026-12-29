@@ -8143,14 +8143,17 @@ static void profile_device_identity_records(int native, int conflict) {
 
 static void *profile_summary_worker(void *context) {
     const unsigned long identity = *(const unsigned long *)context;
-    const char *entries[] = {"linea_matmul_classify_accelerated", "linea_mps_matrix_product", "linea_batched_matmul", "linea_uniform"};
+    const char *entries[] = {
+        "linea_matmul_classify_accelerated", "linea_mps_matrix_product", "linea_batched_matmul",
+        "linea_matmul_rows", "linea_batched_matmul_seeded", "linea_uniform",
+    };
     for (unsigned i = 0; i < 250; ++i) {
         const unsigned long outer = linea_profile_begin("host.lin", "main", "outer", 1, 1, 1);
         const unsigned long inner = linea_profile_begin("host.lin", "outer", "inner", 2, 1, 2);
         REQUIRE(outer == 0 && inner == 0 && profile_source_capture().call_id == 0);
-        for (unsigned stage = 0; stage < 4; ++stage) {
+        for (unsigned stage = 0; stage < sizeof(entries) / sizeof(entries[0]); ++stage) {
             const struct profile_gpu_event event = { .device = identity, .entry = entries[stage],
-                .classifier_outcome = stage == 3 ? -1 : (int)(i % 2) };
+                .classifier_outcome = stage >= 3 ? -1 : (int)(i % 2) };
             profile_gpu_record(&event);
         }
         linea_profile_end(inner, "host.lin", "outer", "inner", 2, 1, 2);
@@ -8186,7 +8189,9 @@ static void profile_provider_summary_bounded(void) {
     REQUIRE(!ferror(file) && feof(file) && fclose(file) == 0 && unlink(path) == 0);
     json[bytes] = 0;
     REQUIRE(strstr(json, "\"runtime_summary_only\":true"));
-    REQUIRE(strstr(json, "\"observed_events\":\"4000\""));
+    REQUIRE(strstr(json, "\"observed_events\":\"6000\""));
+    REQUIRE(strstr(json, "\"row_product\":{\"unknown\":\"1000\",\"rejected\":\"0\",\"admitted\":\"0\"}"));
+    REQUIRE(strstr(json, "\"seeded_product\":{\"unknown\":\"1000\",\"rejected\":\"0\",\"admitted\":\"0\"}"));
     REQUIRE(strstr(json, "\"mps_product\":{\"unknown\":\"0\",\"rejected\":\"500\",\"admitted\":\"500\"}"));
     REQUIRE(strstr(json, "\"dropped_events\":1"));
     REQUIRE(!strstr(json, "\"cat\":\"gpu.metal.command\""));
