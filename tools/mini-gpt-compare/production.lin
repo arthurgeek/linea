@@ -5,8 +5,15 @@ import std.io
 import std.json
 import std.mem
 import std.nn
+import std.safetensors
 import std.testing
 import std.text
+
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct EvaluationInputs {
+    corpus: Observation,
+    checkpoint: Observation,
+}
 
 // One protocol describes one production workload. The phase digests bind
 // the short and sustained panels independently, including their exposure.
@@ -16,6 +23,7 @@ struct ProductionPanel {
     architecture: decoder_archive.DecoderGeometry,
     batch: nn.BatchGeometry,
     data_sha256: String,
+    evaluation_inputs: Option[EvaluationInputs],
     workload: String,
     linea_identity: String,
     torch_identity: String,
@@ -202,6 +210,74 @@ fn qualified_workload_reference(proof: WorkloadProof) -> Option[ComparedReferenc
     compared_reference(proof.reference_sha256.view(), proof.compared_values)
 }
 
+fn validation_region_matches(selection: ValidationSelection, validation: mem.Slice[UInt32]) -> Bool {
+    if validation.length() <= selection.span {
+        return false
+    }
+    let source = nn.token_identity(validation) else |error| {
+        error.release()
+        return false
+    }
+    if source != selection.source {
+        return false
+    }
+    selection.sample_seed.is_some() || selection.targets == validation.length() - 1
+}
+
+// Within a phase every observation must match the same selection and
+// Strict reference. Verify that reference against the original files once
+// per phase, outside the measured intervals.
+fn evaluation_inputs_match(inputs: EvaluationInputs, contract: ObservationContract, reference: Observation) -> Bool {
+    if inputs.corpus.log_sha256.view() != contract.data_sha256.view() || inputs.checkpoint.log_sha256.view() != contract.weights_sha256.view() {
+        return false
+    }
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    defer let bytes = checked_log(reference, &seen) else {
+        return false
+    }
+    let raw = Str.from_bytes(bytes.as_slice()) else |_| {
+        return false
+    }
+    defer let score = json.decode[ValidationResult](raw) else |error| {
+        error.release()
+        return false
+    }
+    if !score_matches(score, contract) || score.numerics.view() != "strict" || score.matrix_arithmetic.view() != "strict" || score.training_probe.is_some() {
+        return false
+    }
+    defer let checkpoint = checked_log(inputs.checkpoint, &seen, limit: decoder_archive.archive_limit) else {
+        return false
+    }
+    defer let archive = safetensors.Archive.open(checkpoint.as_slice()) else |_| {
+        return false
+    }
+    defer let model = decoder_archive.inspect_model(archive, verify_values: true) else |error| {
+        error.release()
+        return false
+    }
+    let config = copy(model.config)
+    if config.geometry != contract.architecture || config.batch != contract.batch || config.split.name() != score.split.view() {
+        return false
+    }
+    if model.identity.view() != score.source_execution_identity.view() || model.source_updates != score.source_updates || config.numerics.name() != score.source_numerics.view() || config.arithmetic.name() != score.source_matrix_arithmetic.view() {
+        return false
+    }
+    if (model.kind == .Weights) != (score.archive_kind.view() == "weights") {
+        return false
+    }
+    defer let corpus = checked_log(inputs.corpus, &seen, limit: decoder_archive.corpus_limit) else {
+        return false
+    }
+    defer let dataset = decoder_archive.Dataset.new(corpus.as_slice(), config.geometry.vocabulary, config.geometry.context, split: config.split) else |error| {
+        error.release()
+        return false
+    }
+    if model.digest != dataset.digest {
+        return false
+    }
+    validation_region_matches(score.validation, dataset.validation())
+}
+
 fn verified_workload(panel: ProductionPanel, input: ReferenceInput, expected: Str, protocol: Str, units: UInt64, inout seen: mem.Vec[hash.DigestWords], inout evidence: PanelEvidence) -> Option[UInt64] {
     defer let proof = read_workload(input, &seen, production: true)?
     let contract = borrow proof.contract
@@ -221,7 +297,24 @@ fn verified_workload(panel: ProductionPanel, input: ReferenceInput, expected: St
         let _ = check_torch_build(&evidence, proof.torch_version, proof.model_git_blob)?
     }
     let comparison = qualified_workload_reference(proof)?
-    let _ = check_inputs(&evidence, contract.weights_sha256.view(), contract.inputs_sha256.view(), protocol == panel.sustained_protocol.view(), comparison: .Some(comparison))?
+    let sustained = protocol == panel.sustained_protocol.view()
+    let first = if sustained {
+        evidence.sustained_inputs.is_none()
+    } else {
+        evidence.short_inputs.is_none()
+    }
+    if first && panel.evaluation_inputs.is_some() {
+        match read panel.evaluation_inputs {
+            Some(inputs) => match read proof.artifacts {
+                Some(files) => if !evaluation_inputs_match(inputs, proof.contract, files.reference) {
+                    return .None
+                },
+                None => return .None,
+            },
+            None => return .None,
+        }
+    }
+    let _ = check_inputs(&evidence, contract.weights_sha256.view(), contract.inputs_sha256.view(), sustained, comparison: .Some(comparison))?
     .Some(contract.elapsed_ns)
 }
 
@@ -389,6 +482,10 @@ fn production_ratios(panel: ProductionPanel) -> Option[(Ratios, Ratios)] {
     if panel.schema_version != 2 || count < 5 || count > 64 || !production_workload(panel.workload.view()) || !production_geometry(panel.architecture, panel.batch) {
         return .None
     }
+    let evaluation = panel.workload.view() == "evaluation_full" || panel.workload.view() == "evaluation_sampled"
+    if evaluation != panel.evaluation_inputs.is_some() {
+        return .None
+    }
     let machine = production_environment(panel.linea_identity.view())?
     if production_environment(panel.low_level_identity.view(), low_level: true) != .Some(machine) || panel.torch_identity.view().length() == 0 || panel.torch_identity.view() == panel.linea_identity.view() || panel.torch_identity.view() == panel.low_level_identity.view() {
         return .None
@@ -478,6 +575,25 @@ test "only fixed full evaluation permits an equal sustained exposure" {
         testing.assert(!valid_exposure(workload, 0, 4), "empty short trial accepted")?
     }
     .Ok(())
+}
+
+test "evaluation evidence binds the token order and the full validation extent" {
+    let region = [UInt32(1), 2, 3, 4, 5, 6]
+    var selection: ValidationSelection = .{
+        span = 4,
+        windows = 2,
+        targets = 5,
+        sample_seed = .None,
+        source = nn.token_identity(region.as_slice()).unwrap(),
+    }
+    testing.assert(validation_region_matches(selection, region.as_slice()), "complete validation rejected")?
+    selection.targets = 4
+    selection.windows = 1
+    testing.assert(!validation_region_matches(selection, region.as_slice()), "truncated full validation accepted")?
+    selection.sample_seed = .Some(17)
+    testing.assert(validation_region_matches(selection, region.as_slice()), "sampled validation rejected")?
+    let changed = [UInt32(1), 2, 3, 5, 4, 6]
+    testing.assert(!validation_region_matches(selection, changed.as_slice()), "different validation region accepted")
 }
 
 test "production evaluation requires retained outputs and a common oracle" {

@@ -96,7 +96,8 @@ impl EvaluationWindows {
 /// Digest of the actual token sequence in canonical little-endian order.
 pub alias TokenIdentity = hash.DigestWords
 
-fn token_identity(tokens: mem.Slice[UInt32]) -> Result[TokenIdentity, TrainingError] {
+/// Compute the same identity used by a scored region without running a model.
+pub fn token_identity(tokens: mem.Slice[UInt32]) -> Result[TokenIdentity, TrainingError] {
     var digest = hash.Sha256.new()
     var bytes: [UInt8; 64] = mem.filled(0)
     var used = UInt64(0)

@@ -38,6 +38,13 @@ execution environment. A schema-2 panel records the following fields.
 - `data_sha256` identifies the corpus. `workload` is one of `training`,
   `evaluation_full`, `evaluation_sampled`, `generation_cached`,
   `generation_rolling` or `end_to_end`.
+- For `evaluation_full` and `evaluation_sampled`, include
+  `evaluation_inputs` with `corpus` and `checkpoint` file records.
+  Each record contains `log` and `log_sha256`. Use the original corpus and
+  the exact archive evaluated by all three implementations. The production
+  gate reopens both, checks the model, split and source execution, and
+  recomputes the token identity of the held-out region. A full pass must
+  cover every target in that region. Omit this field for other workloads.
 - `linea_identity` and `low_level_identity` are distinct executable
   identities with the same host and CPU, Metal or Vulkan environment.
   `torch_identity` identifies the reference build.
@@ -309,12 +316,10 @@ checker remains responsible for comparing numerical outputs. A report
 without retained outputs can be normalized for inspection. For production
 supply the original `artifacts.reference` and `artifacts.result` files,
 or the complete set of native end-to-end invocations below. The adapter
-rechecks Linea outputs and all generation bytes. For PyTorch evaluation
-and end-to-end training the independent checker compares the external
-format against the same Strict reference. The adapter verifies both file
-digests and the reported count, including one mean score for evaluation.
-It also repeats the numerical comparison for native provenance records,
-even when supplied under the PyTorch role.
+rechecks Linea outputs, all generation bytes and the PyTorch validation
+mean against the Strict reference. The production gate also compares
+the PyTorch end-to-end checkpoints and verifies the original evaluation
+inputs declared in the panel.
 
 For low-level Linea, the measurement can also be an original timing CSV.
 Both formats require their exact header and newline-terminated rows.
