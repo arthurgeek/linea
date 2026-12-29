@@ -361,7 +361,7 @@ fn verified_training_reference(panel: ProductionPanel, input: ReferenceInput, ex
     // Normalization can carry an external-only report. Qualification
     // additionally requires the retained outputs for every role. A native
     // Linea proof must also have passed the checkpoint and sampler checks.
-    if timing.units != units || proof.artifacts.is_none() {
+    if timing.units != units || proof.artifacts.is_none() || (role == "low_level" && timing.native.is_none()) {
         return .None
     }
     let machine = production_environment(panel.linea_identity.view())?

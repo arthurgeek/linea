@@ -203,6 +203,41 @@ offsets. Only the accelerated result checkpoint and timing log differ.
 The control supports small correctness fixtures. Production comparison
 requires V9 geometry and a qualified batch.
 
+## Record complete native processes
+
+Run `mini-gpt-compare --record-end-to-end plan.json > adapter.json` from
+the panel directory. This command launches the chosen training executable.
+It uses the parent monotonic clock from launch through process exit, including
+checkpoint publication. Input checks and numerical comparison happen outside
+that clock. The output is a schema-2 input for `--adapt-workload` or a panel.
+
+The plan takes the following fields.
+
+- `schema_version` is 1. Set `implementation` to `linea` for the application
+  or `low_level` for the direct training control. Supply the corresponding
+  executable path in `executable`. Select `cpu`, `metal` or `vulkan` in `device`.
+- Set `steps` to the total updates and `warmup` to a positive smaller count.
+  Use the same imported weights and default training trajectory for each role.
+  Give the phase's lowercase SHA-256 in `protocol`.
+- Set `processes` to 1 for a short run or 2 through 64 for a sustained run.
+  Each process starts from the same weights and has its own output.
+- `inputs` and `reference` are file records with `log` and `log_sha256`.
+  The former names a JSON object containing `corpus`, `source` (the weights
+  archive) and `offsets`, each a file record. The latter names the Strict
+  indexed checkpoint after the same number of updates.
+- Choose a fresh `prefix` in an existing directory outside the checkout.
+  The tool checks destination names before launch and uses create-new writes.
+  Each process leaves its checkpoint, original training log and process
+  timing under the prefix. The direct control also publishes its offsets.
+  A failed trial can leave partial files. Use a new prefix for a retry.
+
+The recorder verifies the actual accelerated receipts, accepted offsets and
+checkpoint values against the Strict reference. It publishes the evidence
+only after every process passes. For multiple processes, the aggregate
+clock sums their individual wall times. The same command accepts small
+fixtures for correctness checks. Production still requires V9 geometry,
+matching PyTorch evidence and separate short and sustained trials.
+
 ## Verify a native training result
 
 Use `mini-gpt-compare --prove-training files.json > evidence.json` for a
@@ -321,8 +356,10 @@ mean against the Strict reference. The production gate also compares
 the PyTorch end-to-end checkpoints and verifies the original evaluation
 inputs declared in the panel.
 
-For low-level Linea, the measurement can also be an original timing CSV.
-Both formats require their exact header and newline-terminated rows.
+For production use the native low-level controls in this directory.
+Legacy CSV clocks remain readable for inspection. They omit the physical
+batch or time different work, so they cannot qualify a panel. Both CSV
+formats require their exact header and newline-terminated rows.
 
 - Evaluation uses
   `backend,protocol,split,seed,context,first_window_ns,remaining_windows,remaining_targets,remaining_ns`.

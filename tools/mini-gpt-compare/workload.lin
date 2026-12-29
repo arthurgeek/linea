@@ -144,6 +144,12 @@ fn measured_workload(raw: Str, proof: WorkloadProof, digest: Str, production: Bo
     if !is_digest(proof.reference_sha256.view()) || !is_digest(proof.result_sha256.view()) || !production_geometry(proof.contract.architecture, proof.contract.batch) {
         return false
     }
+    // Legacy CSV clocks omit physical batch and use different preparation
+    // boundaries. Keep inspection available, but require a native receipt
+    // for a matched production comparison.
+    if production && proof.contract.implementation.view() == "low_level" && raw.starts_with("backend,") {
+        return false
+    }
     let (version, blob) = measurement_build(raw, proof.contract) else {
         return false
     }

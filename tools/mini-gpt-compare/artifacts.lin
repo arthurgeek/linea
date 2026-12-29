@@ -487,10 +487,15 @@ fn compare_invocations(invocations: mem.Vec[Invocation], aggregate: ObservationC
 }
 
 fn proof_json(encoded: Str) -> Option[String] {
-    defer let input = json.decode[ProofInput](encoded) else |error| {
+    let input = json.decode[ProofInput](encoded) else |error| {
         error.release()
         return .None
     }
+    prove_input(input)
+}
+
+fn prove_input(sink request: ProofInput) -> Option[String] {
+    defer let input = request
     if input.schema_version != 1 {
         return .None
     }

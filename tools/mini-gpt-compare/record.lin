@@ -1,0 +1,370 @@
+import decoder_archive
+import std.fmt
+import std.fs
+import std.hash
+import std.io
+import std.json
+import std.mem
+import std.process
+import std.safetensors
+import std.testing
+import std.time
+
+// Both native controls consume the same imported weights and corpus.
+// The reference and input manifest are prepared outside the timed process.
+@derive(Release, json.Decode[mem.SystemAllocator])
+struct EndToEndPlan {
+    schema_version: UInt64,
+    implementation: String,
+    executable: String,
+    device: String,
+    steps: UInt64,
+    warmup: UInt64,
+    processes: UInt64,
+    protocol: String,
+    prefix: String,
+    inputs: Observation,
+    reference: Observation,
+}
+
+impl EndToEndPlan {
+    fn valid(self: Self) -> Bool {
+        let role = self.implementation.view()
+        let device = self.device.view()
+        self.schema_version == 1 && (role == "linea" || role == "low_level") && (device == "cpu" || device == "metal" || device == "vulkan") && self.warmup > 0 && self.steps > self.warmup && self.processes > 0 && self.processes <= 64 && self.prefix.view().length() != 0 && self.executable.view().length() != 0 && is_digest(self.protocol.view())
+    }
+}
+
+fn record_path(prefix: Str, index: UInt64, suffix: Str) -> Option[String] {
+    let path = fmt.render_owned("{prefix}.{index}.{suffix}") else |_| {
+        return .None
+    }
+    .Some(path)
+}
+
+fn available(path: Str) -> Bool {
+    let file = fs.Path.from_str(path) else |_| {
+        return false
+    }
+    fs.check_new_files(file).is_ok()
+}
+
+// Check all names before starting the first child. Each writer still
+// publishes exclusively in case another process takes a name meanwhile.
+fn destinations_available(plan: EndToEndPlan) -> Bool {
+    let prefix = plan.prefix.view()
+    defer let evidence = record_path(prefix, 0, "evidence.json") else {
+        return false
+    }
+    if !available(evidence.view()) {
+        return false
+    }
+    if plan.processes > 1 {
+        defer let aggregate = record_path(prefix, 0, "aggregate.json") else {
+            return false
+        }
+        if !available(aggregate.view()) {
+            return false
+        }
+    }
+    for index in UInt64(1)..plan.processes + 1 {
+        for suffix in ["safetensors", "timing.json", "training.log", "offsets"] {
+            if suffix == "offsets" && plan.implementation.view() == "linea" {
+                continue
+            }
+            defer let path = record_path(prefix, index, suffix) else {
+                return false
+            }
+            if !available(path.view()) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn publish_record(sink name: String, content: Str) -> Option[Observation] {
+    defer let log = name
+    let path = fs.Path.from_str(log.view()) else |_| {
+        return .None
+    }
+    let digest = hash.sha256(content.as_bytes())?
+    defer let log_sha256 = checkpoint_digest(hash.DigestWords.from_digest(digest))?
+    let _ = fs.save_atomic(path, content.as_bytes(), policy: .CreateNew) else |_| {
+        return .None
+    }
+    .Some(.{ log, log_sha256 })
+}
+
+fn publish_clock(sink name: String, clock: ObservationContract) -> Option[Observation] {
+    defer let path = name
+    defer var raw = String.new()
+    let _ = json.encode(&raw, clock) else |error| {
+        error.release()
+        return .None
+    }
+    publish_record(path, raw.view())
+}
+
+fn duplicate_record(file: Observation) -> Option[Observation] {
+    defer let log = file.log.view().to_owned() else |_| {
+        return .None
+    }
+    let log_sha256 = file.log_sha256.view().to_owned() else |_| {
+        return .None
+    }
+    .Some(.{ log, log_sha256 })
+}
+
+// The timing receipt is used for provenance and exposure only. Measure
+// launch, execution, checkpoint publication and reaping on the parent clock.
+fn measure_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, inputs: TrainingInputs, index: UInt64, result: Str) -> Option[ObservationContract] {
+    let (weights, source) = match read inputs.source {
+        Some(file) => (file.log.view(), file.log_sha256.view()),
+        None => return .None,
+    }
+    defer let steps = fmt.render_owned("{plan.steps}") else |_| {
+        return .None
+    }
+    defer let warmup = fmt.render_owned("{plan.warmup}") else |_| {
+        return .None
+    }
+    defer let physical = fmt.render_owned("{config.batch.physical()}") else |_| {
+        return .None
+    }
+    defer let effective = fmt.render_owned("{config.batch.effective()}") else |_| {
+        return .None
+    }
+    defer let offsets = record_path(plan.prefix.view(), index, "offsets")?
+    let program = process.Command.new(plan.executable.view()).stdin(.Null)
+    let direct = plan.implementation.view() == "low_level"
+    let command = if direct {
+        program.arg(weights).arg(inputs.corpus.log.view()).arg(result).arg(offsets.view()).arg(steps.view()).arg(warmup.view()).arg(plan.device.view())
+    } else {
+        program.arg("train")
+            .arg(inputs.corpus.log.view())
+            .arg(result)
+            .arg("--init-from")
+            .arg(weights)
+            .arg("--device")
+            .arg(plan.device.view())
+            .arg("--split")
+            .arg(config.split.name())
+            .arg("--batch")
+            .arg(physical.view())
+            .arg("--effective-batch")
+            .arg(effective.view())
+            .arg("--steps")
+            .arg(steps.view())
+            .arg("--measure-from")
+            .arg(warmup.view())
+            .arg("--report-every")
+            .arg("0")
+    }
+    let start = time.Instant.now()
+    defer let output = command.output(max_bytes: 1048576) else |error| {
+        error.release()
+        return .None
+    }
+    let elapsed_ns = start.elapsed().nanoseconds()
+    if !output.status.success() {
+        io.eprintln("training process {index} {output.status}")
+        return .None
+    }
+    let raw = Str.from_bytes(output.stdout.as_slice()) else |_| {
+        return .None
+    }
+    defer let receipt = decoder_archive.decode_timing_log(raw)?
+    let identity = receipt.execution_identity.view()
+    let actual = workload(receipt, identity, inputs.corpus.log_sha256.view())?
+    let initial = copy(actual.trajectory.initial_weights)?
+    if actual.starting_archive != .Some(copy(initial)) {
+        return .None
+    }
+    defer let weights_sha256 = checkpoint_digest(initial)?
+    if weights_sha256.view() != source {
+        return .None
+    }
+    if elapsed_ns < receipt.elapsed_ns || actual.from_update != plan.warmup || actual.end_update != plan.steps || actual.trajectory.architecture != config.geometry || actual.trajectory.batch != config.batch {
+        return .None
+    }
+    let machine = production_environment(identity, low_level: direct)?
+    let backend = if plan.device.view() == "cpu" {
+        "CPU"
+    } else if plan.device.view() == "metal" {
+        "Metal"
+    } else {
+        "Vulkan"
+    }
+    let workers = config.workers.worker_limit()
+    if !matches_environment(machine, backend, workers) {
+        return .None
+    }
+    if direct {
+        defer let starts = load(offsets.view(), limit: decoder_archive.corpus_limit)?
+        defer let digest = checkpoint_digest(hash.DigestWords.from_digest(hash.sha256(starts.as_slice())?))?
+        if digest.view() != inputs.offsets.log_sha256.view() {
+            return .None
+        }
+    }
+    // Keep the child's unmodified receipt alongside the process clock.
+    publish_record(record_path(plan.prefix.view(), index, "training.log")?, raw)?.release()
+    defer let implementation = plan.implementation.view().to_owned() else |_| {
+        return .None
+    }
+    defer let executable = identity.to_owned() else |_| {
+        return .None
+    }
+    defer let protocol = plan.protocol.view().to_owned() else |_| {
+        return .None
+    }
+    defer let data_sha256 = inputs.corpus.log_sha256.view().to_owned() else |_| {
+        return .None
+    }
+    defer let workload_name = "end_to_end".to_owned() else |_| {
+        return .None
+    }
+    defer let provider = backend.to_owned() else |_| {
+        return .None
+    }
+    defer let numerics = receipt.numerics.view().to_owned() else |_| {
+        return .None
+    }
+    defer let matrix_arithmetic = receipt.matrix_arithmetic.view().to_owned() else |_| {
+        return .None
+    }
+    let inputs_sha256 = inputs.offsets.log_sha256.view().to_owned() else |_| {
+        return .None
+    }
+    .Some(.{ implementation, identity = executable, protocol, architecture = copy(config.geometry), batch = copy(config.batch), data_sha256, workload = workload_name, backend = provider, workers, numerics, matrix_arithmetic, weights_sha256, inputs_sha256, units = 1, elapsed_ns })
+}
+
+fn preflight(plan: EndToEndPlan, inputs: TrainingInputs) -> Option[decoder_archive.TrainingConfig] {
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    defer let reference = checked_log(plan.reference, &seen, limit: decoder_archive.archive_limit)?
+    let (info, state) = checkpoint_state(reference.as_slice())?
+    defer let model = info
+    let config = copy(model.config)
+    if config.numerics.name() != "strict" || config.arithmetic.name() != "strict" || model.source_updates != plan.steps {
+        return .None
+    }
+    defer let data = checkpoint_digest(hash.DigestWords.from_digest(model.digest))?
+    defer let initial = checkpoint_digest(copy(state.initial_weights)?)?
+    if !end_to_end_inputs(plan.inputs, data.view(), initial.view(), inputs.offsets.log_sha256.view(), state) {
+        return .None
+    }
+    match read inputs.source {
+        Some(file) => {
+            defer let bytes = checked_log(file, &seen, limit: decoder_archive.archive_limit)?
+            defer let archive = safetensors.Archive.open(bytes.as_slice()) else |_| {
+                return .None
+            }
+            defer let source = decoder_archive.inspect_model(archive, verify_values: true) else |error| {
+                error.release()
+                return .None
+            }
+            if source.kind != .Weights || source.digest != model.digest || source.config.geometry != config.geometry || source.config.batch != config.batch || source.config.split != config.split {
+                return .None
+            }
+        },
+        None => return .None,
+    }
+    .Some(config)
+}
+
+fn run_process(plan: EndToEndPlan, config: decoder_archive.TrainingConfig, inputs: TrainingInputs, index: UInt64) -> Option[(ObservationContract, Invocation)] {
+    let prefix = plan.prefix.view()
+    defer let result = record_path(prefix, index, "safetensors")?
+    defer let clock = measure_process(plan, config, inputs, index, result.view())?
+    defer let bytes = load(result.view(), limit: decoder_archive.archive_limit)?
+    defer let log_sha256 = checkpoint_digest(hash.DigestWords.from_digest(hash.sha256(bytes.as_slice())?))?
+    defer let reference = duplicate_record(plan.reference)?
+    defer let source = duplicate_record(plan.inputs)?
+    let measurement = publish_clock(record_path(prefix, index, "timing.json")?, clock)?
+    .Some((clock, .{ measurement, artifacts = .{ reference, result = .{ log = result, log_sha256 }, inputs = .Some(source) } }))
+}
+
+fn complete_record(plan: EndToEndPlan, sink request: ProofInput) -> Option[ReferenceInput] {
+    defer let input = request
+    defer let measurement = duplicate_record(input.measurement)?
+    defer let evidence = prove_input(input)?
+    let path = record_path(plan.prefix.view(), 0, "evidence.json")?
+    let report = publish_record(path, evidence.view())?
+    .Some(.{ schema_version = 2, measurement, evidence = report })
+}
+
+fn record_trial(plan: EndToEndPlan) -> Option[ReferenceInput] {
+    if !plan.valid() || !destinations_available(plan) {
+        return .None
+    }
+    defer var seen: mem.Vec[hash.DigestWords] = mem.Vec.new()
+    defer let input_file = checked_log(plan.inputs, &seen)?
+    let raw = Str.from_bytes(input_file.as_slice()) else |_| {
+        return .None
+    }
+    defer let inputs = json.decode[TrainingInputs](raw) else |error| {
+        error.release()
+        return .None
+    }
+    let config = preflight(plan, inputs)?
+    let (first, run) = run_process(plan, config, inputs, 1)?
+    defer var contract = first
+    if plan.processes == 1 {
+        let { measurement, artifacts } = run
+        return complete_record(plan, .{ schema_version = 1, contract, measurement, artifacts = .Some(artifacts), invocations = .None })
+    }
+    defer var runs: mem.Vec[Invocation] = mem.Vec.new()
+    let _ = &runs.push(run).settled() else |_| {
+        return .None
+    }
+    for index in UInt64(2)..plan.processes + 1 {
+        let (current, record) = run_process(plan, config, inputs, index)?
+        defer let clock = current
+        defer let invocation = record
+        if !same_invocation(clock, contract) || clock.elapsed_ns > UInt64.max - contract.elapsed_ns {
+            return .None
+        }
+        contract.elapsed_ns += clock.elapsed_ns
+        let _ = &runs.push(invocation).settled() else |_| {
+            return .None
+        }
+    }
+    contract.units = plan.processes
+    let aggregate = publish_clock(record_path(plan.prefix.view(), 0, "aggregate.json")?, contract)?
+    complete_record(plan, .{ schema_version = 1, contract, measurement = aggregate, artifacts = .None, invocations = .Some(runs) })
+}
+
+fn record_end_to_end(encoded: Str) -> UInt8 {
+    defer let plan = json.decode[EndToEndPlan](encoded) else |error| {
+        error.release()
+        io.eprintln("invalid native end-to-end plan")
+        return 1
+    }
+    defer let adapter = record_trial(plan) else {
+        io.eprintln("could not record and verify the native end-to-end trial")
+        return 1
+    }
+    defer var output = String.new()
+    let _ = json.encode(&output, adapter) else |error| {
+        error.release()
+        return 1
+    }
+    io.println(output.view()).unwrap()
+    0
+}
+
+test "the end-to-end recorder requires explicit devices and complete intervals" {
+    let raw = r#"{"schema_version":1,"implementation":"linea","executable":"./mini-gpt","device":"cpu","steps":3,"warmup":1,"processes":2,"protocol":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","prefix":"run","inputs":{"log":"inputs","log_sha256":"data"},"reference":{"log":"reference","log_sha256":"data"}}"#
+    defer var plan = json.decode[EndToEndPlan](raw).unwrap()
+    testing.assert(plan.valid(), "explicit CPU plan refused")?
+    plan.processes = 0
+    testing.assert(!plan.valid(), "empty trial accepted")?
+    plan.processes = 65
+    testing.assert(!plan.valid(), "too many processes accepted")?
+    plan.processes = 1
+    plan.warmup = plan.steps
+    testing.assert(!plan.valid(), "empty measured interval accepted")?
+    plan.warmup = 1
+    mem.replace(&plan.device, "auto".to_owned().unwrap()).release()
+    testing.assert(!plan.valid(), "implicit device accepted")
+}
