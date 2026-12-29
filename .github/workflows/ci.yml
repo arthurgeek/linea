@@ -156,6 +156,13 @@ jobs:
       - name: Build
         run: nix develop --command zig build
 
+      - name: Validate generated OpenAPI, JSON Schema and YAML independently
+        run: |
+          nix develop --command zig-out/bin/linea build tests/cmd/fixtures/openapi_export.lin -o "$RUNNER_TEMP/describe"
+          "$RUNNER_TEMP/describe" --title Catalog --version 1 > "$RUNNER_TEMP/catalog.json"
+          "$RUNNER_TEMP/describe" --title Catalog --version 1 --yaml > "$RUNNER_TEMP/catalog.yaml"
+          nix develop .#schema-reference --command python3 .github/scripts/check-openapi.py "$RUNNER_TEMP/catalog.json" "$RUNNER_TEMP/catalog.yaml"
+
       - name: CPU-only build and execution
         run: nix develop .#cpu --command bash .github/scripts/cpu-only.sh "$RUNNER_TEMP/linea-cpu-only" "$PWD/zig-out/bin/linea"
 
