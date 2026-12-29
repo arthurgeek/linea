@@ -649,6 +649,13 @@ static void check_runtime_gpu_profile(void) {
 
 int main(void) {
     check_runtime_gpu_profile();
+    /* The GPU-only trace runs in a child and omits host scopes. Enable
+     * authored scopes here for the stack, lane and continuation checks. */
+    char path[] = "/tmp/linea-fiber-profile.XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0 && unlink(path) == 0);
+    assert(linea_profile_open(path, 0, "[]") == 0);
     check_profile_scope_growth();
     check_profile_lanes();
     (void)alarm(30);
@@ -718,6 +725,8 @@ int main(void) {
     free_carrier(&carrier);
     assert(pthread_mutex_destroy(&loop.metadata) == 0);
     (void)alarm(0);
+    assert(linea_profile_close() == 0);
+    assert(unlink(path) == 0);
     puts("native scheduler: concurrent notifications coalesce, dispatch stays exclusive, source inversion is refused");
     return 0;
 }

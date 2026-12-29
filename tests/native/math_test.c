@@ -485,9 +485,10 @@ static void cpu_squared_sum(void) {
 #elif defined(__x86_64__)
     set_control(control() | UINT64_C(0x8040));
 #endif
-    const uint64_t hostile = control();
     assert(feclearexcept(FE_ALL_EXCEPT) == 0);
     assert(feraiseexcept(FE_DIVBYZERO) == 0);
+    /* On x86 the control word also holds the raised exception flags. */
+    const uint64_t hostile = control();
     errno = EDOM;
     const float tiny = float_word(UINT32_C(1));
     unsigned long total = 0, correction = 0;
