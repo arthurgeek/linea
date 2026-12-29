@@ -86,17 +86,6 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, ordinary: std.Build.Lazy
             symbols.expectExitCode(0);
             step.dependOn(&symbols.step);
         }
-        if (variant == 0) {
-            // The full application retains GPU calls under a runtime-selected
-            // trainer even when the compiler cannot acquire a device.
-            const app = b.addSystemCommand(&.{"env"});
-            app.addPrefixedFileArg("LINEA_RUNTIME=", runtime);
-            app.addFileArg(compiler);
-            app.addArgs(&.{ "build", "examples/mini-gpt", "-O2", "-o" });
-            _ = app.addOutputFileArg("mini-gpt-cpu-only");
-            app.expectExitCode(0);
-            step.dependOn(&app.step);
-        }
         for ([_][]const u8{ "runtime/tests/cpu_only/public_gpu.lin", "runtime/tests/cpu_only/typed_cli.lin", "runtime/tests/cpu_only/execution_context.lin", "examples/numerical_execution.lin", "tests/tensor/sequential.lin", "tests/tensor/scalar_grad.lin", "tests/tensor/shapes.lin", "tests/numerical_values/matrix_arithmetic.lin", "tests/numerical_values/array_subarray_compound.lin", "tests/fibers_public/execution.lin", "tests/fibers_public/simulation_children.lin" }) |path| {
             const run = b.addSystemCommand(&.{"env"});
             run.addPrefixedFileArg("LINEA_RUNTIME=", runtime);
@@ -108,5 +97,16 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, ordinary: std.Build.Lazy
             step.dependOn(&run.step);
         }
     }
-    return step;
+    // The full application retains GPU calls under a runtime-selected
+    // trainer even when the compiler cannot acquire a device. Compile it
+    // after the smaller cases so their compiler processes cannot overlap
+    // the peak memory of this build on the hosted runner.
+    const app = b.addSystemCommand(&.{"env"});
+    app.addPrefixedFileArg("LINEA_RUNTIME=", ordinary);
+    app.addFileArg(compiler);
+    app.addArgs(&.{ "build", "examples/mini-gpt", "-O2", "-o" });
+    _ = app.addOutputFileArg("mini-gpt-cpu-only");
+    app.expectExitCode(0);
+    app.step.dependOn(step);
+    return &app.step;
 }
