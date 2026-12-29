@@ -308,6 +308,57 @@ test "queued layer normalization rejects invalid epsilon and incompatible backwa
     }
 }
 
+test "ordered layer normalization preserves the square boundary and V9 width" {
+    defer let device = compiled_test_device()?
+    let width = UInt64(384)
+    defer var values = mem.Vec.filled(6 * width, Float32(0.0)).unwrap()
+    for i in UInt64(0)..width {
+        values[i] = Float32(Int64(i % 17) - 8) * 0.125
+        values[width + i] = Float32(i % 5) + 1.0
+    }
+    // Both rows have a zero mean. Only the second contains a centered
+    // magnitude below the normal-square boundary.
+    values[2 * width] = Float32.from_bits(536870912)
+    values[2 * width + 1] = -values[2 * width]
+    values[3 * width] = Float32.from_bits(536870911)
+    values[3 * width + 1] = -values[3 * width]
+    // With a zero mean these six squares sum to 6.0 when rounded
+    // separately, but to 6.000000953674316 with fused accumulation.
+    let next = Float32.from_bits(1065353217)
+    let terms = [Float32(1.0), -1.0, 1.0, -1.0, next, -next]
+    for i in UInt64(0)..6 {
+        values[4 * width + i] = terms[i]
+    }
+    // Contraction here changes both the saved inverse and the normalized
+    // output. The paired signs cancel exactly before the square pass.
+    let a = Float32.from_bits(1041385765)
+    let b = Float32.from_bits(1074106546)
+    values[5 * width] = a
+    values[5 * width + 1] = -a
+    values[5 * width + 2] = b
+    values[5 * width + 3] = -b
+    defer let input = device.upload(values.as_slice(), [UInt64(6), width]).unwrap()
+    let (strict, strict_state) = ready(input).unwrap().then_layer_norm(1e-5, .Strict).unwrap()
+    defer let saved = strict_state
+    let (accelerated, accelerated_state) = ready(input).unwrap().then_layer_norm(1e-5, .Accelerated).unwrap()
+    defer let retained = accelerated_state
+    defer let reference = strict.wait().unwrap()
+    defer let output = accelerated.wait().unwrap()
+    defer let reference_inverse = saved.inverse.retain_output().unwrap().wait().unwrap()
+    defer let output_inverse = retained.inverse.retain_output().unwrap().wait().unwrap()
+    defer let expected_stats = download(reference_inverse).unwrap()
+    defer let actual_stats = download(output_inverse).unwrap()
+    for row in UInt64(0)..6 {
+        testing.assert_eq(actual_stats[row].to_bits(), expected_stats[row].to_bits(), "normalization changed the saved inverse")?
+    }
+    defer let expected = download(reference).unwrap()
+    defer let actual = download(output).unwrap()
+    for i in UInt64(0)..values.length() {
+        testing.assert_eq(actual[i].to_bits(), expected[i].to_bits(), "normalization changed ordered forward bits")?
+    }
+    .Ok(())
+}
+
 test "accelerated layer normalization retains ordered exceptional row and adjoint results" {
     defer let device = compiled_test_device()?
     let large = Float32.from_bits(2139095039)

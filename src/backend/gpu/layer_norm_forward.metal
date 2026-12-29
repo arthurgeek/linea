@@ -10,6 +10,7 @@ static inline uint linea_norm_ordered_divide(uint value, uint width) {
     return linea_f32_div(value, linea_u32_to_f32(width));
 }
 kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], device uint *_output [[buffer(1)]], device uint *right [[buffer(2)]], constant LineaNormShape &count [[buffer(3)]], uint row [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
     if (row >= count.rows) return;
     uint base = row * count.width;
     bool eligible = true;
@@ -34,18 +35,27 @@ kernel void linea_layer_norm_forward(device const uint *_input [[buffer(0)]], de
                 sum += as_type<float>(_input[base + column]) - anchor;
         }
         float mean = as_type<float>(linea_norm_ordered_divide(as_type<uint>(sum), count.width));
-        uint squared = 0u;
+        // Keep the ordered sum in a register. With normal squares the
+        // nonnegative partial sums cannot become subnormal or overflow.
+        // A nonzero centered magnitude below 2^-63 can square to a
+        // subnormal, even when the hardware flushes the term to zero.
+        bool normal_squares = true;
+        float variance_sum = 0.0f;
         for (uint column = 0u; column < count.width; ++column) {
             float centered = (as_type<float>(_input[base + column]) - anchor) - mean;
-            uint term = as_type<uint>(centered * centered);
-            if ((term & 0x7fffffffu) < 0x00800000u)
-                term = linea_f32_mul(as_type<uint>(centered), as_type<uint>(centered));
-            if (term == 0u) continue;
-            if ((term & 0x7fffffffu) >= 0x00800000u &&
-                ((squared & 0x7fffffffu) >= 0x00800000u || squared == 0u))
-                squared = as_type<uint>(as_type<float>(squared) + as_type<float>(term));
-            else
-                squared = linea_f32_add(squared, term);
+            uint magnitude = as_type<uint>(centered) & 0x7fffffffu;
+            normal_squares = normal_squares && (magnitude == 0u || magnitude >= 0x20000000u);
+            float term = centered * centered;
+            variance_sum += term;
+        }
+        uint squared = as_type<uint>(variance_sum);
+        if (!normal_squares) {
+            squared = 0u;
+            for (uint column = 0u; column < count.width; ++column) {
+                float centered = (as_type<float>(_input[base + column]) - anchor) - mean;
+                uint bits = as_type<uint>(centered);
+                squared = linea_f32_add(squared, linea_f32_mul(bits, bits));
+            }
         }
         uint inverse_bits = linea_layer_inverse(linea_norm_ordered_divide(squared, count.width), 0u, count.scalar);
         right[row] = linea_f32_eq(inverse_bits, 0u) ? linea_layer_inverse(0u, 0u, count.scalar) : inverse_bits;
