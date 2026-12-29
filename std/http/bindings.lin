@@ -285,6 +285,7 @@ pub fn read_repeated[T: ParamValue + Release](request: Request[mem.SystemAllocat
 }
 
 /// The wire type selects the media for a body. JSON remains the default.
+/// A custom byte format can use the same codec on both sides of the exchange.
 pub trait EntityMedia {
     fn entity_content_type() -> Str where carries()
 }
@@ -326,13 +327,60 @@ pub fn entity_binding[T: EntityMedia + EntityRefusals]() -> ParameterBinding whe
     entity(entity_media[T](), refusals: .Some(T.entity_refusals()))
 }
 
+/// A custom wire format defines one representation for both directions.
+/// The value returned by the decoder owns everything it retains.
+pub trait EntityFormat[T: Release] {
+    fn media() -> Str where carries()
+
+    fn refusals() -> [Option[FailureCode]; 4] where carries()
+
+    fn encode_wire[A: Allocator](value: T, allocator: A) -> Result[Vec[UInt8, A], mem.Oom] where carries(.Ok: allocator)
+
+    fn decode_wire(bytes: mem.Slice[UInt8]) -> Result[T, FailureCode] where carries()
+}
+
+@derive(Release)
+pub struct WireEntity[T: Release, phantom F: EntityFormat[T]] {
+    value: T,
+}
+
+impl[T: Release, F: EntityFormat[T]] EntityMedia for WireEntity[T, F] {
+    fn entity_content_type() -> Str {
+        F.media()
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] EntityRefusals for WireEntity[T, F] {
+    fn entity_refusals() -> [Option[FailureCode]; 4] {
+        F.refusals()
+    }
+}
+
 pub trait EntityDecoder {
     fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[Self, Error[mem.SystemAllocator]] where carries(request), retains(body: body)
 }
 
 default impl[T: json_format.Decode[mem.Handle[mem.SystemAllocator]] + EntityMedia + Release] EntityDecoder for T {
     fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[T, Error[mem.SystemAllocator]] {
-        read_json_body[mem.SystemAllocator, T](request, &body, contract: true, media: T.entity_content_type())
+        let media = T.entity_content_type()
+        if !json_media(media) {
+            return .Err(Error.new(.UnsupportedMediaType))
+        }
+        read_json_body[mem.SystemAllocator, T](request, &body, contract: true, media: media)
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] EntityDecoder for WireEntity[T, F] {
+    fn decode_entity(request: Request[mem.SystemAllocator], inout body: RequestBody[mem.SystemAllocator]) -> Result[Self, Error[mem.SystemAllocator]] {
+        body.check_admission()?
+        if !has_media(request.headers(), F.media()) {
+            return .Err(Error.new(.UnsupportedMediaType))
+        }
+        let payload = &body.read_all(request)?
+        let value = F.decode_wire(payload) else |code| {
+            return .Err(Error.new(code.as_status()))
+        }
+        .Ok(.{ value })
     }
 }
 
@@ -342,7 +390,26 @@ pub trait EntityEncoder {
 
 default impl[T: json_format.Encode + EntityMedia] EntityEncoder for T {
     fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] {
-        &request.put_json(self, media: T.entity_content_type())
+        let media = T.entity_content_type()
+        if !json_media(media) {
+            return .Err(.InvalidRequest)
+        }
+        &request.put_json(self, media)
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] EntityEncoder for WireEntity[T, F] {
+    fn encode_entity(self: Self, inout request: ClientRequest[mem.SystemAllocator]) -> Result[(), ClientError] {
+        let encoded = F.encode_wire(self.value, mem.system()) else |_| {
+            return .Err(.Allocation)
+        }
+        let replaced = &request.replace_content_type(F.media())
+        if !replaced.is_ok() {
+            encoded.release()
+            return replaced
+        }
+        mem.exchange(&request.body, encoded).release()
+        .Ok(())
     }
 }
 

@@ -1300,16 +1300,29 @@ separate middleware layer enforces the policy.
 Use `http.PlainText` for an owned UTF-8 request or response body. The
 client and server send the string directly as `text/plain`, and the
 document shows the string schema under that media type. Other body types
-default to JSON. Implement `http.EntityMedia` to use a custom media type
-with the default JSON codecs. Implement `http.EntityEncoder` and
-`http.EntityDecoder` for a different request representation. The encoder
-can call `&request.put_body(media, bytes)` to replace the entity and its
-Content-Type together. `http.EntityRefusals` adds decoder-specific
-statuses to OpenAPI. Typed JSON and plain text accept an absent charset
-or a single explicit UTF-8 charset. Other media leave charset
-interpretation to the codec and still reject duplicate charset
-parameters. JSON-only manual registration helpers require an
-application/json binding. Use the generated API for custom media.
+default to JSON. Implement `http.EntityMedia` to select `application/json`
+or a media type ending in `+json` for the default codecs. The default JSON
+adapters refuse other media types.
+
+For a custom representation, implement `http.EntityFormat[T]` on the
+format type and use `http.WireEntity[T, Format]` in the service signature.
+The format supplies the media type, predictable request refusals and one
+pair of byte codecs used by clients and servers. The encoder receives the
+allocator for the outgoing body. The decoder returns an owned value.
+Implement `json.Schema` on the format to describe its wire representation
+in OpenAPI. The raw count example in
+`tests/construction_derive/http_registration_guards.lin` encodes an integer
+as `count=7` and publishes its string schema and 422 refusal.
+
+For a request-only codec, implement `http.EntityEncoder` and
+`http.EntityDecoder` directly. The encoder can call
+`&request.put_body(media, bytes)` to replace the entity and its Content-Type
+together. `http.EntityRefusals` adds decoder-specific statuses to OpenAPI.
+Typed JSON and plain text accept an absent charset or a single explicit
+UTF-8 charset. Other media leave charset interpretation to the codec and
+still reject duplicate charset parameters. JSON-only manual registration
+helpers require an application/json binding. Use the generated API for
+custom media.
 
 Wrap a success value in `http.WithHeader[T, H, Name]` to send a required
 response header. For example, `http.WithHeader[UInt64, String[mem.SystemAllocator], http.Location]`

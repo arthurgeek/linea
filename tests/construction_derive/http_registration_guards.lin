@@ -2,7 +2,10 @@ import std.fmt
 import std.http
 import std.json
 import std.mem
+import std.net
 import std.openapi
+import std.session
+import std.task
 
 use http.Api
 
@@ -89,51 +92,56 @@ trait MediaDeclarations {
 
 let vendor_media = "application/vnd.linea.raw-count"
 
-@derive(Release, json.Encode, json.Decode[mem.Handle[mem.SystemAllocator]])
-struct VendorRecord {
-    value: UInt64,
+@derive(Release, json.Encode)
+struct UnbackedFormat {
+    number: UInt64,
 }
 
-impl http.EntityMedia for VendorRecord {
+impl http.EntityMedia for UnbackedFormat {
     fn entity_content_type() -> Str {
         vendor_media
     }
 }
 
-impl json.Schema for VendorRecord {
-    fn describe[W: Writer](inout encoder: json.Encoder, inout writer: W, direction: json.SchemaDirection) -> Result[(), json.EncodeError[W.Error]] {
-        json.schema_describe[Str, W](&encoder, &writer, direction)
-    }
-}
+struct RawCount {}
 
-impl http.EntityRefusals for VendorRecord {
-    fn entity_refusals() -> [Option[http.FailureCode]; 4] {
+alias VendorRecord = http.WireEntity[UInt64, RawCount]
+
+impl http.EntityFormat[UInt64] for RawCount {
+    fn media() -> Str {
+        vendor_media
+    }
+
+    fn refusals() -> [Option[http.FailureCode]; 4] {
         [.Some(http.FailureCode(422)), .None, .None, .None]
     }
-}
 
-impl http.EntityEncoder for VendorRecord {
-    fn encode_entity(self: Self, inout request: http.ClientRequest[mem.SystemAllocator]) -> Result[(), http.ClientError] {
-        defer let bytes = fmt.render_owned("count={self.value}") else |_| {
-            return .Err(.Allocation)
+    fn encode_wire[A: Allocator](value: UInt64, allocator: A) -> Result[Vec[UInt8, A], mem.Oom] {
+        let encoded = fmt.render_owned_in(allocator, "count={value}")?
+        .Ok(encoded.into_bytes())
+    }
+
+    fn decode_wire(bytes: mem.Slice[UInt8]) -> Result[UInt64, http.FailureCode] {
+        let invalid = http.FailureCode(422)
+        let text = Str.from_bytes(bytes) else |_| {
+            return .Err(invalid)
         }
-        &request.put_body(vendor_media, bytes.view().as_bytes())
+        let (prefix, count) = text.split_once("=") else {
+            return .Err(invalid)
+        }
+        if prefix != "count" {
+            return .Err(invalid)
+        }
+        let value: UInt64 = http.ParamValue.from_param(count) else |_| {
+            return .Err(invalid)
+        }
+        .Ok(value)
     }
 }
 
-impl http.EntityDecoder for VendorRecord {
-    fn decode_entity(request: http.Request[mem.SystemAllocator], inout body: http.RequestBody[mem.SystemAllocator]) -> Result[Self, http.Error[mem.SystemAllocator]] {
-        let text = &body.text(request)?
-        let (prefix, count) = text.split_once("=") else {
-            return .Err(http.error(request, .UnprocessableContent, "expected a count"))
-        }
-        if prefix != "count" {
-            return .Err(http.error(request, .UnprocessableContent, "expected a count"))
-        }
-        let value: UInt64 = http.ParamValue.from_param(count) else |_| {
-            return .Err(http.error(request, .UnprocessableContent, "invalid count"))
-        }
-        .Ok(.{ value })
+impl json.Schema for RawCount {
+    fn describe[W: Writer](inout encoder: json.Encoder, inout writer: W, direction: json.SchemaDirection) -> Result[(), json.EncodeError[W.Error]] {
+        json.schema_describe[Str, W](&encoder, &writer, direction)
     }
 }
 
@@ -141,6 +149,9 @@ impl http.EntityDecoder for VendorRecord {
 trait Vendor {
     @http.post(path: "/vendor")
     fn put(item: VendorRecord) -> UInt64
+
+    @http.post(path: "/vendor/echo")
+    fn echo(item: VendorRecord) -> VendorRecord
 }
 
 struct Store {}
@@ -149,10 +160,48 @@ impl Vendor for Store {
     fn put(item: VendorRecord) -> UInt64 {
         item.value
     }
+
+    fn echo(item: VendorRecord) -> VendorRecord {
+        .{ value = item.value }
+    }
 }
 
-fn vendor_manual(item: VendorRecord) -> UInt64 {
-    item.value
+fn make_vendor_router() -> Result[http.Router[()], http.RouteError] {
+    let server: VendorApi[Store] = http.Api.contract()
+    defer http.Api.release_contract(server)
+    defer var router = server.router()?
+    &router.route_raw(
+        "POST /typed-raw",
+        |inout state, request, inout body| {
+            let _ = borrow state
+            let _ = borrow body
+            http.text(request, "42")
+        },
+    )?
+    .Ok(router)
+}
+
+fn check_vendor_client(port: UInt16) -> Bool {
+    defer let base = fmt.render_owned("http://127.0.0.1:{port}").unwrap()
+    let origin = http.Origin.parse(base.view()).unwrap()
+    defer var client = http.Client.new()
+    let vendor: VendorContract = http.Contract.contract()
+    defer http.Contract.release_contract(vendor)
+    defer let input = VendorRecord { value = 42 }
+    defer let result = vendor.echo.send(&client, origin, input, max_bytes: 16).unwrap()
+    // A second client makes the two-connection serving limit independent
+    // of the first client's keep-alive policy.
+    defer var peer = http.Client.new()
+    defer let wrong = http.bind_post[UInt64, VendorRecord]("/typed-raw")
+    defer let refused = wrong.send(&peer, origin, 42, max_bytes: 16)
+    result.value == 42 && match read refused {
+        Err(Transport(problem)) => match read problem { MalformedResponse => true, _ => false },
+        _ => false,
+    }
+}
+
+fn vendor_manual(item: VendorJson) -> VendorJson {
+    copy(item)
 }
 
 let vendor_json = "application/vnd.linea.typed+json"
@@ -273,6 +322,18 @@ fn main() -> UInt8 {
     defer let post = http.bind_post[UInt64, UInt64]("/manual")
     http.register_post(&routes, post, manual).unwrap()
     defer let exchange = http.TestExchange.open()
+    defer var outgoing = http.ClientRequest.new("POST", "http://example.test/vendor").unwrap()
+    &outgoing.put_body("text/plain", "old".as_bytes()).unwrap()
+    let wrong_format = UnbackedFormat { number = 7 }
+    defer let refused_format = http.write_entity(&outgoing, wrong_format)
+    if !match read refused_format { Err(InvalidRequest) => true, _ => false } || outgoing.header("Content-Type") != .Some("text/plain") {
+        return 33
+    }
+    defer var refused_exchange = exchange.request("GET", "/").unwrap()
+    let mislabeled = http.ApiResponse.respond(wrong_format, refused_exchange.request(), .Ok)
+    if !http.expect_handler_error(mislabeled, .InternalServerError).is_ok() {
+        return 34
+    }
     defer var conflict = exchange.request("POST", "/manual", body: "7", content_type: "application/json").unwrap()
     &conflict.add_header("Content-Type", "text/plain").unwrap()
     if !http.expect_handler_error(&conflict.send(&routes), .UnsupportedMediaType).is_ok() {
@@ -292,15 +353,20 @@ fn main() -> UInt8 {
     if custom.header("Content-Type") != .Some(vendor_media) {
         return 19
     }
-    if http.register_post(&routes, vendor.put, vendor_manual).is_ok() {
-        return 20
-    }
     let vendor_server: VendorApi[Store] = http.Api.contract()
     defer http.Api.release_contract(vendor_server)
     defer var vendor_router = vendor_server.router().unwrap()
     defer var record = exchange.request("POST", "/vendor", body: "count=7", content_type: vendor_media).unwrap()
     if !http.expect_response(&record.send(&vendor_router), .Ok, body: .Some("7")).is_ok() {
         return 21
+    }
+    let echo = tree.get("paths").unwrap().get("/vendor/echo").unwrap().get("post").unwrap()
+    if echo.get("responses").unwrap().get("200").unwrap().get("content").unwrap().get(vendor_media).is_none() {
+        return 30
+    }
+    defer var round_trip = exchange.request("POST", "/vendor/echo", body: "count=7", content_type: vendor_media).unwrap()
+    if !http.expect_response(&round_trip.send(&vendor_router), .Ok, body: .Some("count=7"), content_type: .Some(vendor_media)).is_ok() {
+        return 31
     }
     defer var bad_record = exchange.request("POST", "/vendor", body: "count=no", content_type: vendor_media).unwrap()
     if !http.expect_handler_error(&bad_record.send(&vendor_router), .UnprocessableContent).is_ok() {
@@ -316,6 +382,9 @@ fn main() -> UInt8 {
     }
     let typed_server: VendorJsonApiApi[Store] = http.Api.contract()
     defer http.Api.release_contract(typed_server)
+    if http.register_post(&routes, typed_server.record, vendor_manual).is_ok() {
+        return 20
+    }
     defer var typed_router = typed_server.router().unwrap()
     defer let typed_request = typed_server.record.request(origin, VendorJson { value = 8 }).unwrap()
     if typed_request.header("Content-Type") != .Some(vendor_json) {
@@ -334,6 +403,20 @@ fn main() -> UInt8 {
     defer var wrong_shape = exchange.request("POST", "/typed", body: r#"{"value":"invalid"}"#, content_type: vendor_json).unwrap()
     if !http.expect_handler_error(&wrong_shape.send(&typed_router), .UnprocessableContent).is_ok() {
         return 27
+    }
+    let listener = net.listen(net.Address.loopback(0)).unwrap()
+    let port = listener.local_address().unwrap().port
+    let checking = task.prepare(
+        sink [port] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            me.send(check_vendor_client(port)).close()
+        },
+    ).unwrap().start()
+    let limits = http.Limits { connections = .Some(2), idle_timeout_ms = 2000, ..http.Limits.default() }
+    http.serve(listener, make_vendor_router, limits: limits).unwrap()
+    let (ok, done) = checking.recv()
+    done.close()
+    if !ok {
+        return 32
     }
     defer let duplicate = http.bind_get_pair[UInt64, UInt64, UInt64](r"/{id}/{id}", "id", .Some(http.SuccessCode(200)))
     if duplicate.descriptor().is_ok() {

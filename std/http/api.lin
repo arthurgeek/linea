@@ -216,17 +216,30 @@ fn failure_status[E: FailureMapping](failure: E) -> Option[Status] where carries
     .Some(mapping.code.as_status())
 }
 
-/// Render a successful value or a typed domain failure using its own JSON codec.
+/// Render a successful value or a typed domain failure.
 pub trait ApiResponse {
     fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] where carries(request)
 }
 
 default impl[T: json_format.Encode + EntityMedia] ApiResponse for T {
     fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
+        let media = T.entity_content_type()
+        if success.is_bodyless() || !json_media(media) {
+            return .Err(Error.new(.InternalServerError))
+        }
+        .Ok(json_entity(request, self, media)?.with_status(success))
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] ApiResponse for WireEntity[T, F] {
+    fn respond[P: Allocator](self: Self, request: Request[P], success: Status) -> Result[Response[P], Error[P]] {
         if success.is_bodyless() {
             return .Err(Error.new(.InternalServerError))
         }
-        .Ok(json_entity(request, self, T.entity_content_type())?.with_status(success))
+        let encoded = F.encode_wire(self.value, request.allocator())?
+        var response = bytes(request, encoded).with_status(success)
+        &response.set_header("Content-Type", F.media())?
+        .Ok(response)
     }
 }
 
@@ -644,6 +657,29 @@ default impl[T: json_format.Decode[mem.SystemAllocator] + EntityMedia] ClientRes
 
     fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[T, OperationError] {
         receive_success[T](&client, response, max_bytes, success, media: T.entity_content_type())
+    }
+}
+
+impl[T: Release, F: EntityFormat[T]] ClientResult for WireEntity[T, F] {
+    type Value = WireEntity[T, F]
+
+    fn receive_response(inout client: Client[mem.SystemAllocator], sink response: ClientResponse[mem.SystemAllocator], max_bytes: UInt64, success: Status) -> Result[Self, OperationError] {
+        let status = response.status()
+        if status != success {
+            &client.discard(response)
+            return .Err(.Status(status))
+        }
+        if !has_media(response.headers(), F.media()) {
+            &client.discard(response)
+            return .Err(.Transport(.MalformedResponse))
+        }
+        defer let payload = &client.read_bytes(response, max_bytes) else |problem| {
+            return .Err(.Transport(problem))
+        }
+        let value = F.decode_wire(payload.as_slice()) else |_| {
+            return .Err(.Transport(.MalformedResponse))
+        }
+        .Ok(.{ value })
     }
 }
 
@@ -1978,7 +2014,7 @@ fn receive_success[T: json_format.Decode[mem.SystemAllocator]](inout client: Cli
         &client.discard(response)
         return .Err(.Status(status))
     }
-    if !has_media(response.headers(), media, utf8: true) {
+    if !json_media(media) || !has_media(response.headers(), media, utf8: true) {
         &client.discard(response)
         return .Err(.Transport(.MalformedResponse))
     }

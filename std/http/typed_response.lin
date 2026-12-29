@@ -163,6 +163,12 @@ impl[T: ClientResult, H: HeaderValue + Release, Name: HeaderName] ClientResult f
     }
 }
 
+impl[T: Release, F: EntityFormat[T] + json_format.Schema] json_format.Schema for WireEntity[T, F] {
+    fn describe[W: Writer](inout encoder: json_format.Encoder, inout writer: W, direction: json_format.SchemaDirection) -> Result[(), json_format.EncodeError[W.Error]] {
+        json_format.schema_describe[F, W](&encoder, &writer, direction)
+    }
+}
+
 /// A UTF-8 entity sent as text/plain, without JSON quoting.
 @derive(Release)
 pub struct PlainText {
