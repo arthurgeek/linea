@@ -103,12 +103,7 @@ fn softmax_adjoint_element(incoming: Float32, probability: Float32, dot: Float32
     softmax_weighted_gradient(softmax_center_gradient(dot, incoming), probability)
 }
 
-fn unmasked_softmax_entry(_score: Float32) -> Float32 {
-    0.0
-}
-
-// The synthesized zero mask for the unmasked native fast path retains the
-// existing unmasked logits and its existing fallback semantics.
+// The portable fallback passes unmasked logits through unchanged.
 fn unmasked_softmax_value(value: Float32, _mask: Float32) -> Float32 {
     value
 }
@@ -143,15 +138,17 @@ impl[R: mem.GpuResidentBuffer, let rank: UInt64] Pending[R, Float32, rank] {
 
     /// Use the native row algorithm for an unmasked finite line when
     /// supported. Otherwise retain the ordinary ordered implementation on
-    /// the same device. Native mask storage is formed without a host transfer.
+    /// the same device.
     internal fn then_softmax_with_policy(sink self: Self, axis: UInt64, arithmetic: tensor.SoftmaxArithmetic) -> Result[Self, GpuError] where carries(.Ok: self) {
         defer let scores = self
         if axis >= rank {
             return .Err(.Shape)
         }
         if arithmetic == .Accelerated && axis + 1 == rank && scores.job.row_softmax_available(scores.shape[axis]) {
-            let mask = scores.retain_output()?.map(unmasked_softmax_entry)?.into_operand()
-            return scores.into_operand().accelerated_masked_row_softmax(mask, explicit_mask: false)
+            // The native ABI has two read-only inputs. With no explicit
+            // mask the second binding can retain the same producer.
+            let retained = scores.retain_output()?
+            return scores.into_operand().accelerated_masked_row_softmax(retained, explicit_mask: false)
         }
         scores.then_softmax(axis)
     }
@@ -1097,9 +1094,15 @@ test "masked pending softmax omits excluded compensation terms and preserves vis
         }
     }
 
-    // The unmasked synthetic-mask native path retains its existing visible
-    // negative-infinity zero term and all-negative-infinity zero line.
-    defer let unmasked = device.matrix([[score, Float32(0.0), negative_infinity], [negative_infinity, negative_infinity, negative_infinity]]).unwrap()
+    // Nonzero scores must remain visible when both input bindings alias.
+    // Exercise exceptional rows and the guarded sum's subnormal tail.
+    defer let unmasked = device.matrix([
+        [score, Float32(0.0), negative_infinity],
+        [negative_infinity, negative_infinity, negative_infinity],
+        [positive_infinity, score, 0.0],
+        [marker_payload, score, 0.0],
+        [Float32(-90.0), 0.0, score],
+    ]).unwrap()
     let unmasked_words = [UInt32(1011418994), 1065147361, 0, 0, 0, 0]
     for policy in [tensor.SoftmaxArithmetic.Strict, .Accelerated] {
         defer let result = ready(unmasked).unwrap().then_softmax_with_policy(1, policy).unwrap().wait().unwrap()
@@ -1107,6 +1110,11 @@ test "masked pending softmax omits excluded compensation terms and preserves vis
         for index in UInt64(0)..6 {
             testing.assert_eq(values[index].to_bits(), unmasked_words[index], "unmasked pending semantics changed")?
         }
+        for index in UInt64(6)..12 {
+            testing.assert(values[index].is_nan(), "unmasked exceptional row lost its NaN")?
+        }
+        testing.assert(values[12].to_bits() > 0 && values[12].to_bits() < 8388608, "unmasked subnormal weight lost")?
+        testing.assert(values[13] > 0.0 && values[14] > 0.0, "nonzero score was treated as an exclusion")?
     }
     .Ok(())
 }

@@ -49,7 +49,7 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
     uint maximum_key = linea_softmax_ordered_key(0xff800000u);
     for (uint i = 0u; i < 8u; ++i) {
         uint column = lane + 32u * i;
-        visible[i] = column < count.width && (right[base + column] & 0x7fffffffu) == 0u;
+        visible[i] = column < count.width && (count.explicit_mask == 0u || (right[base + column] & 0x7fffffffu) == 0u);
         uint word = visible[i] ? _input[base + column] : 0xff800000u;
         bool bad = (word & 0x7fffffffu) > 0x7f800000u || word == 0x7f800000u;
         invalid = invalid || bad;
@@ -68,7 +68,7 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
                     _output[base + column] = visible[i] ? 0x7fc00000u : 0u;
             }
         } else {
-            // Preserve the unmasked synthetic-mask exceptional contract.
+            // An invalid unmasked row produces NaNs at every position.
             uint result = invalid ? 0x7fc00000u : 0u;
             for (uint column = lane; column < count.width; column += 32u)
                 _output[base + column] = result;
@@ -95,7 +95,7 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
         float sum = 0.0f, correction = 0.0f;
         uint column = 0u;
         for (; column < count.width; ++column) {
-            if ((right[base + column] & 0x7fffffffu) != 0u) continue;
+            if (count.explicit_mask != 0u && (right[base + column] & 0x7fffffffu) != 0u) continue;
             uint word = weights[simd][column];
             uint magnitude = word & 0x7fffffffu;
             if (magnitude != 0u && magnitude < 0x0d800000u) break;
@@ -107,7 +107,7 @@ kernel void linea_row_softmax(device const uint *_input [[buffer(0)]], device ui
         total = as_type<uint>(sum);
         uint lost = as_type<uint>(correction);
         for (; column < count.width; ++column) {
-            if ((right[base + column] & 0x7fffffffu) != 0u) continue;
+            if (count.explicit_mask != 0u && (right[base + column] & 0x7fffffffu) != 0u) continue;
             uint value = linea_soft_f32_sub(weights[simd][column], lost);
             uint next = linea_soft_f32_add(total, value);
             lost = linea_soft_f32_sub(linea_soft_f32_sub(next, total), value);
