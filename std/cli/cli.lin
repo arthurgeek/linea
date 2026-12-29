@@ -319,7 +319,8 @@ impl[T] RepeatedField[T] {
 struct TypedDef[A: Allocator] {
     key: FieldKey,
     type_witness: mem.TypeIdentity,
-    inline_deferred: Bool,
+    // Append-only field slots stay valid for the life of this command.
+    deferred_slot: Option[FieldSlot],
     default: Option[String[A]],
     native_bytes: Bool,
     invalid_byte: Option[fn(value: mem.Slice[UInt8]) -> Option[UInt64] where carries()],
@@ -2763,7 +2764,7 @@ impl[A: Allocator] Command[A] {
         if self.typed[definition].type_witness != witness || self.typed[definition].native_bytes != native || varied != repeated {
             return .Err(.InvalidValue("inline decoder disagrees with its registered field type or cardinality"))
         }
-        self.typed[definition].inline_deferred = true
+        self.typed[definition].deferred_slot = .Some(slot)
         .Ok(())
     }
 
@@ -2805,7 +2806,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Option }
         &self.options.push(.{ name, long, short, about, default = .None, required, repeatable, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = witness, deferred_slot = .None, default = initial, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
         .Ok(key)
     }
 
@@ -2846,7 +2847,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Positional }
         &self.positionals.push(.{ name, about, required, variadic }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = witness, inline_deferred = false, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = witness, deferred_slot = .None, default = .None, native_bytes, invalid_byte = copy(invalid_byte), validates = copy(validates), choices = Vec.new_in(self.allocator), range = .None, expectation }).unwrap()
         .Ok(key)
     }
 
@@ -2858,7 +2859,7 @@ impl[A: Allocator] Command[A] {
         let identity = &self.typed_identity()?
         let key = FieldKey { identity, name = copy(name), kind = .Flag }
         &self.flags.push(.{ name, long, short, about, global }).unwrap()
-        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[Bool](), inline_deferred = false, default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator), range = .None, expectation = .None }).unwrap()
+        &self.typed.push(.{ key = copy(key), type_witness = mem.type_identity[Bool](), deferred_slot = .None, default = .None, native_bytes = false, invalid_byte = .None, validates = accepts_flag, choices = Vec.new_in(self.allocator), range = .None, expectation = .None }).unwrap()
         .Ok(Field[Bool] { key })
     }
 
@@ -3251,7 +3252,7 @@ impl[A: Allocator] Command[A] {
         let relationship = self.relationship_failure(matches, complete)
         let defer_values = defer_inline && relationship.is_none()
         for index in 0..self.typed.length() {
-            if defer_values && self.typed[index].inline_deferred {
+            if defer_values && self.typed[index].deferred_slot.is_some() {
                 continue
             }
             let _ = self.validate_typed_definition(self.typed[index], matches) else |error| {
@@ -3260,7 +3261,7 @@ impl[A: Allocator] Command[A] {
                 // are needed; no successfully validated field is retried.
                 if defer_values {
                     for earlier in 0..index {
-                        if self.typed[earlier].inline_deferred {
+                        if self.typed[earlier].deferred_slot.is_some() {
                             self.validate_typed_definition(self.typed[earlier], matches)?
                         }
                     }
@@ -4128,7 +4129,7 @@ impl[A: Allocator] Command[A] {
     // dynamic/custom descriptors keep their eager validation.
     fn can_defer_values(self: Self) -> Bool {
         for read definition in self.typed {
-            if definition.key.kind != .Flag && !definition.inline_deferred {
+            if definition.key.kind != .Flag && !definition.deferred_slot.is_some() {
                 return false
             }
         }
@@ -4139,7 +4140,7 @@ impl[A: Allocator] Command[A] {
     // The raw parser still checks every custom slot eagerly.
     fn has_deferred_values(self: Self) -> Bool {
         for read definition in self.typed {
-            if definition.inline_deferred {
+            if definition.deferred_slot.is_some() {
                 return true
             }
         }

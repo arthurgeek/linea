@@ -1030,22 +1030,27 @@ impl[T] ArgumentMatches[T] {
             return .Err(.InvalidValue("deferred argument match belongs to another schema"))
         }
         let key = FieldKey { identity = copy(self.identity), name = copy(name), kind }
-        let index = command.typed_index(key) else {
-            return .Ok(.None)
-        }
-        let definition = command.typed.as_slice().get(index).unwrap()
-        if !definition.inline_deferred {
-            return .Ok(.None)
-        }
         var expected = match read previous {
             Some(index) => index + 1,
             None => self.validated_until,
         }
-        while expected < command.typed.length() && !command.typed[expected].inline_deferred {
+        while expected < command.typed.length() && command.typed[expected].deferred_slot.is_none() {
             expected += 1
         }
-        let slot = command.field_slot(key) else {
-            return .Err(.InvalidValue("inline decoder field has no registered slot"))
+        // Derived decoders visit deferred fields in registration order.
+        // Custom fields can still be eager or absent. An out-of-order match
+        // must report disagreement, so only skip the lookup for a matching key.
+        let index = if expected < command.typed.length() && command.typed[expected].key == key {
+            expected
+        } else {
+            let found = command.typed_index(key) else {
+                return .Ok(.None)
+            }
+            found
+        }
+        let definition = command.typed.as_slice().get(index).unwrap()
+        let slot = copy((*definition).deferred_slot) else {
+            return .Ok(.None)
         }
         let varied = match slot.kind {
             Option => command.options[slot.index].repeatable,
@@ -1080,7 +1085,7 @@ impl[T] ArgumentMatches[T] {
                 }
                 if self.matches.deferred_values {
                     for index in self.validated_until..command.typed.length() {
-                        if command.typed[index].inline_deferred {
+                        if command.typed[index].deferred_slot.is_some() {
                             return .Err(.InvalidValue("argument decoder left a typed field unchecked"))
                         }
                     }
