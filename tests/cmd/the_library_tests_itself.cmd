@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2928 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2932 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -500,6 +500,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.learning rate uses completed resident Adam steps without downloading moments
   GPU   gpu.managed attention cache prefill append reset and retained publication
   GPU   gpu.masked pending softmax omits excluded compensation terms and preserves visible zero weights
+  GPU   gpu.masked softmax preserves the ordered fold through holes and SIMD boundaries
   GPU   gpu.matrix dimensions follow nested array lengths
   GPU   gpu.matrix execution plan bounds and recycles leased workspaces
   GPU   gpu.matrix program warmup deduplicates shapes and includes reverse products
@@ -508,6 +509,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    gpu.matrix retirement schedule assigns every shared operand and retained output once
   ok    gpu.matrix selection inherits recorded arithmetic unless explicitly overridden
   GPU   gpu.opening a device reports unavailable capability or owns a device
+  GPU   gpu.ordered layer normalization preserves the square boundary and V9 width
   GPU   gpu.paired finite checks preserve both retained inputs and reject exceptional words
   GPU   gpu.parameter groups keep the restored schedule in resident Adam moments
   GPU   gpu.pending batched products preserve batch order and reject oversized results
@@ -527,6 +529,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.pending reshape returns the same operation on a shape error
   GPU   gpu.pending row gather stages host indices before a dependent map
   GPU   gpu.pending row scatter stages indices and accumulates in source order
+  GPU   gpu.pending transposed row products keep batches separate and exceptional dots strict
   GPU   gpu.pending uniform zip preserves operand order and the runtime scalar
   GPU   gpu.pending uniform zip reads an earlier value of its own advancing chain
   GPU   gpu.pending uniform zip refuses equal counts with incompatible shapes
@@ -2335,6 +2338,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    tensor.CPU selected forward refresh preserves immutable inputs and recovers refused samples
   ok    tensor.CPU training computes independent layer gradients in original row order
   ok    tensor.CPU training normalization preserves its activation across a GELU consumer
+  ok    tensor.CPU training preserves ordered class loss and unscaled adjoints across worker tails
   ok    tensor.CPU training replay joins disjoint padded gradients and retains pinned intermediates
   ok    tensor.CPU training replay preserves resident nonfinite class loss refusal
   ok    tensor.CPU training replay retains scalar loss and adjoints with refreshed weights and dropout windows
@@ -2933,4 +2937,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2713 passed, 0 failed
+  non-GPU: 2714 passed, 0 failed

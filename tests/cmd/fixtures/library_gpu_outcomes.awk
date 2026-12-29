@@ -215,6 +215,9 @@ BEGIN {
     gpu["nn.resident indexed later-root refusal preserves the next selected replay"] = 1
     gpu["nn.resident strict recorded derivative retains the live contraction seed"] = 1
     gpu["gpu.masked pending softmax omits excluded compensation terms and preserves visible zero weights"] = 1
+    gpu["gpu.masked softmax preserves the ordered fold through holes and SIMD boundaries"] = 1
+    gpu["gpu.ordered layer normalization preserves the square boundary and V9 width"] = 1
+    gpu["gpu.pending transposed row products keep batches separate and exceptional dots strict"] = 1
     gpu["gpu.recorded Strict masked softmax does not fold excluded padding"] = 1
     for (name in gpu) named_gpu++
 }
