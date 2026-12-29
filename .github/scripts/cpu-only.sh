@@ -55,9 +55,13 @@ env -u LINEA_VULKAN_HEADERS -u LINEA_VULKAN_LOADER \
 # on a host that has a Vulkan SDK installed outside this shell.
 export LINEA_VULKAN_HEADERS="$cpu_scratch/poison"
 export LINEA_VULKAN_LOADER="$cpu_scratch/poison"
-zig build -Dgpu=false -j4 --cache-dir "$cpu_scratch/cache" \
+# The decoder specializes a large numerical program. Use the release
+# compiler for the application and keep the unit cases below in Debug.
+echo 'Building and exercising the CPU-only compiler and runtimes'
+zig build -Dgpu=false -Drelease -j1 --cache-dir "$cpu_scratch/cache" \
   --prefix "$cpu_scratch/install" test-cpu-only install
 if test -n "$gpu_control_compiler"; then
+  echo 'Checking provider selection across compiler and runtime variants'
   for variant in 0 1; do
     fake_archive="$cpu_scratch/install/test-fixtures/liblinea_rt_fake_gpu$variant.a"
     cpu_archive="$cpu_scratch/install/lib/liblinea_rt.a"
@@ -67,15 +71,17 @@ if test -n "$gpu_control_compiler"; then
     env LINEA_RUNTIME="$cpu_archive" "$gpu_control_compiler" run runtime/tests/cpu_only/capability_unavailable.lin
   done
 fi
+echo 'Running CPU-only benchmark examples'
 env LINEA_RUNTIME="$cpu_scratch/install/lib/liblinea_rt_checked.a" \
   "$cpu_scratch/install/bin/linea" test --deny-skips --filter CPU examples/benchmark_execution
-zig build -Dgpu=false -j4 --cache-dir "$cpu_scratch/cache" \
+echo 'Checking compiler cache and device admission in Debug'
+zig build -Dgpu=false -j1 --cache-dir "$cpu_scratch/cache" \
   --prefix "$cpu_scratch/install" test \
   -Dtest-filter='the cache stamps every tool a build runs'
-zig build -Dgpu=false -j4 --cache-dir "$cpu_scratch/cache" \
+zig build -Dgpu=false -j1 --cache-dir "$cpu_scratch/cache" \
   --prefix "$cpu_scratch/install" test \
   -Dtest-filter='CPU-only compiler gates only certified device acquisition'
-zig build -Dgpu=false -j4 --cache-dir "$cpu_scratch/cache" \
+zig build -Dgpu=false -j1 --cache-dir "$cpu_scratch/cache" \
   --prefix "$cpu_scratch/install" test \
   -Dtest-filter='CPU-only preparation bypasses device admission independently of tool arguments'
 if test -e "$LINEA_CPU_POISON_MARKER"; then
